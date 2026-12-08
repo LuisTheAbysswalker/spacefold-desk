@@ -579,7 +579,7 @@ export const ImComposer = memo(function ImComposer({
       {/* Main Composer Box */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="flex items-end gap-2 rounded-2xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-2 focus-within:border-[var(--sf-border-strong)]"
+        className="mx-auto flex w-full max-w-4xl items-end gap-2 rounded-2xl border border-[var(--sf-border-strong)] bg-sf-elevated px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] transition-colors focus-within:border-sf-accent/45"
       >
         <SpacefoldButton
           variant="ghost"

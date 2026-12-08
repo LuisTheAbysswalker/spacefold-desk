@@ -572,6 +572,11 @@ describe('LocalImView', () => {
       expect(screen.getByText('已思考 · 工具 2 步')).toBeInTheDocument();
     });
 
+    // Agent mascot image is rendered for assistant:main and raw icon slugs are never shown as text
+    expect(screen.getAllByAltText(/头像|Agent 助手形象/).length).toBeGreaterThan(0);
+    expect(screen.queryByText('sparkles')).toBeNull();
+    expect(screen.queryByText('bell')).toBeNull();
+
     // 1. Expand trace accordion
     fireEvent.click(screen.getByRole('button', { name: /已思考 · 工具 2 步/ }));
     expect(screen.getByText('read_file src/auth.ts')).toBeInTheDocument();

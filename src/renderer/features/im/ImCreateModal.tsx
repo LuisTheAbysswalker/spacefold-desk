@@ -7,6 +7,7 @@ import type {
   LocalImStatus,
 } from '../../../shared/local-im-types';
 import { SpacefoldButton, SpacefoldModal } from '../../components/ui';
+import { AGENT_MASCOT_SRC } from './ImAvatar';
 import { IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
 
 export type ImCreateModalMode =
@@ -22,7 +23,7 @@ export interface ImCreateModalProps {
   readonly onClose: () => void;
 }
 
-const CHAT_GLYPH_PRESETS = ['✦', '⌘', '◈', '⚡', '◎', '⌬', '❖', '▲'] as const;
+const CHAT_GLYPH_PRESETS = ['mascot', '✦', '⌘', '◈', '⚡', '◎', '⌬', '❖'] as const;
 const EFFORT_OPTIONS: readonly LocalImEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 export const ImCreateModal = memo(function ImCreateModal({
@@ -201,14 +202,23 @@ export const ImCreateModal = memo(function ImCreateModal({
                 key={item}
                 type="button"
                 disabled={busy}
+                title={item === 'mascot' ? '默认 Agent 橘猫形象' : item}
                 onClick={() => setGlyph(item)}
-                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-sm transition-colors ${
+                className={`flex h-8 w-8 items-center justify-center overflow-hidden rounded-lg border text-sm transition-colors ${
                   glyph === item
-                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-1 ring-sf-accent/40'
                     : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-muted hover:text-sf-text'
                 }`}
               >
-                {item}
+                {item === 'mascot' ? (
+                  <img
+                    src={AGENT_MASCOT_SRC}
+                    alt="Agent 形象"
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  item
+                )}
               </button>
             ))}
           </div>

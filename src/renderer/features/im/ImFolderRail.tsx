@@ -34,7 +34,7 @@ export const ImFolderRail = memo(function ImFolderRail({
   return (
     <aside
       aria-label="Agent IM 会话分组"
-      className="flex w-[68px] shrink-0 flex-col items-center justify-between border-r border-[var(--sf-border-subtle)] bg-sf-recessed py-3 px-1.5 select-none"
+      className="flex w-[66px] shrink-0 flex-col items-center justify-between border-r border-[var(--sf-border)] bg-sf-recessed py-3 px-1.5 select-none"
     >
       <div className="flex w-full flex-col items-center gap-2">
         {/* + 新建按钮 */}
@@ -49,10 +49,10 @@ export const ImFolderRail = memo(function ImFolderRail({
           <CosmicIcon glyph="plus" size={16} />
         </button>
 
-        <div className="my-1 h-px w-7 bg-[var(--sf-border-subtle)]" />
+        <div className="my-1 h-px w-6 bg-[var(--sf-border)]" />
 
         {/* Folder tabs */}
-        <ul role="tablist" aria-label="IM 文件夹" className="flex w-full flex-col items-center gap-1.5">
+        <ul role="tablist" aria-label="IM 文件夹" className="flex w-full flex-col items-center gap-1">
           {IM_FOLDERS.map((folder) => {
             const active = activeFolder === folder.id;
             const unread = counts[folder.id];
@@ -65,12 +65,18 @@ export const ImFolderRail = memo(function ImFolderRail({
                   aria-selected={active}
                   title={folder.description}
                   onClick={() => onSelectFolder(folder.id)}
-                  className={`relative flex w-full flex-col items-center justify-center gap-1 rounded-xl border py-2 px-1 transition-colors duration-150 ${
+                  className={`relative flex w-full flex-col items-center justify-center gap-1.5 rounded-xl border py-2 px-1 transition-all duration-150 ${
                     active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                       : 'border-transparent text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text'
                   }`}
                 >
+                  {active ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0.5 top-1/2 h-4 w-[2.5px] -translate-y-1/2 rounded-full bg-sf-accent"
+                    />
+                  ) : null}
                   <CosmicIcon
                     glyph={folder.glyph}
                     size={16}

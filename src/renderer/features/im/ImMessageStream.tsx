@@ -17,6 +17,7 @@ import type {
   SpacefoldDeskApi,
 } from '../../../shared/types';
 import { EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { ImAvatar } from './ImAvatar';
 import type { ImLightboxImage } from './ImFilePreviewModal';
 import { ImMessageBubble, type CachedImImage } from './ImMessageBubble';
 import { formatImDayLabel, type ImDisplayMessage } from './im-ui-utils';
@@ -170,35 +171,37 @@ export const ImMessageStream = memo(function ImMessageStream({
 
   if (messages.length === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 py-8">
-        <EmptyErrorState
-          kind="empty"
-          variant="bare"
-          glyph="agentIm"
-          title={topic ? `在「${topic.title}」开启新对话` : `与「${chat.title}」开始对话`}
-          description={
-            chat.kind === 'channel'
-              ? '系统主动推送的早报、告警、定时任务或情报摘要会实时汇聚于此。'
-              : '直接发送自然语言指令，或输入 / 呼出斜杠命令面板。支持粘贴截图与引用回复。'
-          }
-          actions={
-            chat.kind !== 'channel' ? (
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                {STARTER_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    disabled={composerDisabled}
-                    onClick={() => onQuickPrompt(prompt)}
-                    className="rounded-full border border-[var(--sf-border)] bg-sf-recessed px-3 py-1.5 text-xs text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:pointer-events-none disabled:opacity-45"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            ) : undefined
-          }
+      <div className="flex flex-1 flex-col items-center justify-center px-6 py-10 text-center">
+        <ImAvatar
+          chat={chat}
+          topic={topic}
+          size="lg"
+          isRunning={topic ? topic.isRunning : chat.isRunning}
+          className="mb-4"
         />
+        <h3 className="text-[15px] font-semibold tracking-tight text-sf-text">
+          {topic ? `在「${topic.title}」开启新对话` : `与「${chat.title}」开始对话`}
+        </h3>
+        <p className="mt-1.5 max-w-md text-xs leading-relaxed text-sf-muted">
+          {chat.kind === 'channel'
+            ? '系统主动推送的早报、告警、定时任务或情报摘要会实时汇聚于此，收到后可直接引用追问 Agent。'
+            : '直接发送自然语言指令，或输入 / 呼出斜杠命令面板。支持粘贴截图、查看源码与引用回复。'}
+        </p>
+        {chat.kind !== 'channel' ? (
+          <div className="mt-5 flex max-w-xl flex-wrap items-center justify-center gap-2">
+            {STARTER_PROMPTS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                disabled={composerDisabled}
+                onClick={() => onQuickPrompt(prompt)}
+                className="rounded-full border border-[var(--sf-border)] bg-sf-elevated px-3.5 py-1.5 text-xs text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:pointer-events-none disabled:opacity-45"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -210,8 +213,9 @@ export const ImMessageStream = memo(function ImMessageStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto px-5 py-4 space-y-3"
+        className="h-full overflow-y-auto px-6 py-5"
       >
+        <div className="mx-auto w-full max-w-4xl space-y-3.5">
         {/* Load Earlier Pagination */}
         {hasMore ? (
           <div className="flex justify-center pb-2">
@@ -270,6 +274,7 @@ export const ImMessageStream = memo(function ImMessageStream({
         ) : null}
 
         <div ref={bottomSentinelRef} className="h-1" />
+        </div>
       </div>
 
       {/* Floating Scroll-to-Bottom Button */}

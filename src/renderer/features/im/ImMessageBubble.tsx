@@ -15,6 +15,7 @@ import type {
 } from '../../../shared/types';
 import { CosmicIcon, SpacefoldButton, SpacefoldOrb, StatusPill } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
+import { ImAvatar } from './ImAvatar';
 import type { ImLightboxImage } from './ImFilePreviewModal';
 import { ImMarkdownContent } from './im-markdown';
 import {
@@ -264,16 +265,28 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   return (
     <article
       data-im-msg-id={message.id}
-      className={`group flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
+      className={`group flex w-full items-start gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
     >
+      {!isUser ? (
+        <ImAvatar
+          forceMascot={!isAlert}
+          glyphOverride={isAlert ? 'bell' : undefined}
+          size="xs"
+          isRunning={isStreaming}
+          className="mt-0.5"
+        />
+      ) : null}
+
       <div
-        className={`relative max-w-[84%] rounded-2xl border px-3.5 py-2.5 transition-all duration-200 ${
+        className={`relative max-w-[82%] rounded-2xl border px-3.5 py-2.5 transition-all duration-200 ${
+          isUser ? 'rounded-br-md' : 'rounded-bl-md'
+        } ${
           highlighted
             ? 'border-[var(--sf-border-strong)] ring-2 ring-sf-accent/35'
             : isAlert
               ? 'border-sf-amber/30 bg-[var(--sf-amber-soft)]'
               : isUser
-                ? 'border-[var(--sf-border-strong)] bg-sf-elevated'
+                ? 'border-[var(--sf-border-strong)] bg-sf-elevated shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
                 : 'border-[var(--sf-border)] bg-sf-recessed'
         }`}
       >

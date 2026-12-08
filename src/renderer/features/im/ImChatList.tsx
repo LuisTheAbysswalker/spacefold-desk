@@ -6,6 +6,7 @@ import type {
   LocalImTopic,
 } from '../../../shared/local-im-types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { ImAvatar } from './ImAvatar';
 import { formatImPlainPreview } from './im-markdown';
 import {
   chatScopeKey,
@@ -45,15 +46,6 @@ export interface ImChatListProps {
   readonly onDeleteChat: (chat: LocalImChat) => void;
   readonly onTogglePinTopic: (topic: LocalImTopic) => void | Promise<void>;
   readonly onToggleCloseTopic: (topic: LocalImTopic) => void | Promise<void>;
-}
-
-function defaultAvatarLabel(chat: LocalImChat): string {
-  if (chat.avatarGlyph && chat.avatarGlyph.trim().length > 0) {
-    return chat.avatarGlyph.trim();
-  }
-  if (chat.kind === 'forum') return '#';
-  if (chat.kind === 'channel') return '◈';
-  return chat.title.trim().slice(0, 1).toUpperCase() || 'A';
 }
 
 function folderHeading(folder: LocalImFolder): string {
@@ -173,40 +165,29 @@ export const ImChatList = memo(function ImChatList({
             onSelectChat(chat.id);
           }
         }}
-        className={`group relative flex cursor-pointer items-start gap-2.5 rounded-xl border px-2.5 py-2.5 transition-colors duration-150 ${
+        className={`group relative flex cursor-pointer items-center gap-3 rounded-xl border px-2.5 py-2.5 transition-all duration-150 ${
           selected
-            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-            : 'border-transparent hover:bg-sf-recessed text-sf-text'
+            ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+            : 'border-transparent hover:bg-sf-accent-soft text-sf-text'
         }`}
       >
         {/* Avatar + Live Running Dot */}
-        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--sf-border)] bg-sf-elevated text-xs font-semibold text-sf-text">
-          <span>{defaultAvatarLabel(chat)}</span>
-          {chat.isRunning ? (
-            <span
-              title="Agent 运行中"
-              className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg"
-            >
-              <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-65" />
-              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sf-emerald" />
-            </span>
-          ) : chat.hasPendingApproval ? (
-            <span
-              title="等待写入审批"
-              className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg"
-            >
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-sf-amber" />
-            </span>
-          ) : null}
-        </div>
+        <ImAvatar
+          chat={chat}
+          size="md"
+          isRunning={chat.isRunning}
+          hasPendingApproval={chat.hasPendingApproval}
+        />
 
         {/* Center text */}
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-1.5">
-            <div className="flex min-w-0 items-center gap-1">
-              <span className="truncate text-xs font-semibold text-sf-text">{chat.title}</span>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[12.5px] font-semibold tracking-tight text-sf-text">
+                {chat.title}
+              </span>
               {chat.kind === 'forum' ? (
-                <span className="shrink-0 rounded bg-sf-recessed px-1 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
+                <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
                   {chat.topicCount ?? (topicsByChatId[chat.id]?.length ?? 0)} 专题
                 </span>
               ) : null}
@@ -216,17 +197,17 @@ export const ImChatList = memo(function ImChatList({
                 </span>
               ) : null}
             </div>
-            <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">{timeText}</span>
+            <span className="shrink-0 text-[10px] text-sf-muted/85 sf-tabular">{timeText}</span>
           </div>
 
           <div className="mt-1 flex items-center justify-between gap-2">
             {draftText.length > 0 ? (
-              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+              <p className="min-w-0 flex-1 truncate text-[11.5px] leading-snug text-sf-muted">
                 <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
                 {draftText}
               </p>
             ) : (
-              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+              <p className="min-w-0 flex-1 truncate text-[11.5px] leading-snug text-sf-muted">
                 {preview}
               </p>
             )}
@@ -294,10 +275,10 @@ export const ImChatList = memo(function ImChatList({
   return (
     <section
       aria-label={drilledForum ? `${drilledForum.title} 专题列表` : '会话列表'}
-      className="flex w-[280px] shrink-0 flex-col border-r border-[var(--sf-border-subtle)] bg-sf-surface overflow-hidden"
+      className="flex w-[296px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-sf-surface overflow-hidden"
     >
       {/* Top Header + Search Bar */}
-      <div className="shrink-0 space-y-2 border-b border-[var(--sf-border-subtle)] px-3 py-2.5">
+      <div className="shrink-0 space-y-2.5 border-b border-[var(--sf-border-subtle)] px-3.5 py-3">
         {drilledForum ? (
           <div className="flex items-center justify-between gap-2">
             <button
@@ -306,7 +287,7 @@ export const ImChatList = memo(function ImChatList({
               className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium text-sf-muted transition hover:bg-sf-recessed hover:text-sf-text"
             >
               <span>←</span>
-              <span className="truncate max-w-[130px] text-sf-text font-semibold">
+              <span className="truncate max-w-[140px] text-sf-text font-semibold">
                 {drilledForum.title}
               </span>
             </button>
@@ -321,10 +302,10 @@ export const ImChatList = memo(function ImChatList({
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold tracking-tight text-sf-text">
+            <h2 className="text-[13px] font-semibold tracking-tight text-sf-text">
               {folderHeading(activeFolder)}
             </h2>
-            <span className="text-[10.5px] text-sf-muted sf-tabular">
+            <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
               {filteredChats.length} 个会话
             </span>
           </div>
@@ -342,7 +323,7 @@ export const ImChatList = memo(function ImChatList({
             type="search"
             value={searchQuery}
             onChange={(e) => onChangeSearchQuery(e.target.value)}
-            placeholder={ftsMode ? '全文搜索历史消息 (FTS5)…' : '搜索会话或切换全文检索 (⌘F)'}
+            placeholder={ftsMode ? '全文检索消息 (FTS5)…' : '搜索会话 (⌘F)'}
             aria-label="搜索会话或消息"
             className="sf-input h-8 w-full rounded-xl pl-8 pr-16 text-xs"
           />
@@ -468,21 +449,19 @@ export const ImChatList = memo(function ImChatList({
                       onSelectTopic(drilledForum.id, topic.id);
                     }
                   }}
-                  className={`group relative flex cursor-pointer items-start gap-2.5 rounded-xl border px-2.5 py-2.5 transition-colors duration-150 ${
+                  className={`group relative flex cursor-pointer items-center gap-2.5 rounded-xl border px-2.5 py-2.5 transition-all duration-150 ${
                     active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-                      : 'border-transparent hover:bg-sf-recessed text-sf-text'
+                      ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                      : 'border-transparent hover:bg-sf-accent-soft text-sf-text'
                   } ${topic.status === 'closed' ? 'opacity-65' : ''}`}
                 >
-                  <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated text-xs font-medium text-sf-text">
-                    <span>{topic.iconGlyph || '#'}</span>
-                    {topic.isRunning ? (
-                      <span className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg">
-                        <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-65" />
-                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sf-emerald" />
-                      </span>
-                    ) : null}
-                  </div>
+                  <ImAvatar
+                    chat={drilledForum}
+                    topic={topic}
+                    size="sm"
+                    isRunning={topic.isRunning}
+                    hasPendingApproval={topic.hasPendingApproval}
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="truncate text-xs font-semibold text-sf-text">
