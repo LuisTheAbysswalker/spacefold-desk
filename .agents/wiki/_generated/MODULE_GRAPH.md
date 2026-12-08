@@ -4,8 +4,8 @@
 
 ```mermaid
 flowchart LR
-  M1["src/renderer"] -->|63| M2["src/shared"]
-  M3["src/main"] -->|49| M2["src/shared"]
+  M1["src/renderer"] -->|98| M2["src/shared"]
+  M3["src/main"] -->|56| M2["src/shared"]
   M4["src/preload"] -->|2| M2["src/shared"]
 ```
 
@@ -13,9 +13,9 @@ flowchart LR
 
 | 模块目录 | 源码文件数 | 组件数 | Hooks 数 |
 | :--- | :---: | :---: | :---: |
-| `src/renderer` | 74 | 55 | 11 |
-| `src/main` | 42 | 0 | 0 |
-| `src/shared` | 6 | 0 | 0 |
+| `src/renderer` | 97 | 73 | 19 |
+| `src/main` | 52 | 0 | 0 |
+| `src/shared` | 9 | 0 | 0 |
 | `root` | 3 | 0 | 0 |
 | `scripts` | 1 | 0 | 0 |
 | `src/preload` | 1 | 0 | 0 |
@@ -25,28 +25,28 @@ flowchart LR
 
 | 被依赖文件 | 被引用次数 | 示例调用方（前 3 个） |
 | :--- | :---: | :--- |
-| `src/shared/types.ts` | 73 | `src/main/bootstrap.ts`, `src/main/index.ts`, `src/main/ipc/desktop-updater.ts` … |
-| `src/renderer/components/ui/index.ts` | 41 | `src/renderer/App.tsx`, `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/devices/DevicesView.tsx` … |
-| `src/renderer/lib/bridge.ts` | 29 | `src/renderer/App.tsx`, `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/devices/DevicesView.tsx` … |
+| `src/shared/types.ts` | 84 | `src/main/bootstrap.ts`, `src/main/index.ts`, `src/main/ipc/desktop-updater.ts` … |
+| `src/renderer/components/ui/index.ts` | 57 | `src/renderer/App.tsx`, `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/devices/DevicesView.tsx` … |
+| `src/shared/local-im-types.ts` | 37 | `src/main/services/local-im-bridge.ts`, `src/main/services/local-im-launcher.ts`, `src/main/services/local-im/http-transport.ts` … |
+| `src/renderer/lib/bridge.ts` | 34 | `src/renderer/App.tsx`, `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/devices/DevicesView.tsx` … |
 | `src/renderer/lib/exhaustive.ts` | 25 | `src/renderer/App.tsx`, `src/renderer/components/ui/CosmicIcon.tsx`, `src/renderer/components/ui/EmptyErrorState.tsx` … |
+| `src/renderer/features/im/im-ui-utils.ts` | 20 | `src/renderer/features/im/ImAttachmentGallery.tsx`, `src/renderer/features/im/ImChatHeaderActions.tsx`, `src/renderer/features/im/ImChatList.tsx` … |
+| `src/shared/ipc-channels.ts` | 12 | `src/main/bootstrap.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im-files.ts` … |
 | `src/shared/constants.ts` | 12 | `src/main/slack/listener.ts`, `src/renderer/App.tsx`, `src/renderer/features/settings/SettingsView.tsx` … |
-| `src/shared/ipc-channels.ts` | 11 | `src/main/bootstrap.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im.ts` … |
+| `src/main/ipc/origin-guard.ts` | 11 | `src/main/index.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im-files.ts` … |
 | `src/renderer/features/slack/slack-ui-utils.ts` | 11 | `src/renderer/features/slack/SlackAttachments.tsx`, `src/renderer/features/slack/SlackEmptyPane.tsx`, `src/renderer/features/slack/SlackInboxTopBar.tsx` … |
 | `src/main/slack/env.ts` | 10 | `src/main/bootstrap.ts`, `src/main/ipc/slack.ts`, `src/main/services/agy-assist.ts` … |
-| `src/main/ipc/origin-guard.ts` | 10 | `src/main/index.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im.ts` … |
-| `src/main/bootstrap.ts` | 9 | `src/main/index.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im.ts` … |
+| `src/main/bootstrap.ts` | 10 | `src/main/index.ts`, `src/main/ipc/desktop-updater.ts`, `src/main/ipc/local-im-files.ts` … |
 | `src/shared/slack-emoji.ts` | 9 | `src/main/slack/api/reactions.ts`, `src/main/slack/api/schemas.ts`, `src/main/slack/inbox-service.ts` … |
-| `src/renderer/features/im/im-ui-utils.ts` | 9 | `src/renderer/features/im/ImChatList.tsx`, `src/renderer/features/im/ImComposer.tsx`, `src/renderer/features/im/ImContextHeader.tsx` … |
 | `src/main/services/net-validation.ts` | 8 | `src/main/ipc/rustdesk.ts`, `src/main/services/mobile-companion.ts`, `src/main/services/mobile-drop-store.ts` … |
-| `src/shared/local-im-types.ts` | 7 | `src/main/services/local-im-bridge.ts`, `src/renderer/features/im/ImChatList.tsx`, `src/renderer/features/im/ImContextHeader.tsx` … |
+| `src/renderer/lib/useDismissableLayer.ts` | 7 | `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/im/ImChatList.tsx`, `src/renderer/features/im/ImComposer.tsx` … |
+| `src/renderer/features/im/im-markdown.tsx` | 7 | `src/renderer/features/im/ImChatList.tsx`, `src/renderer/features/im/ImFilePreviewModal.tsx`, `src/renderer/features/im/ImMessageBubble.tsx` … |
 | `src/main/slack/store.ts` | 6 | `src/main/bootstrap.ts`, `src/main/slack/api/directory.ts`, `src/main/slack/api/schemas.ts` … |
 | `src/main/slack/api/schemas.ts` | 6 | `src/main/slack/api.ts`, `src/main/slack/api/directory.ts`, `src/main/slack/api/doctor.ts` … |
 | `src/main/slack/filter.ts` | 6 | `src/main/slack/api/directory.ts`, `src/main/slack/api/schemas.ts`, `src/main/slack/api/sync-engine.ts` … |
+| `src/renderer/features/im/channels/useChannelFeed.ts` | 6 | `src/renderer/features/im/ImChannelPane.tsx`, `src/renderer/features/im/channels/ImAlertsChannel.tsx`, `src/renderer/features/im/channels/ImBriefingChannel.tsx` … |
+| `src/renderer/features/im/ImAvatar.tsx` | 6 | `src/renderer/features/im/ImChatList.tsx`, `src/renderer/features/im/ImContextHeader.tsx`, `src/renderer/features/im/ImCreateModal.tsx` … |
 | `src/main/slack/api/http-client.ts` | 5 | `src/main/slack/api.ts`, `src/main/slack/api/directory.ts`, `src/main/slack/api/doctor.ts` … |
+| `src/renderer/features/im/ImAttachmentGallery.tsx` | 5 | `src/renderer/features/im/ImFilePreviewModal.tsx`, `src/renderer/features/im/ImMessageBubble.tsx`, `src/renderer/features/im/ImMessageStream.tsx` … |
 | `src/renderer/lib/useLocalStorageFlag.ts` | 5 | `src/renderer/features/slack/SlackInboxView.tsx`, `src/renderer/features/slack/SlackReactionBar.tsx`, `src/renderer/features/slack/hooks/useSlackComposer.ts` … |
-| `src/shared/slack-rich-text.ts` | 4 | `src/main/slack/api/http-client.ts`, `src/main/slack/inbox-service.ts`, `src/renderer/features/slack/SlackFormattingToolbar.tsx` … |
-| `src/renderer/lib/shortcuts.ts` | 4 | `src/renderer/App.tsx`, `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx` … |
-| `src/renderer/components/ui/CosmicIcon.tsx` | 4 | `src/renderer/components/ui/EmptyErrorState.tsx`, `src/renderer/components/ui/SpacefoldButton.tsx`, `src/renderer/components/ui/SpacefoldToast.tsx` … |
-| `src/renderer/components/ui/SpacefoldOrb.tsx` | 4 | `src/renderer/components/ui/EmptyErrorState.tsx`, `src/renderer/components/ui/SpacefoldButton.tsx`, `src/renderer/components/ui/StatusPill.tsx` … |
-| `src/renderer/components/ui/StatusPill.tsx` | 4 | `src/renderer/components/ui/SpacefoldOrb.tsx`, `src/renderer/components/ui/SpacefoldProgressBar.tsx`, `src/renderer/components/ui/SpacefoldToast.tsx` … |
-| `src/renderer/lib/useDismissableLayer.ts` | 4 | `src/renderer/features/bridge/MobileBridgePopover.tsx`, `src/renderer/features/im/ImContextHeader.tsx`, `src/renderer/features/slack/SlackReactionBar.tsx` … |
+| `src/main/services/local-im-bridge.ts` | 4 | `src/main/bootstrap.ts`, `src/main/index.ts`, `src/main/ipc/local-im.ts` … |
