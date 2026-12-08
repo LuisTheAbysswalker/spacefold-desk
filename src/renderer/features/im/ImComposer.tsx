@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
@@ -18,8 +19,9 @@ import {
   type LocalImTopic,
   type SpacefoldDeskApi,
 } from '../../../shared/types';
-import { CosmicIcon, SpacefoldButton, SpacefoldOrb, type StatusTone } from '../../components/ui';
+import { CosmicIcon, SpacefoldOrb, type StatusTone } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import {
   applySlashCommandSelection,
   detectActiveSlashCommand,
@@ -95,6 +97,19 @@ export const ImComposer = memo(function ImComposer({
   );
   const [activeSlash, setActiveSlash] = useState<ActiveSlashQuery | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const closeAttachMenu = useCallback((): void => {
+    setAttachMenuOpen(false);
+  }, []);
+
+  useDismissableLayer({
+    open: attachMenuOpen,
+    containerRef: attachMenuRef,
+    onDismiss: closeAttachMenu,
+  });
 
   // Subscribe to parent-owned composer cache so drafts & in-flight locks survive scope/tab switches
   useEffect(() => {
@@ -118,17 +133,19 @@ export const ImComposer = memo(function ImComposer({
     const cache = composerCacheRef.current;
     setActiveSlash(null);
     setSlashIndex(0);
+    setAttachMenuOpen(false);
+    setDragOver(false);
     return () => {
       flushPendingImDraft(api.im, cache, prevChatId, prevTopicId);
     };
   }, [api.im, chat.id, composerCacheRef, topic?.id]);
 
-  // Auto-resize textarea smoothly up to 160px
+  // Auto-resize textarea smoothly up to 160px (36px single-line height aligns cleanly with 36px icon buttons)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(160, Math.max(40, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(160, Math.max(36, el.scrollHeight))}px`;
   }, [draftEntry.text, scopeKey]);
 
   const visibleSlashCommands = useMemo<readonly ImSlashCommandSpec[]>(() => {
@@ -236,6 +253,51 @@ export const ImComposer = memo(function ImComposer({
     }
   }, [api.im, appendAttachmentsToScope, composerCacheRef, disabled, onNotify, scopeKey]);
 
+  const uploadRawFiles = useCallback(
+    (files: readonly File[]): void => {
+      if (disabled || files.length === 0) return;
+      const targetScope = scopeKey;
+      const cache = composerCacheRef.current;
+      cache.uploadingScopes.add(targetScope);
+      notifyImComposerCache(cache);
+
+      void (async () => {
+        try {
+          const uploaded: LocalImAttachment[] = [];
+          for (const file of files) {
+            if (file.size > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
+              onNotify(`文件 ${file.name || '附件'} 超过 16 MiB 限制`, 'amber');
+              continue;
+            }
+            const ext = (file.type.split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '');
+            const name =
+              file.name && file.name.trim().length > 0
+                ? file.name.trim()
+                : `attachment-${Date.now()}.${ext}`;
+            const dataBase64 = await readBlobAsBase64(file);
+            const res = await api.im.uploadAttachment({
+              name,
+              mimeType: file.type || 'application/octet-stream',
+              dataBase64,
+            });
+            if (res.ok) {
+              uploaded.push(res.attachment);
+            } else {
+              onNotify(res.message, 'crimson');
+            }
+          }
+          appendAttachmentsToScope(targetScope, uploaded);
+        } catch (error: unknown) {
+          onNotify(getErrorMessage(error, '上传附件失败'), 'crimson');
+        } finally {
+          cache.uploadingScopes.delete(targetScope);
+          notifyImComposerCache(cache);
+        }
+      })();
+    },
+    [api.im, appendAttachmentsToScope, composerCacheRef, disabled, onNotify, scopeKey],
+  );
+
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLTextAreaElement>): void => {
       const items = event.clipboardData?.items;
@@ -255,46 +317,88 @@ export const ImComposer = memo(function ImComposer({
         return;
       }
       event.preventDefault();
-      const targetScope = scopeKey;
-      const cache = composerCacheRef.current;
-      cache.uploadingScopes.add(targetScope);
-      notifyImComposerCache(cache);
-
-      void (async () => {
-        try {
-          const uploaded: LocalImAttachment[] = [];
-          for (const file of imageFiles) {
-            if (file.size > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
-              onNotify(`图片 ${file.name || '剪贴板图片'} 超过 16 MiB 限制`, 'amber');
-              continue;
-            }
-            const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-            const name =
-              file.name && file.name.trim().length > 0
-                ? file.name.trim()
-                : `paste-${Date.now()}.${ext}`;
-            const dataBase64 = await readBlobAsBase64(file);
-            const res = await api.im.uploadAttachment({
-              name,
-              mimeType: file.type || 'image/png',
-              dataBase64,
-            });
-            if (res.ok) {
-              uploaded.push(res.attachment);
-            } else {
-              onNotify(res.message, 'crimson');
-            }
-          }
-          appendAttachmentsToScope(targetScope, uploaded);
-        } catch (error: unknown) {
-          onNotify(getErrorMessage(error, '粘贴上传图片失败'), 'crimson');
-        } finally {
-          cache.uploadingScopes.delete(targetScope);
-          notifyImComposerCache(cache);
-        }
-      })();
+      uploadRawFiles(imageFiles);
     },
-    [api.im, appendAttachmentsToScope, composerCacheRef, onNotify, scopeKey],
+    [uploadRawFiles],
+  );
+
+  const handleDragOver = useCallback(
+    (event: DragEvent<HTMLDivElement>): void => {
+      if (disabled) return;
+      if (event.dataTransfer?.types?.includes('Files')) {
+        event.preventDefault();
+        setDragOver(true);
+      }
+    },
+    [disabled],
+  );
+
+  const handleDragLeave = useCallback((event: DragEvent<HTMLDivElement>): void => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setDragOver(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>): void => {
+      event.preventDefault();
+      setDragOver(false);
+      if (disabled) return;
+      const dropped = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+      if (dropped.length > 0) {
+        uploadRawFiles(dropped);
+      }
+    },
+    [disabled, uploadRawFiles],
+  );
+
+  const handleToggleSlashPalette = useCallback((): void => {
+    if (disabled) return;
+    setAttachMenuOpen(false);
+    if (activeSlash) {
+      setActiveSlash(null);
+      return;
+    }
+    const current = draftEntry.text;
+    let cursorPos = 1;
+    if (current.trim().length === 0) {
+      updateDraftText('/');
+      setActiveSlash(detectActiveSlashCommand('/', 1));
+      setSlashIndex(0);
+    } else if (current.startsWith('/')) {
+      cursorPos = current.length;
+      const detected = detectActiveSlashCommand(current, cursorPos);
+      setActiveSlash(detected ?? { query: '', start: 0, end: 1 });
+      setSlashIndex(0);
+    } else {
+      const next = `/ ${current.trimStart()}`;
+      updateDraftText(next);
+      setActiveSlash(detectActiveSlashCommand(next, 1));
+      setSlashIndex(0);
+    }
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(cursorPos, cursorPos);
+      }
+    });
+  }, [activeSlash, disabled, draftEntry.text, updateDraftText]);
+
+  const handleInsertQuickCommand = useCallback(
+    (cmd: string): void => {
+      setAttachMenuOpen(false);
+      setActiveSlash(null);
+      updateDraftText(cmd);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(cmd.length, cmd.length);
+        }
+      });
+    },
+    [updateDraftText],
   );
 
   const handleSelectSlashCommand = useCallback(
@@ -478,17 +582,33 @@ export const ImComposer = memo(function ImComposer({
     (draftEntry.text.trim().length > 0 || draftEntry.attachments.length > 0);
 
   return (
-    <div className="relative shrink-0 border-t border-[var(--sf-border-subtle)] bg-sf-surface px-4 py-3">
+    <div
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={`relative shrink-0 border-t bg-sf-surface transition-colors ${
+        dragOver
+          ? 'border-[var(--sf-border-strong)] bg-sf-elevated'
+          : 'border-[var(--sf-border)]'
+      }`}
+    >
+      {/* Drag-and-Drop Overlay Hint */}
+      {dragOver ? (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-sf-elevated text-xs font-medium text-sf-text">
+          松开鼠标即可添加图片或文件附件
+        </div>
+      ) : null}
+
       {/* Slash Command Autocomplete Palette (.sf-popover — ZERO backdrop-blur) */}
       {activeSlash && visibleSlashCommands.length > 0 ? (
         <div
           role="listbox"
           aria-label="斜杠命令补全"
-          className="sf-popover absolute bottom-full left-4 right-4 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+          className="sf-popover absolute bottom-full left-3.5 right-3.5 z-30 mb-2 max-h-60 overflow-y-auto rounded-2xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
         >
-          <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-medium text-sf-muted">
+          <div className="flex items-center justify-between px-3 py-1.5 text-[10.5px] font-medium text-sf-muted">
             <span>斜杠指令</span>
-            <span className="font-mono">↑↓ 选择 · Tab/Enter 补全 · Esc 关闭</span>
+            <span className="font-mono text-[10px]">↑↓ 选择 · Tab/Enter 补全 · Esc 关闭</span>
           </div>
           {visibleSlashCommands.map((spec, idx) => {
             const active = idx === safeSlashIndex;
@@ -505,48 +625,54 @@ export const ImComposer = memo(function ImComposer({
                   e.preventDefault();
                   handleSelectSlashCommand(spec);
                 }}
-                className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left transition-colors ${
+                className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
                   active
                     ? 'bg-sf-accent-soft text-sf-text'
                     : 'text-sf-text/85 hover:bg-sf-recessed'
                 }`}
               >
-                <span className="font-mono text-xs font-semibold text-sf-text shrink-0">
+                <span className="shrink-0 font-mono text-[12.5px] font-semibold text-sf-text">
                   {spec.usage}
                 </span>
-                <span className="truncate text-[11px] text-sf-muted">{spec.description}</span>
+                <span className="truncate text-[11.5px] text-sf-muted">{spec.description}</span>
               </button>
             );
           })}
         </div>
       ) : null}
 
-      {/* Quote-Reply Preview Chip */}
+      {/* Flush Telegram-Style Quote-Reply Bar */}
       {draftEntry.replyTo ? (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-1.5">
-          <div className="min-w-0 flex-1 border-l-2 border-[var(--sf-border-strong)] pl-2">
-            <p className="text-[10.5px] font-semibold text-sf-text">
-              引用回复 · {draftEntry.replyTo.senderName || (draftEntry.replyTo.senderRole === 'user' ? '我' : 'Agent')}
-            </p>
-            <p className="truncate text-[11px] text-sf-muted">{draftEntry.replyTo.preview}</p>
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <span aria-hidden="true" className="h-7 w-[2.5px] shrink-0 rounded-full bg-sf-accent" />
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold leading-tight text-sf-text">
+                回复 {draftEntry.replyTo.senderName || (draftEntry.replyTo.senderRole === 'user' ? '我' : 'Agent')}
+              </p>
+              <p className="mt-0.5 truncate text-[11.5px] leading-tight text-sf-muted">
+                {draftEntry.replyTo.preview}
+              </p>
+            </div>
           </div>
-          <SpacefoldButton
-            variant="ghost"
-            size="xs"
-            icon="closeX"
+          <button
+            type="button"
             aria-label="取消引用回复"
             onClick={handleClearReplyTo}
-          />
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text"
+          >
+            <CosmicIcon glyph="closeX" size={12} />
+          </button>
         </div>
       ) : null}
 
       {/* Pending Uploaded Attachments Strip */}
       {draftEntry.attachments.length > 0 || uploading ? (
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--sf-border-subtle)] px-4 py-2">
           {draftEntry.attachments.map((att) => (
             <div
               key={att.id}
-              className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2 py-1 text-[11px]"
+              className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1 text-[11px]"
             >
               <CosmicIcon
                 glyph={att.kind === 'image' ? 'portalDisplay' : 'stellarVault'}
@@ -561,14 +687,14 @@ export const ImComposer = memo(function ImComposer({
                 type="button"
                 aria-label={`移除附件 ${att.name}`}
                 onClick={() => handleRemoveAttachment(att.id)}
-                className="rounded p-0.5 text-sf-muted hover:text-sf-text"
+                className="rounded-full p-0.5 text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text"
               >
                 <CosmicIcon glyph="closeX" size={10} />
               </button>
             </div>
           ))}
           {uploading ? (
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2 py-1 text-[11px] text-sf-muted">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1 text-[11px] text-sf-muted">
               <SpacefoldOrb size={13} />
               <span>上传附件中…</span>
             </span>
@@ -576,50 +702,204 @@ export const ImComposer = memo(function ImComposer({
         </div>
       ) : null}
 
-      {/* Main Composer Box */}
+      {/* Telegram macOS-Style Flush Bottom Input Bar */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="mx-auto flex w-full max-w-4xl items-end gap-2 rounded-2xl border border-[var(--sf-border-strong)] bg-sf-elevated px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] transition-colors focus-within:border-sf-accent/45"
+        className="flex min-h-[54px] w-full items-end gap-1.5 px-3 py-2"
       >
-        <SpacefoldButton
-          variant="ghost"
-          size="sm"
-          icon="fileUpload"
-          disabled={disabled || uploading}
-          aria-label="添加图片或文件附件"
-          title="上传附件（或直接 ⌘V 粘贴截图）"
-          onClick={() => void handlePickFiles()}
-        />
+        {/* Left: Iconic Paperclip Trigger + Floating Telegram-Style Attach Popover */}
+        <div ref={attachMenuRef} className="relative shrink-0">
+          <button
+            type="button"
+            disabled={disabled || uploading}
+            aria-label="添加图片或文件附件"
+            aria-expanded={attachMenuOpen}
+            aria-haspopup="menu"
+            title="附件与快捷操作（也可直接 ⌘V 粘贴或拖拽文件）"
+            onClick={() => {
+              setActiveSlash(null);
+              setAttachMenuOpen((prev) => !prev);
+            }}
+            className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-45 ${
+              attachMenuOpen
+                ? 'bg-sf-accent-soft text-sf-text'
+                : 'text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text'
+            }`}
+          >
+            <svg
+              width="19"
+              height="19"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </button>
 
+          {attachMenuOpen ? (
+            <div
+              role="menu"
+              aria-label="附件与快捷操作菜单"
+              className="sf-popover absolute bottom-full left-0 z-30 mb-2.5 w-[204px] rounded-2xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAttachMenuOpen(false);
+                  void handlePickFiles();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="shrink-0 text-sf-muted"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="M21 15l-5-5L5 21" />
+                </svg>
+                <span>图片或文件</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleToggleSlashPalette();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="shrink-0 text-sf-muted"
+                  aria-hidden="true"
+                >
+                  <path d="M7 20l10-16" />
+                </svg>
+                <span>斜杠指令面板</span>
+              </button>
+
+              <div className="my-1 h-px bg-[var(--sf-border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleInsertQuickCommand('/m')}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <CosmicIcon glyph="sparkle" size={15} className="shrink-0 text-sf-muted" />
+                <span>切换模型 (/m)</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleInsertQuickCommand('/status')}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <CosmicIcon glyph="pulsarOps" size={15} className="shrink-0 text-sf-muted" />
+                <span>会话状态 (/status)</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleInsertQuickCommand('/compact')}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <CosmicIcon glyph="stellarVault" size={15} className="shrink-0 text-sf-muted" />
+                <span>压缩上下文 (/compact)</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Center: Clean Borderless Auto-Expanding Telegram Textarea */}
         <textarea
           ref={textareaRef}
           rows={1}
           disabled={disabled}
           value={draftEntry.text}
-          onChange={(e) => handleTextareaChange(e.target.value, e.target.selectionStart ?? e.target.value.length)}
+          onChange={(e) =>
+            handleTextareaChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
+          }
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={
-            chat.kind === 'channel'
-              ? '输入追问内容或 /status 指令…（Enter 发送，Shift+Enter 换行）'
-              : '输入指令，或键入 / 呼出斜杠命令…（支持 ⌘V 粘贴图片）'
-          }
+          placeholder="输入消息…"
           aria-label="发送消息输入框"
-          className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-[13px] leading-relaxed text-sf-text placeholder:text-sf-muted/70 focus:outline-none disabled:opacity-50"
+          className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-[7px] text-[13.5px] leading-[1.48] text-sf-text placeholder:text-sf-muted/65 focus:outline-none disabled:opacity-50"
         />
 
-        <SpacefoldButton
-          variant="primary"
-          size="sm"
-          icon="paperSend"
-          loading={sending}
-          disabled={!canSend}
-          type="submit"
-          aria-label="发送消息"
-          title="发送 (Enter)"
-        >
-          发送
-        </SpacefoldButton>
+        {/* Right: Minimal Slash Command Icon + Circular Telegram Send Button */}
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={disabled}
+            aria-label="斜杠命令"
+            aria-pressed={Boolean(activeSlash)}
+            title="斜杠指令 (/)"
+            onClick={handleToggleSlashPalette}
+            className={`flex h-9 w-9 items-center justify-center rounded-full font-mono text-[14px] font-semibold transition-colors disabled:pointer-events-none disabled:opacity-45 ${
+              activeSlash
+                ? 'bg-sf-accent-soft text-sf-text'
+                : 'text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text'
+            }`}
+          >
+            /
+          </button>
+
+          <button
+            type="submit"
+            disabled={!canSend}
+            aria-label="发送消息"
+            title="发送 (Enter · Shift+Enter 换行)"
+            className={`flex h-9 w-9 items-center justify-center rounded-full transition-all duration-150 ${
+              canSend
+                ? 'bg-sf-accent text-sf-on-accent shadow-[0_2px_10px_rgba(0,0,0,0.22)] hover:opacity-90 active:scale-95'
+                : 'text-sf-muted/55 cursor-default'
+            }`}
+          >
+            {sending ? (
+              <SpacefoldOrb size={16} />
+            ) : (
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 19V5" />
+                <path d="M5 12l7-7 7 7" />
+              </svg>
+            )}
+          </button>
+        </div>
       </form>
     </div>
   );

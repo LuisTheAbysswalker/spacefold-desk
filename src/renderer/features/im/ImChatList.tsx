@@ -171,6 +171,12 @@ export const ImChatList = memo(function ImChatList({
             : 'border-transparent hover:bg-sf-accent-soft text-sf-text'
         }`}
       >
+        {selected ? (
+          <span
+            aria-hidden="true"
+            className="absolute left-0.5 top-1/2 h-5 w-[2.5px] -translate-y-1/2 rounded-full bg-sf-accent"
+          />
+        ) : null}
         {/* Avatar + Live Running Dot */}
         <ImAvatar
           chat={chat}
@@ -189,6 +195,10 @@ export const ImChatList = memo(function ImChatList({
               {chat.kind === 'forum' ? (
                 <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
                   {chat.topicCount ?? (topicsByChatId[chat.id]?.length ?? 0)} 专题
+                </span>
+              ) : chat.kind === 'channel' ? (
+                <span className="shrink-0 rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted">
+                  频道
                 </span>
               ) : null}
               {muted ? (
@@ -236,7 +246,7 @@ export const ImChatList = memo(function ImChatList({
         {/* Hover quick actions */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute right-2 top-1.5 hidden items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5 shadow-sm group-hover:flex"
+          className="pointer-events-none absolute right-2 top-1.5 flex items-center gap-0.5 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1 py-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100"
         >
           <button
             type="button"

@@ -203,7 +203,7 @@ export const ImContextHeader = memo(function ImContextHeader({
   );
 
   return (
-    <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border)] bg-sf-surface px-5 py-3">
+    <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border)] bg-sf-surface px-5 py-2.5">
       {/* Left: Chat/Topic Title & Live Status */}
       <div className="flex min-w-0 items-center gap-3">
         <ImAvatar
@@ -292,6 +292,20 @@ export const ImContextHeader = memo(function ImContextHeader({
               {IM_BACKEND_LABELS[activeBackend]} · {activeModelLabel}
               {activeEffort ? ` · ${IM_EFFORT_LABELS[activeEffort] ?? activeEffort}` : ''}
             </span>
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={`shrink-0 text-sf-muted transition-transform duration-150 ${modelPopoverOpen ? 'rotate-180' : ''}`}
+              aria-hidden="true"
+            >
+              <path d="M4 6l4 4 4-4" />
+            </svg>
           </button>
 
           {modelPopoverOpen ? (
@@ -443,6 +457,20 @@ export const ImContextHeader = memo(function ImContextHeader({
           >
             <CosmicIcon glyph="stellarVault" size={11} className="shrink-0" />
             <span className="truncate">{compactWorkspacePath(workspacePath)}</span>
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={`shrink-0 text-sf-muted transition-transform duration-150 ${workspacePopoverOpen ? 'rotate-180' : ''}`}
+              aria-hidden="true"
+            >
+              <path d="M4 6l4 4 4-4" />
+            </svg>
           </button>
 
           {workspacePopoverOpen ? (

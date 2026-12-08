@@ -177,15 +177,15 @@ export const ImMessageStream = memo(function ImMessageStream({
           topic={topic}
           size="lg"
           isRunning={topic ? topic.isRunning : chat.isRunning}
-          className="mb-4"
+          className="mb-4 ring-1 ring-[var(--sf-border-strong)]"
         />
-        <h3 className="text-[15px] font-semibold tracking-tight text-sf-text">
+        <h3 className="text-[15.5px] font-semibold tracking-tight text-sf-text">
           {topic ? `在「${topic.title}」开启新对话` : `与「${chat.title}」开始对话`}
         </h3>
-        <p className="mt-1.5 max-w-md text-xs leading-relaxed text-sf-muted">
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-sf-muted">
           {chat.kind === 'channel'
-            ? '系统主动推送的早报、告警、定时任务或情报摘要会实时汇聚于此，收到后可直接引用追问 Agent。'
-            : '直接发送自然语言指令，或输入 / 呼出斜杠命令面板。支持粘贴截图、查看源码与引用回复。'}
+            ? '系统主动推送的早报、告警、定时任务或情报摘要会实时汇聚于此。'
+            : '直接发送消息，或点击左下角回形针 / 右下角「/」快捷呼出指令与附件。'}
         </p>
         {chat.kind !== 'channel' ? (
           <div className="mt-5 flex max-w-xl flex-wrap items-center justify-center gap-2">
@@ -195,7 +195,7 @@ export const ImMessageStream = memo(function ImMessageStream({
                 type="button"
                 disabled={composerDisabled}
                 onClick={() => onQuickPrompt(prompt)}
-                className="rounded-full border border-[var(--sf-border)] bg-sf-elevated px-3.5 py-1.5 text-xs text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:pointer-events-none disabled:opacity-45"
+                className="rounded-full border border-[var(--sf-border)] bg-sf-recessed px-3.5 py-1.5 text-xs text-sf-text/90 transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft hover:text-sf-text disabled:pointer-events-none disabled:opacity-45"
               >
                 {prompt}
               </button>
@@ -215,10 +215,10 @@ export const ImMessageStream = memo(function ImMessageStream({
         onScroll={handleScroll}
         className="h-full overflow-y-auto px-6 py-5"
       >
-        <div className="mx-auto w-full max-w-4xl space-y-3.5">
+        <div className="mx-auto w-full max-w-4xl">
         {/* Load Earlier Pagination */}
         {hasMore ? (
-          <div className="flex justify-center pb-2">
+          <div className="flex justify-center pb-3">
             <SpacefoldButton
               variant="ghost"
               size="xs"
@@ -230,45 +230,58 @@ export const ImMessageStream = memo(function ImMessageStream({
           </div>
         ) : null}
 
-        {messages.map((msg) => {
+        {messages.map((msg, idx) => {
           const dayLabel = formatImDayLabel(msg.createdAt);
           const showDayDivider = dayLabel.length > 0 && dayLabel !== previousDayLabel;
           if (dayLabel.length > 0) {
             previousDayLabel = dayLabel;
           }
+          const prevMsg = idx > 0 ? messages[idx - 1] : null;
+          const groupedWithPrev = Boolean(
+            prevMsg &&
+              !showDayDivider &&
+              prevMsg.senderRole === msg.senderRole &&
+              prevMsg.msgKind !== 'system' &&
+              msg.msgKind !== 'system' &&
+              prevMsg.msgKind !== 'alert' &&
+              msg.msgKind !== 'alert',
+          );
           return (
             <Fragment key={msg.id}>
               {showDayDivider ? (
-                <div className="flex items-center justify-center py-1">
-                  <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-0.5 text-[10px] font-medium text-sf-muted">
+                <div className={`flex items-center justify-center ${idx === 0 ? 'pb-3' : 'py-3'}`}>
+                  <span className="rounded-full bg-sf-recessed px-3 py-0.5 text-[11px] font-medium text-sf-muted">
                     {dayLabel}
                   </span>
                 </div>
               ) : null}
-              <ImMessageBubble
-                api={api}
-                message={msg}
-                highlighted={highlightedMessageId === msg.id}
-                actionBusy={actionBusy}
-                imageCacheRef={imageCacheRef}
-                onReply={onReply}
-                onJumpToMessage={onJumpToMessage}
-                onCopyText={onCopyText}
-                onOpenUrl={onOpenUrl}
-                onOpenFileChip={onOpenFileChip}
-                onOpenLightbox={onOpenLightbox}
-                onApprovalDecision={onApprovalDecision}
-                onPickerSelectModel={onPickerSelectModel}
-                onPickerSelectEffort={onPickerSelectEffort}
-                onRetryAction={onRetryAction}
-                onStopRun={onStopRun}
-              />
+              <div className={idx === 0 || showDayDivider ? '' : groupedWithPrev ? 'mt-1.5' : 'mt-3.5'}>
+                <ImMessageBubble
+                  api={api}
+                  message={msg}
+                  groupedWithPrev={groupedWithPrev}
+                  highlighted={highlightedMessageId === msg.id}
+                  actionBusy={actionBusy}
+                  imageCacheRef={imageCacheRef}
+                  onReply={onReply}
+                  onJumpToMessage={onJumpToMessage}
+                  onCopyText={onCopyText}
+                  onOpenUrl={onOpenUrl}
+                  onOpenFileChip={onOpenFileChip}
+                  onOpenLightbox={onOpenLightbox}
+                  onApprovalDecision={onApprovalDecision}
+                  onPickerSelectModel={onPickerSelectModel}
+                  onPickerSelectEffort={onPickerSelectEffort}
+                  onRetryAction={onRetryAction}
+                  onStopRun={onStopRun}
+                />
+              </div>
             </Fragment>
           );
         })}
 
         {loadingMore ? (
-          <div className="flex justify-center py-1">
+          <div className="flex justify-center py-2">
             <SpacefoldOrb size={16} />
           </div>
         ) : null}
@@ -277,15 +290,29 @@ export const ImMessageStream = memo(function ImMessageStream({
         </div>
       </div>
 
-      {/* Floating Scroll-to-Bottom Button */}
+      {/* Circular Telegram-Style Floating Scroll-to-Bottom Button */}
       {showScrollBottom ? (
         <button
           type="button"
           onClick={() => scrollToBottom('smooth')}
           aria-label="滚动到底部"
-          className="sf-popover absolute bottom-4 right-5 z-10 inline-flex items-center gap-1 rounded-full border border-[var(--sf-border-strong)] px-3 py-1.5 text-[11px] font-medium text-sf-text shadow-sf-card transition hover:bg-sf-accent-soft"
+          title="回到底部"
+          className="sf-popover absolute bottom-4 right-5 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--sf-border-strong)] text-sf-text shadow-sf-card transition hover:bg-sf-accent-soft active:scale-95"
         >
-          <span>↓ 回到底部</span>
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 5v14" />
+            <path d="M19 12l-7 7-7-7" />
+          </svg>
         </button>
       ) : null}
     </div>

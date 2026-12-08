@@ -169,6 +169,7 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
 export interface ImMessageBubbleProps {
   readonly api: SpacefoldDeskApi;
   readonly message: ImDisplayMessage;
+  readonly groupedWithPrev?: boolean;
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
   readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
@@ -196,6 +197,7 @@ export interface ImMessageBubbleProps {
 export const ImMessageBubble = memo(function ImMessageBubble({
   api,
   message,
+  groupedWithPrev = false,
   highlighted,
   actionBusy,
   imageCacheRef,
@@ -268,35 +270,41 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       className={`group flex w-full items-start gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
     >
       {!isUser ? (
-        <ImAvatar
-          forceMascot={!isAlert}
-          glyphOverride={isAlert ? 'bell' : undefined}
-          size="xs"
-          isRunning={isStreaming}
-          className="mt-0.5"
-        />
+        groupedWithPrev ? (
+          <div aria-hidden="true" className="w-7 shrink-0" />
+        ) : (
+          <ImAvatar
+            forceMascot={!isAlert}
+            glyphOverride={isAlert ? 'bell' : undefined}
+            size="xs"
+            isRunning={isStreaming}
+            className="mt-0.5"
+          />
+        )
       ) : null}
 
       <div
-        className={`relative max-w-[82%] rounded-2xl border px-3.5 py-2.5 transition-all duration-200 ${
-          isUser ? 'rounded-br-md' : 'rounded-bl-md'
+        className={`relative max-w-[82%] rounded-[18px] border px-3.5 py-2.5 transition-all duration-200 ${
+          groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
         } ${
           highlighted
             ? 'border-[var(--sf-border-strong)] ring-2 ring-sf-accent/35'
             : isAlert
               ? 'border-sf-amber/30 bg-[var(--sf-amber-soft)]'
               : isUser
-                ? 'border-[var(--sf-border-strong)] bg-sf-elevated shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
+                ? 'border-[var(--sf-border-strong)] bg-sf-elevated shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                 : 'border-[var(--sf-border)] bg-sf-recessed'
         }`}
       >
-        {/* Sender header for Assistant / Alert messages */}
-        {!isUser ? (
-          <div className="mb-1.5 flex items-center justify-between gap-2">
+        {/* Sender header for Assistant / Alert messages (hidden on grouped continuation bubbles) */}
+        {!isUser && (!groupedWithPrev || isStreaming) ? (
+          <div className="mb-1 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-sf-text">
-                {message.senderName || (isAlert ? '系统告警' : 'Agent')}
-              </span>
+              {!groupedWithPrev ? (
+                <span className="text-[11px] font-semibold tracking-tight text-sf-text/90">
+                  {message.senderName || (isAlert ? '系统告警' : 'Agent')}
+                </span>
+              ) : null}
               {isStreaming ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-sf-emerald">
                   <SpacefoldOrb size={12} tone="emerald" />
@@ -561,13 +569,13 @@ export const ImMessageBubble = memo(function ImMessageBubble({
         ) : null}
 
         {/* Footer: Compact model/duration/token telemetry + Timestamp + Five-State Delivery Ticks */}
-        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3 pt-0.5">
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-3 pt-0.5">
           {footerText ? (
             <span className="font-mono text-[10px] text-sf-muted sf-tabular">{footerText}</span>
           ) : (
             <span />
           )}
-          <div className="flex items-center gap-1.5 text-[10px] text-sf-muted sf-tabular">
+          <div className="flex items-center gap-1.5 text-[10px] text-sf-muted/90 sf-tabular">
             {message.editedAt ? <span>已编辑</span> : null}
             <span>{formatImClock(message.createdAt)}</span>
             {tick ? (
@@ -582,9 +590,9 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           </div>
         </div>
 
-        {/* Hover Quick Actions: Quote-Reply & Copy */}
+        {/* Smooth Floating Hover Actions: Quote-Reply & Copy */}
         <div
-          className={`absolute -top-3 hidden items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5 shadow-sm group-hover:flex ${
+          className={`pointer-events-none absolute -top-3 flex items-center gap-0.5 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1 py-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 ${
             isUser ? 'left-2' : 'right-2'
           }`}
         >
@@ -592,7 +600,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             type="button"
             onClick={handleReplyClick}
             title="引用回复"
-            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+            className="rounded-full px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
           >
             引用
           </button>
@@ -600,7 +608,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             type="button"
             onClick={handleCopyMessageClick}
             title="复制全文"
-            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+            className="rounded-full px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
           >
             复制
           </button>

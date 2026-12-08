@@ -1189,5 +1189,17 @@ describe('LocalImView', () => {
     });
     const composer = screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement;
     expect(composer.value).toContain('Telegram Bot 长轮询超时 3 次');
+
+    // Telegram-style paperclip popover menu triggers file picker and quick slash actions
+    fireEvent.click(screen.getByRole('button', { name: '添加图片或文件附件' }));
+    expect(screen.getByRole('menu', { name: '附件与快捷操作菜单' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: '图片或文件' }));
+    await waitFor(() => {
+      expect(harness.imApi.pickAndUploadAttachments).toHaveBeenCalledTimes(1);
+    });
+
+    // Slash button toggles slash command palette directly
+    fireEvent.click(screen.getByRole('button', { name: '斜杠命令' }));
+    expect(screen.getByRole('listbox', { name: '斜杠命令补全' })).toBeInTheDocument();
   });
 });
