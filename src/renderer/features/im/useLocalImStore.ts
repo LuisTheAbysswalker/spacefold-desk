@@ -13,6 +13,7 @@ import {
   type LocalImMessage,
   type LocalImPtsEvent,
   type LocalImPushEvent,
+  type LocalImReactionState,
   type LocalImSearchResultItem,
   type LocalImServiceStatus,
   type LocalImSessionRuntime,
@@ -153,6 +154,7 @@ export function useLocalImStore({
   const syncInFlightRef = useRef<boolean>(false);
   const bufferedPtsEventsRef = useRef<LocalImPtsEvent[]>([]);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
+  const pendingReactionsByMsgIdRef = useRef<Map<string, LocalImReactionState>>(new Map());
   const streamingScopesRef = useRef<Set<string>>(new Set());
   const selectionTokenRef = useRef<number>(0);
 
@@ -316,7 +318,15 @@ export function useLocalImStore({
               (m) => !(m._isStreamPlaceholder && m.status !== 'streaming'),
             );
             for (const msg of res.messages) {
-              merged = reconcileCanonicalMessage(merged, msg);
+              const bufferedReaction = pendingReactionsByMsgIdRef.current.get(msg.id);
+              const hydratedMsg =
+                bufferedReaction !== undefined && msg.reactionState === null
+                  ? { ...msg, reactionState: bufferedReaction }
+                  : msg;
+              if (bufferedReaction !== undefined) {
+                pendingReactionsByMsgIdRef.current.delete(msg.id);
+              }
+              merged = reconcileCanonicalMessage(merged, hydratedMsg);
             }
             return { ...prev, [scope]: merged };
           });
@@ -490,11 +500,20 @@ export function useLocalImStore({
                 false);
             seenMessageIdsRef.current.add(msg.id);
 
+            const bufferedReaction = pendingReactionsByMsgIdRef.current.get(msg.id);
+            const hydratedMsg =
+              bufferedReaction !== undefined && msg.reactionState === null
+                ? { ...msg, reactionState: bufferedReaction }
+                : msg;
+            if (bufferedReaction !== undefined) {
+              pendingReactionsByMsgIdRef.current.delete(msg.id);
+            }
+
             setMessagesByScope((prev) => {
               const existing = prev[msgScope] ?? [];
               return {
                 ...prev,
-                [msgScope]: reconcileCanonicalMessage(existing, msg),
+                [msgScope]: reconcileCanonicalMessage(existing, hydratedMsg),
               };
             });
 
@@ -593,8 +612,16 @@ export function useLocalImStore({
             setMessagesByScope((prev) => {
               const list = prev[scope];
               if (!list || !list.some((m) => m.id === messageId)) {
+                pendingReactionsByMsgIdRef.current.set(messageId, reactionState);
+                if (pendingReactionsByMsgIdRef.current.size > 64) {
+                  const oldest = pendingReactionsByMsgIdRef.current.keys().next().value;
+                  if (oldest !== undefined) {
+                    pendingReactionsByMsgIdRef.current.delete(oldest);
+                  }
+                }
                 return prev;
               }
+              pendingReactionsByMsgIdRef.current.delete(messageId);
               return {
                 ...prev,
                 [scope]: list.map((m) =>
@@ -1136,9 +1163,17 @@ export function useLocalImStore({
         if (!mountedRef.current) return false;
         if (res.ok) {
           seenMessageIdsRef.current.add(res.message.id);
+          const bufferedReaction = pendingReactionsByMsgIdRef.current.get(res.message.id);
+          const hydratedMsg =
+            bufferedReaction !== undefined && res.message.reactionState === null
+              ? { ...res.message, reactionState: bufferedReaction }
+              : res.message;
+          if (bufferedReaction !== undefined) {
+            pendingReactionsByMsgIdRef.current.delete(res.message.id);
+          }
           setMessagesByScope((prev) => ({
             ...prev,
-            [scope]: reconcileCanonicalMessage(prev[scope] ?? [], res.message),
+            [scope]: reconcileCanonicalMessage(prev[scope] ?? [], hydratedMsg),
           }));
           // Clear entity draftText on send so sidebar never shows stale server draft
           if (input.topicId) {

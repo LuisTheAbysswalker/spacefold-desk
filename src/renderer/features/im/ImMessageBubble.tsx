@@ -12,8 +12,10 @@ import type {
   LocalImBackend,
   LocalImEffort,
   LocalImMessage,
+  LocalImReactionState,
   SpacefoldDeskApi,
 } from '../../../shared/types';
+import agentMascotUrl from '../../assets/agent-mascot.jpg';
 import { CosmicIcon, SpacefoldButton, SpacefoldOrb, StatusPill } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
 import { ImAvatar } from './ImAvatar';
@@ -24,9 +26,9 @@ import {
   formatImClock,
   IM_BACKEND_LABELS,
   IM_EFFORT_LABELS,
-  resolveDeliveryTick,
   type ImDisplayMessage,
 } from './im-ui-utils';
+import { stabilizeStreamingMarkdown, useSmoothStreamText } from './useSmoothStreamText';
 
 export interface CachedImImage {
   readonly dataUrl: string;
@@ -239,6 +241,46 @@ function parseStreamingContent(
   };
 }
 
+interface ReactionBadgeSpec {
+  readonly emoji: string;
+  readonly label: string;
+}
+
+function resolveReactionBadge(state: LocalImReactionState): ReactionBadgeSpec | null {
+  switch (state) {
+    case 'queued':
+      return { emoji: '🫡', label: '已排队等待处理' };
+    case 'working':
+      return { emoji: '👀', label: 'Agent 正在处理' };
+    case 'done':
+      return { emoji: '👌', label: 'Agent 已完成' };
+    case 'error':
+      return { emoji: '⚠️', label: '执行异常' };
+    default:
+      return null;
+  }
+}
+
+interface CompactCheckTick {
+  readonly symbol: string;
+  readonly label: string;
+  readonly toneClass: string;
+}
+
+function resolveCompactUserCheck(message: LocalImMessage): CompactCheckTick | null {
+  if (message.senderRole !== 'user') return null;
+  if (message.status === 'sending') {
+    return { symbol: '⏱', label: '发送中', toneClass: 'text-sf-muted' };
+  }
+  if (message.status === 'failed' || message.reactionState === 'error') {
+    return { symbol: '!', label: '发送或执行失败', toneClass: 'text-sf-crimson font-semibold' };
+  }
+  if (message.reactionState === 'done') {
+    return { symbol: '✓✓', label: '已完成', toneClass: 'text-sf-emerald' };
+  }
+  return { symbol: '✓', label: '已送达', toneClass: 'text-sf-muted' };
+}
+
 export interface ImMessageBubbleProps {
   readonly api: SpacefoldDeskApi;
   readonly message: ImDisplayMessage;
@@ -295,13 +337,27 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const isSystem = message.senderRole === 'system' || message.msgKind === 'system';
   const isAlert = message.msgKind === 'alert';
   const isStreaming = message.status === 'streaming';
-  const tick = resolveDeliveryTick(message);
+  const tick = resolveCompactUserCheck(message);
+  const reactionBadge = isUser ? resolveReactionBadge(message.reactionState) : null;
   const traceSteps = message.card?.traceSteps ?? [];
   const approval = message.card?.approval ?? null;
   const picker = message.card?.picker ?? null;
   const retryKey = message.card?.retryKey ?? null;
   const footerText = message.card?.footerText ?? null;
   const showStop = Boolean(message.card?.showStopButton) || isStreaming;
+
+  const streamingView = isStreaming
+    ? parseStreamingContent(message.textMd, message._activeTool)
+    : null;
+  const rawBodyMd = streamingView ? streamingView.bodyMd : message.textMd;
+  const smoothBodyMd = useSmoothStreamText(
+    rawBodyMd,
+    isStreaming && !streamingView?.isThinkingPlaceholder,
+  );
+  const displayBodyMd =
+    isStreaming && !streamingView?.isThinkingPlaceholder
+      ? stabilizeStreamingMarkdown(smoothBodyMd)
+      : smoothBodyMd;
 
   const handleCopyCode = useCallback(
     (code: string): void => {
@@ -341,9 +397,6 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const imageAttachments = message.attachments.filter((att) => att.kind === 'image');
   const fileAttachments = message.attachments.filter((att) => att.kind !== 'image');
 
-  const streamingView = isStreaming
-    ? parseStreamingContent(message.textMd, message._activeTool)
-    : null;
   const showCompactThinkingCapsule = Boolean(
     isStreaming &&
       !isUser &&
@@ -451,8 +504,6 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     );
   }
 
-  const displayBodyMd = streamingView ? streamingView.bodyMd : message.textMd;
-
   return (
     <article
       data-im-msg-id={message.id}
@@ -472,8 +523,13 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       ) : null}
 
       <div
+        className={`flex max-w-[82%] flex-col ${isUser ? 'items-end' : 'items-start'} ${
+          isStreaming && !isUser ? 'min-w-[min(360px,78%)]' : ''
+        }`}
+      >
+      <div
         onContextMenu={handleBubbleContextMenu}
-        className={`relative max-w-[82%] rounded-[18px] border px-4 py-2.5 transition-all duration-200 ${
+        className={`relative w-full rounded-[18px] border px-4 py-2.5 transition-colors duration-150 ${
           groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
         } ${
           highlighted
@@ -787,6 +843,27 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             ) : null}
           </div>
         </div>
+      </div>
+
+      {/* Telegram-Style Reaction Capsule Pill below user message ([🫡 / 👀 / 👌 + Cat Mascot]) */}
+      {reactionBadge ? (
+        <div
+          key={message.reactionState ?? 'none'}
+          title={reactionBadge.label}
+          aria-label={reactionBadge.label}
+          className="sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] py-0.5 pl-2 pr-1 shadow-sm select-none"
+        >
+          <span className="text-[13px] leading-none" aria-hidden="true">
+            {reactionBadge.emoji}
+          </span>
+          <img
+            src={agentMascotUrl}
+            alt=""
+            aria-hidden="true"
+            className="h-[18px] w-[18px] rounded-full object-cover ring-1 ring-[var(--sf-border-strong)]"
+          />
+        </div>
+      ) : null}
       </div>
     </article>
   );

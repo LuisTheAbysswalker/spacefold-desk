@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LocalImMessage, SpacefoldDeskImApi } from '../../../shared/local-im-types';
 import { ImMarkdownContent, formatImPlainPreview } from './im-markdown';
+import { stabilizeStreamingMarkdown } from './useSmoothStreamText';
 import {
   applySlashCommandSelection,
   detectActiveSlashCommand,
@@ -235,5 +236,21 @@ describe('ImMarkdownContent', () => {
     expect(onCopyCode).toHaveBeenCalledWith('const ok = true;');
 
     expect(formatImPlainPreview('**标题** `code` [link](https://a.com)')).toBe('标题 code link');
+  });
+
+  it('preserves live reactionState during HTTP 200 reconciliation and stabilizes partial streaming markdown', () => {
+    const withLiveReaction: ImDisplayMessage[] = [
+      makeMessage({ id: 'm-1', seq: 1, senderRole: 'user', reactionState: 'working' }),
+    ];
+    // Stale HTTP 200 returns reactionState: null -> must NOT clobber live 'working' reaction
+    const reconciled = reconcileCanonicalMessage(
+      withLiveReaction,
+      makeMessage({ id: 'm-1', seq: 1, senderRole: 'user', reactionState: null }),
+    );
+    expect(reconciled[0]?.reactionState).toBe('working');
+
+    expect(stabilizeStreamingMarkdown('正在分析 **核心架构')).toBe('正在分析 **核心架构**');
+    expect(stabilizeStreamingMarkdown('执行 `pnpm build')).toBe('执行 `pnpm build`');
+    expect(stabilizeStreamingMarkdown('```ts\nconst x = `unclosed')).toBe('```ts\nconst x = `unclosed');
   });
 });

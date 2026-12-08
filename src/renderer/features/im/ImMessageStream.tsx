@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -115,6 +116,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   onQuickPrompt,
 }: ImMessageStreamProps): ReactElement {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -174,8 +176,8 @@ export const ImMessageStream = memo(function ImMessageStream({
     setShowScrollBottom(!nearBottom && messages.length > 4);
   }, [messages.length]);
 
-  // Auto-scroll on scope change or when new message/stream chunk arrives while near bottom
-  useEffect(() => {
+  // Keep scroll glued to the bottom synchronously on scope change or new messages (before paint)
+  useLayoutEffect(() => {
     const scopeChanged = lastScopeKeyRef.current !== scopeKey;
     const tail = messages[messages.length - 1];
     const tailLen = tail ? tail.textMd.length : 0;
@@ -191,6 +193,22 @@ export const ImMessageStream = memo(function ImMessageStream({
       scrollToBottom('auto');
     }
   }, [messages, scopeKey, scrollToBottom]);
+
+  // Smoothly follow 60fps typewriter growth without 1-frame downward scroll jitter
+  useEffect(() => {
+    const contentEl = contentWrapperRef.current;
+    if (!contentEl || typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(() => {
+      if (isNearBottomRef.current) {
+        const scroller = scrollContainerRef.current;
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [messages.length > 0]);
 
   // Scroll to highlighted message when jumped to via quote-reply, FTS5 search, or notification
   useEffect(() => {
@@ -265,9 +283,10 @@ export const ImMessageStream = memo(function ImMessageStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        style={{ overflowAnchor: 'none' }}
         className="h-full overflow-y-auto px-6 py-5"
       >
-        <div className="mx-auto w-full max-w-4xl">
+        <div ref={contentWrapperRef} className="mx-auto w-full max-w-4xl">
         {/* Load Earlier Pagination */}
         {hasMore ? (
           <div className="flex justify-center pb-3">

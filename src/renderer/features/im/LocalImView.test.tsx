@@ -1235,5 +1235,34 @@ describe('LocalImView', () => {
     expect(alertRow).not.toBeNull();
     fireEvent.contextMenu(alertRow!, { clientX: 100, clientY: 160 });
     expect(screen.getByRole('menu', { name: '会话操作菜单' })).toBeInTheDocument();
+
+    // Live message_reaction transitions render Telegram-style reaction capsule (👀 -> 👌) under user message
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 11,
+          eventType: 'message_reaction',
+          chatId: 'assistant:main',
+          topicId: null,
+          payload: { messageId: 'msg-1', reactionState: 'working' },
+        },
+      });
+    });
+    expect(screen.getByLabelText('Agent 正在处理')).toHaveTextContent('👀');
+
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 12,
+          eventType: 'message_reaction',
+          chatId: 'assistant:main',
+          topicId: null,
+          payload: { messageId: 'msg-1', reactionState: 'done' },
+        },
+      });
+    });
+    expect(screen.getByLabelText('Agent 已完成')).toHaveTextContent('👌');
   });
 });

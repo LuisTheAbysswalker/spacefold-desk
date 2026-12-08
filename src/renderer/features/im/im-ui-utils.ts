@@ -334,10 +334,11 @@ export function reconcileCanonicalMessage(
   let nextList: ImDisplayMessage[];
   if (matchedIdx >= 0) {
     const prev = existing[matchedIdx]!;
-    // Preserve replyTo snippet if server omits denormalized replyTo on incremental patch
+    // Preserve replyTo snippet & live reactionState if stale HTTP 200 / patch omits them
     const merged: ImDisplayMessage = {
       ...cleanIncoming,
       replyTo: cleanIncoming.replyTo ?? prev.replyTo ?? null,
+      reactionState: cleanIncoming.reactionState ?? prev.reactionState ?? null,
     };
     const replaced = [...existing];
     replaced[matchedIdx] = merged;
