@@ -459,6 +459,142 @@ function createImTestHarness(options?: { readonly connected?: boolean }) {
         },
       ],
     })),
+    getChannelFeed: vi.fn(async (input) => {
+      if (input.channelId === 'channel:alerts') {
+        return {
+          ok: true as const,
+          feed: {
+            kind: 'alerts' as const,
+            channelId: 'channel:alerts' as const,
+            available: true,
+            unackedCount: 1,
+            alerts: [
+              {
+                id: 101,
+                ruleKey: 'channel_disconnected',
+                scopeKey: 'localim',
+                severity: 'error' as const,
+                title: '通道连接中断',
+                message: 'Telegram Bot 长轮询超时 3 次',
+                delivered: true,
+                createdAt: '2026-12-08T09:50:00.000Z',
+                createdAtMs: Date.parse('2026-12-08T09:50:00.000Z'),
+              },
+            ],
+            rules: [
+              {
+                ruleKey: 'channel_disconnected',
+                title: '通道连接中断',
+                description: 'IM 通道连续断开时触发告警',
+                severity: 'error' as const,
+                enabled: true,
+                threshold: null,
+                cooldownSec: 600,
+                updatedAt: '2026-12-08T09:00:00.000Z',
+              },
+            ],
+          },
+        };
+      }
+      if (input.channelId === 'channel:cron') {
+        return {
+          ok: true as const,
+          feed: {
+            kind: 'cron' as const,
+            channelId: 'channel:cron' as const,
+            available: true,
+            jobs: [
+              {
+                id: 'cron_1',
+                name: '每日仓库巡检',
+                cronExpr: '0 9 * * *',
+                cronDescription: '每天 09:00',
+                enabled: true,
+                oneShot: false,
+                targetPlatform: 'localim',
+                targetChatId: 'channel:cron',
+                targetSessionKey: 'localim:channel:cron',
+                prompt: '汇总昨日 Git 提交并检查未关闭告警',
+                runCount: 3,
+                lastStatus: 'ok' as const,
+                createdAt: '2026-12-07T09:00:00.000Z',
+                updatedAt: '2026-12-08T09:00:00.000Z',
+              },
+            ],
+            runs: [],
+          },
+        };
+      }
+      if (input.channelId === 'channel:briefing') {
+        return {
+          ok: true as const,
+          feed: {
+            kind: 'briefing' as const,
+            channelId: 'channel:briefing' as const,
+            available: true,
+            profiles: [],
+            briefings: [],
+            todayTodos: [],
+            todayEvents: [],
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        feed: {
+          kind: 'intel' as const,
+          channelId: 'channel:intel' as const,
+          available: true,
+          topics: [],
+          items: [],
+          stats: null,
+        },
+      };
+    }),
+    runChannelAction: vi.fn(async (input) => {
+      if (input.channelId === 'channel:alerts') {
+        return {
+          ok: true as const,
+          message: '已确认告警 #101',
+          feed: {
+            kind: 'alerts' as const,
+            channelId: 'channel:alerts' as const,
+            available: true,
+            unackedCount: 0,
+            alerts: [
+              {
+                id: 101,
+                ruleKey: 'channel_disconnected',
+                scopeKey: 'localim',
+                severity: 'error' as const,
+                title: '通道连接中断',
+                message: 'Telegram Bot 长轮询超时 3 次',
+                delivered: true,
+                acknowledgedAt: '2026-12-08T10:15:00.000Z',
+                createdAt: '2026-12-08T09:50:00.000Z',
+                createdAtMs: Date.parse('2026-12-08T09:50:00.000Z'),
+              },
+            ],
+            rules: [
+              {
+                ruleKey: 'channel_disconnected',
+                title: '通道连接中断',
+                description: 'IM 通道连续断开时触发告警',
+                severity: 'error' as const,
+                enabled: true,
+                threshold: null,
+                cooldownSec: 600,
+                updatedAt: '2026-12-08T09:00:00.000Z',
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ok: false as const,
+        message: 'not mocked',
+      };
+    }),
     readLocalFilePreview: vi.fn(async (filePath) => ({
       ok: true as const,
       path: filePath,
@@ -679,7 +815,8 @@ describe('LocalImView', () => {
       expect(screen.getByRole('heading', { name: '网关性能优化' })).toBeInTheDocument();
     });
 
-    // Click + 新建 button -> create Assistant DM
+    // Exit Forum drill-down -> click + 新建 button -> create Assistant DM
+    fireEvent.click(screen.getByRole('button', { name: /研发专题组/ }));
     fireEvent.click(screen.getByRole('button', { name: '新建助手对话或专题群组' }));
     fireEvent.change(screen.getByLabelText(/^标题/), { target: { value: 'Rust 专家' } });
     fireEvent.click(screen.getByRole('button', { name: '创建助手对话' }));
@@ -713,7 +850,7 @@ describe('LocalImView', () => {
     const textarea = screen.getByLabelText('发送消息输入框');
     fireEvent.change(textarea, { target: { value: '草稿不丢失测试', selectionStart: 7 } });
 
-    // Switch to channel:alerts -> flushes draft for assistant:main
+    // Switch to channel:alerts -> flushes draft for assistant:main and shows native channel pane (no generic chat box)
     fireEvent.click(screen.getByText('系统告警'));
     await waitFor(() => {
       expect(harness.imApi.saveDraft).toHaveBeenCalledWith(
@@ -723,7 +860,7 @@ describe('LocalImView', () => {
         }),
       );
     });
-    expect((screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByLabelText('发送消息输入框')).toBeNull();
 
     // Switch back to assistant:main -> draft restored from parent ref cache
     fireEvent.click(screen.getAllByText('主助手')[0]!);
@@ -998,5 +1135,59 @@ describe('LocalImView', () => {
       resolveSend?.();
       await Promise.resolve();
     });
+  });
+
+  it('renders unified single sidebar (no extra folder rail) and real interactive channel pane with 1-click handoff to 主助手', async () => {
+    const harness = createImTestHarness({ connected: true });
+    const onNotify = vi.fn();
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('系统告警')).toBeInTheDocument();
+    });
+
+    // Zero separate vertical <aside> folder rail — folder tabs live horizontally inside the single IM sidebar
+    expect(document.querySelector('aside[aria-label="Agent IM 会话分组"]')).toBeNull();
+    expect(screen.getByRole('tablist', { name: 'Agent IM 会话分组' })).toBeInTheDocument();
+
+    // Verify model switcher popover uses clamped left positioning (no right-0 clipping class)
+    const modelTrigger = screen.getByTitle('点击切换执行后端、模型与思考深度');
+    fireEvent.click(modelTrigger);
+    const modelDialog = screen.getByRole('dialog', { name: '切换后端、模型与思考深度' });
+    expect(modelDialog.className).not.toContain('right-0');
+    fireEvent.click(modelTrigger);
+
+    // Click 系统告警 -> renders real native ImChannelPane instead of generic chat UI
+    fireEvent.click(screen.getByText('系统告警'));
+    await waitFor(() => {
+      expect(screen.getByText('Telegram Bot 长轮询超时 3 次')).toBeInTheDocument();
+    });
+    expect(screen.queryByTitle('点击切换执行后端、模型与思考深度')).toBeNull();
+    expect(screen.getByText('频道视图')).toBeInTheDocument();
+
+    // Ack alert calls runChannelAction
+    fireEvent.click(screen.getByRole('button', { name: '确认已读' }));
+    await waitFor(() => {
+      expect(harness.imApi.runChannelAction).toHaveBeenCalledWith({
+        channelId: 'channel:alerts',
+        action: { type: 'ack_alert', alertId: 101 },
+      });
+    });
+
+    // Click "让主助手排查 →" switches back to 主助手 and prefills composer draft
+    fireEvent.click(screen.getByRole('button', { name: '让主助手排查 →' }));
+    await waitFor(() => {
+      expect(screen.getByTitle('点击切换执行后端、模型与思考深度')).toBeInTheDocument();
+    });
+    const composer = screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement;
+    expect(composer.value).toContain('Telegram Bot 长轮询超时 3 次');
   });
 });

@@ -116,6 +116,8 @@ export const IPC_CHANNELS = {
   IM_PICK_AND_UPLOAD_ATTACHMENTS: 'spacefold:im:pick-and-upload-attachments',
   IM_GET_ATTACHMENT_DATA: 'spacefold:im:get-attachment-data',
   IM_SEARCH: 'spacefold:im:search',
+  IM_GET_CHANNEL_FEED: 'spacefold:im:get-channel-feed',
+  IM_RUN_CHANNEL_ACTION: 'spacefold:im:run-channel-action',
   IM_READ_LOCAL_FILE_PREVIEW: 'spacefold:im:read-local-file-preview',
   IM_REVEAL_LOCAL_FILE: 'spacefold:im:reveal-local-file',
   IM_EVENT: 'spacefold:im:event',

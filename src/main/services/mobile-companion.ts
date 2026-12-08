@@ -28,10 +28,12 @@ import {
   DEFAULT_MOBILE_COMPANION_PORT,
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
   LocalImActionPayloadSchema,
+  LocalImChannelActionPayloadSchema,
   LocalImCreateChatInputSchema,
   LocalImCreateTopicBodySchema,
   LocalImFolderSchema,
   LocalImIdSchema,
+  LocalImManagedChannelIdSchema,
   LocalImMarkReadBodySchema,
   LocalImPatchChatBodySchema,
   LocalImPatchTopicBodySchema,
@@ -67,12 +69,15 @@ import {
   type AgyStatus,
   type LocalImActionInput,
   type LocalImActionResponseData,
+  type LocalImChannelActionResponseData,
+  type LocalImChannelFeed,
   type LocalImCreateChatData,
   type LocalImCreateChatInput,
   type LocalImCreateTopicData,
   type LocalImCreateTopicInput,
   type LocalImDeleteChatData,
   type LocalImFolder,
+  type LocalImGetChannelFeedInput,
   type LocalImGetMessagesData,
   type LocalImGetMessagesInput,
   type LocalImGetSessionData,
@@ -87,6 +92,7 @@ import {
   type LocalImPatchTopicInput,
   type LocalImPushEvent,
   type LocalImResult,
+  type LocalImRunChannelActionInput,
   type LocalImSaveDraftData,
   type LocalImSaveDraftInput,
   type LocalImSearchData,
@@ -755,6 +761,12 @@ export interface LocalImBridgeLike {
   }): Promise<LocalImResult<LocalImUploadAttachmentData>>;
   downloadAttachment(attachmentId: string): Promise<LocalImAttachmentDownloadResult>;
   search(input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>>;
+  getChannelFeed(
+    input: LocalImGetChannelFeedInput,
+  ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>>;
+  runChannelAction(
+    input: LocalImRunChannelActionInput,
+  ): Promise<LocalImResult<LocalImChannelActionResponseData>>;
 }
 
 export interface MobileCompanionServerOptions {
@@ -4217,6 +4229,78 @@ export class MobileCompanionServer {
         q,
         ...(chatId !== undefined ? { chatId } : {}),
         ...(limit !== null ? { limit } : {}),
+      });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET /api/v1/im/channels/:channelId/feed?topicId=<optional>
+    const channelFeedMatch = /^\/api\/v1\/im\/channels\/([^/]+)\/feed$/.exec(pathname);
+    if (channelFeedMatch && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const decodedId = decodeImId(channelFeedMatch[1] ?? '');
+      const parsedChannel = LocalImManagedChannelIdSchema.safeParse(decodedId);
+      if (!parsedChannel.success) {
+        this.sendJson(res, 404, {
+          ok: false,
+          error: 'channel_not_found',
+          message: '未知推送频道',
+        });
+        return true;
+      }
+      const rawTopicId = parsedUrl.searchParams.get('topicId');
+      let topicId: string | undefined;
+      if (rawTopicId !== null && rawTopicId.trim().length > 0) {
+        const parsedTopic = LocalImIdSchema.safeParse(rawTopicId);
+        if (!parsedTopic.success) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_topic_id',
+            message: 'topicId 参数无效',
+          });
+          return true;
+        }
+        topicId = parsedTopic.data;
+      }
+      const result = await active.getChannelFeed({
+        channelId: parsedChannel.data,
+        ...(topicId !== undefined ? { topicId } : {}),
+      });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // POST /api/v1/im/channels/:channelId/action
+    const channelActionMatch = /^\/api\/v1\/im\/channels\/([^/]+)\/action$/.exec(pathname);
+    if (channelActionMatch && method === 'POST') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const decodedId = decodeImId(channelActionMatch[1] ?? '');
+      const parsedChannel = LocalImManagedChannelIdSchema.safeParse(decodedId);
+      if (!parsedChannel.success) {
+        req.resume();
+        this.sendJson(res, 404, {
+          ok: false,
+          error: 'channel_not_found',
+          message: '未知推送频道',
+        });
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsedAction = LocalImChannelActionPayloadSchema.safeParse(body);
+      if (!parsedAction.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `频道操作参数无效: ${parsedAction.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.runChannelAction({
+        channelId: parsedChannel.data,
+        action: parsedAction.data,
       });
       this.sendLocalImResult(res, result);
       return true;

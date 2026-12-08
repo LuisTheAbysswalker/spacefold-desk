@@ -478,4 +478,71 @@ describe('LocalImBridgeService', () => {
     expect(badCfg.ok).toBe(false);
     expect(bridge.getStatus().url).toBe(url);
   });
+
+  it('fetches channel feeds and runs validated channel control actions', async () => {
+    const { url } = await startMockAgentServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      if (reqUrl === '/api/im/v1/channels/channel%3Aalerts/feed' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            kind: 'alerts',
+            channelId: 'channel:alerts',
+            available: true,
+            unackedCount: 1,
+            alerts: [],
+            rules: [],
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/channels/channel%3Aalerts/action' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            message: '已全部确认',
+            feed: {
+              kind: 'alerts',
+              channelId: 'channel:alerts',
+              available: true,
+              unackedCount: 0,
+              alerts: [],
+              rules: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+      onEvent: () => undefined,
+    });
+    bridges.push(bridge);
+
+    const feedRes = await bridge.getChannelFeed({ channelId: 'channel:alerts' });
+    expect(feedRes.ok).toBe(true);
+    if (feedRes.ok) {
+      expect(feedRes.feed.kind).toBe('alerts');
+      if (feedRes.feed.kind === 'alerts') {
+        expect(feedRes.feed.unackedCount).toBe(1);
+      }
+    }
+
+    const actionRes = await bridge.runChannelAction({
+      channelId: 'channel:alerts',
+      action: { type: 'ack_all_alerts' },
+    });
+    expect(actionRes.ok).toBe(true);
+    if (actionRes.ok) {
+      expect(actionRes.message).toBe('已全部确认');
+      expect(actionRes.feed.kind).toBe('alerts');
+    }
+  });
 });

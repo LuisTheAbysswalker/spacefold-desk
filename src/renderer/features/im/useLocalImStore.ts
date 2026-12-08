@@ -23,7 +23,6 @@ import {
 import type { StatusTone } from '../../components/ui';
 import { createClientId, getErrorMessage } from '../../lib/bridge';
 import { assertNever } from '../../lib/exhaustive';
-import type { ImFolderCounts } from './ImFolderRail';
 import type { CachedImImage } from './ImMessageBubble';
 import { formatImPlainPreview } from './im-markdown';
 import {
@@ -41,6 +40,7 @@ import {
   sortTopicsTelegramStyle,
   type ImComposerCache,
   type ImDisplayMessage,
+  type ImFolderCounts,
 } from './im-ui-utils';
 
 export interface ImFocusTarget {

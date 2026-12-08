@@ -899,6 +899,59 @@ export function createMockDeskApi(
       pickAndUploadAttachments: vi.fn(async () => ({ canceled: true as const })),
       getAttachmentData: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       search: vi.fn(async () => ({ ok: true as const, results: [] })),
+      getChannelFeed: vi.fn(async (input: { channelId: string }) => {
+        switch (input.channelId) {
+          case 'channel:alerts':
+            return {
+              ok: true as const,
+              feed: {
+                kind: 'alerts' as const,
+                channelId: 'channel:alerts' as const,
+                available: true,
+                unackedCount: 0,
+                alerts: [],
+                rules: [],
+              },
+            };
+          case 'channel:briefing':
+            return {
+              ok: true as const,
+              feed: {
+                kind: 'briefing' as const,
+                channelId: 'channel:briefing' as const,
+                available: true,
+                profiles: [],
+                briefings: [],
+                todayTodos: [],
+                todayEvents: [],
+              },
+            };
+          case 'channel:cron':
+            return {
+              ok: true as const,
+              feed: {
+                kind: 'cron' as const,
+                channelId: 'channel:cron' as const,
+                available: true,
+                jobs: [],
+                runs: [],
+              },
+            };
+          default:
+            return {
+              ok: true as const,
+              feed: {
+                kind: 'intel' as const,
+                channelId: 'channel:intel' as const,
+                available: true,
+                topics: [],
+                items: [],
+                stats: null,
+              },
+            };
+        }
+      }),
+      runChannelAction: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       readLocalFilePreview: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       revealLocalFile: vi.fn(async () => ({ ok: true as const })),
       onEvent: vi.fn((listener: (event: LocalImPushEvent) => void) => {

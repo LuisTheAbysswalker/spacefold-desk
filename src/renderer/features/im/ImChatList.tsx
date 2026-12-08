@@ -3,22 +3,27 @@ import type {
   LocalImChat,
   LocalImFolder,
   LocalImSearchResultItem,
+  LocalImStatus,
   LocalImTopic,
 } from '../../../shared/local-im-types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
 import { ImAvatar } from './ImAvatar';
 import { formatImPlainPreview } from './im-markdown';
 import {
+  IM_FOLDERS,
   chatScopeKey,
   formatImListTime,
   isChatMuted,
   isChatProtected,
   sortChatsTelegramStyle,
   sortTopicsTelegramStyle,
+  type ImFolderCounts,
 } from './im-ui-utils';
 
 export interface ImChatListProps {
   readonly activeFolder: LocalImFolder;
+  readonly folderCounts: ImFolderCounts;
+  readonly status: LocalImStatus | null;
   readonly chats: readonly LocalImChat[];
   readonly topicsByChatId: Readonly<Record<string, readonly LocalImTopic[]>>;
   readonly selectedChatId: string | null;
@@ -34,6 +39,9 @@ export interface ImChatListProps {
   readonly ftsResults: readonly LocalImSearchResultItem[];
   readonly ftsError: string | null;
   readonly searchInputRef: RefObject<HTMLInputElement | null>;
+  readonly onSelectFolder: (folder: LocalImFolder) => void;
+  readonly onOpenCreateModal: () => void;
+  readonly onOpenSettings?: () => void;
   readonly onChangeSearchQuery: (query: string) => void;
   readonly onToggleFtsMode: (enabled: boolean) => void;
   readonly onSelectChat: (chatId: string) => void | Promise<void>;
@@ -48,21 +56,10 @@ export interface ImChatListProps {
   readonly onToggleCloseTopic: (topic: LocalImTopic) => void | Promise<void>;
 }
 
-function folderHeading(folder: LocalImFolder): string {
-  switch (folder) {
-    case 'all':
-      return '全部会话';
-    case 'chats':
-      return '助手对话';
-    case 'topics':
-      return '专题群组';
-    case 'channels':
-      return '推送频道';
-  }
-}
-
 export const ImChatList = memo(function ImChatList({
   activeFolder,
+  folderCounts,
+  status,
   chats,
   topicsByChatId,
   selectedChatId,
@@ -78,6 +75,9 @@ export const ImChatList = memo(function ImChatList({
   ftsResults,
   ftsError,
   searchInputRef,
+  onSelectFolder,
+  onOpenCreateModal,
+  onOpenSettings,
   onChangeSearchQuery,
   onToggleFtsMode,
   onSelectChat,
@@ -272,13 +272,16 @@ export const ImChatList = memo(function ImChatList({
     );
   };
 
+  const connected = status?.connected === true;
+  const activeRunsCount = status?.activeRunsCount ?? 0;
+
   return (
     <section
       aria-label={drilledForum ? `${drilledForum.title} 专题列表` : '会话列表'}
-      className="flex w-[296px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-sf-surface overflow-hidden"
+      className="flex w-[304px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-sf-surface overflow-hidden"
     >
-      {/* Top Header + Search Bar */}
-      <div className="shrink-0 space-y-2.5 border-b border-[var(--sf-border-subtle)] px-3.5 py-3">
+      {/* Top Header + Search Bar + Horizontal Folder Tabs (Unified single sidebar, zero extra rail) */}
+      <div className="shrink-0 space-y-2.5 border-b border-[var(--sf-border-subtle)] px-3 py-3">
         {drilledForum ? (
           <div className="flex items-center justify-between gap-2">
             <button
@@ -302,12 +305,41 @@ export const ImChatList = memo(function ImChatList({
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[13px] font-semibold tracking-tight text-sf-text">
-              {folderHeading(activeFolder)}
-            </h2>
-            <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
-              {filteredChats.length} 个会话
-            </span>
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-sf-text">
+                Agent IM
+              </h2>
+              <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
+                {filteredChats.length}
+              </span>
+              {activeRunsCount > 0 ? (
+                <span className="rounded-full border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] font-medium text-sf-emerald sf-tabular">
+                  {activeRunsCount} 运行中
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {onOpenSettings ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  icon="astrolabe"
+                  aria-label="配置 Agent IM 引擎连接"
+                  title="Agent IM 引擎设置"
+                  onClick={onOpenSettings}
+                />
+              ) : null}
+              <button
+                type="button"
+                onClick={onOpenCreateModal}
+                disabled={!connected}
+                title="新建助手对话或专题群组"
+                aria-label="新建助手对话或专题群组"
+                className="sf-btn-primary flex h-7 w-7 items-center justify-center rounded-lg transition-transform duration-150 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45"
+              >
+                <CosmicIcon glyph="plus" size={14} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -352,6 +384,51 @@ export const ImChatList = memo(function ImChatList({
             </button>
           </div>
         </div>
+
+        {/* Horizontal Telegram-style Folder Tabs */}
+        {!drilledForum ? (
+          <div
+            role="tablist"
+            aria-label="Agent IM 会话分组"
+            className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5 select-none"
+          >
+            {IM_FOLDERS.map((folder) => {
+              const active = activeFolder === folder.id;
+              const unread = folderCounts[folder.id];
+              const hasApproval = folderCounts.approvalByFolder[folder.id];
+              return (
+                <button
+                  key={folder.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  title={folder.description}
+                  onClick={() => onSelectFolder(folder.id)}
+                  className={`relative flex h-7 items-center justify-center gap-1 rounded-[9px] border px-1 text-[11.5px] font-medium transition-all duration-150 ${
+                    active
+                      ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                      : 'border-transparent text-sf-muted hover:text-sf-text'
+                  }`}
+                >
+                  <span>{folder.label}</span>
+                  {unread > 0 || hasApproval ? (
+                    <span
+                      className={`inline-flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
+                        hasApproval
+                          ? 'bg-sf-amber text-[#0B0B0F]'
+                          : active
+                            ? 'bg-sf-accent text-sf-on-accent'
+                            : 'bg-sf-elevated text-sf-muted border border-[var(--sf-border)]'
+                      }`}
+                    >
+                      {unread > 99 ? '99+' : unread > 0 ? unread : '!'}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
       {/* Main Scrollable Body: FTS5 Results OR Topic Drill-down OR Chat List */}
@@ -545,7 +622,7 @@ export const ImChatList = memo(function ImChatList({
                 ? '连接本地 local-im-agent 后自动同步全部对话、专题与主动推送频道。'
                 : searchQuery.trim()
                   ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
-                  : '点击左侧「+」按钮新建独立助手对话或专题群组。'
+                  : '点击上方「+」按钮新建独立助手对话或专题群组。'
             }
             actions={
               searchQuery.trim() ? (

@@ -19,6 +19,8 @@ import {
   type LocalImActionInput,
   type LocalImActionResponseData,
   type LocalImAttachmentDataResult,
+  type LocalImChannelActionResponseData,
+  type LocalImChannelFeed,
   type LocalImConfigUpdateInput,
   type LocalImCreateChatData,
   type LocalImCreateChatInput,
@@ -27,6 +29,7 @@ import {
   type LocalImDeleteChatData,
   type LocalImFilePreviewResult,
   type LocalImFolder,
+  type LocalImGetChannelFeedInput,
   type LocalImGetMessagesData,
   type LocalImGetMessagesInput,
   type LocalImGetSessionData,
@@ -43,6 +46,7 @@ import {
   type LocalImPickProjectDirResult,
   type LocalImPushEvent,
   type LocalImResult,
+  type LocalImRunChannelActionInput,
   type LocalImSaveDraftData,
   type LocalImSaveDraftInput,
   type LocalImSearchData,
@@ -569,6 +573,14 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.IM_GET_ATTACHMENT_DATA, attachmentId),
     search: (input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_SEARCH, input),
+    getChannelFeed: (
+      input: LocalImGetChannelFeedInput,
+    ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_CHANNEL_FEED, input),
+    runChannelAction: (
+      input: LocalImRunChannelActionInput,
+    ): Promise<LocalImResult<LocalImChannelActionResponseData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_RUN_CHANNEL_ACTION, input),
     readLocalFilePreview: (filePath: string): Promise<LocalImFilePreviewResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_READ_LOCAL_FILE_PREVIEW, filePath),
     revealLocalFile: (filePath: string): Promise<ActionResult> =>

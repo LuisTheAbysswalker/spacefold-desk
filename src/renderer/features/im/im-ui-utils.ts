@@ -20,6 +20,14 @@ export interface ImFolderSpec {
   readonly description: string;
 }
 
+export interface ImFolderCounts {
+  readonly all: number;
+  readonly chats: number;
+  readonly topics: number;
+  readonly channels: number;
+  readonly approvalByFolder: Readonly<Record<LocalImFolder, boolean>>;
+}
+
 export const IM_FOLDERS: readonly ImFolderSpec[] = [
   { id: 'all', label: '全部', glyph: 'agentIm', description: '全部会话与推送频道' },
   { id: 'chats', label: '对话', glyph: 'sparkle', description: '独立助手私聊对话' },

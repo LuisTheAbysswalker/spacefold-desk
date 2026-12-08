@@ -7,6 +7,9 @@ import {
   LocalImActionPayloadSchema,
   LocalImActionResponseDataSchema,
   LocalImBackendSchema,
+  LocalImChannelActionPayloadSchema,
+  LocalImChannelActionResponseDataSchema,
+  LocalImChannelFeedSchema,
   LocalImChatSchema,
   LocalImCreateChatDataSchema,
   LocalImCreateChatInputSchema,
@@ -15,6 +18,7 @@ import {
   LocalImDeleteChatDataSchema,
   LocalImEffortSchema,
   LocalImFolderSchema,
+  LocalImGetChannelFeedInputSchema,
   LocalImGetMessagesDataSchema,
   LocalImGetMessagesInputSchema,
   LocalImGetSessionDataSchema,
@@ -30,6 +34,7 @@ import {
   LocalImPatchTopicDataSchema,
   LocalImPatchTopicInputSchema,
   LocalImPtsEventSchema,
+  LocalImRunChannelActionInputSchema,
   LocalImSaveDraftDataSchema,
   LocalImSaveDraftInputSchema,
   LocalImSearchDataSchema,
@@ -43,6 +48,8 @@ import {
   validateLocalImUrl,
   type LocalImActionInput,
   type LocalImActionResponseData,
+  type LocalImChannelActionResponseData,
+  type LocalImChannelFeed,
   type LocalImChat,
   type LocalImCreateChatData,
   type LocalImCreateChatInput,
@@ -50,6 +57,7 @@ import {
   type LocalImCreateTopicInput,
   type LocalImDeleteChatData,
   type LocalImFolder,
+  type LocalImGetChannelFeedInput,
   type LocalImGetMessagesData,
   type LocalImGetMessagesInput,
   type LocalImGetSessionData,
@@ -66,6 +74,7 @@ import {
   type LocalImPtsEvent,
   type LocalImPushEvent,
   type LocalImResult,
+  type LocalImRunChannelActionInput,
   type LocalImSaveDraftData,
   type LocalImSaveDraftInput,
   type LocalImSearchData,
@@ -80,6 +89,7 @@ import {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
+const DEFAULT_CHANNEL_ACTION_TIMEOUT_MS = 90_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_JITTER_RATIO = 0.25;
@@ -904,6 +914,55 @@ export class LocalImBridgeService {
       'GET',
       `/api/im/v1/search?${params.toString()}`,
       LocalImSearchDataSchema,
+    );
+    return res.ok ? { ok: true, ...res.data } : res;
+  }
+
+  async getChannelFeed(
+    input: LocalImGetChannelFeedInput,
+  ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>> {
+    const parsed = LocalImGetChannelFeedInputSchema.safeParse(input);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        message: parsed.error.issues[0]?.message ?? '频道参数无效',
+        statusCode: 400,
+      };
+    }
+    const qs = parsed.data.topicId ? `?topicId=${encodeURIComponent(parsed.data.topicId)}` : '';
+    const res = await this.requestJson(
+      'GET',
+      `/api/im/v1/channels/${encodeURIComponent(parsed.data.channelId)}/feed${qs}`,
+      LocalImChannelFeedSchema,
+    );
+    return res.ok ? { ok: true, feed: res.data } : res;
+  }
+
+  async runChannelAction(
+    input: LocalImRunChannelActionInput,
+  ): Promise<LocalImResult<LocalImChannelActionResponseData>> {
+    const parsed = LocalImRunChannelActionInputSchema.safeParse(input);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        message: parsed.error.issues[0]?.message ?? '频道操作参数无效',
+        statusCode: 400,
+      };
+    }
+    const parsedPayload = LocalImChannelActionPayloadSchema.safeParse(parsed.data.action);
+    if (!parsedPayload.success) {
+      return {
+        ok: false,
+        message: parsedPayload.error.issues[0]?.message ?? '频道操作参数无效',
+        statusCode: 400,
+      };
+    }
+    const res = await this.requestJson(
+      'POST',
+      `/api/im/v1/channels/${encodeURIComponent(parsed.data.channelId)}/action`,
+      LocalImChannelActionResponseDataSchema,
+      parsedPayload.data,
+      DEFAULT_CHANNEL_ACTION_TIMEOUT_MS,
     );
     return res.ok ? { ok: true, ...res.data } : res;
   }

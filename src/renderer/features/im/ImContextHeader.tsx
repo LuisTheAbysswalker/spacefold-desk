@@ -1,4 +1,14 @@
-import { memo, useCallback, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
 import type {
   LocalImBackend,
   LocalImChat,
@@ -33,6 +43,49 @@ function compactWorkspacePath(path: string): string {
   return `…/${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
+/**
+ * Computes a horizontal `left` offset + clamped `width` relative to the trigger container
+ * so popovers NEVER clip past the left `<main>` boundary OR the right viewport edge.
+ */
+function computePopoverHorizontalStyle(
+  triggerContainer: HTMLElement | null,
+  preferredWidth: number,
+): CSSProperties {
+  if (!triggerContainer) {
+    return { left: 0, width: `${preferredWidth}px` };
+  }
+  const triggerRect = triggerContainer.getBoundingClientRect();
+  const mainEl = triggerContainer.closest('main');
+  const mainRect = mainEl?.getBoundingClientRect();
+  const boundsLeft = mainRect && mainRect.width > 0 ? mainRect.left : 0;
+  const boundsRight =
+    mainRect && mainRect.width > 0
+      ? mainRect.right
+      : typeof window !== 'undefined'
+        ? window.innerWidth
+        : 0;
+
+  if (boundsRight <= boundsLeft) {
+    return { left: 0, width: `${preferredWidth}px` };
+  }
+
+  const padding = 12;
+  const availableWidth = Math.max(220, Math.floor(boundsRight - boundsLeft - padding * 2));
+  const effectiveWidth = Math.min(preferredWidth, availableWidth);
+  const minViewportLeft = boundsLeft + padding;
+  const maxViewportLeft = Math.max(minViewportLeft, boundsRight - padding - effectiveWidth);
+  const clampedViewportLeft = Math.min(
+    Math.max(triggerRect.left, minViewportLeft),
+    maxViewportLeft,
+  );
+  const offsetLeft = Math.round(clampedViewportLeft - triggerRect.left);
+
+  return {
+    left: `${offsetLeft}px`,
+    width: `${effectiveWidth}px`,
+  };
+}
+
 export const ImContextHeader = memo(function ImContextHeader({
   chat,
   topic,
@@ -48,11 +101,39 @@ export const ImContextHeader = memo(function ImContextHeader({
 }: ImContextHeaderProps): ReactElement {
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
+  const [modelPopoverStyle, setModelPopoverStyle] = useState<CSSProperties>({
+    left: 0,
+    width: '340px',
+  });
+  const [workspacePopoverStyle, setWorkspacePopoverStyle] = useState<CSSProperties>({
+    left: 0,
+    width: '320px',
+  });
   const [customWorkspace, setCustomWorkspace] = useState('');
   const [selectedBackendTab, setSelectedBackendTab] = useState<LocalImBackend | null>(null);
 
   const modelPopoverRef = useRef<HTMLDivElement | null>(null);
   const workspacePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const updatePopoverPositions = useCallback((): void => {
+    if (modelPopoverRef.current) {
+      setModelPopoverStyle(computePopoverHorizontalStyle(modelPopoverRef.current, 340));
+    }
+    if (workspacePopoverRef.current) {
+      setWorkspacePopoverStyle(computePopoverHorizontalStyle(workspacePopoverRef.current, 320));
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!modelPopoverOpen && !workspacePopoverOpen) return;
+    updatePopoverPositions();
+  }, [modelPopoverOpen, workspacePopoverOpen, updatePopoverPositions]);
+
+  useEffect(() => {
+    if (!modelPopoverOpen && !workspacePopoverOpen) return;
+    window.addEventListener('resize', updatePopoverPositions);
+    return () => window.removeEventListener('resize', updatePopoverPositions);
+  }, [modelPopoverOpen, workspacePopoverOpen, updatePopoverPositions]);
 
   const closeModelPopover = useCallback((): void => {
     setModelPopoverOpen(false);
@@ -191,7 +272,13 @@ export const ImContextHeader = memo(function ImContextHeader({
             aria-haspopup="dialog"
             onClick={() => {
               setWorkspacePopoverOpen(false);
-              setModelPopoverOpen((prev) => !prev);
+              setModelPopoverOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  setModelPopoverStyle(computePopoverHorizontalStyle(modelPopoverRef.current, 340));
+                }
+                return next;
+              });
             }}
             title="点击切换执行后端、模型与思考深度"
             className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 text-[11px] font-medium text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:opacity-50"
@@ -211,7 +298,8 @@ export const ImContextHeader = memo(function ImContextHeader({
             <div
               role="dialog"
               aria-label="切换后端、模型与思考深度"
-              className="sf-popover absolute right-0 top-full z-30 mt-2 w-[340px] max-w-[calc(100vw-48px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-3"
+              style={modelPopoverStyle}
+              className="sf-popover absolute top-full z-30 mt-2 max-w-[calc(100vw-32px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-3"
             >
               {/* Backend Switcher */}
               <div className="space-y-1.5">
@@ -341,7 +429,15 @@ export const ImContextHeader = memo(function ImContextHeader({
             title={workspacePath ? `工作区：${workspacePath}（点击切换）` : '设置工作区目录'}
             onClick={() => {
               setModelPopoverOpen(false);
-              setWorkspacePopoverOpen((prev) => !prev);
+              setWorkspacePopoverOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  setWorkspacePopoverStyle(
+                    computePopoverHorizontalStyle(workspacePopoverRef.current, 320),
+                  );
+                }
+                return next;
+              });
             }}
             className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 font-mono text-[10.5px] text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:text-sf-text disabled:opacity-50"
           >
@@ -353,7 +449,8 @@ export const ImContextHeader = memo(function ImContextHeader({
             <div
               role="dialog"
               aria-label="切换工作区路径"
-              className="sf-popover absolute right-0 top-full z-30 mt-2 w-[320px] max-w-[calc(100vw-48px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-2.5"
+              style={workspacePopoverStyle}
+              className="sf-popover absolute top-full z-30 mt-2 max-w-[calc(100vw-32px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-2.5"
             >
               <p className="text-[11px] font-semibold text-sf-text">切换会话工作区</p>
               {workspacePath ? (

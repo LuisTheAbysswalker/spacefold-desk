@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import type {
-  LocalImBackend,
-  LocalImChat,
-  LocalImEffort,
-  LocalImMessage,
-  SpacefoldDeskApi,
+import {
+  LocalImManagedChannelIdSchema,
+  type LocalImBackend,
+  type LocalImChat,
+  type LocalImEffort,
+  type LocalImMessage,
+  type SpacefoldDeskApi,
 } from '../../../shared/types';
 import {
   CosmicIcon,
@@ -15,6 +16,7 @@ import {
   type StatusTone,
 } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
+import { ImChannelPane } from './ImChannelPane';
 import { ImChatList } from './ImChatList';
 import { ImComposer } from './ImComposer';
 import { ImContextHeader } from './ImContextHeader';
@@ -25,8 +27,8 @@ import {
   type ImFilePreviewTarget,
   type ImLightboxImage,
 } from './ImFilePreviewModal';
-import { ImFolderRail } from './ImFolderRail';
 import { ImMessageStream } from './ImMessageStream';
+import { chatScopeKey, getDraftEntry, notifyImComposerCache } from './im-ui-utils';
 import { useLocalImStore, type ImFocusTarget } from './useLocalImStore';
 
 export type { ImFocusTarget };
@@ -114,13 +116,19 @@ export const LocalImView = memo(function LocalImView({
   }, []);
 
   const {
+    composerCacheRef,
     handleDeleteChat,
+    handleSelectChat,
     handleSendAction,
     handleSendMessage,
     handleToggleMuteChat,
     handleTogglePinChat,
+    setActiveFolder,
     setFtsMode,
   } = store;
+
+  const activeFolderRef = useRef(store.activeFolder);
+  activeFolderRef.current = store.activeFolder;
 
   const selectedChatRef = useRef(store.selectedChat);
   selectedChatRef.current = store.selectedChat;
@@ -365,6 +373,32 @@ export const LocalImView = memo(function LocalImView({
     }
   }, []);
 
+  const handleAskAssistant = useCallback(
+    (prompt: string): void => {
+      const targetChatId = 'assistant:main';
+      const targetScope = chatScopeKey(targetChatId, null);
+      const cache = composerCacheRef.current;
+      const cur = getDraftEntry(cache, targetScope);
+      cache.draftsByScope = {
+        ...cache.draftsByScope,
+        [targetScope]: { ...cur, text: prompt, replyTo: null },
+      };
+      notifyImComposerCache(cache);
+      if (activeFolderRef.current === 'channels') {
+        setActiveFolder('all');
+      }
+      void handleSelectChat(targetChatId);
+      onNotify('已带入上下文切换至「主助手」，可直接编辑或回车发送', 'emerald');
+    },
+    [composerCacheRef, handleSelectChat, onNotify, setActiveFolder],
+  );
+
+  const parsedManagedChannel =
+    store.selectedChat?.kind === 'channel'
+      ? LocalImManagedChannelIdSchema.safeParse(store.selectedChat.id)
+      : null;
+  const managedChannelId = parsedManagedChannel?.success ? parsedManagedChannel.data : null;
+
   const composerDisabled = isDisconnected || store.selectedTopic?.status === 'closed';
   const showFullBleedOfflinePane = !store.initialLoading && isDisconnected && store.chats.length === 0;
   const showTopRecoveryBanner =
@@ -429,21 +463,13 @@ export const LocalImView = memo(function LocalImView({
         </div>
       ) : null}
 
-      {/* Full-Bleed Telegram-Style 3-Column Workspace (always edge-to-edge, ZERO centered floating cards) */}
+      {/* Full-Bleed Unified 2-Column IM Workspace (Zero double sidebar, ZERO centered floating cards) */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Column 1: Narrow Folder Rail */}
-        <ImFolderRail
-          activeFolder={store.activeFolder}
-          counts={store.folderCounts}
-          status={store.status}
-          onSelectFolder={store.setActiveFolder}
-          onOpenCreateModal={handleOpenCreateChatModal}
-          onOpenSettings={onOpenSettings}
-        />
-
-        {/* Column 2: Chats & Topics List */}
+        {/* Column 1: Unified Chats, Folders & Topics Sidebar */}
         <ImChatList
           activeFolder={store.activeFolder}
+          folderCounts={store.folderCounts}
+          status={store.status}
           chats={store.chats}
           topicsByChatId={store.topicsByChatId}
           selectedChatId={store.selectedChatId}
@@ -459,6 +485,9 @@ export const LocalImView = memo(function LocalImView({
           ftsResults={store.ftsResults}
           ftsError={store.ftsError}
           searchInputRef={searchInputRef}
+          onSelectFolder={store.setActiveFolder}
+          onOpenCreateModal={handleOpenCreateChatModal}
+          onOpenSettings={onOpenSettings}
           onChangeSearchQuery={store.setSearchQuery}
           onToggleFtsMode={store.setFtsMode}
           onSelectChat={store.handleSelectChat}
@@ -473,7 +502,7 @@ export const LocalImView = memo(function LocalImView({
           onToggleCloseTopic={store.handleToggleCloseTopic}
         />
 
-        {/* Column 3: Main Message Stream / Full-Bleed Connection Workspace */}
+        {/* Column 2: Main Content / Real Channel Dashboard / Chat Stream */}
         <main className="flex flex-1 min-w-0 flex-col overflow-hidden bg-sf-surface">
           {store.initialLoading ? (
             <div className="flex flex-1 items-center justify-center px-6">
@@ -714,6 +743,21 @@ export const LocalImView = memo(function LocalImView({
                 }
               />
             </div>
+          ) : managedChannelId ? (
+            <ImChannelPane
+              api={api}
+              chat={store.selectedChat}
+              channelId={managedChannelId}
+              disconnected={isDisconnected}
+              refreshSignal={`${store.selectedChat.lastSeq}:${store.selectedChat.updatedAt}`}
+              onTogglePin={handleHeaderTogglePin}
+              onToggleMute={handleHeaderToggleMute}
+              onCopyText={handleCopyText}
+              onOpenUrl={handleOpenUrl}
+              onOpenFileChip={handleOpenFileChip}
+              onAskAssistant={handleAskAssistant}
+              onNotify={onNotify}
+            />
           ) : (
             <>
               <ImContextHeader

@@ -12,6 +12,7 @@ import {
   LocalImCreateChatInputSchema,
   LocalImCreateTopicInputSchema,
   LocalImFolderSchema,
+  LocalImGetChannelFeedInputSchema,
   LocalImGetMessagesInputSchema,
   LocalImGetSessionInputSchema,
   LocalImIdSchema,
@@ -19,6 +20,7 @@ import {
   LocalImPatchChatInputSchema,
   LocalImPatchTopicInputSchema,
   LocalImProjectPathSchema,
+  LocalImRunChannelActionInputSchema,
   LocalImSaveDraftInputSchema,
   LocalImSearchInputSchema,
   LocalImSendMessageInputSchema,
@@ -27,6 +29,8 @@ import {
   type LocalImActionResponseData,
   type LocalImAttachment,
   type LocalImAttachmentDataResult,
+  type LocalImChannelActionResponseData,
+  type LocalImChannelFeed,
   type LocalImCreateChatData,
   type LocalImCreateTopicData,
   type LocalImDeleteChatData,
@@ -811,6 +815,50 @@ export function registerLocalImIpc(container: MainServiceContainer): void {
         return { ok: false, message: 'Agent IM 桥接服务尚未初始化', statusCode: 503 };
       }
       return bridge.search(parsed.data);
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_GET_CHANNEL_FEED,
+    async (
+      _ev,
+      rawInput: unknown,
+    ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>> => {
+      const parsed = LocalImGetChannelFeedInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '频道参数无效',
+          statusCode: 400,
+        };
+      }
+      const bridge = requireBridge(container);
+      if (!bridge) {
+        return { ok: false, message: 'Agent IM 桥接服务尚未初始化', statusCode: 503 };
+      }
+      return bridge.getChannelFeed(parsed.data);
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_RUN_CHANNEL_ACTION,
+    async (
+      _ev,
+      rawInput: unknown,
+    ): Promise<LocalImResult<LocalImChannelActionResponseData>> => {
+      const parsed = LocalImRunChannelActionInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '频道操作参数无效',
+          statusCode: 400,
+        };
+      }
+      const bridge = requireBridge(container);
+      if (!bridge) {
+        return { ok: false, message: 'Agent IM 桥接服务尚未初始化', statusCode: 503 };
+      }
+      return bridge.runChannelAction(parsed.data);
     },
   );
 
