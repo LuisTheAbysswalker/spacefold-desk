@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type ReactElement,
   type RefObject,
 } from 'react';
@@ -16,11 +17,33 @@ import type {
   LocalImTopic,
   SpacefoldDeskApi,
 } from '../../../shared/types';
-import { EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { ImAvatar } from './ImAvatar';
 import type { ImLightboxImage } from './ImFilePreviewModal';
 import { ImMessageBubble, type CachedImImage } from './ImMessageBubble';
 import { formatImDayLabel, type ImDisplayMessage } from './im-ui-utils';
+
+interface MessageContextMenuState {
+  readonly message: LocalImMessage;
+  readonly x: number;
+  readonly y: number;
+  readonly selectedText: string;
+}
+
+function clampContextMenuPos(
+  clientX: number,
+  clientY: number,
+  menuWidth: number,
+  menuHeight: number,
+): { readonly x: number; readonly y: number } {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  return {
+    x: Math.max(8, Math.min(clientX, vw - menuWidth - 8)),
+    y: Math.max(8, Math.min(clientY, vh - menuHeight - 8)),
+  };
+}
 
 export interface ImMessageStreamProps {
   readonly api: SpacefoldDeskApi;
@@ -95,6 +118,34 @@ export const ImMessageStream = memo(function ImMessageStream({
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [contextMenu, setContextMenu] = useState<MessageContextMenuState | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const closeContextMenu = useCallback((): void => {
+    setContextMenu(null);
+  }, []);
+
+  useDismissableLayer({
+    open: contextMenu !== null,
+    containerRef: contextMenuRef,
+    onDismiss: closeContextMenu,
+  });
+
+  const handleOpenMessageContextMenu = useCallback(
+    (message: LocalImMessage, event: ReactMouseEvent<HTMLDivElement>): void => {
+      const selectedText =
+        typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : '';
+      const hasSelection = selectedText.length > 0;
+      const pos = clampContextMenuPos(event.clientX, event.clientY, 176, hasSelection ? 124 : 88);
+      setContextMenu({
+        message,
+        x: pos.x,
+        y: pos.y,
+        selectedText,
+      });
+    },
+    [],
+  );
 
   const scopeKey = `${chat.id}::${topic?.id ?? ''}`;
   const lastScopeKeyRef = useRef(scopeKey);
@@ -114,6 +165,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   }, []);
 
   const handleScroll = useCallback((): void => {
+    setContextMenu(null);
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -263,7 +315,7 @@ export const ImMessageStream = memo(function ImMessageStream({
                   highlighted={highlightedMessageId === msg.id}
                   actionBusy={actionBusy}
                   imageCacheRef={imageCacheRef}
-                  onReply={onReply}
+                  onOpenContextMenu={handleOpenMessageContextMenu}
                   onJumpToMessage={onJumpToMessage}
                   onCopyText={onCopyText}
                   onOpenUrl={onOpenUrl}
@@ -314,6 +366,72 @@ export const ImMessageStream = memo(function ImMessageStream({
             <path d="M19 12l-7 7-7-7" />
           </svg>
         </button>
+      ) : null}
+
+      {/* Right-Click Telegram-Style Message Context Menu */}
+      {contextMenu ? (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="消息操作菜单"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="sf-popover fixed z-50 w-[172px] rounded-2xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onReply(contextMenu.message);
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0 text-sf-muted"
+              aria-hidden="true"
+            >
+              <polyline points="9 17 4 12 9 7" />
+              <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+            </svg>
+            <span>引用回复</span>
+          </button>
+
+          {contextMenu.selectedText.length > 0 ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onCopyText(contextMenu.selectedText, '已复制选中内容');
+                closeContextMenu();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+            >
+              <CosmicIcon glyph="holoCopy" size={14} className="shrink-0 text-sf-muted" />
+              <span>复制选中内容</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onCopyText(contextMenu.message.textMd, '已复制消息内容');
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+          >
+            <CosmicIcon glyph="holoCopy" size={14} className="shrink-0 text-sf-muted" />
+            <span>复制全文</span>
+          </button>
+        </div>
       ) : null}
     </div>
   );

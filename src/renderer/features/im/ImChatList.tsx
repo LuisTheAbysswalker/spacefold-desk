@@ -1,4 +1,13 @@
-import { memo, useCallback, useMemo, type ReactElement, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactElement,
+  type RefObject,
+} from 'react';
 import type {
   LocalImChat,
   LocalImFolder,
@@ -7,6 +16,7 @@ import type {
   LocalImTopic,
 } from '../../../shared/local-im-types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { ImAvatar } from './ImAvatar';
 import { formatImPlainPreview } from './im-markdown';
 import {
@@ -143,13 +153,53 @@ export const ImChatList = memo(function ImChatList({
     onToggleFtsMode(false);
   }, [onChangeSearchQuery, onToggleFtsMode]);
 
+  const [rowMenu, setRowMenu] = useState<
+    | { readonly kind: 'chat'; readonly chat: LocalImChat; readonly x: number; readonly y: number }
+    | { readonly kind: 'topic'; readonly topic: LocalImTopic; readonly x: number; readonly y: number }
+    | null
+  >(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const closeRowMenu = useCallback((): void => {
+    setRowMenu(null);
+  }, []);
+
+  useDismissableLayer({
+    open: rowMenu !== null,
+    containerRef: rowMenuRef,
+    onDismiss: closeRowMenu,
+  });
+
+  const openChatRowMenu = useCallback((chat: LocalImChat, event: ReactMouseEvent<HTMLDivElement>): void => {
+    event.preventDefault();
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    setRowMenu({
+      kind: 'chat',
+      chat,
+      x: Math.max(8, Math.min(event.clientX, vw - 176)),
+      y: Math.max(8, Math.min(event.clientY, vh - 140)),
+    });
+  }, []);
+
+  const openTopicRowMenu = useCallback((topic: LocalImTopic, event: ReactMouseEvent<HTMLDivElement>): void => {
+    event.preventDefault();
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    setRowMenu({
+      kind: 'topic',
+      topic,
+      x: Math.max(8, Math.min(event.clientX, vw - 176)),
+      y: Math.max(8, Math.min(event.clientY, vh - 110)),
+    });
+  }, []);
+
   const renderChatRow = (chat: LocalImChat): ReactElement => {
     const selected = selectedChatId === chat.id && !drilledForum;
     const muted = isChatMuted(chat);
     const scope = chatScopeKey(chat.id, null);
     const draftText = (localDraftTextByScope[scope] ?? chat.draftText ?? '').trim();
     const preview = formatImPlainPreview(chat.lastMessagePreview ?? '') || chat.subtitle || '暂无消息';
-    const protectedChat = isChatProtected(chat.id);
     const timeText = formatImListTime(chat.lastMessageAt ?? chat.updatedAt);
 
     return (
@@ -159,6 +209,7 @@ export const ImChatList = memo(function ImChatList({
         tabIndex={0}
         aria-selected={selected}
         onClick={() => onSelectChat(chat.id)}
+        onContextMenu={(e) => openChatRowMenu(chat, e)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -207,17 +258,17 @@ export const ImChatList = memo(function ImChatList({
                 </span>
               ) : null}
             </div>
-            <span className="shrink-0 text-[10px] text-sf-muted/85 sf-tabular">{timeText}</span>
+            <span className="shrink-0 text-[10.5px] text-sf-muted sf-tabular">{timeText}</span>
           </div>
 
           <div className="mt-1 flex items-center justify-between gap-2">
             {draftText.length > 0 ? (
-              <p className="min-w-0 flex-1 truncate text-[11.5px] leading-snug text-sf-muted">
+              <p className="min-w-0 flex-1 truncate text-[12px] leading-snug text-sf-muted">
                 <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
                 {draftText}
               </p>
             ) : (
-              <p className="min-w-0 flex-1 truncate text-[11.5px] leading-snug text-sf-muted">
+              <p className="min-w-0 flex-1 truncate text-[12px] leading-snug text-sf-muted">
                 {preview}
               </p>
             )}
@@ -242,42 +293,6 @@ export const ImChatList = memo(function ImChatList({
             </div>
           </div>
         </div>
-
-        {/* Hover quick actions */}
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="pointer-events-none absolute right-2 top-1.5 flex items-center gap-0.5 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1 py-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100"
-        >
-          <button
-            type="button"
-            title={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
-            aria-label={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
-            onClick={() => onTogglePinChat(chat)}
-            className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
-          >
-            {chat.pinnedRank > 0 ? '取消置顶' : '置顶'}
-          </button>
-          <button
-            type="button"
-            title={muted ? '取消静音' : '静音 24 小时'}
-            aria-label={muted ? '取消静音' : '静音'}
-            onClick={() => onToggleMuteChat(chat)}
-            className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
-          >
-            {muted ? '响铃' : '静音'}
-          </button>
-          {!protectedChat ? (
-            <button
-              type="button"
-              title="删除会话"
-              aria-label="删除会话"
-              onClick={() => onDeleteChat(chat)}
-              className="rounded p-0.5 text-sf-muted hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson"
-            >
-              <CosmicIcon glyph="trash" size={11} />
-            </button>
-          ) : null}
-        </div>
       </div>
     );
   };
@@ -288,7 +303,7 @@ export const ImChatList = memo(function ImChatList({
   return (
     <section
       aria-label={drilledForum ? `${drilledForum.title} 专题列表` : '会话列表'}
-      className="flex w-[304px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-sf-surface overflow-hidden"
+      className="flex w-[304px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-[var(--sf-hud-sheet)] overflow-hidden"
     >
       {/* Top Header + Search Bar + Horizontal Folder Tabs (Unified single sidebar, zero extra rail) */}
       <div className="shrink-0 space-y-2.5 border-b border-[var(--sf-border-subtle)] px-3 py-3">
@@ -530,6 +545,7 @@ export const ImChatList = memo(function ImChatList({
                   tabIndex={0}
                   aria-selected={active}
                   onClick={() => onSelectTopic(drilledForum.id, topic.id)}
+                  onContextMenu={(e) => openTopicRowMenu(topic, e)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
@@ -576,25 +592,6 @@ export const ImChatList = memo(function ImChatList({
                         </span>
                       ) : null}
                     </div>
-                  </div>
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute right-2 top-1.5 hidden items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5 shadow-sm group-hover:flex"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onTogglePinTopic(topic)}
-                      className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
-                    >
-                      {topic.pinnedRank > 0 ? '取消置顶' : '置顶'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onToggleCloseTopic(topic)}
-                      className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
-                    >
-                      {topic.status === 'closed' ? '重开' : '关闭'}
-                    </button>
                   </div>
                 </div>
               );
@@ -666,6 +663,86 @@ export const ImChatList = memo(function ImChatList({
           </>
         )}
       </div>
+
+      {/* Right-Click Telegram-Style Chat / Topic Context Menu */}
+      {rowMenu ? (
+        <div
+          ref={rowMenuRef}
+          role="menu"
+          aria-label="会话操作菜单"
+          style={{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }}
+          className="sf-popover fixed z-50 w-[168px] rounded-2xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+        >
+          {rowMenu.kind === 'chat' ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void onTogglePinChat(rowMenu.chat);
+                  closeRowMenu();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <span>{rowMenu.chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void onToggleMuteChat(rowMenu.chat);
+                  closeRowMenu();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <span>{isChatMuted(rowMenu.chat) ? '取消静音' : '静音 24 小时'}</span>
+              </button>
+              {!isChatProtected(rowMenu.chat.id) ? (
+                <>
+                  <div className="my-1 h-px bg-[var(--sf-border-subtle)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onDeleteChat(rowMenu.chat);
+                      closeRowMenu();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-crimson transition-colors hover:bg-[var(--sf-crimson-soft)]"
+                  >
+                    <CosmicIcon glyph="trash" size={13} className="shrink-0" />
+                    <span>删除会话</span>
+                  </button>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void onTogglePinTopic(rowMenu.topic);
+                  closeRowMenu();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <span>{rowMenu.topic.pinnedRank > 0 ? '取消置顶' : '置顶专题'}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void onToggleCloseTopic(rowMenu.topic);
+                  closeRowMenu();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
+              >
+                <span>{rowMenu.topic.status === 'closed' ? '重新打开专题' : '关闭专题'}</span>
+              </button>
+            </>
+          )}
+        </div>
+      ) : null}
     </section>
   );
 });

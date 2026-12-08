@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type ReactElement,
   type RefObject,
 } from 'react';
@@ -245,7 +246,10 @@ export interface ImMessageBubbleProps {
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
   readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
-  readonly onReply: (message: LocalImMessage) => void;
+  readonly onOpenContextMenu?: (
+    message: LocalImMessage,
+    event: ReactMouseEvent<HTMLDivElement>,
+  ) => void;
   readonly onJumpToMessage: (messageId: string) => void;
   readonly onCopyText: (text: string, toastLabel?: string) => void;
   readonly onOpenUrl: (url: string) => void;
@@ -273,7 +277,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   highlighted,
   actionBusy,
   imageCacheRef,
-  onReply,
+  onOpenContextMenu,
   onJumpToMessage,
   onCopyText,
   onOpenUrl,
@@ -306,13 +310,14 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     [onCopyText],
   );
 
-  const handleReplyClick = useCallback((): void => {
-    onReply(message);
-  }, [message, onReply]);
-
-  const handleCopyMessageClick = useCallback((): void => {
-    onCopyText(message.textMd, '已复制消息内容');
-  }, [message.textMd, onCopyText]);
+  const handleBubbleContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>): void => {
+      if (!onOpenContextMenu) return;
+      event.preventDefault();
+      onOpenContextMenu(message, event);
+    },
+    [message, onOpenContextMenu],
+  );
 
   if (isSystem && !approval && !picker && !isAlert) {
     return (
@@ -362,7 +367,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           <ImAvatar forceMascot size="xs" className="mt-0.5" />
         )}
 
-        <div className="relative max-w-[82%] overflow-hidden rounded-[18px] rounded-bl-[5px] border border-[var(--sf-border)] bg-sf-recessed px-3.5 py-2.5">
+        <div className="relative max-w-[82%] overflow-hidden rounded-[18px] rounded-bl-[5px] border border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] px-3.5 py-2.5 shadow-sm">
           {/* Ultra-subtle liquid obsidian bottom warp-beam */}
           <div
             aria-hidden="true"
@@ -467,16 +472,17 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       ) : null}
 
       <div
-        className={`relative max-w-[82%] rounded-[18px] border px-3.5 py-2.5 transition-all duration-200 ${
+        onContextMenu={handleBubbleContextMenu}
+        className={`relative max-w-[82%] rounded-[18px] border px-4 py-2.5 transition-all duration-200 ${
           groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
         } ${
           highlighted
-            ? 'border-[var(--sf-border-strong)] ring-2 ring-sf-accent/35'
+            ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] ring-2 ring-sf-accent/40'
             : isAlert
-              ? 'border-sf-amber/30 bg-[var(--sf-amber-soft)]'
+              ? 'border-sf-amber/35 bg-[var(--sf-amber-soft)]'
               : isUser
-                ? 'border-[var(--sf-border-strong)] bg-sf-elevated shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-                : 'border-[var(--sf-border)] bg-sf-recessed'
+                ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-user)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
         }`}
       >
         {/* Sender header for Assistant / Alert messages (hidden on grouped continuation bubbles) */}
@@ -511,12 +517,12 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
         {/* Collapsible Thinking & Tool Trace Accordion */}
         {traceSteps.length > 0 ? (
-          <div className="mb-2.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-surface">
+          <div className="mb-2.5 rounded-xl border border-[var(--sf-border)] bg-sf-recessed">
             <button
               type="button"
               aria-expanded={traceExpanded}
               onClick={() => setTraceExpanded((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-sf-muted transition hover:text-sf-text"
+              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] font-medium text-sf-muted transition hover:text-sf-text"
             >
               <span className="flex items-center gap-1.5">
                 {traceSteps.some((s) => s.status === 'in_progress') ? (
@@ -780,30 +786,6 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               </span>
             ) : null}
           </div>
-        </div>
-
-        {/* Smooth Floating Hover Actions: Quote-Reply & Copy */}
-        <div
-          className={`pointer-events-none absolute -top-3 flex items-center gap-0.5 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1 py-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 ${
-            isUser ? 'left-2' : 'right-2'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={handleReplyClick}
-            title="引用回复"
-            className="rounded-full px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
-          >
-            引用
-          </button>
-          <button
-            type="button"
-            onClick={handleCopyMessageClick}
-            title="复制全文"
-            className="rounded-full px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
-          >
-            复制
-          </button>
         </div>
       </div>
     </article>

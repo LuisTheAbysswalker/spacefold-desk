@@ -15,6 +15,9 @@
   --sf-hud-glass: rgba(255, 255, 255, 0.84);
   --sf-hud-sheet: rgba(255, 255, 255, 0.94);
   --sf-popover: rgba(255, 255, 255, 0.98);
+  --sf-im-backdrop: rgba(247, 247, 250, 0.90);
+  --sf-im-bubble-assistant: rgba(255, 255, 255, 0.96);
+  --sf-im-bubble-user: rgba(234, 236, 243, 0.96);
   --sf-border: rgba(20, 20, 27, 0.075);
   --sf-border-subtle: rgba(20, 20, 27, 0.045);
   --sf-border-strong: rgba(20, 20, 27, 0.14);
@@ -97,6 +100,9 @@
   --sf-hud-glass: rgba(15, 15, 21, 0.78);
   --sf-hud-sheet: rgba(16, 16, 23, 0.90);
   --sf-popover: rgba(18, 18, 25, 0.97);
+  --sf-im-backdrop: rgba(11, 11, 16, 0.84);
+  --sf-im-bubble-assistant: rgba(20, 21, 28, 0.94);
+  --sf-im-bubble-user: rgba(35, 37, 48, 0.96);
   --sf-border: rgba(255, 255, 255, 0.062);
   --sf-border-subtle: rgba(255, 255, 255, 0.036);
   --sf-border-strong: rgba(255, 255, 255, 0.12);

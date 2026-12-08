@@ -504,7 +504,7 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
   }
 
   return (
-    <div className={`space-y-2 break-words text-[13px] leading-relaxed ${className}`.trim()}>
+    <div className={`space-y-2.5 break-words text-[14px] leading-[1.68] text-sf-text ${className}`.trim()}>
       {blocks.map((block, bIdx) => {
         switch (block.kind) {
           case 'code':
@@ -520,10 +520,10 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
           case 'heading': {
             const cls =
               block.level === 1
-                ? 'text-[15px] font-semibold tracking-tight text-sf-text pt-1'
+                ? 'text-[16px] font-semibold tracking-tight text-sf-text pt-1'
                 : block.level === 2
-                  ? 'text-[14px] font-semibold tracking-tight text-sf-text pt-0.5'
-                  : 'text-[13px] font-semibold text-sf-text';
+                  ? 'text-[15px] font-semibold tracking-tight text-sf-text pt-0.5'
+                  : 'text-[14px] font-semibold text-sf-text';
             return (
               <p key={`b-${bIdx}`} className={cls}>
                 {renderInlineMarkdown(block.text, `h-${bIdx}`, opts)}
@@ -550,7 +550,7 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
 
           case 'list':
             return (
-              <ul key={`b-${bIdx}`} className="space-y-1 pl-1">
+              <ul key={`b-${bIdx}`} className="space-y-1.5 pl-1">
                 {block.items.map((item, lIdx) => (
                   <li key={`li-${bIdx}-${lIdx}`} className="flex items-start gap-2">
                     {item.checked !== undefined ? (

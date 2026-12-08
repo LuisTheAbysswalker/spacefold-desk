@@ -408,7 +408,7 @@ export const LocalImView = memo(function LocalImView({
   const targetEngineUrl = store.status?.url ?? 'http://127.0.0.1:3890';
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-sf-surface">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--sf-im-backdrop)]">
       {/* Top Error / Offline Recovery Banner (shown when cached chats exist or connected error occurs) */}
       {showTopRecoveryBanner ? (
         <div
@@ -503,7 +503,7 @@ export const LocalImView = memo(function LocalImView({
         />
 
         {/* Column 2: Main Content / Real Channel Dashboard / Chat Stream */}
-        <main className="flex flex-1 min-w-0 flex-col overflow-hidden bg-sf-surface">
+        <main className="flex flex-1 min-w-0 flex-col overflow-hidden bg-[var(--sf-im-backdrop)]">
           {store.initialLoading ? (
             <div className="flex flex-1 items-center justify-center px-6">
               <EmptyErrorState

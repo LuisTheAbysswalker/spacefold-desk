@@ -1522,9 +1522,9 @@ export const ImChannelPane = memo(function ImChannelPane({
   };
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col overflow-hidden bg-sf-surface">
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden bg-[var(--sf-im-backdrop)]">
       {/* Channel Header (Dedicated domain header — ZERO generic Model/Workspace pills) */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--sf-border)] bg-sf-surface px-5 py-3">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--sf-border)] bg-[var(--sf-hud-sheet)] px-5 py-3">
         <div className="flex min-w-0 items-center gap-3">
           <ImAvatar chat={chat} size="sm" />
           <div className="min-w-0">

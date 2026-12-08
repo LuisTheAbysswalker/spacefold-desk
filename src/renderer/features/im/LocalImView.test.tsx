@@ -1218,5 +1218,22 @@ describe('LocalImView', () => {
     // Slash button toggles slash command palette directly
     fireEvent.click(screen.getByRole('button', { name: '斜杠命令' }));
     expect(screen.getByRole('listbox', { name: '斜杠命令补全' })).toBeInTheDocument();
+
+    // No default hover 引用/复制 buttons on bubbles — right-click opens Telegram context menu
+    expect(screen.queryByRole('button', { name: '引用' })).toBeNull();
+    const firstMsgBubble = document.querySelector('[data-im-msg-id]');
+    expect(firstMsgBubble).not.toBeNull();
+    const clickableInner = firstMsgBubble!.querySelector('div[class*="rounded-[18px]"]');
+    expect(clickableInner).not.toBeNull();
+    fireEvent.contextMenu(clickableInner!, { clientX: 200, clientY: 220 });
+    expect(screen.getByRole('menu', { name: '消息操作菜单' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: '引用回复' }));
+    expect(screen.getByText(/回复 我/)).toBeInTheDocument();
+
+    // Right-click on sidebar chat row opens 会话操作菜单
+    const alertRow = screen.getByText('系统告警').closest('[role="button"]');
+    expect(alertRow).not.toBeNull();
+    fireEvent.contextMenu(alertRow!, { clientX: 100, clientY: 160 });
+    expect(screen.getByRole('menu', { name: '会话操作菜单' })).toBeInTheDocument();
   });
 });

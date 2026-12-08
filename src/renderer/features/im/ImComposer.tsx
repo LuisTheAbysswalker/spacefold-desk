@@ -586,7 +586,7 @@ export const ImComposer = memo(function ImComposer({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative shrink-0 border-t bg-sf-surface transition-colors ${
+      className={`relative shrink-0 border-t bg-[var(--sf-hud-sheet)] transition-colors ${
         dragOver
           ? 'border-[var(--sf-border-strong)] bg-sf-elevated'
           : 'border-[var(--sf-border)]'

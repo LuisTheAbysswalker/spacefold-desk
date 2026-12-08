@@ -203,7 +203,7 @@ export const ImContextHeader = memo(function ImContextHeader({
   );
 
   return (
-    <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border)] bg-sf-surface px-5 py-2.5">
+    <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border)] bg-[var(--sf-hud-sheet)] px-5 py-2.5">
       {/* Left: Chat/Topic Title & Live Status */}
       <div className="flex min-w-0 items-center gap-3">
         <ImAvatar
