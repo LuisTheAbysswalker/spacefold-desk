@@ -517,10 +517,11 @@ export function useLocalImStore({
               };
             });
 
-            // Clear streaming lock if canonical assistant message reached terminal status (lost final im_stream resilience)
+            // Clear streaming lock if canonical assistant message (or abort system pill) reached terminal status
             const isTerminalAssistant =
-              msg.senderRole === 'assistant' &&
-              (msg.status === 'final' || msg.status === 'aborted' || msg.status === 'failed');
+              (msg.senderRole === 'assistant' &&
+                (msg.status === 'final' || msg.status === 'aborted' || msg.status === 'failed')) ||
+              (msg.senderRole === 'system' && msg.status === 'aborted');
             let nextChatRunning: boolean | undefined;
             if (isTerminalAssistant && streamingScopesRef.current.has(msgScope)) {
               streamingScopesRef.current.delete(msgScope);

@@ -353,9 +353,16 @@ export function reconcileCanonicalMessage(
     nextList = [...existing, cleanIncoming];
   }
 
+  // If a canonical abort system pill lands after an SSE blip missed the ephemeral im_stream(aborted),
+  // prune any lingering ephemeral stream placeholder so no phantom thinking bubble can remain.
+  const prunedList =
+    cleanIncoming.senderRole === 'system' && cleanIncoming.status === 'aborted'
+      ? nextList.filter((item) => !item._isStreamPlaceholder)
+      : nextList;
+
   // Keep ephemeral assistant stream placeholders anchored AFTER canonical messages that
   // were persisted prior to stream finalization (prevents [Assistant, User] inversion)
-  const adjusted = nextList.map((item) => {
+  const adjusted = prunedList.map((item) => {
     if (
       item._isStreamPlaceholder &&
       item.id !== cleanIncoming.id &&
@@ -393,8 +400,24 @@ export function applyStreamFrameToMessages(
           ? 'aborted'
           : 'streaming';
 
+  // Aborted or failed ephemeral streams never receive a canonical message with this messageId.
+  // Remove the ephemeral placeholder immediately so stale progress banners never linger as phantom bubbles.
+  if (nextStatus === 'aborted' || nextStatus === 'failed') {
+    if (idx >= 0 && existing[idx]!._isStreamPlaceholder) {
+      return existing.filter((m) => m.id !== frame.messageId);
+    }
+    return [...existing];
+  }
+
   if (idx >= 0) {
     const prev = existing[idx]!;
+    // Once a canonical persisted message owns this ID, never overwrite it with a trailing ephemeral frame.
+    if (!prev._isStreamPlaceholder) {
+      return [...existing];
+    }
+    if (nextStatus === 'final' && !frame.textMd.trim()) {
+      return existing.filter((m) => m.id !== frame.messageId);
+    }
     const nextCard = {
       ...(prev.card ?? {}),
       traceSteps: frame.traceSteps ?? prev.card?.traceSteps,
@@ -409,6 +432,11 @@ export function applyStreamFrameToMessages(
       _activeTool: nextStatus === 'streaming' ? (frame.activeTool ?? null) : null,
     };
     return next;
+  }
+
+  // Never conjure a brand-new phantom placeholder when a terminal frame arrives without an active stream.
+  if (nextStatus !== 'streaming') {
+    return [...existing];
   }
 
   const baseSeq = maxCanonicalSeq(existing);

@@ -139,6 +139,52 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
     expect(afterUserLands.map((m) => m.id)).toEqual(['m-5', 'm-6', 'm-7']);
   });
 
+  it('removes ephemeral stream placeholder immediately on aborted/failed frames and never conjures phantom bubbles', () => {
+    const base: ImDisplayMessage[] = [makeMessage({ id: 'm-5', seq: 5 })];
+    const streaming = applyStreamFrameToMessages(base, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-stop',
+      textMd: '✨ **Antigravity** · `neon-med`\n\n🧠 思考中…',
+      status: 'streaming',
+    });
+    expect(streaming.map((m) => m.id)).toEqual(['m-5', 'm-stream-stop']);
+
+    // Aborted frame clears placeholder cleanly (even if a legacy engine leaked statusSummary text)
+    const afterAbort = applyStreamFrameToMessages(streaming, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-stop',
+      textMd: '✨ **Antigravity** · `neon-med` · 7.6s\n\n✅ 处理完成',
+      status: 'aborted',
+    });
+    expect(afterAbort.map((m) => m.id)).toEqual(['m-5']);
+
+    // Out-of-order terminal frame without an active placeholder never inserts a phantom bubble
+    const afterStrayFailed = applyStreamFrameToMessages(afterAbort, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-never-existed',
+      textMd: 'stray',
+      status: 'failed',
+    });
+    expect(afterStrayFailed.map((m) => m.id)).toEqual(['m-5']);
+
+    // Canonical abort system pill also prunes any lingering stream placeholder if SSE missed im_stream(aborted)
+    const afterSystemAbort = reconcileCanonicalMessage(
+      streaming,
+      makeMessage({
+        id: 'm-6',
+        seq: 6,
+        senderRole: 'system',
+        msgKind: 'system',
+        status: 'aborted',
+        textMd: '已停止当前任务',
+      }),
+    );
+    expect(afterSystemAbort.map((m) => m.id)).toEqual(['m-5', 'm-6']);
+  });
+
   it('skips stale remote draft_updated while local debounce timer is active and flushes on switch', () => {
     vi.useFakeTimers();
     const saveDraft = vi.fn(async () => ({ ok: true as const, pts: 1 }));

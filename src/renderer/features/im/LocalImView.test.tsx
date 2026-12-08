@@ -1264,5 +1264,60 @@ describe('LocalImView', () => {
       });
     });
     expect(screen.getByLabelText('Agent 已完成')).toHaveTextContent('👌');
+
+    // Aborting an active thinking capsule removes the placeholder cleanly and renders only the single system stop pill
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-abort-stream',
+          textMd: '✨ **Antigravity** · `neon-med`\n\n🧠 思考中…',
+          status: 'streaming',
+        },
+      });
+    });
+    expect(screen.getByText('思考中…')).toBeInTheDocument();
+
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-abort-stream',
+          textMd: '',
+          status: 'aborted',
+        },
+      });
+    });
+    expect(screen.queryByText('思考中…')).toBeNull();
+    expect(screen.queryByText(/处理完成/)).toBeNull();
+
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 13,
+          eventType: 'message_created',
+          chatId: 'assistant:main',
+          topicId: null,
+          payload: {
+            message: {
+              ...SAMPLE_MESSAGES[0]!,
+              id: 'msg-stop-pill',
+              seq: 3,
+              senderRole: 'system',
+              senderName: 'System',
+              msgKind: 'system',
+              status: 'aborted',
+              textMd: '已停止当前任务',
+            },
+          },
+        },
+      });
+    });
+    expect(screen.getByText('已停止当前任务')).toBeInTheDocument();
   });
 });
