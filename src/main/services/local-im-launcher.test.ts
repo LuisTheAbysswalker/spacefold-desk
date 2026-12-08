@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LocalImStatus } from '../../shared/local-im-types';
 import {
   LocalImLauncherService,
+  extractCrashSummary,
   redactLauncherSecrets,
   resolveNode22Binary,
   validateLocalImProjectDir,
@@ -294,5 +295,13 @@ describe('LocalImLauncherService', () => {
       expect(startRes.message).not.toContain('secret_leak_999');
     }
     expect(redactLauncherSecrets('bot123456:AAH_very_secret_token_value')).toBe('[REDACTED]');
+    expect(
+      extractCrashSummary([
+        '=== Spacefold Desk launch @ 2026-12-08T09:00:56.572Z (v26.13.1) ===',
+        'Error: Missing required environment variable: TELEGRAM_BOT_TOKEN',
+        '    at requiredEnv (file:///app/dist/config.js:109:15)',
+        '    at ModuleJob.run (node:internal/modules/esm/module_job:569:25)',
+      ]),
+    ).toBe('Error: Missing required environment variable: TELEGRAM_BOT_TOKEN');
   });
 });

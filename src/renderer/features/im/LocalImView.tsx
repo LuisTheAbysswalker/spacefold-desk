@@ -657,7 +657,9 @@ export const LocalImView = memo(function LocalImView({
                     <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
                       <p className="text-xs font-semibold text-sf-text">交互卡片与工具追踪</p>
                       <p className="mt-1 text-[11.5px] leading-relaxed text-sf-muted">
-                        原生渲染流式输出、可折叠 Tool Trace、写入审批卡片、`/` 命令面板与 `file:///` 源码预览。
+                        原生渲染流式输出、可折叠 Tool Trace、写入审批卡片、
+                        <code className="font-mono text-sf-text">/</code> 命令面板与{' '}
+                        <code className="font-mono text-sf-text">file:///</code> 源码预览。
                       </p>
                     </div>
                     <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">

@@ -502,6 +502,30 @@ async function readTailLines(filePath: string, maxLines: number): Promise<string
   }
 }
 
+export function extractCrashSummary(lines: readonly string[]): string {
+  const meaningful = lines
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('=== Spacefold Desk launch'));
+  if (meaningful.length === 0) {
+    return '';
+  }
+  const errorLine = meaningful.find(
+    (l) =>
+      !/^at\s+/.test(l) &&
+      /(?:^|\b)(?:Error|TypeError|SyntaxError|RangeError|Fatal|Exception|Missing|EADDRINUSE|EACCES|ENOENT)\b/i.test(
+        l,
+      ),
+  );
+  if (errorLine) {
+    return errorLine;
+  }
+  const nonStack = meaningful.filter((l) => !/^at\s+/.test(l));
+  if (nonStack.length > 0) {
+    return nonStack.slice(-2).join(' | ');
+  }
+  return meaningful.slice(-2).join(' | ');
+}
+
 export class LocalImLauncherService {
   private readonly managedPidPath: string;
   private readonly homeDir: string;
@@ -866,13 +890,14 @@ export class LocalImLauncherService {
 
     if (launchState.spawnError || launchState.exitedEarly) {
       await this.clearManagedRecord();
-      const tail = await readTailLines(logPath, 6);
+      const tail = await readTailLines(logPath, 24);
       const exitDetail = launchState.spawnError
         ? launchState.spawnError.message
         : launchState.exitedEarly?.signal
           ? `被信号 ${launchState.exitedEarly.signal} 终止`
           : `退出码 ${launchState.exitedEarly?.code ?? 'unknown'}`;
-      const tailSnippet = tail.length > 0 ? `：${tail.slice(-3).join(' | ')}` : '';
+      const summary = extractCrashSummary(tail);
+      const tailSnippet = summary.length > 0 ? `：${summary}` : '';
       this.lastError = redactLauncherSecrets(`服务启动后异常退出（${exitDetail}）${tailSnippet}`);
       this.state = 'error';
       const service = await this.getStatus();
