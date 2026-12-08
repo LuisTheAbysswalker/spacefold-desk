@@ -10,6 +10,7 @@ import {
   type LocalImPushEvent,
 } from '../../shared/local-im-types';
 import {
+  createLocalImMediaProtocolHandler,
   LocalImBridgeService,
   type LocalImNotificationPayload,
 } from './local-im-bridge';
@@ -710,5 +711,226 @@ describe('LocalImBridgeService', () => {
       defaultBackend: null,
     });
     expect(patch.defaultBackend).toBeNull();
+  });
+
+  it('Batch 2: enforces SSE connect timeout & read-inactivity watchdog, keeps alive on keepalive comments, and passes through delta im_stream frames', async () => {
+    let sseAttempts = 0;
+    const activeResponses: ServerResponse[] = [];
+    let stallFirstConnect = true;
+
+    const { url } = await startMockAgentServer((req, res) => {
+      if (req.url === '/api/im/v1/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ latestPts: 1, unreadTotal: 0, activeRunsCount: 0 }));
+        return;
+      }
+      if (req.url === '/api/im/v1/chats?folder=all') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ latestPts: 1, chats: [] }));
+        return;
+      }
+      if (req.url === '/api/im/v1/events') {
+        sseAttempts += 1;
+        if (stallFirstConnect) {
+          // Accept TCP connection but never send HTTP headers -> triggers sseConnectTimeoutMs
+          stallFirstConnect = false;
+          activeResponses.push(res);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        activeResponses.push(res);
+        res.write(`event: im_ready\ndata: ${JSON.stringify({ latestPts: 1 })}\n\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const events: LocalImPushEvent[] = [];
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+      onEvent: (ev) => events.push(ev),
+      sseConnectTimeoutMs: 120,
+      sseInactivityTimeoutMs: 180,
+      reconnectBaseMs: 60,
+      reconnectMaxMs: 120,
+      jitterRatio: 0,
+    });
+    bridges.push(bridge);
+
+    await bridge.start();
+    // Attempt 1 stalls on headers -> connect timeout fires -> Attempt 2 succeeds
+    await waitForCondition(() => sseAttempts >= 2 && events.some((e) => e.type === 'im_ready'));
+    const liveRes = activeResponses[1]!;
+
+    // Keepalive comments reset watchdog across >2x inactivity timeout without reconnecting
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise((r) => setTimeout(r, 80));
+      liveRes.write(': keepalive\n\n');
+    }
+    expect(sseAttempts).toBe(2);
+
+    // Delta im_stream frame (omitting textMd, carrying seq, textDelta, traceStepOp, activeTool: null) passes through intact
+    liveRes.write(
+      `event: im_stream\ndata: ${JSON.stringify({
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'm-delta-1',
+        seq: 1,
+        mode: 'delta',
+        textDelta: 'hello ',
+        traceStepOp: { op: 'upsert', step: { id: 's1', title: 'read_file', status: 'in_progress' } },
+        status: 'streaming',
+        activeTool: null,
+      })}\n\n`,
+    );
+    await waitForCondition(() =>
+      events.some((e) => e.type === 'im_stream' && e.frame.messageId === 'm-delta-1'),
+    );
+    const deltaEvent = events.find(
+      (e): e is Extract<LocalImPushEvent, { type: 'im_stream' }> =>
+        e.type === 'im_stream' && e.frame.messageId === 'm-delta-1',
+    );
+    expect(deltaEvent?.frame.mode).toBe('delta');
+    expect(deltaEvent?.frame.seq).toBe(1);
+    expect(deltaEvent?.frame.textMd).toBeUndefined();
+    expect(deltaEvent?.frame.textDelta).toBe('hello ');
+    expect(deltaEvent?.frame.traceStepOp?.step.id).toBe('s1');
+    expect(deltaEvent?.frame.activeTool).toBeNull();
+
+    // Stop sending keepalives -> read-inactivity watchdog destroys socket and triggers Attempt 3
+    await waitForCondition(() => sseAttempts >= 3, 2_000);
+    expect(sseAttempts).toBeGreaterThanOrEqual(3);
+  });
+
+  it('Batch 2: streams attachments via openAttachmentStream(?thumb=1) and enforces strict spacefold-im-media:// protocol security', async () => {
+    const secretToken = 'im-proto-secret-42';
+    const thumbBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]);
+    const fullBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const seenAuthHeaders: string[] = [];
+
+    const { url } = await startMockAgentServer((req, res) => {
+      if (typeof req.headers.authorization === 'string') {
+        seenAuthHeaders.push(req.headers.authorization);
+      }
+      if (req.headers.authorization !== `Bearer ${secretToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      if (req.url === '/api/im/v1/attachments/att-img?thumb=1') {
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Content-Length': String(thumbBytes.length),
+          'Content-Disposition': 'inline; filename="att-img.jpg"',
+        });
+        res.end(thumbBytes);
+        return;
+      }
+      if (req.url === '/api/im/v1/attachments/att-img') {
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(fullBytes.length),
+          'Content-Disposition': 'inline; filename="att-img.png"',
+        });
+        res.end(fullBytes);
+        return;
+      }
+      if (req.url === '/api/im/v1/attachments/att-svg') {
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml',
+          'Content-Disposition': 'inline; filename="xss.svg"',
+        });
+        res.end(Buffer.from('<svg onload=alert(1)></svg>', 'utf8'));
+        return;
+      }
+      if (req.url === '/api/im/v1/attachments/att-huge') {
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(LOCAL_IM_MAX_ATTACHMENT_BYTES + 10),
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'not found' }));
+    });
+
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => secretToken,
+    });
+    bridges.push(bridge);
+
+    // Direct openAttachmentStream with ?thumb=1
+    const opened = await bridge.openAttachmentStream('att-img', { thumb: true });
+    expect(opened.ok).toBe(true);
+    if (opened.ok) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of opened.stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      expect(Buffer.concat(chunks).equals(thumbBytes)).toBe(true);
+      expect(opened.mimeType).toBe('image/jpeg');
+      expect(opened.contentLength).toBe(thumbBytes.length);
+    }
+
+    // Oversized Content-Length fails closed with 413
+    const hugeRes = await bridge.openAttachmentStream('att-huge');
+    expect(hugeRes.ok).toBe(false);
+    if (!hugeRes.ok) {
+      expect(hugeRes.statusCode).toBe(413);
+    }
+
+    // Protocol handler tests
+    const handler = createLocalImMediaProtocolHandler(() => bridge);
+
+    // Valid thumbnail & full image stream cleanly with security headers
+    const thumbResp = await handler(new Request('spacefold-im-media://attachment/att-img?thumb=1'));
+    expect(thumbResp.status).toBe(200);
+    expect(thumbResp.headers.get('content-type')).toBe('image/jpeg');
+    expect(thumbResp.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(thumbResp.headers.get('cache-control')).toBe('private, max-age=3600');
+    expect(thumbResp.headers.get('content-security-policy')).toBe('sandbox');
+    const thumbBuf = Buffer.from(await thumbResp.arrayBuffer());
+    expect(thumbBuf.equals(thumbBytes)).toBe(true);
+
+    const fullResp = await handler(new Request('spacefold-im-media://attachment/att-img'));
+    expect(fullResp.status).toBe(200);
+    expect(fullResp.headers.get('content-type')).toBe('image/png');
+    expect(Buffer.from(await fullResp.arrayBuffer()).equals(fullBytes)).toBe(true);
+
+    // Auth header sent strictly in Main process
+    expect(seenAuthHeaders.every((h) => h === `Bearer ${secretToken}`)).toBe(true);
+
+    // Unsafe SVG MIME rejected fail-closed with 415
+    const svgResp = await handler(new Request('spacefold-im-media://attachment/att-svg'));
+    expect(svgResp.status).toBe(415);
+
+    // Fail-closed guards: non-GET, wrong host, path traversal, extra path segments, unknown query params
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/att-img', { method: 'POST' })))
+        .status,
+    ).toBe(405);
+    expect((await handler(new Request('spacefold-im-media://evil/att-img'))).status).toBe(403);
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/..%2F..%2Fetc%2Fpasswd'))).status,
+    ).toBe(400);
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/att..img'))).status,
+    ).toBe(400);
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/a/b'))).status,
+    ).toBe(400);
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/att-img?foo=bar'))).status,
+    ).toBe(400);
   });
 });

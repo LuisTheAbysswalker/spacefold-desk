@@ -144,7 +144,11 @@ import type {
   ListDesktopSessionsOptions,
   ListDesktopSessionsResult,
 } from './agy-desktop-history';
-import type { LocalImAttachmentDownloadResult } from './local-im-bridge';
+import {
+  isUnsafeInlineAttachmentMime,
+  type LocalImAttachmentDownloadResult,
+  type LocalImAttachmentStreamResult,
+} from './local-im-bridge';
 import { MacPowerControl, type MacPowerControlLike } from './mac-power-control';
 import { MacWindowControl, type MacWindowControlLike } from './mac-window-control';
 import {
@@ -760,6 +764,10 @@ export interface LocalImBridgeLike {
     readonly buffer: Buffer;
   }): Promise<LocalImResult<LocalImUploadAttachmentData>>;
   downloadAttachment(attachmentId: string): Promise<LocalImAttachmentDownloadResult>;
+  openAttachmentStream(
+    attachmentId: string,
+    options?: { readonly thumb?: boolean; readonly signal?: AbortSignal },
+  ): Promise<LocalImAttachmentStreamResult>;
   search(input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>>;
   getChannelFeed(
     input: LocalImGetChannelFeedInput,
@@ -4134,7 +4142,7 @@ export class MobileCompanionServer {
       return true;
     }
 
-    // GET /api/v1/im/attachments/:attachmentId
+    // GET /api/v1/im/attachments/:attachmentId(?thumb=1)
     const attachmentGetMatch = /^\/api\/v1\/im\/attachments\/([^/]+)$/.exec(pathname);
     if (attachmentGetMatch && method === 'GET') {
       const active = requireBridgeOr503();
@@ -4148,9 +4156,26 @@ export class MobileCompanionServer {
         });
         return true;
       }
-      const downloaded = await active.downloadAttachment(attachmentId);
-      if (!downloaded.ok) {
-        if (downloaded.statusCode === 401 || downloaded.statusCode === 403) {
+      const thumb = parsedUrl.searchParams.get('thumb') === '1';
+      const abortController = new AbortController();
+      const handleEarlyClientClose = (): void => {
+        if (!res.writableFinished) {
+          abortController.abort();
+        }
+      };
+      res.once('close', handleEarlyClientClose);
+
+      const opened = await active.openAttachmentStream(attachmentId, {
+        thumb,
+        signal: abortController.signal,
+      });
+      res.off('close', handleEarlyClientClose);
+
+      if (!opened.ok) {
+        if (res.destroyed || res.writableEnded) {
+          return true;
+        }
+        if (opened.statusCode === 401 || opened.statusCode === 403) {
           this.sendJson(res, 502, {
             ok: false,
             error: 'im_upstream_auth_failed',
@@ -4159,39 +4184,95 @@ export class MobileCompanionServer {
           return true;
         }
         const status =
-          downloaded.statusCode && downloaded.statusCode >= 400 && downloaded.statusCode <= 599
-            ? downloaded.statusCode
+          opened.statusCode && opened.statusCode >= 400 && opened.statusCode <= 599
+            ? opened.statusCode
             : 502;
         this.sendJson(res, status, {
           ok: false,
           error: 'im_attachment_failed',
-          message: downloaded.message,
+          message: opened.message,
         });
         return true;
       }
-      const lowerMime = downloaded.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
-      const isUnsafeInlineMime =
-        lowerMime === 'text/html' ||
-        lowerMime === 'image/svg+xml' ||
-        lowerMime === 'application/xhtml+xml' ||
-        lowerMime === 'text/javascript' ||
-        lowerMime === 'application/javascript' ||
-        lowerMime === 'application/x-javascript' ||
-        lowerMime === 'application/ecmascript' ||
-        lowerMime === 'text/xml' ||
-        lowerMime === 'application/xml';
-      const safeContentType = isUnsafeInlineMime
+
+      if (res.destroyed || res.writableEnded) {
+        opened.abort();
+        return true;
+      }
+
+      const safeContentType = isUnsafeInlineAttachmentMime(opened.mimeType)
         ? 'application/octet-stream'
-        : downloaded.mimeType || 'application/octet-stream';
-      res.writeHead(200, {
+        : opened.mimeType || 'application/octet-stream';
+      const headers: Record<string, string | number> = {
         'Content-Type': safeContentType,
-        'Content-Length': downloaded.bytes.length,
-        'Content-Disposition': buildContentDisposition(downloaded.name),
+        'Content-Disposition': buildContentDisposition(opened.name),
         'Content-Security-Policy': 'sandbox',
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, max-age=300',
+      };
+      if (opened.contentLength !== undefined) {
+        headers['Content-Length'] = opened.contentLength;
+      }
+      res.writeHead(200, headers);
+
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let streamedBytes = 0;
+
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          res.off('close', onResClose);
+          res.off('error', onResError);
+          res.off('finish', done);
+          opened.stream.off('data', onUpstreamData);
+          opened.stream.off('error', onUpstreamError);
+          opened.stream.off('close', onUpstreamClose);
+          resolve();
+        };
+
+        const onResClose = (): void => {
+          if (!res.writableFinished) {
+            opened.abort();
+          }
+          done();
+        };
+        const onResError = (): void => {
+          opened.abort();
+          done();
+        };
+        const onUpstreamError = (): void => {
+          opened.abort();
+          if (!res.destroyed) {
+            res.destroy();
+          }
+          done();
+        };
+        const onUpstreamClose = (): void => {
+          if (!opened.stream.complete && !res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+          done();
+        };
+        const onUpstreamData = (chunk: Buffer | string): void => {
+          streamedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk, 'utf8');
+          if (streamedBytes > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
+            opened.abort();
+            if (!res.destroyed) {
+              res.destroy();
+            }
+            done();
+          }
+        };
+
+        res.once('close', onResClose);
+        res.once('error', onResError);
+        res.once('finish', done);
+        opened.stream.once('error', onUpstreamError);
+        opened.stream.once('close', onUpstreamClose);
+        opened.stream.on('data', onUpstreamData);
+        opened.stream.pipe(res);
       });
-      res.end(downloaded.bytes);
       return true;
     }
 

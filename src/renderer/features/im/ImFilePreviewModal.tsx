@@ -210,6 +210,12 @@ export const ImImageLightboxModal = memo(function ImImageLightboxModal({
   image,
   onClose,
 }: ImImageLightboxModalProps): ReactElement {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [image.dataUrl]);
+
   return (
     <SpacefoldModal
       title={image.name}
@@ -218,11 +224,22 @@ export const ImImageLightboxModal = memo(function ImImageLightboxModal({
       onClose={onClose}
     >
       <div className="flex items-center justify-center rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-3">
-        <img
-          src={image.dataUrl}
-          alt={image.name}
-          className="max-h-[68vh] max-w-full rounded-lg object-contain"
-        />
+        {imgError ? (
+          <EmptyErrorState
+            kind="error"
+            variant="bare"
+            size="sm"
+            title="图片加载失败"
+            description="请确认本地 Agent IM 服务已连接后重试"
+          />
+        ) : (
+          <img
+            src={image.dataUrl}
+            alt={image.name}
+            onError={() => setImgError(true)}
+            className="max-h-[68vh] max-w-full rounded-lg object-contain"
+          />
+        )}
       </div>
     </SpacefoldModal>
   );

@@ -1,7 +1,8 @@
-import { app, globalShortcut, powerMonitor, session } from 'electron';
+import { app, globalShortcut, powerMonitor, protocol, session } from 'electron';
 import { join, resolve } from 'node:path';
 import { DEFAULT_SEND_CLIPBOARD_SHORTCUT } from '../shared/types';
 import { MainServiceContainer } from './bootstrap';
+import { LOCAL_IM_MEDIA_PROTOCOL_SCHEME } from './services/local-im-bridge';
 import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
 import { registerLocalImIpc } from './ipc/local-im';
 import { registerMobileCompanionIpc } from './ipc/mobile-companion';
@@ -30,6 +31,19 @@ function bootstrapMainProcess(): void {
     app.quit();
     return;
   }
+
+  // Must be called synchronously before app 'ready' so Chromium treats spacefold-im-media:// as a secure streamable scheme.
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: LOCAL_IM_MEDIA_PROTOCOL_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+      },
+    },
+  ]);
 
   // Compiled main bundle sits at <projectRoot>/dist-electron/main.cjs
   // (or <App>/Contents/Resources/app/dist-electron/main.cjs when packaged)
@@ -68,6 +82,7 @@ function bootstrapMainProcess(): void {
 
     const prefs = await activeContainer.preferencesStore.load();
     activeContainer.initCoreServices(prefs);
+    activeContainer.registerLocalImMediaProtocol();
     registerAllIpcHandlers(activeContainer);
 
     // Launch main window as early as possible with the resolved theme background

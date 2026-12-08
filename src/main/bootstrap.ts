@@ -6,6 +6,7 @@ import {
   globalShortcut,
   nativeImage,
   powerSaveBlocker,
+  protocol,
   safeStorage,
   shell,
   systemPreferences,
@@ -29,7 +30,11 @@ import { AgyAcpBridgeService } from './services/agy-acp-bridge';
 import { AgyAssistService } from './services/agy-assist';
 import { AgyDesktopHistoryService } from './services/agy-desktop-history';
 import { DesktopUpdateService } from './services/desktop-updater';
-import { LocalImBridgeService } from './services/local-im-bridge';
+import {
+  createLocalImMediaProtocolHandler,
+  LOCAL_IM_MEDIA_PROTOCOL_SCHEME,
+  LocalImBridgeService,
+} from './services/local-im-bridge';
 import { LocalImLauncherService } from './services/local-im-launcher';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
@@ -207,6 +212,7 @@ export class MainServiceContainer {
   configuredSlackDndStart = '';
   configuredSlackDndEnd = '';
 
+  private localImMediaProtocolRegistered = false;
   private currentSlackDbPath: string | null = null;
   private slackReconcileQueue: Promise<void> = Promise.resolve();
   private readonly activeSlackOps = new Set<Promise<unknown>>();
@@ -373,6 +379,17 @@ export class MainServiceContainer {
 
   startLocalImBridge(): void {
     void this.localImBridge?.start().catch(() => undefined);
+  }
+
+  registerLocalImMediaProtocol(): void {
+    if (this.localImMediaProtocolRegistered || typeof protocol?.handle !== 'function') {
+      return;
+    }
+    this.localImMediaProtocolRegistered = true;
+    protocol.handle(
+      LOCAL_IM_MEDIA_PROTOCOL_SCHEME,
+      createLocalImMediaProtocolHandler(() => this.localImBridge),
+    );
   }
 
   async triggerSendClipboardToMobile(): Promise<void> {
@@ -773,6 +790,14 @@ export class MainServiceContainer {
       drainTasks.push(Promise.allSettled(Array.from(this.activeSlackOps)));
     }
 
+    if (this.localImMediaProtocolRegistered && typeof protocol?.unhandle === 'function') {
+      this.localImMediaProtocolRegistered = false;
+      try {
+        protocol.unhandle(LOCAL_IM_MEDIA_PROTOCOL_SCHEME);
+      } catch {
+        // Ignore teardown race during shutdown
+      }
+    }
     this.agyAcpBridge?.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
@@ -803,6 +828,14 @@ export class MainServiceContainer {
   cleanupResources(): void {
     globalShortcut.unregisterAll();
     void this.mobileCompanionServer?.dispose();
+    if (this.localImMediaProtocolRegistered && typeof protocol?.unhandle === 'function') {
+      this.localImMediaProtocolRegistered = false;
+      try {
+        protocol.unhandle(LOCAL_IM_MEDIA_PROTOCOL_SCHEME);
+      } catch {
+        // Ignore teardown race during shutdown
+      }
+    }
     this.agyAcpBridge?.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();

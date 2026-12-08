@@ -337,12 +337,22 @@ export const LocalImPtsEventSchema = z.object({
 });
 export type LocalImPtsEvent = z.infer<typeof LocalImPtsEventSchema>;
 
+export const LocalImTraceStepOpSchema = z.object({
+  op: z.literal('upsert'),
+  step: LocalImTraceStepSchema,
+});
+export type LocalImTraceStepOp = z.infer<typeof LocalImTraceStepOpSchema>;
+
 export const LocalImStreamFrameSchema = z.object({
   chatId: z.string().min(1),
   topicId: z.string().nullish(),
   messageId: z.string().min(1),
-  textMd: z.string(),
+  seq: z.number().int().nonnegative().optional(),
+  mode: z.enum(['snapshot', 'delta']).optional(),
+  textMd: z.string().optional(),
+  textDelta: z.string().optional(),
   traceSteps: z.array(LocalImTraceStepSchema).optional(),
+  traceStepOp: LocalImTraceStepOpSchema.optional(),
   status: z.string(),
   activeTool: z.string().nullish(),
 });

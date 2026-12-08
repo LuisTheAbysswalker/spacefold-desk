@@ -8,6 +8,8 @@ import type {
   LocalImQuotedMessage,
   LocalImStreamFrame,
   LocalImTopic,
+  LocalImTraceStep,
+  LocalImTraceStepOp,
   SpacefoldDeskImApi,
 } from '../../../shared/local-im-types';
 import type { CosmicGlyph } from '../../components/ui';
@@ -214,6 +216,10 @@ export interface ImDisplayMessage extends LocalImMessage {
   /** True while this entry is an ephemeral im_stream placeholder without a canonical seq yet */
   readonly _isStreamPlaceholder?: boolean;
   readonly _activeTool?: string | null;
+  /** Highest applied monotonic im_stream frame seq for duplicate/out-of-order delta protection */
+  readonly _streamSeq?: number;
+  /** True after a seq gap or cold-start delta; deltas are ignored until a snapshot keyframe restores state */
+  readonly _streamNeedsSnapshot?: boolean;
 }
 
 export function effectiveSortSeq(msg: ImDisplayMessage): number {
@@ -263,13 +269,13 @@ export function insertOptimisticUserMessage(
     readonly replyTo?: LocalImQuotedMessage | null;
     readonly attachments?: readonly LocalImAttachment[];
   },
-): ImDisplayMessage[] {
+): readonly ImDisplayMessage[] {
   if (
     existing.some(
       (m) => m.id === input.clientMsgId || (m.clientMsgId && m.clientMsgId === input.clientMsgId),
     )
   ) {
-    return existing as ImDisplayMessage[];
+    return existing;
   }
   const baseSeq = maxCanonicalSeq(existing);
   const pendingCount = existing.filter(
@@ -322,6 +328,8 @@ export function reconcileCanonicalMessage(
     _optimistic: false,
     _isStreamPlaceholder: false,
     _activeTool: undefined,
+    _streamSeq: undefined,
+    _streamNeedsSnapshot: undefined,
   };
 
   let matchedIdx = existing.findIndex((m) => m.id === incoming.id);
@@ -380,8 +388,36 @@ export function reconcileCanonicalMessage(
   return sortDisplayMessages(adjusted);
 }
 
+function upsertTraceStep(
+  existing: LocalImTraceStep[] | undefined,
+  op: LocalImTraceStepOp,
+): LocalImTraceStep[] | undefined {
+  if (op.op !== 'upsert') {
+    return existing;
+  }
+  const incoming = op.step;
+  if (!existing || existing.length === 0) {
+    return [incoming];
+  }
+  const idx = existing.findIndex((s) => s.id === incoming.id);
+  if (idx === -1) {
+    return [...existing, incoming];
+  }
+  const prev = existing[idx]!;
+  if (
+    prev.title === incoming.title &&
+    prev.status === incoming.status &&
+    prev.durationSeconds === incoming.durationSeconds
+  ) {
+    return existing;
+  }
+  const next = [...existing];
+  next[idx] = incoming;
+  return next;
+}
+
 /**
- * Applies a live `im_stream` frame onto the active stream list.
+ * Applies a live `im_stream` frame (snapshot or incremental delta) onto the active stream list.
  * If the assistant message does not yet exist in the list, inserts it at `baseSeq + 0.6`
  * (strictly after any pending optimistic user message at `baseSeq + 0.1..0.49`, and
  * automatically bumped past canonical user messages in `reconcileCanonicalMessage`).
@@ -389,7 +425,7 @@ export function reconcileCanonicalMessage(
 export function applyStreamFrameToMessages(
   existing: readonly ImDisplayMessage[],
   frame: LocalImStreamFrame,
-): ImDisplayMessage[] {
+): readonly ImDisplayMessage[] {
   const idx = existing.findIndex((m) => m.id === frame.messageId);
   const nextStatus: LocalImMessage['status'] =
     frame.status === 'final' || frame.status === 'completed'
@@ -406,29 +442,81 @@ export function applyStreamFrameToMessages(
     if (idx >= 0 && existing[idx]!._isStreamPlaceholder) {
       return existing.filter((m) => m.id !== frame.messageId);
     }
-    return existing as ImDisplayMessage[];
+    return existing;
   }
+
+  const isDelta = frame.mode === 'delta';
 
   if (idx >= 0) {
     const prev = existing[idx]!;
     // Once a canonical persisted message owns this ID, never overwrite it with a trailing ephemeral frame.
     if (!prev._isStreamPlaceholder) {
-      return existing as ImDisplayMessage[];
+      return existing;
     }
-    if (nextStatus === 'final' && !frame.textMd.trim()) {
+
+    if (isDelta) {
+      // Waiting on a full snapshot keyframe after a gap or cold-start delta: ignore further deltas.
+      if (prev._streamNeedsSnapshot) {
+        return existing;
+      }
+      if (frame.seq !== undefined && prev._streamSeq !== undefined) {
+        // Drop duplicate or out-of-order deltas.
+        if (frame.seq <= prev._streamSeq) {
+          return existing;
+        }
+        // Detect missed frames (gap: seq > prev._streamSeq + 1): preserve current text and wait for keyframe.
+        if (frame.seq > prev._streamSeq + 1) {
+          const next = [...existing];
+          next[idx] = {
+            ...prev,
+            _streamNeedsSnapshot: true,
+          };
+          return next;
+        }
+      }
+    } else if (
+      frame.seq !== undefined &&
+      prev._streamSeq !== undefined &&
+      (frame.seq < prev._streamSeq ||
+        (!prev._streamNeedsSnapshot &&
+          frame.seq === prev._streamSeq &&
+          nextStatus === prev.status))
+    ) {
+      return existing;
+    }
+
+    const nextTextMd = isDelta ? `${prev.textMd}${frame.textDelta ?? ''}` : (frame.textMd ?? '');
+    if (nextStatus === 'final' && !nextTextMd.trim()) {
       return existing.filter((m) => m.id !== frame.messageId);
     }
-    const nextActiveTool = nextStatus === 'streaming' ? (frame.activeTool ?? null) : null;
+    const nextActiveTool =
+      nextStatus !== 'streaming'
+        ? null
+        : isDelta
+          ? frame.activeTool !== undefined
+            ? (frame.activeTool ?? null)
+            : (prev._activeTool ?? null)
+          : (frame.activeTool ?? null);
     const nextShowStop = nextStatus === 'streaming';
-    const nextTraceSteps = frame.traceSteps ?? prev.card?.traceSteps;
+    const nextTraceSteps =
+      frame.traceSteps !== undefined
+        ? frame.traceSteps
+        : frame.traceStepOp !== undefined
+          ? upsertTraceStep(prev.card?.traceSteps, frame.traceStepOp)
+          : prev.card?.traceSteps;
+    const nextStreamSeq = frame.seq !== undefined ? frame.seq : prev._streamSeq;
+    const nextNeedsSnapshot = isDelta ? Boolean(prev._streamNeedsSnapshot) : false;
+
     if (
-      prev.textMd === frame.textMd &&
+      prev.textMd === nextTextMd &&
       prev.status === nextStatus &&
       (prev._activeTool ?? null) === nextActiveTool &&
       Boolean(prev.card?.showStopButton) === nextShowStop &&
-      nextTraceSteps === prev.card?.traceSteps
+      nextTraceSteps === prev.card?.traceSteps &&
+      prev._streamSeq === nextStreamSeq &&
+      Boolean(prev._streamNeedsSnapshot) === nextNeedsSnapshot
     ) {
-      return existing as ImDisplayMessage[];
+      return existing;
     }
     const nextCard = {
       ...(prev.card ?? {}),
@@ -438,20 +526,32 @@ export function applyStreamFrameToMessages(
     const next = [...existing];
     next[idx] = {
       ...prev,
-      textMd: frame.textMd,
+      textMd: nextTextMd,
       status: nextStatus,
       card: nextCard,
       _activeTool: nextActiveTool,
+      _streamSeq: nextStreamSeq,
+      _streamNeedsSnapshot: nextNeedsSnapshot,
     };
     return next;
   }
 
   // Never conjure a brand-new phantom placeholder when a terminal frame arrives without an active stream.
   if (nextStatus !== 'streaming') {
-    return existing as ImDisplayMessage[];
+    return existing;
   }
 
   const baseSeq = maxCanonicalSeq(existing);
+  // Cold-start delta with no existing placeholder (e.g. reload mid-run): render an empty thinking
+  // placeholder and wait for the next keyframe snapshot instead of showing a dangling mid-sentence fragment.
+  const initialTextMd = isDelta ? '' : (frame.textMd ?? '');
+  const initialTraceSteps = isDelta
+    ? undefined
+    : frame.traceSteps !== undefined
+      ? frame.traceSteps
+      : frame.traceStepOp !== undefined
+        ? [frame.traceStepOp.step]
+        : undefined;
   const streamingMsg: ImDisplayMessage = {
     id: frame.messageId,
     seq: baseSeq,
@@ -461,9 +561,9 @@ export function applyStreamFrameToMessages(
     senderRole: 'assistant',
     senderName: 'Agent',
     msgKind: 'stream',
-    textMd: frame.textMd,
+    textMd: initialTextMd,
     card: {
-      traceSteps: frame.traceSteps,
+      traceSteps: initialTraceSteps,
       showStopButton: nextStatus === 'streaming',
     },
     replyToId: null,
@@ -476,7 +576,9 @@ export function applyStreamFrameToMessages(
     _sortSeq: baseSeq + 0.6,
     _optimistic: true,
     _isStreamPlaceholder: true,
-    _activeTool: nextStatus === 'streaming' ? (frame.activeTool ?? null) : null,
+    _activeTool: frame.activeTool ?? null,
+    _streamSeq: isDelta ? undefined : frame.seq,
+    _streamNeedsSnapshot: isDelta,
   };
   return sortDisplayMessages([...existing, streamingMsg]);
 }

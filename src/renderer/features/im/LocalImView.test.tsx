@@ -12,7 +12,15 @@ import type {
   SpacefoldDeskImApi,
 } from '../../../shared/types';
 import { LocalImView } from './LocalImView';
+import {
+  buildImMediaProtocolUrl,
+  fetchAttachmentImageDeduped,
+  getBoundedImageCache,
+  putBoundedImageCache,
+  type CachedImImage,
+} from './ImMessageBubble';
 import { applyStreamFrameToMessages, type ImDisplayMessage } from './im-ui-utils';
+import { MAX_INACTIVE_MESSAGE_SCOPES, pruneInactiveMessageScopes } from './useLocalImStore';
 
 afterEach(() => {
   cleanup();
@@ -1622,5 +1630,147 @@ describe('LocalImView', () => {
 
     fireEvent.click(enableBtn);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('Batch 2: enforces byte-bounded true LRU image cache, in-flight dedup, protocol URL validation, disconnect isRunning clearing, and inactive scope cap', async () => {
+    // 1. True LRU recency refresh + entry count & byte budget enforcement
+    const cache = new Map<string, CachedImImage>();
+    putBoundedImageCache(cache, 'a', { dataUrl: 'x'.repeat(10), name: 'a.png', sizeBytes: 10 }, 3, 25);
+    putBoundedImageCache(cache, 'b', { dataUrl: 'y'.repeat(10), name: 'b.png', sizeBytes: 10 }, 3, 25);
+    // Access 'a' -> promotes 'a' above 'b' so 'b' becomes LRU
+    expect(getBoundedImageCache(cache, 'a')?.name).toBe('a.png');
+    // Insert 'c' (10 bytes -> total 30 > 25) -> evicts 'b' (LRU), keeps 'a' and 'c'!
+    putBoundedImageCache(cache, 'c', { dataUrl: 'z'.repeat(10), name: 'c.png', sizeBytes: 10 }, 3, 25);
+    expect(Array.from(cache.keys())).toEqual(['a', 'c']);
+    // Single entry exceeding maxBytes is never stored and does not wipe existing cache
+    putBoundedImageCache(cache, 'huge', { dataUrl: 'h'.repeat(30), name: 'huge.png', sizeBytes: 30 }, 3, 25);
+    expect(Array.from(cache.keys())).toEqual(['a', 'c']);
+
+    // 2. Protocol URL builder validation
+    expect(buildImMediaProtocolUrl('att_123-a.png', { thumb: true })).toBe(
+      'spacefold-im-media://attachment/att_123-a.png?thumb=1',
+    );
+    expect(buildImMediaProtocolUrl('att_123-a.png')).toBe(
+      'spacefold-im-media://attachment/att_123-a.png',
+    );
+    expect(buildImMediaProtocolUrl('../etc/passwd')).toBeNull();
+    expect(buildImMediaProtocolUrl('a/b')).toBeNull();
+
+    // 3. In-flight fetch deduplication
+    const harness = createImTestHarness({ connected: true });
+    let resolveFetch: (() => void) | null = null;
+    vi.mocked(harness.imApi.getAttachmentData).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = () =>
+            resolve({
+              ok: true,
+              dataUrl: 'data:image/png;base64,BBBB',
+              mimeType: 'image/png',
+              name: 'dedup.png',
+              sizeBytes: 32,
+            });
+        }),
+    );
+    const p1 = fetchAttachmentImageDeduped(harness.api, cache, 'att-dedup');
+    const p2 = fetchAttachmentImageDeduped(harness.api, cache, 'att-dedup');
+    expect(harness.imApi.getAttachmentData).toHaveBeenCalledTimes(1);
+    resolveFetch!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual(r2);
+
+    // 4. Inactive scope cap in messagesByScope (keeps active + streaming + at most MAX_INACTIVE_MESSAGE_SCOPES)
+    const scopesRecord: Record<string, string[]> = { 'active::': ['a'], 'streaming::': ['s'] };
+    const accessOrder: string[] = ['active::', 'streaming::'];
+    for (let i = 0; i < MAX_INACTIVE_MESSAGE_SCOPES + 4; i += 1) {
+      const key = `idle-${i}::`;
+      scopesRecord[key] = [`m-${i}`];
+      accessOrder.push(key);
+    }
+    const pruned = pruneInactiveMessageScopes(
+      scopesRecord,
+      'active::',
+      new Set(['streaming::']),
+      accessOrder,
+    );
+    expect('active::' in pruned).toBe(true);
+    expect('streaming::' in pruned).toBe(true);
+    expect(Object.keys(pruned).length).toBe(MAX_INACTIVE_MESSAGE_SCOPES + 2);
+    // Oldest 4 inactive scopes evicted, newest retained
+    expect('idle-0::' in pruned).toBe(false);
+    expect('idle-3::' in pruned).toBe(false);
+    expect(`idle-${MAX_INACTIVE_MESSAGE_SCOPES + 3}::` in pruned).toBe(true);
+    // Already bounded returns exact original reference
+    expect(
+      pruneInactiveMessageScopes(pruned, 'active::', new Set(['streaming::']), accessOrder),
+    ).toBe(pruned);
+
+    // 5. Disconnect (`im_status` connected: false) clears stale `isRunning` on chats & running header badge
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 10,
+      chats: [{ ...SAMPLE_CHATS[0]!, hasPendingApproval: false, isRunning: true }],
+    });
+    vi.mocked(harness.imApi.getMessages).mockResolvedValue({
+      ok: true,
+      messages: [...SAMPLE_MESSAGES],
+      hasMore: false,
+      latestPts: 10,
+      session: { ...SAMPLE_SESSION, status: 'running' },
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        isActive={true}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('运行中')).toBeInTheDocument();
+    });
+
+    // Simulate engine disconnect -> running state cleared cleanly
+    act(() => {
+      harness.emit({
+        type: 'im_status',
+        status: {
+          connected: false,
+          enabled: true,
+          url: 'http://127.0.0.1:3890',
+          hasToken: true,
+          version: '1.0.0',
+          latestPts: 10,
+          unreadTotal: 0,
+          activeRunsCount: 0,
+          error: 'SSE 连接断开',
+        },
+      });
+    });
+
+    // Reconnect (without re-hydrating since chats already loaded) -> stale '运行中' MUST remain cleared!
+    act(() => {
+      harness.emit({
+        type: 'im_status',
+        status: {
+          connected: true,
+          enabled: true,
+          url: 'http://127.0.0.1:3890',
+          hasToken: true,
+          version: '1.0.0',
+          latestPts: 10,
+          unreadTotal: 0,
+          activeRunsCount: 0,
+          error: null,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText('运行中')).toBeNull();
+    });
   });
 });

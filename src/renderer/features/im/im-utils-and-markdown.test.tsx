@@ -185,6 +185,219 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
     expect(afterSystemAbort.map((m) => m.id)).toEqual(['m-5', 'm-6']);
   });
 
+  it('Batch 2: reconciles incremental delta im_stream frames, drops duplicate/out-of-order seq, upserts traceStepOp, and applies final snapshot', () => {
+    const base: ImDisplayMessage[] = [makeMessage({ id: 'm-1', seq: 1 })];
+
+    // 1. Initial snapshot frame (seq=0)
+    const s0 = applyStreamFrameToMessages(base, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-delta',
+      seq: 0,
+      mode: 'snapshot',
+      textMd: 'Hello',
+      status: 'streaming',
+      activeTool: 'read_file',
+    });
+    expect(s0).toHaveLength(2);
+    expect(s0[1]?.textMd).toBe('Hello');
+    expect(s0[1]?._activeTool).toBe('read_file');
+    expect(s0[1]?._streamSeq).toBe(0);
+
+    // 2. Delta frame (seq=1) appends textDelta, upserts new trace step, and preserves activeTool when omitted
+    const s1 = applyStreamFrameToMessages(s0, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-delta',
+      seq: 1,
+      mode: 'delta',
+      textDelta: ', world',
+      traceStepOp: {
+        op: 'upsert',
+        step: { id: 'step-1', title: 'read_file app.ts', status: 'in_progress' },
+      },
+      status: 'streaming',
+    });
+    expect(s1[1]?.textMd).toBe('Hello, world');
+    expect(s1[1]?._activeTool).toBe('read_file');
+    expect(s1[1]?.card?.traceSteps).toEqual([
+      { id: 'step-1', title: 'read_file app.ts', status: 'in_progress' },
+    ]);
+
+    // 3. Duplicate or out-of-order delta (seq <= 1) MUST be dropped with exact reference identity!
+    expect(
+      applyStreamFrameToMessages(s1, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'm-stream-delta',
+        seq: 1,
+        mode: 'delta',
+        textDelta: ', world',
+        status: 'streaming',
+      }),
+    ).toBe(s1);
+    expect(
+      applyStreamFrameToMessages(s1, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'm-stream-delta',
+        seq: 0,
+        mode: 'delta',
+        textDelta: 'STALE',
+        status: 'streaming',
+      }),
+    ).toBe(s1);
+
+    // 4. Delta frame (seq=2) updates existing trace step in place and explicitly clears activeTool via null
+    const s2 = applyStreamFrameToMessages(s1, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-delta',
+      seq: 2,
+      mode: 'delta',
+      textDelta: '!',
+      traceStepOp: {
+        op: 'upsert',
+        step: { id: 'step-1', title: 'read_file app.ts', status: 'complete', durationSeconds: 0.3 },
+      },
+      activeTool: null,
+      status: 'streaming',
+    });
+    expect(s2[1]?.textMd).toBe('Hello, world!');
+    expect(s2[1]?._activeTool).toBeNull();
+    expect(s2[1]?.card?.traceSteps).toEqual([
+      { id: 'step-1', title: 'read_file app.ts', status: 'complete', durationSeconds: 0.3 },
+    ]);
+
+    // 5. Final snapshot frame (seq=3) replaces full canonical text and clears showStopButton
+    const s3 = applyStreamFrameToMessages(s2, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-stream-delta',
+      seq: 3,
+      mode: 'snapshot',
+      textMd: 'Hello, world! (final)',
+      status: 'final',
+    });
+    expect(s3[1]?.textMd).toBe('Hello, world! (final)');
+    expect(s3[1]?.status).toBe('final');
+    expect(s3[1]?.card?.showStopButton).toBe(false);
+  });
+
+  it('Batch 2 R2: detects delta seq gaps, ignores gapped deltas until keyframe snapshot, and holds cold-start deltas in thinking state', () => {
+    const base: ImDisplayMessage[] = [makeMessage({ id: 'm-1', seq: 1 })];
+
+    // Case A: seq 3 -> 5 gap does NOT append gapped text, marks _streamNeedsSnapshot, ignores seq 6, recovers on seq 7 snapshot
+    const atSeq3 = applyStreamFrameToMessages(base, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-gap',
+      seq: 3,
+      mode: 'snapshot',
+      textMd: 'Part A ',
+      status: 'streaming',
+    });
+    expect(atSeq3[1]?.textMd).toBe('Part A ');
+    expect(atSeq3[1]?._streamSeq).toBe(3);
+
+    // Missed seq=4, received seq=5 -> MUST NOT append 'Part C', marks needs snapshot
+    const afterGap5 = applyStreamFrameToMessages(atSeq3, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-gap',
+      seq: 5,
+      mode: 'delta',
+      textDelta: 'Part C',
+      status: 'streaming',
+    });
+    expect(afterGap5[1]?.textMd).toBe('Part A ');
+    expect(afterGap5[1]?._streamNeedsSnapshot).toBe(true);
+    expect(afterGap5[1]?._streamSeq).toBe(3);
+
+    // Further delta seq=6 while needs-snapshot MUST be ignored with exact reference identity
+    const afterGap6 = applyStreamFrameToMessages(afterGap5, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-gap',
+      seq: 6,
+      mode: 'delta',
+      textDelta: ' Part D',
+      status: 'streaming',
+    });
+    expect(afterGap6).toBe(afterGap5);
+    expect(afterGap6[1]?.textMd).toBe('Part A ');
+
+    // Next keyframe snapshot (seq=7) restores full text cleanly and clears _streamNeedsSnapshot
+    const afterKeyframe7 = applyStreamFrameToMessages(afterGap6, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-gap',
+      seq: 7,
+      mode: 'snapshot',
+      textMd: 'Part A Part B Part C Part D',
+      status: 'streaming',
+    });
+    expect(afterKeyframe7[1]?.textMd).toBe('Part A Part B Part C Part D');
+    expect(afterKeyframe7[1]?._streamNeedsSnapshot).toBe(false);
+    expect(afterKeyframe7[1]?._streamSeq).toBe(7);
+
+    // Contiguous delta seq=8 resumes cleanly after keyframe recovery
+    const afterDelta8 = applyStreamFrameToMessages(afterKeyframe7, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-gap',
+      seq: 8,
+      mode: 'delta',
+      textDelta: ' Part E',
+      status: 'streaming',
+    });
+    expect(afterDelta8[1]?.textMd).toBe('Part A Part B Part C Part D Part E');
+    expect(afterDelta8[1]?._streamSeq).toBe(8);
+
+    // Case B: Cold-start delta with no existing placeholder (e.g. renderer reload mid-run)
+    const coldDelta = applyStreamFrameToMessages(base, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-cold',
+      seq: 12,
+      mode: 'delta',
+      textDelta: 'dangling mid-sentence fragment',
+      activeTool: 'read_file',
+      status: 'streaming',
+    });
+    expect(coldDelta).toHaveLength(2);
+    expect(coldDelta[1]?.textMd).toBe('');
+    expect(coldDelta[1]?._streamNeedsSnapshot).toBe(true);
+    expect(coldDelta[1]?._activeTool).toBe('read_file');
+
+    // Subsequent delta seq=13 is ignored while awaiting keyframe
+    expect(
+      applyStreamFrameToMessages(coldDelta, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'm-cold',
+        seq: 13,
+        mode: 'delta',
+        textDelta: ' more fragment',
+        status: 'streaming',
+      }),
+    ).toBe(coldDelta);
+
+    // Keyframe snapshot seq=25 restores full text and resumes normal delta streaming
+    const recoveredCold = applyStreamFrameToMessages(coldDelta, {
+      chatId: 'assistant:main',
+      topicId: null,
+      messageId: 'm-cold',
+      seq: 25,
+      mode: 'snapshot',
+      textMd: 'Full recovered response',
+      status: 'streaming',
+    });
+    expect(recoveredCold[1]?.textMd).toBe('Full recovered response');
+    expect(recoveredCold[1]?._streamNeedsSnapshot).toBe(false);
+    expect(recoveredCold[1]?._streamSeq).toBe(25);
+  });
+
   it('skips stale remote draft_updated while local debounce timer is active and flushes on switch', () => {
     vi.useFakeTimers();
     const saveDraft = vi.fn(async () => ({ ok: true as const, pts: 1 }));

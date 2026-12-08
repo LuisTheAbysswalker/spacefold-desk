@@ -297,6 +297,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   }, [messages]);
 
   // Smoothly follow 60fps typewriter growth without 1-frame downward scroll jitter
+  const hasMessages = messages.length > 0;
   useEffect(() => {
     const contentEl = contentWrapperRef.current;
     if (!contentEl || typeof ResizeObserver !== 'function') return;
@@ -311,7 +312,7 @@ export const ImMessageStream = memo(function ImMessageStream({
     });
     observer.observe(contentEl);
     return () => observer.disconnect();
-  }, [messages.length > 0]);
+  }, [hasMessages]);
 
   // Scroll to highlighted message when jumped to via quote-reply, FTS5 search, or notification
   useEffect(() => {

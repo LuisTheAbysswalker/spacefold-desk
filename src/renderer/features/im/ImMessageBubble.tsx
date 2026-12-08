@@ -10,6 +10,7 @@ import {
 } from 'react';
 import type {
   LocalImAttachment,
+  LocalImAttachmentDataResult,
   LocalImBackend,
   LocalImEffort,
   LocalImMessage,
@@ -37,22 +38,133 @@ export interface CachedImImage {
   readonly sizeBytes: number;
 }
 
-const MAX_IM_IMAGE_CACHE = 48;
+export const MAX_IM_IMAGE_CACHE_ENTRIES = 48;
+export const MAX_IM_IMAGE_CACHE_BYTES = 48 * 1024 * 1024; // 48 MiB total dataUrl string length
 
-function putBoundedImageCache(
+const SAFE_MEDIA_ATTACHMENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Returns true when running inside Electron's Chromium runtime where our custom
+ * `spacefold-im-media://` protocol handler is registered.
+ */
+export function canUseImMediaProtocol(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.userAgent === 'string' &&
+    navigator.userAgent.includes('Electron')
+  );
+}
+
+export function buildImMediaProtocolUrl(
+  attachmentId: string,
+  options?: { readonly thumb?: boolean },
+): string | null {
+  if (
+    attachmentId.length === 0 ||
+    attachmentId.length > 128 ||
+    attachmentId === '.' ||
+    attachmentId === '..' ||
+    attachmentId.includes('..') ||
+    !SAFE_MEDIA_ATTACHMENT_ID_RE.test(attachmentId)
+  ) {
+    return null;
+  }
+  const base = `spacefold-im-media://attachment/${encodeURIComponent(attachmentId)}`;
+  return options?.thumb ? `${base}?thumb=1` : base;
+}
+
+/** True LRU read: promotes accessed key to most-recently-used position. */
+export function getBoundedImageCache(
+  cache: Map<string, CachedImImage>,
+  key: string,
+): CachedImImage | undefined {
+  const existing = cache.get(key);
+  if (!existing) {
+    return undefined;
+  }
+  cache.delete(key);
+  cache.set(key, existing);
+  return existing;
+}
+
+/**
+ * Byte-bounded true LRU write: enforces BOTH max entry count (48) AND max total
+ * `dataUrl` string length (48 MiB), evicting least-recently-used entries first.
+ */
+export function putBoundedImageCache(
   cache: Map<string, CachedImImage>,
   key: string,
   val: CachedImImage,
+  maxEntries: number = MAX_IM_IMAGE_CACHE_ENTRIES,
+  maxBytes: number = MAX_IM_IMAGE_CACHE_BYTES,
 ): void {
   if (cache.has(key)) {
     cache.delete(key);
   }
-  cache.set(key, val);
-  while (cache.size > MAX_IM_IMAGE_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    cache.delete(oldest);
+  if (val.dataUrl.length > maxBytes) {
+    return;
   }
+  cache.set(key, val);
+
+  let totalBytes = 0;
+  for (const entry of cache.values()) {
+    totalBytes += entry.dataUrl.length;
+  }
+
+  while (cache.size > maxEntries || totalBytes > maxBytes) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = cache.get(oldestKey);
+    cache.delete(oldestKey);
+    if (oldestVal) {
+      totalBytes -= oldestVal.dataUrl.length;
+    }
+  }
+}
+
+const inFlightImageFetchesByCache = new WeakMap<
+  Map<string, CachedImImage>,
+  Map<string, Promise<LocalImAttachmentDataResult>>
+>();
+const fallbackInFlightImageFetches = new Map<string, Promise<LocalImAttachmentDataResult>>();
+
+function getInFlightMap(
+  cache: Map<string, CachedImImage> | null | undefined,
+): Map<string, Promise<LocalImAttachmentDataResult>> {
+  if (!cache) {
+    return fallbackInFlightImageFetches;
+  }
+  let map = inFlightImageFetchesByCache.get(cache);
+  if (!map) {
+    map = new Map();
+    inFlightImageFetchesByCache.set(cache, map);
+  }
+  return map;
+}
+
+export function fetchAttachmentImageDeduped(
+  api: SpacefoldDeskApi,
+  cache: Map<string, CachedImImage> | null | undefined,
+  attachmentId: string,
+): Promise<LocalImAttachmentDataResult> {
+  const inFlightMap = getInFlightMap(cache);
+  const existing = inFlightMap.get(attachmentId);
+  if (existing) {
+    return existing;
+  }
+  let rawPromise: Promise<LocalImAttachmentDataResult>;
+  try {
+    rawPromise = api.im.getAttachmentData(attachmentId);
+  } catch (err: unknown) {
+    return Promise.reject(err);
+  }
+  const tracked = rawPromise.finally(() => {
+    if (inFlightMap.get(attachmentId) === tracked) {
+      inFlightMap.delete(attachmentId);
+    }
+  });
+  inFlightMap.set(attachmentId, tracked);
+  return tracked;
 }
 
 interface AttachmentImageThumbProps {
@@ -74,21 +186,43 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
   onOpenLightbox,
 }: AttachmentImageThumbProps): ReactElement {
   const [retrySeq, setRetrySeq] = useState(0);
+  const [protocolError, setProtocolError] = useState(false);
+
+  const protocolThumbUrl = useMemo(
+    () => (canUseImMediaProtocol() ? buildImMediaProtocolUrl(attachment.id, { thumb: true }) : null),
+    [attachment.id],
+  );
+  const protocolFullUrl = useMemo(
+    () => (protocolThumbUrl ? buildImMediaProtocolUrl(attachment.id) : null),
+    [attachment.id, protocolThumbUrl],
+  );
+
   const [state, setState] = useState<ThumbState>(() => {
-    const cached = imageCacheRef.current?.get(attachment.id);
+    if (protocolThumbUrl) {
+      return { status: 'loading' };
+    }
+    const cache = imageCacheRef.current;
+    const cached = cache ? getBoundedImageCache(cache, attachment.id) : undefined;
     return cached ? { status: 'ready', image: cached } : { status: 'loading' };
   });
 
   useEffect(() => {
-    const cached = imageCacheRef.current?.get(attachment.id);
-    if (cached && retrySeq === 0) {
+    setProtocolError(false);
+  }, [attachment.id, retrySeq]);
+
+  useEffect(() => {
+    if (protocolThumbUrl) {
+      return undefined;
+    }
+    const cache = imageCacheRef.current;
+    const cached = cache && retrySeq === 0 ? getBoundedImageCache(cache, attachment.id) : undefined;
+    if (cached) {
       setState({ status: 'ready', image: cached });
       return undefined;
     }
     let active = true;
     setState({ status: 'loading' });
-    void api.im
-      .getAttachmentData(attachment.id)
+    void fetchAttachmentImageDeduped(api, cache, attachment.id)
       .then((res) => {
         if (!active) return;
         if (res.ok && res.dataUrl.startsWith('data:image/')) {
@@ -115,7 +249,62 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
     return () => {
       active = false;
     };
-  }, [api, attachment.id, attachment.name, attachment.sizeBytes, imageCacheRef, retrySeq]);
+  }, [api, attachment.id, attachment.name, attachment.sizeBytes, imageCacheRef, protocolThumbUrl, retrySeq]);
+
+  if (protocolThumbUrl && protocolFullUrl) {
+    if (protocolError) {
+      return (
+        <div
+          title="图片加载失败"
+          className="inline-flex max-w-[240px] items-center gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 text-[11px]"
+        >
+          <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-amber" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-medium text-sf-text">{attachment.name}</p>
+            <p className="text-[10px] text-sf-muted">{formatFileSize(attachment.sizeBytes)} · 加载失败</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setProtocolError(false);
+              setRetrySeq((n) => n + 1);
+            }}
+            className="rounded-md border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-text hover:border-[var(--sf-border-strong)]"
+          >
+            重试
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() =>
+          onOpenLightbox({
+            dataUrl: protocolFullUrl,
+            name: attachment.name,
+            sizeBytes: attachment.sizeBytes,
+          })
+        }
+        title={`预览图片：${attachment.name}`}
+        className="group relative overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed transition hover:border-[var(--sf-border-strong)]"
+      >
+        <img
+          key={retrySeq}
+          src={protocolThumbUrl}
+          alt={attachment.name}
+          loading="lazy"
+          decoding="async"
+          onError={() => setProtocolError(true)}
+          className="max-h-52 max-w-[280px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
+        />
+        <span className="absolute bottom-1.5 left-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90 truncate max-w-[200px]">
+          {attachment.name}
+        </span>
+      </button>
+    );
+  }
 
   if (state.status === 'loading') {
     return (

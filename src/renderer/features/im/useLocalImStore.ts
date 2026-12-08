@@ -46,11 +46,49 @@ import {
   type ImFolderCounts,
 } from './im-ui-utils';
 
-const EMPTY_MESSAGES: ImDisplayMessage[] = [];
+const EMPTY_MESSAGES: readonly ImDisplayMessage[] = [];
 const DRAFT_PREVIEW_DEBOUNCE_MS = 350;
 const MAX_SEEN_MESSAGE_IDS = 5000;
 const MAX_BUFFERED_PTS_EVENTS = 500;
 const SYNC_RETRY_DELAY_MS = 250;
+export const MAX_INACTIVE_MESSAGE_SCOPES = 12;
+
+/**
+ * Pure LRU eviction for `messagesByScope`: keeps the currently viewed scope, all actively
+ * streaming scopes, and at most `maxInactive` most-recently-accessed inactive scopes.
+ * Returns the original record reference unchanged when already within bounds.
+ */
+export function pruneInactiveMessageScopes<T>(
+  record: Record<string, T>,
+  activeScope: string | null,
+  protectedScopes: ReadonlySet<string>,
+  accessOrder: readonly string[],
+  maxInactive: number = MAX_INACTIVE_MESSAGE_SCOPES,
+): Record<string, T> {
+  const inactiveKeys: string[] = [];
+  for (const key of Object.keys(record)) {
+    if (key !== activeScope && !protectedScopes.has(key)) {
+      inactiveKeys.push(key);
+    }
+  }
+  if (inactiveKeys.length <= maxInactive) {
+    return record;
+  }
+  const orderIndex = new Map<string, number>();
+  for (let i = 0; i < accessOrder.length; i += 1) {
+    orderIndex.set(accessOrder[i]!, i);
+  }
+  inactiveKeys.sort((a, b) => (orderIndex.get(a) ?? -1) - (orderIndex.get(b) ?? -1));
+  const evictCount = inactiveKeys.length - maxInactive;
+  const toEvict = new Set(inactiveKeys.slice(0, evictCount));
+  const next: Record<string, T> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (!toEvict.has(key)) {
+      next[key] = val;
+    }
+  }
+  return next;
+}
 
 function recordSeenMessageId(set: Set<string>, id: string): void {
   if (set.has(id)) return;
@@ -156,7 +194,9 @@ export function useLocalImStore({
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
   const [drilledForumChatId, setDrilledForumChatId] = useState<string | null>(null);
 
-  const [messagesByScope, setMessagesByScope] = useState<Record<string, ImDisplayMessage[]>>({});
+  const [messagesByScope, setMessagesByScope] = useState<
+    Record<string, readonly ImDisplayMessage[]>
+  >({});
   const [hasMoreByScope, setHasMoreByScope] = useState<Record<string, boolean>>({});
   const [sessionByScope, setSessionByScope] = useState<Record<string, LocalImSessionRuntime>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -213,8 +253,21 @@ export function useLocalImStore({
   chatsRef.current = chats;
   const topicsByChatIdRef = useRef<Record<string, LocalImTopic[]>>(topicsByChatId);
   topicsByChatIdRef.current = topicsByChatId;
-  const messagesByScopeRef = useRef<Record<string, ImDisplayMessage[]>>(messagesByScope);
+  const messagesByScopeRef = useRef<Record<string, readonly ImDisplayMessage[]>>(messagesByScope);
   messagesByScopeRef.current = messagesByScope;
+  const scopeAccessOrderRef = useRef<string[]>([]);
+
+  const touchScopeAccess = useCallback((scope: string): void => {
+    const list = scopeAccessOrderRef.current;
+    const existingIdx = list.indexOf(scope);
+    if (existingIdx >= 0) {
+      list.splice(existingIdx, 1);
+    }
+    list.push(scope);
+    if (list.length > 64) {
+      list.splice(0, list.length - 64);
+    }
+  }, []);
   const localDraftTextByScopeRef = useRef<Record<string, string>>(localDraftTextByScope);
   localDraftTextByScopeRef.current = localDraftTextByScope;
   const draftPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -294,7 +347,7 @@ export function useLocalImStore({
       const prefix = `${chatId}::`;
       setMessagesByScope((prev) => {
         let changed = false;
-        const next: Record<string, ImDisplayMessage[]> = {};
+        const next: Record<string, readonly ImDisplayMessage[]> = {};
         for (const [key, val] of Object.entries(prev)) {
           if (key.startsWith(prefix)) {
             changed = true;
@@ -304,6 +357,9 @@ export function useLocalImStore({
         }
         return changed ? next : prev;
       });
+      scopeAccessOrderRef.current = scopeAccessOrderRef.current.filter(
+        (scope) => !scope.startsWith(prefix),
+      );
       setHasMoreByScope((prev) => {
         let changed = false;
         const next: Record<string, boolean> = {};
@@ -581,8 +637,15 @@ export function useLocalImStore({
           }
           // Merge into existing scope list so in-flight SSE messages & earlier pages survive (U5),
           // while pruning any stale terminal ephemeral placeholders that never got a canonical row.
+          const hadCachedScope = Boolean(messagesByScopeRef.current[scope]);
+          touchScopeAccess(scope);
+          const currentActiveScope = selectedChatIdRef.current
+            ? chatScopeKey(selectedChatIdRef.current, selectedTopicIdRef.current)
+            : scope;
+          const protectedSnapshot = new Set(streamingScopesRef.current);
+          const orderSnapshot = [...scopeAccessOrderRef.current];
           setMessagesByScope((prev) => {
-            let merged: ImDisplayMessage[] = (prev[scope] ?? EMPTY_MESSAGES).filter(
+            let merged: readonly ImDisplayMessage[] = (prev[scope] ?? EMPTY_MESSAGES).filter(
               (m) => !(m._isStreamPlaceholder && m.status !== 'streaming'),
             );
             for (const msg of res.messages) {
@@ -596,11 +659,16 @@ export function useLocalImStore({
               }
               merged = reconcileCanonicalMessage(merged, hydratedMsg);
             }
-            return { ...prev, [scope]: merged };
+            return pruneInactiveMessageScopes(
+              { ...prev, [scope]: merged },
+              currentActiveScope,
+              protectedSnapshot,
+              orderSnapshot,
+            );
           });
           setHasMoreByScope((prev) => ({
             ...prev,
-            [scope]: prev[scope] === false ? false : res.hasMore,
+            [scope]: hadCachedScope && prev[scope] === false ? false : res.hasMore,
           }));
           setSessionByScope((prev) => ({ ...prev, [scope]: res.session }));
 
@@ -664,7 +732,7 @@ export function useLocalImStore({
         }
       }
     },
-    [api.im, markScopeRead],
+    [api.im, markScopeRead, touchScopeAccess],
   );
 
   const hydrateChats = useCallback(
@@ -861,12 +929,23 @@ export function useLocalImStore({
               pendingReactionsByMsgIdRef.current.delete(msg.id);
             }
 
+            touchScopeAccess(msgScope);
+            const activeScopeSnap = selectedChatIdRef.current
+              ? chatScopeKey(selectedChatIdRef.current, selectedTopicIdRef.current)
+              : null;
+            const protectedSnap = new Set(streamingScopesRef.current);
+            const orderSnap = [...scopeAccessOrderRef.current];
             setMessagesByScope((prev) => {
               const existing = prev[msgScope] ?? EMPTY_MESSAGES;
-              return {
-                ...prev,
-                [msgScope]: reconcileCanonicalMessage(existing, hydratedMsg),
-              };
+              return pruneInactiveMessageScopes(
+                {
+                  ...prev,
+                  [msgScope]: reconcileCanonicalMessage(existing, hydratedMsg),
+                },
+                activeScopeSnap,
+                protectedSnap,
+                orderSnap,
+              );
             });
 
             // Clear streaming lock if canonical assistant message (or abort system pill) reached terminal status
@@ -1077,7 +1156,7 @@ export function useLocalImStore({
           assertNever(eventType, 'Unhandled LocalImPtsEventType');
       }
     },
-    [applyReadCursorUpdate, markScopeRead, purgeChatLocalState],
+    [applyReadCursorUpdate, markScopeRead, purgeChatLocalState, touchScopeAccess],
   );
   applyPtsEventRef.current = applyPtsEvent;
 
@@ -1227,6 +1306,36 @@ export function useLocalImStore({
           setStatus(event.status);
           if (!event.status.connected) {
             streamingScopesRef.current.clear();
+            setChats((prev) => {
+              if (!prev.some((c) => c.isRunning)) return prev;
+              return prev.map((c) => (c.isRunning ? { ...c, isRunning: false } : c));
+            });
+            setTopicsByChatId((prev) => {
+              let changed = false;
+              const next: Record<string, LocalImTopic[]> = {};
+              for (const [cid, list] of Object.entries(prev)) {
+                if (list.some((t) => t.isRunning)) {
+                  changed = true;
+                  next[cid] = list.map((t) => (t.isRunning ? { ...t, isRunning: false } : t));
+                } else {
+                  next[cid] = list;
+                }
+              }
+              return changed ? next : prev;
+            });
+            setSessionByScope((prev) => {
+              let changed = false;
+              const next: Record<string, LocalImSessionRuntime> = {};
+              for (const [scopeKey, sess] of Object.entries(prev)) {
+                if (sess.status === 'running') {
+                  changed = true;
+                  next[scopeKey] = { ...sess, status: 'idle' };
+                } else {
+                  next[scopeKey] = sess;
+                }
+              }
+              return changed ? next : prev;
+            });
           } else if (chatsRef.current.length === 0) {
             void hydrateChats();
           }
@@ -1264,17 +1373,6 @@ export function useLocalImStore({
         case 'im_stream': {
           const { frame } = event;
           const scope = chatScopeKey(frame.chatId, frame.topicId ?? null);
-          setMessagesByScope((prev) => {
-            const prevList = prev[scope] ?? EMPTY_MESSAGES;
-            const nextList = applyStreamFrameToMessages(prevList, frame);
-            if (nextList === prevList) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [scope]: nextList,
-            };
-          });
           const isStreaming =
             frame.status !== 'final' &&
             frame.status !== 'completed' &&
@@ -1287,6 +1385,29 @@ export function useLocalImStore({
           } else {
             streamingScopesRef.current.delete(scope);
           }
+
+          touchScopeAccess(scope);
+          const activeScopeSnap = selectedChatIdRef.current
+            ? chatScopeKey(selectedChatIdRef.current, selectedTopicIdRef.current)
+            : null;
+          const protectedSnap = new Set(streamingScopesRef.current);
+          const orderSnap = [...scopeAccessOrderRef.current];
+          setMessagesByScope((prev) => {
+            const prevList = prev[scope] ?? EMPTY_MESSAGES;
+            const nextList = applyStreamFrameToMessages(prevList, frame);
+            if (nextList === prevList) {
+              return prev;
+            }
+            return pruneInactiveMessageScopes(
+              {
+                ...prev,
+                [scope]: nextList,
+              },
+              activeScopeSnap,
+              protectedSnap,
+              orderSnap,
+            );
+          });
 
           // Keep sessionByScope synced with live stream lifecycle so header "运行中" never sticks
           setSessionByScope((prev) => {
@@ -1376,7 +1497,7 @@ export function useLocalImStore({
       }
     });
     return unsubscribe;
-  }, [api.im, applyPtsEvent, hydrateChats, syncIncremental]);
+  }, [api.im, applyPtsEvent, hydrateChats, syncIncremental, touchScopeAccess]);
 
   // Handle focusTarget forwarded from App.tsx (e.g. macOS notification click)
   useEffect(() => {
