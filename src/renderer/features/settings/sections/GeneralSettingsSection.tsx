@@ -4,6 +4,7 @@ import {
   DEFAULT_LOCAL_IM_URL,
   validateLocalImUrl,
   type DesktopUpdateStatus,
+  type LocalImServiceStatus,
   type LocalImStatus,
   type ThemeMode,
 } from '../../../../shared/types';
@@ -65,13 +66,20 @@ export function GeneralSettingsSection({
   const [feedDraft, setFeedDraft] = useState(desktopUpdateStatus?.customFeedUrl ?? '');
   const [savingFeed, setSavingFeed] = useState(false);
 
-  // Agent IM (local-im-agent) loopback connection state
+  // Agent IM (local-im-agent) loopback connection & local daemon launcher state
   const [imStatus, setImStatus] = useState<LocalImStatus | null>(null);
+  const [imService, setImService] = useState<LocalImServiceStatus | null>(null);
   const [imEnabledDraft, setImEnabledDraft] = useState(true);
   const [imUrlDraft, setImUrlDraft] = useState(DEFAULT_LOCAL_IM_URL);
+  const [imProjectDraft, setImProjectDraft] = useState('');
   const [imTokenDraft, setImTokenDraft] = useState('');
   const [imSaving, setImSaving] = useState(false);
   const [imReconnecting, setImReconnecting] = useState(false);
+  const [imServiceBusy, setImServiceBusy] = useState(false);
+  const [imLogsOpen, setImLogsOpen] = useState(false);
+  const [imLogsLoading, setImLogsLoading] = useState(false);
+  const [imLogPath, setImLogPath] = useState<string | null>(null);
+  const [imLogs, setImLogs] = useState<string[]>([]);
   const [imFeedback, setImFeedback] = useState<{
     readonly tone: 'neutral' | 'error';
     readonly text: string;
@@ -93,10 +101,22 @@ export function GeneralSettingsSection({
       })
       .catch(() => undefined);
 
+    void bridge.api.im
+      .getServiceStatus?.()
+      .then((svc) => {
+        if (!active) return;
+        setImService(svc);
+        setImProjectDraft(svc.projectPath);
+      })
+      .catch(() => undefined);
+
     const unsubscribe = bridge.api.im.onEvent((event) => {
       if (!active) return;
       if (event.type === 'im_status') {
         setImStatus(event.status);
+      } else if (event.type === 'im_service') {
+        setImService(event.service);
+        setImProjectDraft(event.service.projectPath);
       }
     });
 
@@ -198,6 +218,8 @@ export function GeneralSettingsSection({
     try {
       const next = await bridge.api.im.reconnect();
       setImStatus(next);
+      const svc = await bridge.api.im.getServiceStatus?.().catch(() => null);
+      if (svc) setImService(svc);
       setImFeedback({
         tone: next.connected ? 'neutral' : 'error',
         text: next.connected
@@ -208,6 +230,134 @@ export function GeneralSettingsSection({
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '重连失败') });
     } finally {
       setImReconnecting(false);
+    }
+  };
+
+  const handlePickImProjectDir = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im?.pickProjectDir || imServiceBusy) return;
+    setImFeedback(null);
+    try {
+      const res = await bridge.api.im.pickProjectDir();
+      if (res.canceled) return;
+      setImService(res.service);
+      setImProjectDraft(res.service.projectPath);
+      setImFeedback({
+        tone: res.service.projectValid ? 'neutral' : 'error',
+        text: res.service.projectValid
+          ? 'local-im-agent 项目目录已绑定，可直接一键启动服务'
+          : (res.service.projectError ?? '所选目录校验未通过'),
+      });
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '选择项目目录失败') });
+    }
+  };
+
+  const handleSaveImProjectDir = async (nextPath: string): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im?.setProjectDir || imSaving) return;
+    setImSaving(true);
+    setImFeedback(null);
+    try {
+      const res = await bridge.api.im.setProjectDir(nextPath);
+      if (res.ok) {
+        setImService(res.service);
+        setImProjectDraft(res.service.projectPath);
+        setImFeedback({
+          tone: res.service.projectPath && !res.service.projectValid ? 'error' : 'neutral',
+          text: res.message ?? '项目目录已更新',
+        });
+      } else {
+        setImFeedback({ tone: 'error', text: res.message });
+      }
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '保存项目目录失败') });
+    } finally {
+      setImSaving(false);
+    }
+  };
+
+  const handleLoadImLogs = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im?.getServiceLogs) return;
+    setImLogsLoading(true);
+    try {
+      const res = await bridge.api.im.getServiceLogs(80);
+      if (res.ok) {
+        setImLogPath(res.logPath);
+        setImLogs(res.lines);
+      } else {
+        setImFeedback({ tone: 'error', text: res.message });
+      }
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '读取启动日志失败') });
+    } finally {
+      setImLogsLoading(false);
+    }
+  };
+
+  const handleImServiceAction = async (action: 'start' | 'stop' | 'restart'): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im || imServiceBusy) return;
+    setImServiceBusy(true);
+    setImFeedback(null);
+    try {
+      // Persist unsaved manual path edit before starting
+      if (
+        action !== 'stop' &&
+        imProjectDraft.trim() !== (imService?.projectPath ?? '') &&
+        bridge.api.im.setProjectDir
+      ) {
+        const saved = await bridge.api.im.setProjectDir(imProjectDraft.trim());
+        if (saved.ok) {
+          setImService(saved.service);
+        }
+      }
+      const res =
+        action === 'start'
+          ? await bridge.api.im.startService()
+          : action === 'stop'
+            ? await bridge.api.im.stopService()
+            : await bridge.api.im.restartService();
+      if (res.service) {
+        setImService(res.service);
+        setImProjectDraft(res.service.projectPath);
+      }
+      if (res.ok) {
+        if (res.status) {
+          setImStatus(res.status);
+        }
+        setImFeedback({ tone: 'neutral', text: res.message ?? '操作已完成' });
+        if (imLogsOpen) {
+          void handleLoadImLogs();
+        }
+      } else {
+        setImFeedback({ tone: 'error', text: res.message });
+        setImLogsOpen(true);
+        void handleLoadImLogs();
+      }
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '执行服务控制失败') });
+    } finally {
+      setImServiceBusy(false);
+    }
+  };
+
+  const handleToggleImLogs = async (): Promise<void> => {
+    const nextOpen = !imLogsOpen;
+    setImLogsOpen(nextOpen);
+    if (nextOpen) {
+      await handleLoadImLogs();
+    }
+  };
+
+  const handleRevealImProjectDir = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    const target = imService?.projectPath || imProjectDraft.trim();
+    if (bridge.status !== 'available' || !bridge.api.im?.revealLocalFile || !target) return;
+    const res = await bridge.api.im.revealLocalFile(target);
+    if (!res.ok) {
+      setImFeedback({ tone: 'error', text: res.message });
     }
   };
 
@@ -514,6 +664,137 @@ export function GeneralSettingsSection({
                 保存配置
               </SpacefoldButton>
             </div>
+          </div>
+
+          {/* Local Project Directory & 1-Click Daemon Launcher */}
+          <div className="border-t border-[var(--sf-border-subtle)] pt-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-sf-muted">
+                本地项目目录（<span className="font-mono">local-im-agent</span> 快捷启停）
+              </span>
+              <span className="text-[10.5px] font-mono text-sf-muted sf-tabular">
+                {imService?.managedByDesk && imService.pid
+                  ? `桌面已启动 · PID ${imService.pid}`
+                  : imService?.externalRunning
+                    ? '外部守护运行中'
+                    : imService?.state === 'starting'
+                      ? '正在启动…'
+                      : imService?.projectValid
+                        ? imService.hasDistBuild
+                          ? '项目已就绪（dist）'
+                          : '项目已就绪（tsx）'
+                        : '未绑定项目'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                aria-label="local-im-agent 项目目录"
+                value={imProjectDraft}
+                onChange={(e) => setImProjectDraft(e.target.value)}
+                onBlur={() => {
+                  if (imProjectDraft.trim() !== (imService?.projectPath ?? '')) {
+                    void handleSaveImProjectDir(imProjectDraft);
+                  }
+                }}
+                placeholder="选择或输入本机 local-im-agent 项目根目录路径"
+                className="min-w-[220px] flex-1 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 font-mono text-[11px] text-sf-text placeholder:text-sf-muted/60 focus:border-[var(--sf-border-strong)] focus:outline-none"
+              />
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                disabled={imServiceBusy}
+                onClick={() => void handlePickImProjectDir()}
+              >
+                选择目录
+              </SpacefoldButton>
+              {imProjectDraft.trim().length > 0 ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={imServiceBusy}
+                  onClick={() => void handleRevealImProjectDir()}
+                >
+                  访达显示
+                </SpacefoldButton>
+              ) : null}
+            </div>
+
+            {imService?.projectPath && !imService.projectValid && imService.projectError ? (
+              <p className="text-[11px] text-sf-amber">{imService.projectError}</p>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {!imService?.managedByDesk && !imStatus?.connected ? (
+                  <SpacefoldButton
+                    variant="primary"
+                    size="xs"
+                    icon="pulsarOps"
+                    loading={imServiceBusy || imService?.state === 'starting'}
+                    disabled={imServiceBusy || !imProjectDraft.trim()}
+                    onClick={() => void handleImServiceAction('start')}
+                  >
+                    启动服务
+                  </SpacefoldButton>
+                ) : null}
+                {imService?.managedByDesk ? (
+                  <>
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="xs"
+                      icon="orbitalSync"
+                      loading={imServiceBusy}
+                      disabled={imServiceBusy}
+                      onClick={() => void handleImServiceAction('restart')}
+                    >
+                      重启服务
+                    </SpacefoldButton>
+                    <SpacefoldButton
+                      variant="danger"
+                      size="xs"
+                      icon="closeX"
+                      disabled={imServiceBusy}
+                      onClick={() => void handleImServiceAction('stop')}
+                    >
+                      停止服务
+                    </SpacefoldButton>
+                  </>
+                ) : null}
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void handleToggleImLogs()}
+                >
+                  {imLogsOpen ? '收起日志' : '启动日志'}
+                </SpacefoldButton>
+              </div>
+              <span className="text-[10.5px] text-sf-muted">
+                后台独立常驻运行，关闭 Spacefold Desk 不会中断 IM 守护进程
+              </span>
+            </div>
+
+            {imLogsOpen ? (
+              <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[10px] text-sf-muted">
+                    {imLogPath ?? '尚未生成启动日志'}
+                  </span>
+                  <SpacefoldButton
+                    variant="ghost"
+                    size="xs"
+                    loading={imLogsLoading}
+                    onClick={() => void handleLoadImLogs()}
+                  >
+                    刷新
+                  </SpacefoldButton>
+                </div>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-sf-text/85">
+                  {imLogs.length > 0 ? imLogs.join('\n') : '暂无日志输出。'}
+                </pre>
+              </div>
+            ) : null}
           </div>
         </div>
       </GlassCard>

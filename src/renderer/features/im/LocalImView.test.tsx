@@ -217,6 +217,109 @@ function createImTestHarness(options?: { readonly connected?: boolean }) {
     getStatus: vi.fn(async () => status),
     reconnect: vi.fn(async () => ({ ...status, connected: true, error: null })),
     updateConfig: vi.fn(async () => ({ ok: true as const, status })),
+    getServiceStatus: vi.fn(async () => ({
+      projectPath: '',
+      projectValid: false,
+      projectError: '尚未选择 local-im-agent 项目目录',
+      state: 'idle' as const,
+      managedByDesk: false,
+      externalRunning: connected,
+      pid: null,
+      startedAt: null,
+      nodePath: null,
+      hasDistBuild: false,
+      logPath: null,
+      lastError: null,
+    })),
+    pickProjectDir: vi.fn(async () => ({
+      canceled: false as const,
+      service: {
+        projectPath: '/workspace/local-im-agent',
+        projectValid: true,
+        projectError: null,
+        state: 'idle' as const,
+        managedByDesk: false,
+        externalRunning: false,
+        pid: null,
+        startedAt: null,
+        nodePath: '/opt/homebrew/bin/node',
+        hasDistBuild: true,
+        logPath: '/workspace/local-im-agent/.agent-runs/desk-launched.log',
+        lastError: null,
+      },
+    })),
+    setProjectDir: vi.fn(async (projectPath: string) => ({
+      ok: true as const,
+      service: {
+        projectPath,
+        projectValid: projectPath.trim().length > 0,
+        projectError: null,
+        state: 'idle' as const,
+        managedByDesk: false,
+        externalRunning: false,
+        pid: null,
+        startedAt: null,
+        nodePath: null,
+        hasDistBuild: true,
+        logPath: null,
+        lastError: null,
+      },
+    })),
+    startService: vi.fn(async () => ({
+      ok: true as const,
+      status: { ...status, connected: true, error: null },
+      service: {
+        projectPath: '/workspace/local-im-agent',
+        projectValid: true,
+        projectError: null,
+        state: 'running' as const,
+        managedByDesk: true,
+        externalRunning: false,
+        pid: 4242,
+        startedAt: Date.now(),
+        nodePath: '/opt/homebrew/bin/node',
+        hasDistBuild: true,
+        logPath: '/workspace/local-im-agent/.agent-runs/desk-launched.log',
+        lastError: null,
+      },
+      message: '已启动 local-im-agent（PID 4242）并建立连接',
+    })),
+    stopService: vi.fn(async () => ({
+      ok: true as const,
+      service: {
+        projectPath: '/workspace/local-im-agent',
+        projectValid: true,
+        projectError: null,
+        state: 'idle' as const,
+        managedByDesk: false,
+        externalRunning: false,
+        pid: null,
+        startedAt: null,
+        nodePath: '/opt/homebrew/bin/node',
+        hasDistBuild: true,
+        logPath: null,
+        lastError: null,
+      },
+    })),
+    restartService: vi.fn(async () => ({
+      ok: true as const,
+      status: { ...status, connected: true, error: null },
+      service: {
+        projectPath: '/workspace/local-im-agent',
+        projectValid: true,
+        projectError: null,
+        state: 'running' as const,
+        managedByDesk: true,
+        externalRunning: false,
+        pid: 4243,
+        startedAt: Date.now(),
+        nodePath: '/opt/homebrew/bin/node',
+        hasDistBuild: true,
+        logPath: null,
+        lastError: null,
+      },
+    })),
+    getServiceLogs: vi.fn(async () => ({ ok: true as const, logPath: null, lines: [] })),
     sync: vi.fn(async () => ({
       ok: true as const,
       latestPts: 10,
@@ -420,6 +523,34 @@ describe('LocalImView', () => {
     fireEvent.click(screen.getByRole('button', { name: '立即重连' }));
     await waitFor(() => {
       expect(harness.imApi.reconnect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('supports 1-click pick project directory and start local-im-agent service from full-bleed offline pane', async () => {
+    const harness = createImTestHarness({ connected: false });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '选择项目并启动' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '选择项目并启动' }));
+    await waitFor(() => {
+      expect(harness.imApi.pickProjectDir).toHaveBeenCalledTimes(1);
+      expect(harness.imApi.startService).toHaveBeenCalledTimes(1);
+    });
+    // After starting & connecting, transitions directly into live 3-column chat stream
+    await waitFor(() => {
+      expect(screen.getByText('已思考 · 工具 2 步')).toBeInTheDocument();
     });
   });
 

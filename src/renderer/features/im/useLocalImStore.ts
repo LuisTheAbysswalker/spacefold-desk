@@ -14,6 +14,7 @@ import {
   type LocalImPtsEvent,
   type LocalImPushEvent,
   type LocalImSearchResultItem,
+  type LocalImServiceStatus,
   type LocalImSessionRuntime,
   type LocalImStatus,
   type LocalImTopic,
@@ -107,6 +108,8 @@ export function useLocalImStore({
   onNotify,
 }: UseLocalImStoreOptions) {
   const [status, setStatus] = useState<LocalImStatus | null>(null);
+  const [serviceStatus, setServiceStatus] = useState<LocalImServiceStatus | null>(null);
+  const [serviceActionBusy, setServiceActionBusy] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [reconnecting, setReconnecting] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -747,6 +750,14 @@ export function useLocalImStore({
     let active = true;
     setInitialLoading(true);
     void api.im
+      .getServiceStatus?.()
+      .then((svc) => {
+        if (active) {
+          setServiceStatus(svc);
+        }
+      })
+      .catch(() => undefined);
+    void api.im
       .getStatus()
       .then(async (initialStatus) => {
         if (!active) return;
@@ -779,6 +790,10 @@ export function useLocalImStore({
           if (event.status.connected && chatsRef.current.length === 0) {
             void hydrateChats();
           }
+          break;
+        }
+        case 'im_service': {
+          setServiceStatus(event.service);
           break;
         }
         case 'im_ready': {
@@ -1454,6 +1469,71 @@ export function useLocalImStore({
     void hydrateChats();
   }, [hydrateChats]);
 
+  const handlePickProjectDir = useCallback(async (): Promise<LocalImServiceStatus | null> => {
+    if (!api.im.pickProjectDir) return null;
+    try {
+      const res = await api.im.pickProjectDir();
+      if (res.canceled) {
+        return null;
+      }
+      if (mountedRef.current) {
+        setServiceStatus(res.service);
+      }
+      if (!res.service.projectValid && res.service.projectError) {
+        onNotify?.(res.service.projectError, 'amber');
+      } else {
+        onNotify?.('已绑定 local-im-agent 项目目录', 'emerald');
+      }
+      return res.service;
+    } catch (error: unknown) {
+      onNotify?.(getErrorMessage(error, '选择项目目录失败'), 'crimson');
+      return null;
+    }
+  }, [api.im, onNotify]);
+
+  const handleStartService = useCallback(async (): Promise<void> => {
+    if (!api.im.startService || serviceActionBusy) return;
+    setServiceActionBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await api.im.startService();
+      if (!mountedRef.current) return;
+      if (res.service) {
+        setServiceStatus(res.service);
+      }
+      if (res.ok) {
+        if (res.status) {
+          setStatus(res.status);
+        }
+        onNotify?.(res.message ?? '已启动本地 Agent IM 服务', 'emerald');
+        if (res.status?.connected) {
+          await hydrateChats();
+        }
+      } else {
+        setErrorBanner(res.message);
+        onNotify?.(res.message, 'crimson');
+      }
+    } catch (error: unknown) {
+      const msg = getErrorMessage(error, '启动本地 Agent IM 服务失败');
+      if (mountedRef.current) {
+        setErrorBanner(msg);
+      }
+      onNotify?.(msg, 'crimson');
+    } finally {
+      if (mountedRef.current) {
+        setServiceActionBusy(false);
+      }
+    }
+  }, [api.im, hydrateChats, onNotify, serviceActionBusy]);
+
+  const handlePickAndStartService = useCallback(async (): Promise<void> => {
+    const picked = await handlePickProjectDir();
+    if (!picked || !picked.projectValid) {
+      return;
+    }
+    await handleStartService();
+  }, [handlePickProjectDir, handleStartService]);
+
   const handleSetReplyTarget = useCallback((message: LocalImMessage): void => {
     const scope = chatScopeKey(message.chatId, message.topicId ?? null);
     const cache = composerCacheRef.current;
@@ -1489,6 +1569,8 @@ export function useLocalImStore({
 
   return {
     status,
+    serviceStatus,
+    serviceActionBusy,
     initialLoading,
     reconnecting,
     errorBanner,
@@ -1541,6 +1623,9 @@ export function useLocalImStore({
     handleToggleCloseTopic,
     handleReconnect,
     handleRetryHydrate,
+    handlePickProjectDir,
+    handleStartService,
+    handlePickAndStartService,
     handleSetReplyTarget,
   };
 }

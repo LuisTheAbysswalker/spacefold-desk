@@ -18,6 +18,7 @@ import {
   LocalImMarkReadInputSchema,
   LocalImPatchChatInputSchema,
   LocalImPatchTopicInputSchema,
+  LocalImProjectPathSchema,
   LocalImSaveDraftInputSchema,
   LocalImSearchInputSchema,
   LocalImSendMessageInputSchema,
@@ -38,10 +39,14 @@ import {
   type LocalImPatchChatData,
   type LocalImPatchTopicData,
   type LocalImPickAttachmentsResult,
+  type LocalImPickProjectDirResult,
   type LocalImResult,
   type LocalImSaveDraftData,
   type LocalImSearchData,
   type LocalImSendMessageData,
+  type LocalImServiceActionResult,
+  type LocalImServiceLogsResult,
+  type LocalImServiceStatus,
   type LocalImStatus,
   type LocalImSyncResponse,
   type LocalImUploadAttachmentData,
@@ -286,6 +291,142 @@ export function registerLocalImIpc(container: MainServiceContainer): void {
         ...(url !== undefined ? { url } : {}),
         reloadToken: token !== undefined,
       });
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_GET_SERVICE_STATUS,
+    async (): Promise<LocalImServiceStatus> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return {
+          projectPath: '',
+          projectValid: false,
+          projectError: 'Agent IM 启动管理器尚未初始化',
+          state: 'idle',
+          managedByDesk: false,
+          externalRunning: false,
+          pid: null,
+          startedAt: null,
+          nodePath: null,
+          hasDistBuild: false,
+          logPath: null,
+          lastError: null,
+        };
+      }
+      return launcher.getStatus();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_PICK_PROJECT_DIR,
+    async (): Promise<LocalImPickProjectDirResult> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { canceled: true };
+      }
+      const dialogOptions: Electron.OpenDialogOptions = {
+        title: '选择 local-im-agent 项目根目录',
+        buttonLabel: '选择项目目录',
+        properties: ['openDirectory'],
+        ...(launcher.getProjectPath() ? { defaultPath: launcher.getProjectPath() } : {}),
+      };
+      const mainWindow = container.windowTray.getMainWindow();
+      const picked = mainWindow
+        ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      const chosenDir = picked.filePaths[0]?.trim() ?? '';
+      await container.preferencesStore.setLocalImSettings({ projectPath: chosenDir });
+      const service = await launcher.setProjectPath(chosenDir);
+      return { canceled: false, service };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_SET_PROJECT_DIR,
+    async (_ev, rawPath: unknown): Promise<LocalImServiceActionResult> => {
+      const parsed = LocalImProjectPathSchema.safeParse(rawPath);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '项目路径无效',
+        };
+      }
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { ok: false, message: 'Agent IM 启动管理器尚未初始化' };
+      }
+      const cleaned = parsed.data.trim();
+      try {
+        await container.preferencesStore.setLocalImSettings({ projectPath: cleaned });
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '保存项目路径失败',
+        };
+      }
+      const service = await launcher.setProjectPath(cleaned);
+      return {
+        ok: true,
+        service,
+        message:
+          cleaned.length === 0
+            ? '已清除本地项目路径'
+            : service.projectValid
+              ? '项目目录校验通过并已保存'
+              : (service.projectError ?? '路径已保存，但目录校验未通过'),
+      };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_START_SERVICE,
+    async (): Promise<LocalImServiceActionResult> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { ok: false, message: 'Agent IM 启动管理器尚未初始化' };
+      }
+      return launcher.startService();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_STOP_SERVICE,
+    async (): Promise<LocalImServiceActionResult> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { ok: false, message: 'Agent IM 启动管理器尚未初始化' };
+      }
+      return launcher.stopService();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_RESTART_SERVICE,
+    async (): Promise<LocalImServiceActionResult> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { ok: false, message: 'Agent IM 启动管理器尚未初始化' };
+      }
+      return launcher.restartService();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.IM_GET_SERVICE_LOGS,
+    async (_ev, rawMaxLines?: unknown): Promise<LocalImServiceLogsResult> => {
+      const launcher = container.localImLauncher;
+      if (!launcher) {
+        return { ok: false, message: 'Agent IM 启动管理器尚未初始化' };
+      }
+      const maxLines =
+        typeof rawMaxLines === 'number' && Number.isInteger(rawMaxLines) && rawMaxLines > 0
+          ? Math.min(300, rawMaxLines)
+          : 80;
+      return launcher.getLogs(maxLines);
     },
   );
 
@@ -777,8 +918,8 @@ export function registerLocalImIpc(container: MainServiceContainer): void {
       } catch {
         return { ok: false, message: '无法读取文件状态' };
       }
-      if (!info.isFile()) {
-        return { ok: false, message: '目标不是常规文件' };
+      if (!info.isFile() && !info.isDirectory()) {
+        return { ok: false, message: '目标不是常规文件或目录' };
       }
       shell.showItemInFolder(targetReal);
       return { ok: true };

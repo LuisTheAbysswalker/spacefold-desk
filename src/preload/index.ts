@@ -40,6 +40,7 @@ import {
   type LocalImPatchTopicData,
   type LocalImPatchTopicInput,
   type LocalImPickAttachmentsResult,
+  type LocalImPickProjectDirResult,
   type LocalImPushEvent,
   type LocalImResult,
   type LocalImSaveDraftData,
@@ -48,6 +49,9 @@ import {
   type LocalImSearchInput,
   type LocalImSendMessageData,
   type LocalImSendMessageInput,
+  type LocalImServiceActionResult,
+  type LocalImServiceLogsResult,
+  type LocalImServiceStatus,
   type LocalImStatus,
   type LocalImSyncResponse,
   type LocalImUploadAttachmentData,
@@ -503,6 +507,20 @@ const api: SpacefoldDeskApi = {
       input: LocalImConfigUpdateInput,
     ): Promise<LocalImResult<{ readonly status: LocalImStatus }>> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_UPDATE_CONFIG, input),
+    getServiceStatus: (): Promise<LocalImServiceStatus> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_SERVICE_STATUS),
+    pickProjectDir: (): Promise<LocalImPickProjectDirResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_PICK_PROJECT_DIR),
+    setProjectDir: (projectPath: string): Promise<LocalImServiceActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SET_PROJECT_DIR, projectPath),
+    startService: (): Promise<LocalImServiceActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_START_SERVICE),
+    stopService: (): Promise<LocalImServiceActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_STOP_SERVICE),
+    restartService: (): Promise<LocalImServiceActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_RESTART_SERVICE),
+    getServiceLogs: (maxLines?: number): Promise<LocalImServiceLogsResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_SERVICE_LOGS, maxLines),
     sync: (sincePts: number): Promise<LocalImResult<LocalImSyncResponse>> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_SYNC, sincePts),
     listChats: (folder?: LocalImFolder): Promise<LocalImResult<LocalImListChatsData>> =>

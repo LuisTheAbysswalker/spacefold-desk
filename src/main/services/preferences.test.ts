@@ -51,6 +51,7 @@ describe('PreferencesStore', () => {
       mobileCompanionPort: 19488,
       localImEnabled: true,
       localImUrl: 'http://127.0.0.1:3890',
+      localImProjectPath: '',
     });
 
     await writeFile(store.path, '{corrupted json', 'utf8');

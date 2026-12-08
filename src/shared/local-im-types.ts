@@ -370,10 +370,44 @@ export const LocalImSearchResultItemSchema = z.object({
 });
 export type LocalImSearchResultItem = z.infer<typeof LocalImSearchResultItemSchema>;
 
+export const LocalImProjectPathSchema = z
+  .string()
+  .max(1024, '项目路径过长')
+  .refine((v) => !/[\0\r\n]/.test(v), '项目路径包含非法控制字符');
+
+export const LocalImServiceStateSchema = z.enum([
+  'idle',
+  'starting',
+  'running',
+  'stopping',
+  'error',
+]);
+export type LocalImServiceState = z.infer<typeof LocalImServiceStateSchema>;
+
+export const LocalImServiceStatusSchema = z.object({
+  projectPath: z.string(),
+  projectValid: z.boolean(),
+  projectError: z.string().nullish(),
+  state: LocalImServiceStateSchema,
+  managedByDesk: z.boolean(),
+  externalRunning: z.boolean(),
+  pid: z.number().int().positive().nullable(),
+  startedAt: z.number().int().nonnegative().nullable(),
+  nodePath: z.string().nullish(),
+  hasDistBuild: z.boolean(),
+  logPath: z.string().nullish(),
+  lastError: z.string().nullish(),
+});
+export type LocalImServiceStatus = z.infer<typeof LocalImServiceStatusSchema>;
+
 export const LocalImPushEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('im_status'),
     status: LocalImStatusSchema,
+  }),
+  z.object({
+    type: z.literal('im_service'),
+    service: LocalImServiceStatusSchema,
   }),
   z.object({
     type: z.literal('im_ready'),
@@ -717,12 +751,50 @@ export type LocalImFilePreviewResult =
     }
   | { readonly ok: false; readonly message: string };
 
+export type LocalImPickProjectDirResult =
+  | { readonly canceled: true }
+  | {
+      readonly canceled: false;
+      readonly service: LocalImServiceStatus;
+    };
+
+export type LocalImServiceActionResult =
+  | {
+      readonly ok: true;
+      readonly service: LocalImServiceStatus;
+      readonly status?: LocalImStatus;
+      readonly message?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly service?: LocalImServiceStatus;
+    };
+
+export type LocalImServiceLogsResult =
+  | {
+      readonly ok: true;
+      readonly logPath: string | null;
+      readonly lines: string[];
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
 export interface SpacefoldDeskImApi {
   getStatus: () => Promise<LocalImStatus>;
   reconnect: () => Promise<LocalImStatus>;
   updateConfig: (
     input: LocalImConfigUpdateInput,
   ) => Promise<LocalImResult<{ readonly status: LocalImStatus }>>;
+  getServiceStatus: () => Promise<LocalImServiceStatus>;
+  pickProjectDir: () => Promise<LocalImPickProjectDirResult>;
+  setProjectDir: (projectPath: string) => Promise<LocalImServiceActionResult>;
+  startService: () => Promise<LocalImServiceActionResult>;
+  stopService: () => Promise<LocalImServiceActionResult>;
+  restartService: () => Promise<LocalImServiceActionResult>;
+  getServiceLogs: (maxLines?: number) => Promise<LocalImServiceLogsResult>;
   sync: (sincePts: number) => Promise<LocalImResult<LocalImSyncResponse>>;
   listChats: (folder?: LocalImFolder) => Promise<LocalImResult<LocalImListChatsData>>;
   createChat: (input: LocalImCreateChatInput) => Promise<LocalImResult<LocalImCreateChatData>>;

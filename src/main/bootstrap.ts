@@ -30,6 +30,7 @@ import { AgyAssistService } from './services/agy-assist';
 import { AgyDesktopHistoryService } from './services/agy-desktop-history';
 import { DesktopUpdateService } from './services/desktop-updater';
 import { LocalImBridgeService } from './services/local-im-bridge';
+import { LocalImLauncherService } from './services/local-im-launcher';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
 import {
@@ -191,6 +192,7 @@ export class MainServiceContainer {
   mobileCompanionServer: MobileCompanionServer | null = null;
   desktopUpdateService: DesktopUpdateService | null = null;
   localImBridge: LocalImBridgeService | null = null;
+  localImLauncher: LocalImLauncherService | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -613,6 +615,55 @@ export class MainServiceContainer {
       },
     });
 
+    this.localImLauncher = new LocalImLauncherService({
+      userDataPath: this.userDataPath,
+      initialProjectPath: initialPrefs.localImProjectPath,
+      getBridgeStatus: () =>
+        this.localImBridge?.getStatus() ?? {
+          connected: false,
+          enabled: false,
+          url: initialPrefs.localImUrl,
+          hasToken: false,
+          latestPts: 0,
+          unreadTotal: 0,
+          activeRunsCount: 0,
+        },
+      refreshBridgeStatus: async () => {
+        if (!this.localImBridge) {
+          return {
+            connected: false,
+            enabled: false,
+            url: initialPrefs.localImUrl,
+            hasToken: false,
+            latestPts: 0,
+            unreadTotal: 0,
+            activeRunsCount: 0,
+          };
+        }
+        return this.localImBridge.refreshStatus();
+      },
+      reconnectBridge: async () => {
+        if (!this.localImBridge) {
+          return {
+            connected: false,
+            enabled: false,
+            url: initialPrefs.localImUrl,
+            hasToken: false,
+            latestPts: 0,
+            unreadTotal: 0,
+            activeRunsCount: 0,
+          };
+        }
+        return this.localImBridge.reconnect();
+      },
+      onServiceStatusChanged: (service) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.IM_EVENT, {
+          type: 'im_service',
+          service,
+        });
+      },
+    });
+
     this.mobileCompanionServer = new MobileCompanionServer({
       userDataPath: this.userDataPath,
       dropStore,
@@ -723,6 +774,7 @@ export class MainServiceContainer {
     }
 
     this.agyAcpBridge?.dispose();
+    this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
@@ -752,6 +804,7 @@ export class MainServiceContainer {
     globalShortcut.unregisterAll();
     void this.mobileCompanionServer?.dispose();
     this.agyAcpBridge?.dispose();
+    this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();

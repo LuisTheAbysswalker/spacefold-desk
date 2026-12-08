@@ -245,6 +245,7 @@ export class PreferencesStore {
   async setLocalImSettings(patch: {
     readonly enabled?: boolean;
     readonly url?: string;
+    readonly projectPath?: string;
   }): Promise<DeskPreferences> {
     let nextEnabled: boolean | undefined;
     if (patch.enabled !== undefined) {
@@ -258,10 +259,21 @@ export class PreferencesStore {
       }
       nextUrl = validatedUrl.normalizedUrl;
     }
+    let nextProjectPath: string | undefined;
+    if (patch.projectPath !== undefined) {
+      const cleaned = z
+        .string()
+        .max(1024, '项目路径过长')
+        .refine((v) => !/[\0\r\n]/.test(v), '项目路径包含非法控制字符')
+        .parse(patch.projectPath)
+        .trim();
+      nextProjectPath = cleaned;
+    }
     return this.update((prev) => ({
       ...prev,
       ...(nextEnabled !== undefined ? { localImEnabled: nextEnabled } : {}),
       ...(nextUrl !== undefined ? { localImUrl: nextUrl } : {}),
+      ...(nextProjectPath !== undefined ? { localImProjectPath: nextProjectPath } : {}),
     }));
   }
 

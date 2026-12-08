@@ -140,6 +140,7 @@ export const DeskPreferencesSchema = z.object({
   mobileCompanionPort: z.number().int().min(1024).max(65535).default(DEFAULT_MOBILE_COMPANION_PORT),
   localImEnabled: z.boolean().default(true),
   localImUrl: LocalImUrlSchema.default(DEFAULT_LOCAL_IM_URL),
+  localImProjectPath: z.string().max(1024).default(''),
 });
 export type DeskPreferences = z.infer<typeof DeskPreferencesSchema>;
 
@@ -168,6 +169,7 @@ export function createDefaultDeskPreferences(): DeskPreferences {
     mobileCompanionPort: DEFAULT_MOBILE_COMPANION_PORT,
     localImEnabled: true,
     localImUrl: DEFAULT_LOCAL_IM_URL,
+    localImProjectPath: '',
   };
 }
 

@@ -515,19 +515,45 @@ export const LocalImView = memo(function LocalImView({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {!disabledByUser ? (
+                    store.serviceStatus?.projectValid ? (
+                      <SpacefoldButton
+                        variant="primary"
+                        size="sm"
+                        icon="pulsarOps"
+                        loading={store.serviceActionBusy || store.serviceStatus.state === 'starting'}
+                        disabled={store.serviceActionBusy || store.reconnecting}
+                        onClick={() => void store.handleStartService()}
+                      >
+                        一键启动服务
+                      </SpacefoldButton>
+                    ) : (
+                      <SpacefoldButton
+                        variant="primary"
+                        size="sm"
+                        icon="pulsarOps"
+                        loading={store.serviceActionBusy}
+                        disabled={store.serviceActionBusy || store.reconnecting}
+                        onClick={() => void store.handlePickAndStartService()}
+                      >
+                        选择项目并启动
+                      </SpacefoldButton>
+                    )
+                  ) : null}
                   <SpacefoldButton
-                    variant="primary"
+                    variant={disabledByUser ? 'primary' : 'secondary'}
                     size="sm"
                     icon="orbitalSync"
                     loading={store.reconnecting}
+                    disabled={store.serviceActionBusy}
                     onClick={() => void store.handleReconnect()}
                   >
                     立即重连
                   </SpacefoldButton>
                   {onOpenSettings ? (
                     <SpacefoldButton
-                      variant="secondary"
+                      variant="ghost"
                       size="sm"
                       icon="astrolabe"
                       onClick={onOpenSettings}
@@ -558,15 +584,31 @@ export const LocalImView = memo(function LocalImView({
                     </code>
                   </div>
                   <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
-                    <p className="text-[11px] font-medium text-sf-muted">本地认证 Token</p>
-                    <p className="mt-1 text-xs font-medium text-sf-text">
-                      {store.status?.hasToken ? '已加密配置' : '未配置（可在系统设置填写）'}
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium text-sf-muted">本地项目目录</p>
+                      <button
+                        type="button"
+                        onClick={() => void store.handlePickProjectDir()}
+                        className="text-[10.5px] font-medium text-sf-text/80 underline-offset-2 hover:text-sf-text hover:underline"
+                      >
+                        {store.serviceStatus?.projectPath ? '更换目录' : '选择目录'}
+                      </button>
+                    </div>
+                    <p
+                      title={store.serviceStatus?.projectPath || undefined}
+                      className={`mt-1 truncate font-mono text-xs ${
+                        store.serviceStatus?.projectPath && !store.serviceStatus.projectValid
+                          ? 'text-sf-amber'
+                          : 'text-sf-text'
+                      }`}
+                    >
+                      {store.serviceStatus?.projectPath || '未绑定（点击上方按钮选择 local-im-agent）'}
                     </p>
                   </div>
                   <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
-                    <p className="text-[11px] font-medium text-sf-muted">运行模式</p>
+                    <p className="text-[11px] font-medium text-sf-muted">本地认证与运行模式</p>
                     <p className="mt-1 text-xs font-medium text-sf-text">
-                      独立守护进程 · 仅 127.0.0.1 回环
+                      {store.status?.hasToken ? 'Token 已加密' : '未设 Token'} · 独立守护进程
                     </p>
                   </div>
                 </section>
@@ -576,14 +618,14 @@ export const LocalImView = memo(function LocalImView({
                   className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-3"
                 >
                   <h3 className="text-xs font-semibold tracking-tight text-sf-text">
-                    启动本地守护进程
+                    桌面一键拉起或手动启动
                   </h3>
                   <p className="text-xs leading-relaxed text-sf-muted">
-                    在 <code className="font-mono text-sf-text">local-im-agent</code>{' '}
-                    项目目录启动服务后点击右上角「立即重连」，或等待后台自动重连。若服务端设置了{' '}
+                    绑定本机 <code className="font-mono text-sf-text">local-im-agent</code>{' '}
+                    项目目录后，可直接点击右上角一键后台启动（退出 Spacefold Desk 后守护进程仍可常驻运行）；也可以在终端手动运行。若服务端配置了{' '}
                     <code className="font-mono text-sf-text">LOCAL_IM_TOKEN</code> 或{' '}
                     <code className="font-mono text-sf-text">ADMIN_TOKEN</code>
-                    ，请在系统设置的 Agent IM 卡片中填入一次即可加密保存。
+                    ，在系统设置的 Agent IM 卡片中填入一次即可加密保存。
                   </p>
                   <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2.5">
                     <code className="font-mono text-xs text-sf-text">npm start</code>

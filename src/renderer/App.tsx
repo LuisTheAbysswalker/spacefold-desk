@@ -653,7 +653,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         case 'im_ready':
         case 'im_pts':
         case 'im_stream':
-          // Consumed by mounted LocalImView
+        case 'im_service':
+          // Consumed by mounted LocalImView / Settings
           break;
         default:
           assertNever(event, 'Unhandled LocalImPushEvent');
