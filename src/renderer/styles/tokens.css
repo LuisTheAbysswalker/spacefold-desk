@@ -316,6 +316,15 @@
   }
 }
 
+@keyframes sf-text-shimmer {
+  0% {
+    background-position: 110% 0;
+  }
+  100% {
+    background-position: -110% 0;
+  }
+}
+
 .sf-orb-spin-loading {
   animation: sf-orbit-spin 2.2s linear infinite;
   transform-origin: center;
@@ -358,13 +367,35 @@
   background: var(--sf-progress-beam-crimson);
 }
 
+.sf-thinking-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--sf-muted) 0%,
+    var(--sf-muted) 34%,
+    var(--sf-text) 50%,
+    var(--sf-muted) 66%,
+    var(--sf-muted) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: sf-text-shimmer 2.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sf-orb-spin-loading,
   .sf-orb-counter-loading,
   .sf-orb-spin-ambient,
   .sf-orb-counter-ambient,
-  .sf-orb-pulse {
+  .sf-orb-pulse,
+  .sf-thinking-shimmer {
     animation: none;
+  }
+
+  .sf-thinking-shimmer {
+    background: none;
+    color: var(--sf-text);
   }
 
   .sf-progress-beam {

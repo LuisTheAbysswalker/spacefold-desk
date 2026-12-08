@@ -775,7 +775,24 @@ describe('LocalImView', () => {
       );
     });
 
-    // 6. Live SSE streaming frame renders smoothly
+    // 6. Live SSE streaming frame renders clean thinking capsule first, then streams real text
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-stream-99',
+          textMd: '✨ **Antigravity** · `neon-med`\n\n🧠 思考中…',
+          status: 'streaming',
+        },
+      });
+    });
+    expect(screen.getByText('思考中…')).toBeInTheDocument();
+    expect(screen.getByText('Antigravity · neon-med')).toBeInTheDocument();
+    expect(screen.queryByText(/🧠/)).toBeNull();
+    expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument();
+
     act(() => {
       harness.emit({
         type: 'im_stream',

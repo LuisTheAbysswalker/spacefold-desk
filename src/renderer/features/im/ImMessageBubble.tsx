@@ -166,6 +166,78 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
   );
 });
 
+const PROGRESS_HEADER_RE = /^(?:✨|🤖)\s*\*\*([^*]+)\*\*(.*)$/;
+const PROGRESS_STATUS_LINE_RE =
+  /^(?:(?:🧠|📝|🚀|🔧|⚙️|⏳|💭|✅|🔍|⚡)\s*|思考中|正在思考|正在拟定|已批准|运行中|准备中|处理中|Thinking|Working)/i;
+const LEADING_STATUS_EMOJI_RE = /^(?:🧠|📝|🚀|🔧|⚙️|⏳|💭|✅|🔍|⚡|✨|🤖)\s*/u;
+
+interface ParsedStreamingView {
+  readonly isThinkingPlaceholder: boolean;
+  readonly phaseLabel: string;
+  readonly metaLabel: string | null;
+  readonly bodyMd: string;
+}
+
+function cleanMetaSegment(raw: string): string {
+  return raw
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s*·\s*/g, ' · ')
+    .replace(/^\s*·\s*|\s*·\s*$/g, '')
+    .trim();
+}
+
+function parseStreamingContent(
+  rawText: string,
+  activeTool?: string | null,
+): ParsedStreamingView {
+  const trimmed = rawText.trim();
+  let metaLabel: string | null = null;
+  let body = trimmed;
+
+  const lines = trimmed.split(/\r?\n/);
+  const firstLine = (lines[0] ?? '').trim();
+  const headerMatch = PROGRESS_HEADER_RE.exec(firstLine);
+  if (headerMatch) {
+    const title = (headerMatch[1] ?? '').trim();
+    const rest = cleanMetaSegment(headerMatch[2] ?? '');
+    metaLabel = rest ? `${title} · ${rest}` : title;
+    body = lines.slice(1).join('\n').trim();
+  }
+
+  const nonEmptyBodyLines = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const isStatusOnly =
+    nonEmptyBodyLines.length === 0 ||
+    (nonEmptyBodyLines.length <= 6 &&
+      nonEmptyBodyLines.every((line) => PROGRESS_STATUS_LINE_RE.test(line)));
+
+  if (isStatusOnly) {
+    const rawLast = nonEmptyBodyLines[nonEmptyBodyLines.length - 1] ?? '';
+    const cleanedLast = rawLast.replace(LEADING_STATUS_EMOJI_RE, '').trim();
+    const phaseLabel = activeTool
+      ? `执行 ${activeTool}…`
+      : cleanedLast || '思考中…';
+    return {
+      isThinkingPlaceholder: true,
+      phaseLabel,
+      metaLabel,
+      bodyMd: '',
+    };
+  }
+
+  const cleanBody = body.replace(/\s*▍\s*$/, '');
+  return {
+    isThinkingPlaceholder: false,
+    phaseLabel: activeTool ? `执行 ${activeTool}…` : '生成中…',
+    metaLabel,
+    bodyMd: cleanBody,
+  };
+}
+
 export interface ImMessageBubbleProps {
   readonly api: SpacefoldDeskApi;
   readonly message: ImDisplayMessage;
@@ -264,6 +336,118 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const imageAttachments = message.attachments.filter((att) => att.kind === 'image');
   const fileAttachments = message.attachments.filter((att) => att.kind !== 'image');
 
+  const streamingView = isStreaming
+    ? parseStreamingContent(message.textMd, message._activeTool)
+    : null;
+  const showCompactThinkingCapsule = Boolean(
+    isStreaming &&
+      !isUser &&
+      !isAlert &&
+      !approval &&
+      !picker &&
+      imageAttachments.length === 0 &&
+      fileAttachments.length === 0 &&
+      streamingView?.isThinkingPlaceholder,
+  );
+
+  if (showCompactThinkingCapsule && streamingView) {
+    return (
+      <article
+        data-im-msg-id={message.id}
+        className="group flex w-full items-start justify-start gap-2.5"
+      >
+        {groupedWithPrev ? (
+          <div aria-hidden="true" className="w-7 shrink-0" />
+        ) : (
+          <ImAvatar forceMascot size="xs" className="mt-0.5" />
+        )}
+
+        <div className="relative max-w-[82%] overflow-hidden rounded-[18px] rounded-bl-[5px] border border-[var(--sf-border)] bg-sf-recessed px-3.5 py-2.5">
+          {/* Ultra-subtle liquid obsidian bottom warp-beam */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] overflow-hidden opacity-75"
+          >
+            <div className="sf-progress-beam h-full w-2/5" />
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <SpacefoldOrb size={15} className="shrink-0" />
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="sf-thinking-shimmer text-[12.5px] font-medium tracking-tight">
+                {streamingView.phaseLabel}
+              </span>
+              {streamingView.metaLabel ? (
+                <span className="font-mono text-[10.5px] text-sf-muted sf-tabular">
+                  {streamingView.metaLabel}
+                </span>
+              ) : null}
+            </div>
+
+            {showStop ? (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={onStopRun}
+                aria-label="停止生成"
+                title="停止生成"
+                className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--sf-border)] bg-sf-surface text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 rounded-[2px] bg-current"
+                />
+              </button>
+            ) : null}
+          </div>
+
+          {/* Inline tool trace steps while still thinking */}
+          {traceSteps.length > 0 ? (
+            <div className="mt-2 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-surface">
+              <button
+                type="button"
+                aria-expanded={traceExpanded}
+                onClick={() => setTraceExpanded((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-sf-muted transition hover:text-sf-text"
+              >
+                <span className="flex items-center gap-1.5">
+                  <CosmicIcon glyph="sparkle" size={11} />
+                  <span>思考中 · 工具 {traceSteps.length} 步</span>
+                </span>
+                <span className="font-mono text-[10px]">{traceExpanded ? '收起 ▴' : '展开 ▾'}</span>
+              </button>
+              {traceExpanded ? (
+                <ul className="space-y-1 border-t border-[var(--sf-border-subtle)] px-2.5 py-2">
+                  {traceSteps.map((step) => (
+                    <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="flex min-w-0 items-center gap-1.5 text-sf-text/85">
+                        {step.status === 'in_progress' ? (
+                          <SpacefoldOrb size={12} />
+                        ) : step.status === 'error' ? (
+                          <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-crimson" />
+                        ) : (
+                          <CosmicIcon glyph="checkMark" size={12} className="shrink-0 text-sf-emerald" />
+                        )}
+                        <span className="truncate font-mono text-[10.5px]">{step.title}</span>
+                      </span>
+                      {step.durationSeconds !== undefined ? (
+                        <span className="shrink-0 font-mono text-[10px] text-sf-muted sf-tabular">
+                          {step.durationSeconds.toFixed(1)}s
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </article>
+    );
+  }
+
+  const displayBodyMd = streamingView ? streamingView.bodyMd : message.textMd;
+
   return (
     <article
       data-im-msg-id={message.id}
@@ -277,7 +461,6 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             forceMascot={!isAlert}
             glyphOverride={isAlert ? 'bell' : undefined}
             size="xs"
-            isRunning={isStreaming}
             className="mt-0.5"
           />
         )
@@ -297,18 +480,15 @@ export const ImMessageBubble = memo(function ImMessageBubble({
         }`}
       >
         {/* Sender header for Assistant / Alert messages (hidden on grouped continuation bubbles) */}
-        {!isUser && (!groupedWithPrev || isStreaming) ? (
+        {!isUser && !groupedWithPrev ? (
           <div className="mb-1 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              {!groupedWithPrev ? (
-                <span className="text-[11px] font-semibold tracking-tight text-sf-text/90">
-                  {message.senderName || (isAlert ? '系统告警' : 'Agent')}
-                </span>
-              ) : null}
-              {isStreaming ? (
-                <span className="inline-flex items-center gap-1 text-[10.5px] text-sf-emerald">
-                  <SpacefoldOrb size={12} tone="emerald" />
-                  <span>{message._activeTool ? `执行 ${message._activeTool}…` : '生成中…'}</span>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold tracking-tight text-sf-text/90">
+                {message.senderName || (isAlert ? '系统告警' : 'Agent')}
+              </span>
+              {streamingView?.metaLabel ? (
+                <span className="font-mono text-[10px] text-sf-muted sf-tabular">
+                  {streamingView.metaLabel}
                 </span>
               ) : null}
             </div>
@@ -378,15 +558,15 @@ export const ImMessageBubble = memo(function ImMessageBubble({
         ) : null}
 
         {/* Main Markdown Text */}
-        {message.textMd.trim().length > 0 ? (
+        {displayBodyMd.trim().length > 0 ? (
           <ImMarkdownContent
-            text={message.textMd}
+            text={displayBodyMd}
             onOpenUrl={onOpenUrl}
             onOpenFileChip={onOpenFileChip}
             onCopyCode={handleCopyCode}
           />
         ) : isStreaming ? (
-          <p className="text-xs italic text-sf-muted">正在思考并组织回复…</p>
+          <span className="sf-thinking-shimmer text-xs font-medium">正在组织回复…</span>
         ) : null}
 
         {/* Image Attachments */}
@@ -541,37 +721,49 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           </div>
         ) : null}
 
-        {/* Inline Stop / Retry Controls */}
-        {showStop || retryKey ? (
+        {/* Inline Retry Control (Stop is integrated cleanly into the compact streaming footer below) */}
+        {retryKey ? (
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            {showStop ? (
-              <SpacefoldButton
-                variant="danger"
-                size="xs"
-                disabled={actionBusy}
-                onClick={onStopRun}
-              >
-                ⏹ 停止生成
-              </SpacefoldButton>
-            ) : null}
-            {retryKey ? (
-              <SpacefoldButton
-                variant="secondary"
-                size="xs"
-                icon="orbitalSync"
-                disabled={actionBusy}
-                onClick={() => onRetryAction(message, retryKey)}
-              >
-                🔄 重试
-              </SpacefoldButton>
-            ) : null}
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="orbitalSync"
+              disabled={actionBusy}
+              onClick={() => onRetryAction(message, retryKey)}
+            >
+              重试
+            </SpacefoldButton>
           </div>
         ) : null}
 
-        {/* Footer: Compact model/duration/token telemetry + Timestamp + Five-State Delivery Ticks */}
-        <div className="mt-1 flex flex-wrap items-center justify-between gap-3 pt-0.5">
-          {footerText ? (
-            <span className="font-mono text-[10px] text-sf-muted sf-tabular">{footerText}</span>
+        {/* Footer: Compact live streaming status/stop OR model/duration/token telemetry + Timestamp + Delivery Ticks */}
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3 pt-0.5">
+          {isStreaming ? (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-sf-muted">
+                <SpacefoldOrb size={12} />
+                <span className="sf-thinking-shimmer font-medium">
+                  {streamingView?.phaseLabel ?? '生成中…'}
+                </span>
+              </span>
+              {showStop ? (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={onStopRun}
+                  aria-label="停止生成"
+                  title="停止生成"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-surface px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
+                >
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-[1.5px] bg-current" />
+                  <span>停止</span>
+                </button>
+              ) : null}
+            </div>
+          ) : footerText ? (
+            <span className="font-mono text-[10px] text-sf-muted sf-tabular">
+              {footerText.replace(/^(?:✨|🤖)\s*/u, '')}
+            </span>
           ) : (
             <span />
           )}
