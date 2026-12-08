@@ -8,7 +8,6 @@ import type {
 import {
   CosmicIcon,
   EmptyErrorState,
-  GlassCard,
   SpacefoldButton,
   StatusPill,
 } from '../../components/ui';
@@ -89,18 +88,14 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
     (tab) => tab.id !== activeFilter && counts[tab.id] > 0,
   ).slice(0, 3);
 
-  const renderListenerGuideCard = (): ReactElement | null => {
+  const renderListenerGuidePane = (): ReactElement | null => {
     if (listenerState.status === 'unconfigured') {
       return (
-        <GlassCard
-          variant="elevated"
-          padding="lg"
-          className="w-full max-w-xl text-left space-y-4"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber">
-                <CosmicIcon glyph="slackInbox" size={18} />
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[var(--sf-border-subtle)] px-6 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber">
+                <CosmicIcon glyph="slackInbox" size={17} />
               </div>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
@@ -111,30 +106,51 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
                     待配置
                   </StatusPill>
                 </div>
-                <p className="mt-1 text-xs leading-relaxed text-sf-muted whitespace-pre-wrap break-words">
+                <p className="mt-0.5 text-xs leading-relaxed text-sf-muted whitespace-pre-wrap break-words">
                   {listenerState.message ||
                     '完成本地凭据配置后，即可实时接收 @提及与私信待办，并在工作区直接回复。'}
                 </p>
               </div>
             </div>
-          </div>
 
-          <div className="space-y-3">
-            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3.5 py-2.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {onOpenSettings ? (
+                <SpacefoldButton
+                  variant="primary"
+                  size="sm"
+                  icon="stylusEdit"
+                  onClick={onOpenSettings}
+                >
+                  打开 Slack 设置
+                </SpacefoldButton>
+              ) : null}
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="daemonShield"
+                onClick={onRunDoctor}
+              >
+                诊断 Doctor
+              </SpacefoldButton>
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4 text-left">
+            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
               <p className="text-[11px] font-medium text-sf-muted">默认凭据文件路径</p>
               <code className="mt-1 block break-all font-mono text-xs text-sf-text">
                 {envDisplayPath}
               </code>
             </div>
 
-            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3.5 py-2.5">
+            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
               <p className="text-[11px] font-medium text-sf-muted">最小 .env 变量模板</p>
               <pre className="mt-1.5 overflow-x-auto font-mono text-[11.5px] leading-relaxed text-sf-text">
                 {`SLACK_USER_TOKEN=xoxp-...\nSLACK_APP_TOKEN=xapp-...`}
               </pre>
             </div>
 
-            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3.5 py-2.5 space-y-2">
+            <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3 space-y-2">
               <p className="text-[11px] font-medium text-sf-muted">
                 最小 OAuth Scopes（App-Level 需启用 Socket Mode ·{' '}
                 <code className="font-mono text-sf-text">connections:write</code>）
@@ -154,28 +170,7 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
               </p>
             </div>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            {onOpenSettings ? (
-              <SpacefoldButton
-                variant="primary"
-                size="sm"
-                icon="stylusEdit"
-                onClick={onOpenSettings}
-              >
-                打开 Slack 设置
-              </SpacefoldButton>
-            ) : null}
-            <SpacefoldButton
-              variant="secondary"
-              size="sm"
-              icon="daemonShield"
-              onClick={onRunDoctor}
-            >
-              诊断 Doctor
-            </SpacefoldButton>
-          </div>
-        </GlassCard>
+        </div>
       );
     }
 
@@ -185,86 +180,90 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
     ) {
       const isConflict = listenerState.status === 'paused_external_conflict';
       return (
-        <GlassCard
-          variant="elevated"
-          padding="lg"
-          className="w-full max-w-xl text-left space-y-4"
-        >
-          <div className="flex items-start gap-3 min-w-0">
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[var(--sf-border-subtle)] px-6 py-4">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <div
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                  isConflict
+                    ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber'
+                    : 'border-sf-crimson/25 bg-[var(--sf-crimson-soft)] text-sf-crimson'
+                }`}
+              >
+                <CosmicIcon glyph="warning" size={17} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-[15px] font-semibold tracking-tight text-sf-text">
+                    {isConflict ? '检测到外部 Slack 监听进程冲突' : 'Slack 实时监听连接异常'}
+                  </h3>
+                  <StatusPill tone={isConflict ? 'amber' : 'crimson'} indicator="dot">
+                    {isConflict ? '已暂停监听' : '连接异常'}
+                  </StatusPill>
+                </div>
+                <p className="mt-0.5 text-xs leading-relaxed text-sf-muted">
+                  {isConflict
+                    ? '同一 Socket Mode 通道被外部监听进程占用，当前不会自动拉取新提醒。请先停止外部进程，再点击右侧按钮重连。'
+                    : `实时监听未能连接到 Slack，请检查网络与本地凭据（${envDisplayPath}），或运行 Doctor 自检定位原因。`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <SpacefoldButton
+                variant="primary"
+                size="sm"
+                icon="orbitalSync"
+                loading={restartingListener}
+                onClick={onRestartListener}
+              >
+                重连监听
+              </SpacefoldButton>
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="daemonShield"
+                onClick={onRunDoctor}
+              >
+                诊断 Doctor
+              </SpacefoldButton>
+              {!isConflict && onOpenSettings ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="sm"
+                  icon="stylusEdit"
+                  onClick={onOpenSettings}
+                >
+                  打开 Slack 设置
+                </SpacefoldButton>
+              ) : null}
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-6 py-6 text-left">
             <div
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+              role="alert"
+              className={`rounded-xl border px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap break-words ${
                 isConflict
-                  ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber'
+                  ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-text'
                   : 'border-sf-crimson/25 bg-[var(--sf-crimson-soft)] text-sf-crimson'
               }`}
             >
-              <CosmicIcon glyph="warning" size={18} />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-[15px] font-semibold tracking-tight text-sf-text">
-                  {isConflict ? '检测到外部 Slack 监听进程冲突' : 'Slack 实时监听连接异常'}
-                </h3>
-                <StatusPill tone={isConflict ? 'amber' : 'crimson'} indicator="dot">
-                  {isConflict ? '已暂停监听' : '连接异常'}
-                </StatusPill>
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-sf-muted">
-                {isConflict
-                  ? '同一 Socket Mode 通道被外部监听进程占用，当前不会自动拉取新提醒。请先停止外部进程，再点击下方按钮重连。'
-                  : `实时监听未能连接到 Slack，请检查网络与本地凭据（${envDisplayPath}），或运行 Doctor 自检定位原因。`}
-              </p>
+              {listenerState.message}
             </div>
           </div>
-
-          <div
-            role="alert"
-            className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words ${
-              isConflict
-                ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-text'
-                : 'border-sf-crimson/25 bg-[var(--sf-crimson-soft)] text-sf-crimson'
-            }`}
-          >
-            {listenerState.message}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <SpacefoldButton
-              variant="primary"
-              size="sm"
-              icon="orbitalSync"
-              loading={restartingListener}
-              onClick={onRestartListener}
-            >
-              重连监听
-            </SpacefoldButton>
-            <SpacefoldButton
-              variant="secondary"
-              size="sm"
-              icon="daemonShield"
-              onClick={onRunDoctor}
-            >
-              诊断 Doctor
-            </SpacefoldButton>
-            {!isConflict && onOpenSettings ? (
-              <SpacefoldButton
-                variant="ghost"
-                size="sm"
-                icon="stylusEdit"
-                onClick={onOpenSettings}
-              >
-                打开 Slack 设置
-              </SpacefoldButton>
-            ) : null}
-          </div>
-        </GlassCard>
+        </div>
       );
     }
 
     return null;
   };
 
-  const listenerGuideCard = rawItemsCount === 0 ? renderListenerGuideCard() : null;
+  const listenerGuidePane = rawItemsCount === 0 ? renderListenerGuidePane() : null;
+
+  if (listState.status !== 'loading' && listState.status !== 'error' && listenerGuidePane) {
+    return listenerGuidePane;
+  }
 
   return (
     <div className="flex flex-1 items-center justify-center overflow-y-auto px-8 py-8">
@@ -292,8 +291,6 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
             </SpacefoldButton>
           }
         />
-      ) : listenerGuideCard ? (
-        listenerGuideCard
       ) : rawItemsCount === 0 ? (
         <EmptyErrorState
           kind={isInboxZero ? 'clear' : 'empty'}

@@ -25,6 +25,7 @@ export interface ImChatListProps {
   readonly drilledForumChatId: string | null;
   readonly loadingChats: boolean;
   readonly loadingTopics: boolean;
+  readonly disconnected?: boolean;
   readonly localDraftTextByScope: Readonly<Record<string, string>>;
   readonly searchQuery: string;
   readonly ftsMode: boolean;
@@ -77,6 +78,7 @@ export const ImChatList = memo(function ImChatList({
   drilledForumChatId,
   loadingChats,
   loadingTopics,
+  disconnected = false,
   localDraftTextByScope,
   searchQuery,
   ftsMode,
@@ -552,11 +554,19 @@ export const ImChatList = memo(function ImChatList({
             kind="empty"
             variant="bare"
             size="sm"
-            title={searchQuery.trim() ? '无匹配会话' : '当前分组暂无会话'}
+            title={
+              disconnected && !searchQuery.trim()
+                ? '等待连接引擎'
+                : searchQuery.trim()
+                  ? '无匹配会话'
+                  : '当前分组暂无会话'
+            }
             description={
-              searchQuery.trim()
-                ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
-                : '点击左侧「+」按钮新建独立助手对话或专题群组。'
+              disconnected && !searchQuery.trim()
+                ? '连接本地 local-im-agent 后自动同步全部对话、专题与主动推送频道。'
+                : searchQuery.trim()
+                  ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
+                  : '点击左侧「+」按钮新建独立助手对话或专题群组。'
             }
             actions={
               searchQuery.trim() ? (

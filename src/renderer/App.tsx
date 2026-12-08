@@ -1691,24 +1691,23 @@ export function App(): ReactElement {
   switch (bridge.status) {
     case 'unavailable':
       return (
-        <div className="relative flex h-screen w-screen flex-col items-center justify-center overflow-hidden bg-sf-bg p-6 text-sf-text">
+        <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-sf-surface text-sf-text">
           <SpacefoldAmbientCanvas />
-          <div className="relative z-10 flex w-full max-w-md flex-col items-center">
-            <div className="mb-5 flex items-center gap-3">
-              <SpacefoldOrb ambient size={42} className="text-sf-text" />
-              <div>
-                <h1 className="text-base font-semibold tracking-tight">Spacefold Desk</h1>
-                <p className="text-xs text-sf-muted">桌面端运行环境提示</p>
-              </div>
+          <header className="relative z-10 flex shrink-0 items-center gap-3 border-b border-[var(--sf-border-subtle)] bg-sf-topbar px-6 py-4">
+            <SpacefoldOrb ambient size={34} className="text-sf-text" />
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight">Spacefold Desk</h1>
+              <p className="text-xs text-sf-muted">桌面端运行环境提示</p>
             </div>
-            <div className="w-full">
-              <EmptyErrorState
-                kind="error"
-                glyph="daemonShield"
-                title="桌面桥接未就绪"
-                description={bridge.reason}
-              />
-            </div>
+          </header>
+          <div className="relative z-10 flex flex-1 items-center justify-center px-6">
+            <EmptyErrorState
+              kind="error"
+              variant="bare"
+              glyph="daemonShield"
+              title="桌面桥接未就绪"
+              description={bridge.reason}
+            />
           </div>
         </div>
       );

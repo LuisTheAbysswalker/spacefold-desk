@@ -11,6 +11,7 @@ import {
   EmptyErrorState,
   SpacefoldButton,
   SpacefoldModal,
+  StatusPill,
   type StatusTone,
 } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
@@ -364,69 +365,18 @@ export const LocalImView = memo(function LocalImView({
     }
   }, []);
 
-  // UI State 1: Initial Loading
-  if (store.initialLoading) {
-    return (
-      <div className="flex h-full w-full items-center justify-center bg-sf-surface px-6">
-        <EmptyErrorState
-          kind="loading"
-          variant="bare"
-          title="正在连接本地 Agent IM 引擎…"
-          description="正在同步会话目录、未读状态与实时消息流。"
-        />
-      </div>
-    );
-  }
-
-  // UI State 2: Disconnected / Offline / Initial Fetch Error State
-  if (isDisconnected && store.chats.length === 0) {
-    const disabledByUser = store.status?.enabled === false;
-    const errorDetail = store.status?.error || store.errorBanner;
-    return (
-      <div className="flex h-full w-full items-center justify-center bg-sf-surface px-6">
-        <EmptyErrorState
-          kind={disabledByUser ? 'action' : 'error'}
-          glyph="agentIm"
-          title={disabledByUser ? 'Agent IM 桌面桥接已关闭' : '未连接到本地 Agent IM 引擎'}
-          description={
-            disabledByUser
-              ? '前往系统设置开启 Agent IM 桥接后，即可在此使用 Telegram 风格三栏多助手对话、专题与主动推送。'
-              : `${errorDetail ? `${errorDetail}\n` : ''}目标地址：${store.status?.url ?? 'http://127.0.0.1:3890'}\n请确认 local-im-agent 守护进程正在本机运行，或在系统设置中核对端口与认证 Token。`
-          }
-          actions={
-            <>
-              <SpacefoldButton
-                variant="primary"
-                size="sm"
-                icon="orbitalSync"
-                loading={store.reconnecting}
-                onClick={() => void store.handleReconnect()}
-              >
-                立即重连
-              </SpacefoldButton>
-              {onOpenSettings ? (
-                <SpacefoldButton
-                  variant="secondary"
-                  size="sm"
-                  icon="astrolabe"
-                  onClick={onOpenSettings}
-                >
-                  前往设置配置
-                </SpacefoldButton>
-              ) : null}
-            </>
-          }
-        />
-      </div>
-    );
-  }
-
   const composerDisabled = isDisconnected || store.selectedTopic?.status === 'closed';
+  const showFullBleedOfflinePane = !store.initialLoading && isDisconnected && store.chats.length === 0;
+  const showTopRecoveryBanner =
+    !store.initialLoading && !showFullBleedOfflinePane && (isDisconnected || Boolean(store.errorBanner));
+  const disabledByUser = store.status?.enabled === false;
+  const offlineErrorDetail = store.status?.error || store.errorBanner;
+  const targetEngineUrl = store.status?.url ?? 'http://127.0.0.1:3890';
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-sf-surface">
-      {/* Top Error / Offline Recovery Banner */}
-      {isDisconnected || store.errorBanner ? (
+      {/* Top Error / Offline Recovery Banner (shown when cached chats exist or connected error occurs) */}
+      {showTopRecoveryBanner ? (
         <div
           role="alert"
           className="flex shrink-0 items-center justify-between gap-3 border-b border-sf-amber/25 bg-[var(--sf-amber-soft)] px-4 py-2 text-xs text-sf-amber"
@@ -479,7 +429,7 @@ export const LocalImView = memo(function LocalImView({
         </div>
       ) : null}
 
-      {/* Telegram-Style 3-Column Workspace (ZERO nested backdrop-blur) */}
+      {/* Full-Bleed Telegram-Style 3-Column Workspace (always edge-to-edge, ZERO centered floating cards) */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Column 1: Narrow Folder Rail */}
         <ImFolderRail
@@ -499,8 +449,9 @@ export const LocalImView = memo(function LocalImView({
           selectedChatId={store.selectedChatId}
           selectedTopicId={store.selectedTopicId}
           drilledForumChatId={store.drilledForumChatId}
-          loadingChats={store.loadingChats}
+          loadingChats={store.loadingChats || store.initialLoading}
           loadingTopics={store.loadingTopics}
+          disconnected={isDisconnected}
           localDraftTextByScope={store.localDraftTextByScope}
           searchQuery={store.searchQuery}
           ftsMode={store.ftsMode}
@@ -522,9 +473,162 @@ export const LocalImView = memo(function LocalImView({
           onToggleCloseTopic={store.handleToggleCloseTopic}
         />
 
-        {/* Column 3: Main Message Stream + Live Session Context Pill + Composer */}
+        {/* Column 3: Main Message Stream / Full-Bleed Connection Workspace */}
         <main className="flex flex-1 min-w-0 flex-col overflow-hidden bg-sf-surface">
-          {!store.selectedChat ? (
+          {store.initialLoading ? (
+            <div className="flex flex-1 items-center justify-center px-6">
+              <EmptyErrorState
+                kind="loading"
+                variant="bare"
+                title="正在连接本地 Agent IM 引擎…"
+                description="正在同步会话目录、未读状态与实时消息流。"
+              />
+            </div>
+          ) : showFullBleedOfflinePane ? (
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+              {/* Full-width workspace header bar */}
+              <header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[var(--sf-border-subtle)] px-6 py-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                      disabledByUser
+                        ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber'
+                        : 'border-sf-crimson/25 bg-[var(--sf-crimson-soft)] text-sf-crimson'
+                    }`}
+                  >
+                    <CosmicIcon glyph="agentIm" size={17} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[15px] font-semibold tracking-tight text-sf-text">
+                        {disabledByUser ? 'Agent IM 桌面桥接已关闭' : '未连接到本地 Agent IM 引擎'}
+                      </h2>
+                      <StatusPill tone={disabledByUser ? 'amber' : 'crimson'} indicator="dot">
+                        {disabledByUser ? '已关闭' : '未连接'}
+                      </StatusPill>
+                    </div>
+                    <p className="mt-0.5 text-xs text-sf-muted">
+                      {disabledByUser
+                        ? '开启桥接后将自动连接本机 local-im-agent 守护进程，提供多助手、专题群组与主动推送体验。'
+                        : 'Spacefold Desk 通过本机回环自动连接 local-im-agent，守护进程启动后会自动恢复在线。'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <SpacefoldButton
+                    variant="primary"
+                    size="sm"
+                    icon="orbitalSync"
+                    loading={store.reconnecting}
+                    onClick={() => void store.handleReconnect()}
+                  >
+                    立即重连
+                  </SpacefoldButton>
+                  {onOpenSettings ? (
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="sm"
+                      icon="astrolabe"
+                      onClick={onOpenSettings}
+                    >
+                      前往设置配置
+                    </SpacefoldButton>
+                  ) : null}
+                </div>
+              </header>
+
+              {/* Full-bleed edge-to-edge diagnostic & quick-start workspace */}
+              <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
+                {offlineErrorDetail && !disabledByUser ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-4 py-3 text-xs leading-relaxed text-sf-crimson"
+                  >
+                    <CosmicIcon glyph="warning" size={15} className="mt-0.5 shrink-0" />
+                    <span className="font-mono break-all">{offlineErrorDetail}</span>
+                  </div>
+                ) : null}
+
+                <section aria-label="连接参数" className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                    <p className="text-[11px] font-medium text-sf-muted">目标回环地址</p>
+                    <code className="mt-1 block truncate font-mono text-xs text-sf-text">
+                      {targetEngineUrl}
+                    </code>
+                  </div>
+                  <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                    <p className="text-[11px] font-medium text-sf-muted">本地认证 Token</p>
+                    <p className="mt-1 text-xs font-medium text-sf-text">
+                      {store.status?.hasToken ? '已加密配置' : '未配置（可在系统设置填写）'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                    <p className="text-[11px] font-medium text-sf-muted">运行模式</p>
+                    <p className="mt-1 text-xs font-medium text-sf-text">
+                      独立守护进程 · 仅 127.0.0.1 回环
+                    </p>
+                  </div>
+                </section>
+
+                <section
+                  aria-label="快速启动指引"
+                  className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-3"
+                >
+                  <h3 className="text-xs font-semibold tracking-tight text-sf-text">
+                    启动本地守护进程
+                  </h3>
+                  <p className="text-xs leading-relaxed text-sf-muted">
+                    在 <code className="font-mono text-sf-text">local-im-agent</code>{' '}
+                    项目目录启动服务后点击右上角「立即重连」，或等待后台自动重连。若服务端设置了{' '}
+                    <code className="font-mono text-sf-text">LOCAL_IM_TOKEN</code> 或{' '}
+                    <code className="font-mono text-sf-text">ADMIN_TOKEN</code>
+                    ，请在系统设置的 Agent IM 卡片中填入一次即可加密保存。
+                  </p>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2.5">
+                    <code className="font-mono text-xs text-sf-text">npm start</code>
+                    <SpacefoldButton
+                      variant="ghost"
+                      size="xs"
+                      icon="holoCopy"
+                      onClick={() => handleCopyText('npm start', '启动命令')}
+                    >
+                      复制命令
+                    </SpacefoldButton>
+                  </div>
+                </section>
+
+                <section
+                  aria-label="就绪能力概览"
+                  className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-3"
+                >
+                  <h3 className="text-xs font-semibold tracking-tight text-sf-text">
+                    连接就绪后自动激活
+                  </h3>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                    <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                      <p className="text-xs font-semibold text-sf-text">独立助手与专题群</p>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-sf-muted">
+                        支持独立助手 DM 与 Forum 多专题隔离会话，顶栏实时切换后端、模型、推理强度与工作区。
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                      <p className="text-xs font-semibold text-sf-text">交互卡片与工具追踪</p>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-sf-muted">
+                        原生渲染流式输出、可折叠 Tool Trace、写入审批卡片、`/` 命令面板与 `file:///` 源码预览。
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
+                      <p className="text-xs font-semibold text-sf-text">4 类主动推送频道</p>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-sf-muted">
+                        早报频道、系统告警、定时任务与情报雷达自动镜像入列，支持静音、置顶与引用追问。
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          ) : !store.selectedChat ? (
             <div className="flex flex-1 items-center justify-center p-6">
               <EmptyErrorState
                 kind="empty"

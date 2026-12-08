@@ -410,6 +410,9 @@ describe('LocalImView', () => {
     await waitFor(() => {
       expect(screen.getByText('未连接到本地 Agent IM 引擎')).toBeInTheDocument();
     });
+    // Must stay full-bleed 3-column workspace (folder rail mounted, ZERO floating centered card)
+    expect(screen.getByLabelText('Agent IM 会话分组')).toBeInTheDocument();
+    expect(document.querySelector('.sf-card')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '前往设置配置' }));
     expect(onOpenSettings).toHaveBeenCalledTimes(1);

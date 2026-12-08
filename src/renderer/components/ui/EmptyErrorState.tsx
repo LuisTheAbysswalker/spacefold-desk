@@ -60,7 +60,7 @@ export function EmptyErrorState({
   description,
   glyph,
   actions,
-  variant = 'card',
+  variant = 'bare',
   size = 'md',
   className = '',
 }: EmptyErrorStateProps): ReactElement {
