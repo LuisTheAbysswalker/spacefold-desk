@@ -216,7 +216,7 @@ export const ImAvatar = memo(function ImAvatar({
           title="Agent 运行中"
           className={`absolute -bottom-0.5 -right-0.5 flex ${dims.dot} items-center justify-center rounded-full bg-sf-bg ring-2 ring-[var(--sf-bg)]`}
         >
-          <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-65" />
+          <span className="absolute inline-flex h-2 w-2 animate-ping motion-reduce:animate-none rounded-full bg-sf-emerald opacity-65" />
           <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sf-emerald" />
         </span>
       ) : hasPendingApproval ? (

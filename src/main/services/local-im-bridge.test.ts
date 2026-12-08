@@ -2,6 +2,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
+  LocalImBriefingProfileSchema,
+  LocalImPatchChatBodySchema,
   validateLocalImUrl,
   type LocalImChat,
   type LocalImMessage,
@@ -544,5 +546,169 @@ describe('LocalImBridgeService', () => {
       expect(actionRes.message).toBe('已全部确认');
       expect(actionRes.feed.kind).toBe('alerts');
     }
+  });
+
+  it('forwards base64 uploadAttachment as raw binary bytes via uploadAttachmentBuffer without JSON re-encoding', async () => {
+    const rawPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    let seenContentType: string | undefined;
+    let seenFilename: string | undefined;
+    let seenBody: Buffer = Buffer.alloc(0);
+
+    const { url } = await startMockAgentServer((req, res) => {
+      if (req.url === '/api/im/v1/attachments' && req.method === 'POST') {
+        seenContentType = req.headers['content-type'];
+        seenFilename =
+          typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : undefined;
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          seenBody = Buffer.concat(chunks);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              attachment: {
+                id: 'att-bin-1',
+                kind: 'image',
+                name: 'photo 1.png',
+                mimeType: 'image/png',
+                sizeBytes: seenBody.length,
+                url: '/api/im/v1/attachments/att-bin-1',
+              },
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+    });
+    bridges.push(bridge);
+
+    const res = await bridge.uploadAttachment({
+      name: 'photo 1.png',
+      mimeType: 'image/png',
+      dataBase64: rawPayload.toString('base64'),
+    });
+    expect(res.ok).toBe(true);
+    expect(seenContentType).toBe('image/png');
+    expect(seenFilename).toBe(encodeURIComponent('photo 1.png'));
+    expect(seenBody.equals(rawPayload)).toBe(true);
+  });
+
+  it('coalesces concurrent refreshStatus calls, protects live SSE state from stale failures, and preserves errorCode', async () => {
+    let statusRequestCount = 0;
+    let failFirstStatus = true;
+    let releaseFirstStatus: (() => void) | null = null;
+    const sseResponses: ServerResponse[] = [];
+
+    const { url } = await startMockAgentServer((req, res) => {
+      if (req.url === '/api/im/v1/status') {
+        statusRequestCount += 1;
+        if (failFirstStatus) {
+          failFirstStatus = false;
+          releaseFirstStatus = () => {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unauthorized', code: 'INVALID_TOKEN' }));
+          };
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: '1.3.0',
+            latestPts: 7,
+            unreadTotal: 0,
+            activeRunsCount: 0,
+          }),
+        );
+        return;
+      }
+      if (req.url === '/api/im/v1/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        sseResponses.push(res);
+        res.write(`event: im_ready\ndata: ${JSON.stringify({ latestPts: 7 })}\n\n`);
+        return;
+      }
+      if (req.url === '/api/im/v1/chats/bad-auth/topics') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Bearer token required', code: 'AUTH_REQUIRED' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+    });
+    bridges.push(bridge);
+
+    // 1. Concurrent refreshStatus() calls in the same generation coalesce to a single HTTP request.
+    const p1 = bridge.refreshStatus();
+    const p2 = bridge.refreshStatus();
+    const p3 = bridge.refreshStatus();
+    await waitForCondition(() => releaseFirstStatus !== null);
+    expect(statusRequestCount).toBe(1);
+    releaseFirstStatus!();
+    const [s1, s2, s3] = await Promise.all([p1, p2, p3]);
+    expect(s1.connected).toBe(false);
+    expect(s1.errorCode).toBe('INVALID_TOKEN');
+    expect(s2.errorCode).toBe('INVALID_TOKEN');
+    expect(s3.errorCode).toBe('INVALID_TOKEN');
+
+    // 2. Structured errorCode is preserved on LocalImResult errors.
+    const authErr = await bridge.listTopics('bad-auth');
+    expect(authErr.ok).toBe(false);
+    if (!authErr.ok) {
+      expect(authErr.statusCode).toBe(401);
+      expect(authErr.errorCode).toBe('AUTH_REQUIRED');
+    }
+
+    // 3. Stale-generation failure never overwrites connected state after reconnect.
+    failFirstStatus = true;
+    releaseFirstStatus = null;
+    const staleRefresh = bridge.refreshStatus();
+    await waitForCondition(() => releaseFirstStatus !== null);
+    const releaseStale = releaseFirstStatus!;
+
+    const reconnected = await bridge.reconnect();
+    expect(reconnected.connected).toBe(true);
+    expect(reconnected.errorCode).toBeNull();
+
+    // Now finish the stale pre-reconnect 401 failure — it must be ignored!
+    releaseStale();
+    await staleRefresh;
+    expect(bridge.getStatus().connected).toBe(true);
+    expect(bridge.getStatus().error).toBeNull();
+    expect(bridge.getStatus().errorCode).toBeNull();
+    expect(sseResponses.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('validates schema contract fixes (lastSentAt on briefing profile and nullable defaultBackend on patch)', () => {
+    const profile = LocalImBriefingProfileSchema.parse({
+      id: 'bp-1',
+      ownerKey: 'owner',
+      enabled: true,
+      cronExpr: '0 8 * * *',
+      lastSentAt: '2026-12-08T08:00:00Z',
+    });
+    expect(profile.lastSentAt).toBe('2026-12-08T08:00:00Z');
+
+    const patch = LocalImPatchChatBodySchema.parse({
+      defaultBackend: null,
+    });
+    expect(patch.defaultBackend).toBeNull();
   });
 });

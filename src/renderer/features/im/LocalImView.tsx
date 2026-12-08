@@ -118,6 +118,7 @@ export const LocalImView = memo(function LocalImView({
   const {
     composerCacheRef,
     handleDeleteChat,
+    handlePatchTopic,
     handleSelectChat,
     handleSendAction,
     handleSendMessage,
@@ -152,11 +153,12 @@ export const LocalImView = memo(function LocalImView({
 
   const handleCopyText = useCallback(
     (text: string, toastLabel = '已复制到剪贴板'): void => {
+      const normalizedLabel = toastLabel.startsWith('已复制') ? toastLabel : `已复制${toastLabel}`;
       void api
         .copyToClipboard(text)
         .then((res) => {
           if (res.ok) {
-            onNotify(toastLabel, 'emerald');
+            onNotify(normalizedLabel, 'emerald');
           } else {
             onNotify(res.message, 'crimson');
           }
@@ -373,6 +375,20 @@ export const LocalImView = memo(function LocalImView({
     }
   }, []);
 
+  const handleReopenSelectedTopic = useCallback((): void => {
+    const topic = selectedTopicRef.current;
+    if (!topic || topic.status !== 'closed') return;
+    void handlePatchTopic({
+      chatId: topic.chatId,
+      topicId: topic.id,
+      status: 'open',
+    }).then((ok) => {
+      if (ok) {
+        onNotify(`已重新打开专题「${topic.title}」`, 'emerald');
+      }
+    });
+  }, [handlePatchTopic, onNotify]);
+
   const handleAskAssistant = useCallback(
     (prompt: string): void => {
       const targetChatId = 'assistant:main';
@@ -400,6 +416,11 @@ export const LocalImView = memo(function LocalImView({
   const managedChannelId = parsedManagedChannel?.success ? parsedManagedChannel.data : null;
 
   const composerDisabled = isDisconnected || store.selectedTopic?.status === 'closed';
+  const composerDisabledReason = isDisconnected
+    ? '与本地 Agent IM 引擎断开连接，恢复连接后可继续发送'
+    : store.selectedTopic?.status === 'closed'
+      ? '该专题已关闭，点击顶部「重新打开」后可继续对话'
+      : null;
   const showFullBleedOfflinePane = !store.initialLoading && isDisconnected && store.chats.length === 0;
   const showTopRecoveryBanner =
     !store.initialLoading && !showFullBleedOfflinePane && (isDisconnected || Boolean(store.errorBanner));
@@ -545,51 +566,76 @@ export const LocalImView = memo(function LocalImView({
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  {!disabledByUser ? (
-                    store.serviceStatus?.projectValid ? (
+                  {disabledByUser ? (
+                    <>
+                      {onOpenSettings ? (
+                        <SpacefoldButton
+                          variant="primary"
+                          size="sm"
+                          icon="astrolabe"
+                          onClick={onOpenSettings}
+                        >
+                          前往设置开启桥接
+                        </SpacefoldButton>
+                      ) : null}
                       <SpacefoldButton
-                        variant="primary"
+                        variant="secondary"
                         size="sm"
-                        icon="pulsarOps"
-                        loading={store.serviceActionBusy || store.serviceStatus.state === 'starting'}
-                        disabled={store.serviceActionBusy || store.reconnecting}
-                        onClick={() => void store.handleStartService()}
+                        icon="orbitalSync"
+                        loading={store.reconnecting}
+                        disabled={store.serviceActionBusy}
+                        onClick={() => void store.handleReconnect()}
                       >
-                        一键启动服务
+                        立即重连
                       </SpacefoldButton>
-                    ) : (
+                    </>
+                  ) : (
+                    <>
+                      {store.serviceStatus?.projectValid ? (
+                        <SpacefoldButton
+                          variant="primary"
+                          size="sm"
+                          icon="pulsarOps"
+                          loading={store.serviceActionBusy || store.serviceStatus.state === 'starting'}
+                          disabled={store.serviceActionBusy || store.reconnecting}
+                          onClick={() => void store.handleStartService()}
+                        >
+                          一键启动服务
+                        </SpacefoldButton>
+                      ) : (
+                        <SpacefoldButton
+                          variant="primary"
+                          size="sm"
+                          icon="pulsarOps"
+                          loading={store.serviceActionBusy}
+                          disabled={store.serviceActionBusy || store.reconnecting}
+                          onClick={() => void store.handlePickAndStartService()}
+                        >
+                          选择项目并启动
+                        </SpacefoldButton>
+                      )}
                       <SpacefoldButton
-                        variant="primary"
+                        variant="secondary"
                         size="sm"
-                        icon="pulsarOps"
-                        loading={store.serviceActionBusy}
-                        disabled={store.serviceActionBusy || store.reconnecting}
-                        onClick={() => void store.handlePickAndStartService()}
+                        icon="orbitalSync"
+                        loading={store.reconnecting}
+                        disabled={store.serviceActionBusy}
+                        onClick={() => void store.handleReconnect()}
                       >
-                        选择项目并启动
+                        立即重连
                       </SpacefoldButton>
-                    )
-                  ) : null}
-                  <SpacefoldButton
-                    variant={disabledByUser ? 'primary' : 'secondary'}
-                    size="sm"
-                    icon="orbitalSync"
-                    loading={store.reconnecting}
-                    disabled={store.serviceActionBusy}
-                    onClick={() => void store.handleReconnect()}
-                  >
-                    立即重连
-                  </SpacefoldButton>
-                  {onOpenSettings ? (
-                    <SpacefoldButton
-                      variant="ghost"
-                      size="sm"
-                      icon="astrolabe"
-                      onClick={onOpenSettings}
-                    >
-                      前往设置配置
-                    </SpacefoldButton>
-                  ) : null}
+                      {onOpenSettings ? (
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="sm"
+                          icon="astrolabe"
+                          onClick={onOpenSettings}
+                        >
+                          前往设置配置
+                        </SpacefoldButton>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               </header>
 
@@ -605,7 +651,10 @@ export const LocalImView = memo(function LocalImView({
                   </div>
                 ) : null}
 
-                <section aria-label="连接参数" className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <section
+                  aria-label="连接参数"
+                  className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3"
+                >
                   <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
                     <p className="text-[11px] font-medium text-sf-muted">目标回环地址</p>
                     <code className="mt-1 block truncate font-mono text-xs text-sf-text">
@@ -642,32 +691,47 @@ export const LocalImView = memo(function LocalImView({
                   </div>
                 </section>
 
-                <section
-                  aria-label="快速启动指引"
-                  className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-3"
-                >
-                  <h3 className="text-xs font-semibold tracking-tight text-sf-text">
-                    桌面一键拉起或手动启动
-                  </h3>
-                  <p className="text-xs leading-relaxed text-sf-muted">
-                    绑定本机 <code className="font-mono text-sf-text">local-im-agent</code>{' '}
-                    项目目录后，可直接点击右上角一键后台启动（退出 Spacefold Desk 后守护进程仍可常驻运行）；也可以在终端手动运行。若服务端配置了{' '}
-                    <code className="font-mono text-sf-text">LOCAL_IM_TOKEN</code> 或{' '}
-                    <code className="font-mono text-sf-text">ADMIN_TOKEN</code>
-                    ，在系统设置的 Agent IM 卡片中填入一次即可加密保存。
-                  </p>
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2.5">
-                    <code className="font-mono text-xs text-sf-text">npm start</code>
-                    <SpacefoldButton
-                      variant="ghost"
-                      size="xs"
-                      icon="holoCopy"
-                      onClick={() => handleCopyText('npm start', '启动命令')}
-                    >
-                      复制命令
-                    </SpacefoldButton>
-                  </div>
-                </section>
+                {disabledByUser ? (
+                  <section
+                    aria-label="开启桌面桥接"
+                    className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-2"
+                  >
+                    <h3 className="text-xs font-semibold tracking-tight text-sf-text">
+                      如何重新启用桌面桥接
+                    </h3>
+                    <p className="text-xs leading-relaxed text-sf-muted">
+                      当前已在设置中手动关闭 Agent IM 桌面桥接。点击右上角「前往设置开启桥接」打开开关后，Spacefold Desk 将自动重新连接本地{' '}
+                      <code className="font-mono text-sf-text">local-im-agent</code> 引擎并恢复会话同步。
+                    </p>
+                  </section>
+                ) : (
+                  <section
+                    aria-label="快速启动指引"
+                    className="border-t border-[var(--sf-border-subtle)] pt-5 space-y-3"
+                  >
+                    <h3 className="text-xs font-semibold tracking-tight text-sf-text">
+                      桌面一键拉起或手动启动
+                    </h3>
+                    <p className="text-xs leading-relaxed text-sf-muted">
+                      绑定本机 <code className="font-mono text-sf-text">local-im-agent</code>{' '}
+                      项目目录后，可直接点击右上角一键后台启动（退出 Spacefold Desk 后守护进程仍可常驻运行）；也可以在终端手动运行。若服务端配置了{' '}
+                      <code className="font-mono text-sf-text">LOCAL_IM_TOKEN</code> 或{' '}
+                      <code className="font-mono text-sf-text">ADMIN_TOKEN</code>
+                      ，在系统设置的 Agent IM 卡片中填入一次即可加密保存。
+                    </p>
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2.5">
+                      <code className="font-mono text-xs text-sf-text">npm start</code>
+                      <SpacefoldButton
+                        variant="ghost"
+                        size="xs"
+                        icon="holoCopy"
+                        onClick={() => handleCopyText('npm start', '已复制启动命令')}
+                      >
+                        复制命令
+                      </SpacefoldButton>
+                    </div>
+                  </section>
+                )}
 
                 <section
                   aria-label="就绪能力概览"
@@ -676,7 +740,7 @@ export const LocalImView = memo(function LocalImView({
                   <h3 className="text-xs font-semibold tracking-tight text-sf-text">
                     连接就绪后自动激活
                   </h3>
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3">
                     <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
                       <p className="text-xs font-semibold text-sf-text">独立助手与专题群</p>
                       <p className="mt-1 text-[11.5px] leading-relaxed text-sf-muted">
@@ -745,6 +809,7 @@ export const LocalImView = memo(function LocalImView({
             </div>
           ) : managedChannelId ? (
             <ImChannelPane
+              key={store.selectedChat.id}
               api={api}
               chat={store.selectedChat}
               channelId={managedChannelId}
@@ -769,6 +834,11 @@ export const LocalImView = memo(function LocalImView({
                 onSelectEffort={handleSelectEffort}
                 onSetWorkspace={handleSetWorkspace}
                 onStopRun={handleStopRun}
+                onReopenTopic={
+                  store.selectedTopic?.status === 'closed'
+                    ? handleReopenSelectedTopic
+                    : undefined
+                }
                 onTogglePin={handleHeaderTogglePin}
                 onToggleMute={handleHeaderToggleMute}
                 onOpenSearch={handleOpenSearch}
@@ -776,6 +846,7 @@ export const LocalImView = memo(function LocalImView({
 
               <ImMessageStream
                 api={api}
+                isActive={isActive}
                 chat={store.selectedChat}
                 topic={store.selectedTopic}
                 messages={store.activeMessages}
@@ -807,6 +878,7 @@ export const LocalImView = memo(function LocalImView({
                 chat={store.selectedChat}
                 topic={store.selectedTopic}
                 disabled={composerDisabled}
+                disabledReason={composerDisabledReason}
                 composerCacheRef={store.composerCacheRef}
                 onSendMessage={store.handleSendMessage}
                 onNotify={onNotify}

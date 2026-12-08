@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -18,7 +19,7 @@ import type {
   LocalImTopic,
   SpacefoldDeskApi,
 } from '../../../shared/types';
-import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { CosmicIcon, EmptyErrorState, SpacefoldButton } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { ImAvatar } from './ImAvatar';
 import type { ImLightboxImage } from './ImFilePreviewModal';
@@ -54,6 +55,7 @@ export interface ImMessageStreamProps {
   readonly loading: boolean;
   readonly loadingMore: boolean;
   readonly hasMore: boolean;
+  readonly isActive?: boolean;
   readonly actionBusy: boolean;
   readonly composerDisabled: boolean;
   readonly highlightedMessageId: string | null;
@@ -96,6 +98,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   loading,
   loadingMore,
   hasMore,
+  isActive = true,
   actionBusy,
   composerDisabled,
   highlightedMessageId,
@@ -117,9 +120,9 @@ export const ImMessageStream = memo(function ImMessageStream({
 }: ImMessageStreamProps): ReactElement {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
-  const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
   const [contextMenu, setContextMenu] = useState<MessageContextMenuState | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -135,8 +138,18 @@ export const ImMessageStream = memo(function ImMessageStream({
 
   const handleOpenMessageContextMenu = useCallback(
     (message: LocalImMessage, event: ReactMouseEvent<HTMLDivElement>): void => {
-      const selectedText =
-        typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : '';
+      let selectedText = '';
+      if (typeof window !== 'undefined') {
+        const selection = window.getSelection();
+        if (
+          selection &&
+          !selection.isCollapsed &&
+          typeof selection.containsNode === 'function' &&
+          selection.containsNode(event.currentTarget, true)
+        ) {
+          selectedText = selection.toString().trim();
+        }
+      }
       const hasSelection = selectedText.length > 0;
       const pos = clampContextMenuPos(event.clientX, event.clientY, 176, hasSelection ? 124 : 88);
       setContextMenu({
@@ -151,8 +164,12 @@ export const ImMessageStream = memo(function ImMessageStream({
 
   const scopeKey = `${chat.id}::${topic?.id ?? ''}`;
   const lastScopeKeyRef = useRef(scopeKey);
+  const prevHeadIdRef = useRef<string | null>(null);
+  const prevTailIdRef = useRef<string | null>(null);
   const lastMessageCountRef = useRef(0);
   const lastTailTextLenRef = useRef(0);
+  const prevScrollHeightRef = useRef(0);
+  const prevScrollTopRef = useRef(0);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto'): void => {
     const el = scrollContainerRef.current;
@@ -164,47 +181,133 @@ export const ImMessageStream = memo(function ImMessageStream({
     }
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
+    setUnseenCount(0);
   }, []);
 
   const handleScroll = useCallback((): void => {
     setContextMenu(null);
     const el = scrollContainerRef.current;
     if (!el) return;
+    prevScrollHeightRef.current = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 120;
     isNearBottomRef.current = nearBottom;
-    setShowScrollBottom(!nearBottom && messages.length > 4);
-  }, [messages.length]);
+    setShowScrollBottom(!nearBottom);
+    if (nearBottom) {
+      setUnseenCount(0);
+    }
+  }, []);
 
-  // Keep scroll glued to the bottom synchronously on scope change or new messages (before paint)
+  // Preserve scroll position on prepend; auto-scroll on scope change, optimistic user send, or tail growth near bottom
   useLayoutEffect(() => {
     const scopeChanged = lastScopeKeyRef.current !== scopeKey;
-    const tail = messages[messages.length - 1];
+    const head = messages[0] ?? null;
+    const tail = messages[messages.length - 1] ?? null;
+    const headId = head?.id ?? null;
+    const tailId = tail?.id ?? null;
     const tailLen = tail ? tail.textMd.length : 0;
-    const grew = messages.length > lastMessageCountRef.current || tailLen !== lastTailTextLenRef.current;
+
+    const prevHeadId = prevHeadIdRef.current;
+    const prevTailId = prevTailIdRef.current;
+    const prevCount = lastMessageCountRef.current;
+    const prevTailLen = lastTailTextLenRef.current;
+
+    const isPrepend =
+      !scopeChanged &&
+      messages.length > prevCount &&
+      prevHeadId !== null &&
+      headId !== prevHeadId &&
+      tailId === prevTailId;
+
+    const isNewOptimisticUserTail =
+      !scopeChanged &&
+      tail !== null &&
+      tailId !== prevTailId &&
+      tail.senderRole === 'user' &&
+      (Boolean(tail._optimistic) || tail.status === 'sending');
+
+    const tailChanged = tailId !== prevTailId || tailLen !== prevTailLen;
+    const appendedAtTail = !scopeChanged && !isPrepend && tailId !== prevTailId && messages.length > prevCount;
 
     lastScopeKeyRef.current = scopeKey;
+    prevHeadIdRef.current = headId;
+    prevTailIdRef.current = tailId;
     lastMessageCountRef.current = messages.length;
     lastTailTextLenRef.current = tailLen;
 
+    const el = scrollContainerRef.current;
+
     if (scopeChanged) {
       scrollToBottom('auto');
-    } else if (grew && isNearBottomRef.current) {
+    } else if (isPrepend) {
+      if (el) {
+        const delta = el.scrollHeight - prevScrollHeightRef.current;
+        if (delta > 0) {
+          el.scrollTop = prevScrollTopRef.current + delta;
+        }
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        isNearBottomRef.current = distanceFromBottom < 120;
+      }
+    } else if (isNewOptimisticUserTail) {
+      scrollToBottom('smooth');
+    } else if ((tailChanged || appendedAtTail) && isNearBottomRef.current) {
       scrollToBottom('auto');
+    } else if (appendedAtTail && !isNearBottomRef.current) {
+      const prevTailIdx = prevTailId ? messages.findIndex((m) => m.id === prevTailId) : -1;
+      const addedCount = prevTailIdx >= 0 ? Math.max(1, messages.length - 1 - prevTailIdx) : 1;
+      setUnseenCount((prev) => prev + addedCount);
+      setShowScrollBottom(true);
+    }
+
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
     }
   }, [messages, scopeKey, scrollToBottom]);
+
+  // Precompute day dividers & bubble grouping so Date.parse doesn't run O(N) on unrelated renders
+  const messageRows = useMemo(() => {
+    const nowMs = Date.now();
+    let previousDayLabel = '';
+    return messages.map((msg, idx) => {
+      const dayLabel = formatImDayLabel(msg.createdAt, nowMs);
+      const showDayDivider = dayLabel.length > 0 && dayLabel !== previousDayLabel;
+      if (dayLabel.length > 0) {
+        previousDayLabel = dayLabel;
+      }
+      const prevMsg = idx > 0 ? messages[idx - 1] : null;
+      const groupedWithPrev = Boolean(
+        prevMsg &&
+          !showDayDivider &&
+          prevMsg.senderRole === msg.senderRole &&
+          prevMsg.msgKind !== 'system' &&
+          msg.msgKind !== 'system' &&
+          prevMsg.msgKind !== 'alert' &&
+          msg.msgKind !== 'alert',
+      );
+      const interactive =
+        msg.status === 'streaming' ||
+        Boolean(msg.card?.showStopButton) ||
+        Boolean(msg.card?.approval) ||
+        Boolean(msg.card?.picker) ||
+        Boolean(msg.card?.retryKey);
+      return { msg, idx, dayLabel, showDayDivider, groupedWithPrev, interactive };
+    });
+  }, [messages]);
 
   // Smoothly follow 60fps typewriter growth without 1-frame downward scroll jitter
   useEffect(() => {
     const contentEl = contentWrapperRef.current;
     if (!contentEl || typeof ResizeObserver !== 'function') return;
     const observer = new ResizeObserver(() => {
+      const scroller = scrollContainerRef.current;
+      if (!scroller) return;
       if (isNearBottomRef.current) {
-        const scroller = scrollContainerRef.current;
-        if (scroller) {
-          scroller.scrollTop = scroller.scrollHeight;
-        }
+        scroller.scrollTop = scroller.scrollHeight;
       }
+      prevScrollHeightRef.current = scroller.scrollHeight;
+      prevScrollTopRef.current = scroller.scrollTop;
     });
     observer.observe(contentEl);
     return () => observer.disconnect();
@@ -276,8 +379,6 @@ export const ImMessageStream = memo(function ImMessageStream({
     );
   }
 
-  let previousDayLabel = '';
-
   return (
     <div className="relative flex-1 min-h-0 overflow-hidden">
       <div
@@ -301,75 +402,56 @@ export const ImMessageStream = memo(function ImMessageStream({
           </div>
         ) : null}
 
-        {messages.map((msg, idx) => {
-          const dayLabel = formatImDayLabel(msg.createdAt);
-          const showDayDivider = dayLabel.length > 0 && dayLabel !== previousDayLabel;
-          if (dayLabel.length > 0) {
-            previousDayLabel = dayLabel;
-          }
-          const prevMsg = idx > 0 ? messages[idx - 1] : null;
-          const groupedWithPrev = Boolean(
-            prevMsg &&
-              !showDayDivider &&
-              prevMsg.senderRole === msg.senderRole &&
-              prevMsg.msgKind !== 'system' &&
-              msg.msgKind !== 'system' &&
-              prevMsg.msgKind !== 'alert' &&
-              msg.msgKind !== 'alert',
-          );
-          return (
-            <Fragment key={msg.id}>
-              {showDayDivider ? (
-                <div className={`flex items-center justify-center ${idx === 0 ? 'pb-3' : 'py-3'}`}>
-                  <span className="rounded-full bg-sf-recessed px-3 py-0.5 text-[11px] font-medium text-sf-muted">
-                    {dayLabel}
-                  </span>
-                </div>
-              ) : null}
-              <div className={idx === 0 || showDayDivider ? '' : groupedWithPrev ? 'mt-1.5' : 'mt-3.5'}>
-                <ImMessageBubble
-                  api={api}
-                  message={msg}
-                  groupedWithPrev={groupedWithPrev}
-                  highlighted={highlightedMessageId === msg.id}
-                  actionBusy={actionBusy}
-                  imageCacheRef={imageCacheRef}
-                  onOpenContextMenu={handleOpenMessageContextMenu}
-                  onJumpToMessage={onJumpToMessage}
-                  onCopyText={onCopyText}
-                  onOpenUrl={onOpenUrl}
-                  onOpenFileChip={onOpenFileChip}
-                  onOpenLightbox={onOpenLightbox}
-                  onApprovalDecision={onApprovalDecision}
-                  onPickerSelectModel={onPickerSelectModel}
-                  onPickerSelectEffort={onPickerSelectEffort}
-                  onRetryAction={onRetryAction}
-                  onStopRun={onStopRun}
-                />
+        {messageRows.map(({ msg, idx, dayLabel, showDayDivider, groupedWithPrev, interactive }) => (
+          <Fragment key={msg.id}>
+            {showDayDivider ? (
+              <div className={`flex items-center justify-center ${idx === 0 ? 'pb-3' : 'py-3'}`}>
+                <span className="rounded-full bg-sf-recessed px-3 py-0.5 text-[11px] font-medium text-sf-muted">
+                  {dayLabel}
+                </span>
               </div>
-            </Fragment>
-          );
-        })}
-
-        {loadingMore ? (
-          <div className="flex justify-center py-2">
-            <SpacefoldOrb size={16} />
-          </div>
-        ) : null}
-
-        <div ref={bottomSentinelRef} className="h-1" />
+            ) : null}
+            <div className={idx === 0 || showDayDivider ? '' : groupedWithPrev ? 'mt-1.5' : 'mt-3.5'}>
+              <ImMessageBubble
+                api={api}
+                message={msg}
+                groupedWithPrev={groupedWithPrev}
+                isActive={isActive}
+                highlighted={highlightedMessageId === msg.id}
+                actionBusy={interactive ? actionBusy : false}
+                imageCacheRef={imageCacheRef}
+                onOpenContextMenu={handleOpenMessageContextMenu}
+                onJumpToMessage={onJumpToMessage}
+                onCopyText={onCopyText}
+                onOpenUrl={onOpenUrl}
+                onOpenFileChip={onOpenFileChip}
+                onOpenLightbox={onOpenLightbox}
+                onApprovalDecision={onApprovalDecision}
+                onPickerSelectModel={onPickerSelectModel}
+                onPickerSelectEffort={onPickerSelectEffort}
+                onRetryAction={onRetryAction}
+                onStopRun={onStopRun}
+              />
+            </div>
+          </Fragment>
+        ))}
         </div>
       </div>
 
-      {/* Circular Telegram-Style Floating Scroll-to-Bottom Button */}
+      {/* Circular Telegram-Style Floating Scroll-to-Bottom Button (opaque hover + unseen badge) */}
       {showScrollBottom ? (
         <button
           type="button"
           onClick={() => scrollToBottom('smooth')}
-          aria-label="滚动到底部"
+          aria-label={unseenCount > 0 ? `滚动到底部（${unseenCount} 条新消息）` : '滚动到底部'}
           title="回到底部"
-          className="sf-popover absolute bottom-4 right-5 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--sf-border-strong)] text-sf-text shadow-sf-card transition hover:bg-sf-accent-soft active:scale-95"
+          className="sf-popover absolute bottom-4 right-5 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--sf-border-strong)] text-sf-text shadow-sf-card transition hover:border-[var(--sf-accent)] hover:brightness-95 dark:hover:brightness-125 active:scale-95"
         >
+          {unseenCount > 0 ? (
+            <span className="absolute -top-1.5 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-accent px-1 text-[9.5px] font-semibold leading-none text-sf-on-accent shadow-sm sf-tabular">
+              {unseenCount > 99 ? '99+' : unseenCount}
+            </span>
+          ) : null}
           <svg
             width="16"
             height="16"

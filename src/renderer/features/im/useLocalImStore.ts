@@ -11,6 +11,7 @@ import {
   type LocalImCreateTopicInput,
   type LocalImFolder,
   type LocalImMessage,
+  type LocalImPatchTopicInput,
   type LocalImPtsEvent,
   type LocalImPushEvent,
   type LocalImReactionState,
@@ -41,8 +42,37 @@ import {
   sortTopicsTelegramStyle,
   type ImComposerCache,
   type ImDisplayMessage,
+  type ImDraftEntry,
   type ImFolderCounts,
 } from './im-ui-utils';
+
+const EMPTY_MESSAGES: ImDisplayMessage[] = [];
+const DRAFT_PREVIEW_DEBOUNCE_MS = 350;
+const MAX_SEEN_MESSAGE_IDS = 5000;
+const MAX_BUFFERED_PTS_EVENTS = 500;
+const SYNC_RETRY_DELAY_MS = 250;
+
+function recordSeenMessageId(set: Set<string>, id: string): void {
+  if (set.has(id)) return;
+  set.add(id);
+  if (set.size > MAX_SEEN_MESSAGE_IDS) {
+    const excess = set.size - MAX_SEEN_MESSAGE_IDS;
+    const iter = set.values();
+    for (let i = 0; i < excess; i += 1) {
+      const oldest = iter.next().value;
+      if (oldest !== undefined) {
+        set.delete(oldest);
+      }
+    }
+  }
+}
+
+function pushBoundedPtsEvent(buffer: LocalImPtsEvent[], event: LocalImPtsEvent): void {
+  buffer.push(event);
+  if (buffer.length > MAX_BUFFERED_PTS_EVENTS) {
+    buffer.splice(0, buffer.length - MAX_BUFFERED_PTS_EVENTS);
+  }
+}
 
 export interface ImFocusTarget {
   readonly chatId: string;
@@ -130,7 +160,9 @@ export function useLocalImStore({
   const [hasMoreByScope, setHasMoreByScope] = useState<Record<string, boolean>>({});
   const [sessionByScope, setSessionByScope] = useState<Record<string, LocalImSessionRuntime>>({});
   const [loadingMessages, setLoadingMessages] = useState(false);
-  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadingEarlierScopes, setLoadingEarlierScopes] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [actionBusy, setActionBusy] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
 
@@ -151,12 +183,24 @@ export function useLocalImStore({
 
   // Sync & race-control refs
   const latestPtsRef = useRef<number>(0);
+  const hasInitializedPtsRef = useRef<boolean>(false);
+  const hydrateInFlightRef = useRef<Promise<void> | null>(null);
   const syncInFlightRef = useRef<boolean>(false);
+  const syncRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bufferedPtsEventsRef = useRef<LocalImPtsEvent[]>([]);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const pendingReactionsByMsgIdRef = useRef<Map<string, LocalImReactionState>>(new Map());
   const streamingScopesRef = useRef<Set<string>>(new Set());
   const selectionTokenRef = useRef<number>(0);
+  const actionInFlightRef = useRef<boolean>(false);
+  const loadTopicsSeqRef = useRef<number>(0);
+  const loadTopicsSeqByChatRef = useRef<Map<string, number>>(new Map());
+  const loadingEarlierScopesRef = useRef<Set<string>>(new Set());
+  const appliedTopicReadRef = useRef<
+    Map<string, { readonly readSeq: number; readonly unreadCount: number }>
+  >(new Map());
+  const applyPtsEventRef = useRef<(event: LocalImPtsEvent) => void>(() => undefined);
+  const syncIncrementalRef = useRef<() => Promise<void>>(async () => undefined);
 
   const mountedRef = useRef(true);
   const isActiveRef = useRef(isActive);
@@ -167,32 +211,63 @@ export function useLocalImStore({
   selectedTopicIdRef.current = selectedTopicId;
   const chatsRef = useRef<LocalImChat[]>(chats);
   chatsRef.current = chats;
+  const topicsByChatIdRef = useRef<Record<string, LocalImTopic[]>>(topicsByChatId);
+  topicsByChatIdRef.current = topicsByChatId;
   const messagesByScopeRef = useRef<Record<string, ImDisplayMessage[]>>(messagesByScope);
   messagesByScopeRef.current = messagesByScope;
-  const loadingEarlierRef = useRef<boolean>(loadingEarlier);
-  loadingEarlierRef.current = loadingEarlier;
+  const localDraftTextByScopeRef = useRef<Record<string, string>>(localDraftTextByScope);
+  localDraftTextByScopeRef.current = localDraftTextByScope;
+  const draftPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadScopeSeqRef = useRef<number>(0);
   const ftsSeqRef = useRef<number>(0);
 
-  // Keep lightweight draft preview map synced with shallow-equality guard (avoids re-render storms)
+  const flushDraftPreviews = useCallback((): void => {
+    if (draftPreviewTimerRef.current !== null) {
+      clearTimeout(draftPreviewTimerRef.current);
+      draftPreviewTimerRef.current = null;
+    }
+    if (!mountedRef.current) return;
+    const cache = composerCacheRef.current;
+    const next: Record<string, string> = {};
+    for (const [key, entry] of Object.entries(cache.draftsByScope)) {
+      next[key] = entry.text;
+    }
+    setLocalDraftTextByScope((prev) => (areStringRecordsEqual(prev, next) ? prev : next));
+  }, []);
+
+  // Debounce draft preview sync (~350ms) so typing in composer doesn't re-render LocalImView + ImChatList
+  // on every keystroke; flushes immediately on draft clear, scope switch, or deletion.
   // Stores explicit '' for cleared scopes so sidebar never falls back to stale server draftText.
   useEffect(() => {
     const cache = composerCacheRef.current;
     const syncDraftPreviews = (): void => {
-      const next: Record<string, string> = {};
-      for (const [key, entry] of Object.entries(cache.draftsByScope)) {
-        next[key] = entry.text;
+      const prevMap = localDraftTextByScopeRef.current;
+      for (const [key, prevText] of Object.entries(prevMap)) {
+        if (prevText && !cache.draftsByScope[key]?.text) {
+          flushDraftPreviews();
+          return;
+        }
       }
-      setLocalDraftTextByScope((prev) => (areStringRecordsEqual(prev, next) ? prev : next));
+      if (draftPreviewTimerRef.current !== null) {
+        clearTimeout(draftPreviewTimerRef.current);
+      }
+      draftPreviewTimerRef.current = setTimeout(() => {
+        draftPreviewTimerRef.current = null;
+        flushDraftPreviews();
+      }, DRAFT_PREVIEW_DEBOUNCE_MS);
     };
     cache.listeners.add(syncDraftPreviews);
     return () => {
       cache.listeners.delete(syncDraftPreviews);
+      if (draftPreviewTimerRef.current !== null) {
+        clearTimeout(draftPreviewTimerRef.current);
+        draftPreviewTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [flushDraftPreviews]);
 
-  // Flush all pending draft timers on unmount
+  // Flush all pending draft timers & clear scheduled timers on unmount
   useEffect(() => {
     mountedRef.current = true;
     const cache = composerCacheRef.current;
@@ -200,10 +275,126 @@ export function useLocalImStore({
       mountedRef.current = false;
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (draftPreviewTimerRef.current !== null) {
+        clearTimeout(draftPreviewTimerRef.current);
+        draftPreviewTimerRef.current = null;
+      }
+      if (syncRetryTimerRef.current !== null) {
+        clearTimeout(syncRetryTimerRef.current);
+        syncRetryTimerRef.current = null;
       }
       flushAllPendingImDrafts(api.im, cache);
     };
   }, [api.im]);
+
+  const purgeChatLocalState = useCallback(
+    (chatId: string): void => {
+      const prefix = `${chatId}::`;
+      setMessagesByScope((prev) => {
+        let changed = false;
+        const next: Record<string, ImDisplayMessage[]> = {};
+        for (const [key, val] of Object.entries(prev)) {
+          if (key.startsWith(prefix)) {
+            changed = true;
+          } else {
+            next[key] = val;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setHasMoreByScope((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [key, val] of Object.entries(prev)) {
+          if (key.startsWith(prefix)) {
+            changed = true;
+          } else {
+            next[key] = val;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setSessionByScope((prev) => {
+        let changed = false;
+        const next: Record<string, LocalImSessionRuntime> = {};
+        for (const [key, val] of Object.entries(prev)) {
+          if (key.startsWith(prefix)) {
+            changed = true;
+          } else {
+            next[key] = val;
+          }
+        }
+        return changed ? next : prev;
+      });
+      for (const scope of Array.from(streamingScopesRef.current)) {
+        if (scope.startsWith(prefix)) {
+          streamingScopesRef.current.delete(scope);
+        }
+      }
+      for (const scope of Array.from(loadingEarlierScopesRef.current)) {
+        if (scope.startsWith(prefix)) {
+          loadingEarlierScopesRef.current.delete(scope);
+        }
+      }
+      setLoadingEarlierScopes((prev) => {
+        let changed = false;
+        for (const s of prev) {
+          if (s.startsWith(prefix)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        const next = new Set(prev);
+        for (const s of next) {
+          if (s.startsWith(prefix)) next.delete(s);
+        }
+        return next;
+      });
+      for (const scope of Array.from(appliedTopicReadRef.current.keys())) {
+        if (scope.startsWith(prefix)) {
+          appliedTopicReadRef.current.delete(scope);
+        }
+      }
+      const cache = composerCacheRef.current;
+      for (const [scope, timer] of Array.from(cache.pendingSaveTimers.entries())) {
+        if (scope.startsWith(prefix)) {
+          clearTimeout(timer);
+          cache.pendingSaveTimers.delete(scope);
+        }
+      }
+      let draftsChanged = false;
+      const nextDrafts: Record<string, ImDraftEntry> = {};
+      for (const [key, val] of Object.entries(cache.draftsByScope)) {
+        if (key.startsWith(prefix)) {
+          draftsChanged = true;
+        } else {
+          nextDrafts[key] = val;
+        }
+      }
+      if (draftsChanged) {
+        cache.draftsByScope = nextDrafts;
+      }
+      for (const key of Object.keys(cache.lastLocalEditAtByScope)) {
+        if (key.startsWith(prefix)) {
+          delete cache.lastLocalEditAtByScope[key];
+        }
+      }
+      for (const scope of Array.from(cache.sendingScopes)) {
+        if (scope.startsWith(prefix)) cache.sendingScopes.delete(scope);
+      }
+      for (const scope of Array.from(cache.uploadingScopes)) {
+        if (scope.startsWith(prefix)) cache.uploadingScopes.delete(scope);
+      }
+      if (draftsChanged) {
+        notifyImComposerCache(cache);
+      }
+      flushDraftPreviews();
+    },
+    [flushDraftPreviews],
+  );
 
   const highlightMessage = useCallback((messageId: string): void => {
     setHighlightState((prev) => ({ id: messageId, nonce: prev.nonce + 1 }));
@@ -218,6 +409,67 @@ export function useLocalImStore({
     }, 2400);
   }, []);
 
+  const applyReadCursorUpdate = useCallback(
+    (chatId: string, topicId: string | null, unreadCount: number, readSeq?: number): void => {
+      if (topicId) {
+        const scope = chatScopeKey(chatId, topicId);
+        const existingTopic = topicsByChatIdRef.current[chatId]?.find((t) => t.id === topicId);
+        const applied = appliedTopicReadRef.current.get(scope);
+        const effectiveReadSeq = Math.max(existingTopic?.readSeq ?? 0, applied?.readSeq ?? 0);
+        if (readSeq !== undefined && readSeq < effectiveReadSeq) {
+          return;
+        }
+        const effectivePrevUnread = applied?.unreadCount ?? existingTopic?.unreadCount ?? 0;
+        const unreadDelta = Math.max(0, effectivePrevUnread - unreadCount);
+        const nextReadSeq = readSeq !== undefined ? Math.max(effectiveReadSeq, readSeq) : effectiveReadSeq;
+        appliedTopicReadRef.current.set(scope, { readSeq: nextReadSeq, unreadCount });
+
+        setTopicsByChatId((prev) => {
+          const list = prev[chatId];
+          if (!list) return prev;
+          let changed = false;
+          const nextList = list.map((t) => {
+            if (t.id !== topicId) return t;
+            if (readSeq !== undefined && readSeq < t.readSeq) return t;
+            const resolvedReadSeq = readSeq !== undefined ? Math.max(t.readSeq, readSeq) : t.readSeq;
+            if (t.unreadCount === unreadCount && t.readSeq === resolvedReadSeq) return t;
+            changed = true;
+            return { ...t, unreadCount, readSeq: resolvedReadSeq };
+          });
+          return changed ? { ...prev, [chatId]: nextList } : prev;
+        });
+
+        if (unreadDelta > 0) {
+          setChats((prev) => {
+            let changed = false;
+            const nextChats = prev.map((c) => {
+              if (c.id !== chatId) return c;
+              const nextUnread = Math.max(0, c.unreadCount - unreadDelta);
+              if (nextUnread === c.unreadCount) return c;
+              changed = true;
+              return { ...c, unreadCount: nextUnread };
+            });
+            return changed ? nextChats : prev;
+          });
+        }
+      } else {
+        setChats((prev) => {
+          let changed = false;
+          const nextChats = prev.map((c) => {
+            if (c.id !== chatId) return c;
+            if (readSeq !== undefined && readSeq < c.readSeq) return c;
+            const resolvedReadSeq = readSeq !== undefined ? Math.max(c.readSeq, readSeq) : c.readSeq;
+            if (c.unreadCount === unreadCount && c.readSeq === resolvedReadSeq) return c;
+            changed = true;
+            return { ...c, unreadCount, readSeq: resolvedReadSeq };
+          });
+          return changed ? nextChats : prev;
+        });
+      }
+    },
+    [],
+  );
+
   const markScopeRead = useCallback(
     (chatId: string, topicId: string | null, readSeq: number): void => {
       if (readSeq <= 0) return;
@@ -228,42 +480,58 @@ export function useLocalImStore({
           readSeq,
         })
         .then((res) => {
-          if (!mountedRef.current) return;
-          if (!res.ok) {
-            return;
-          }
-          if (topicId) {
-            setTopicsByChatId((prev) => {
-              const list = prev[chatId];
-              if (!list) return prev;
-              return {
-                ...prev,
-                [chatId]: list.map((t) =>
-                  t.id === topicId ? { ...t, unreadCount: res.unreadCount, readSeq } : t,
-                ),
-              };
-            });
-          } else {
-            setChats((prev) =>
-              prev.map((c) =>
-                c.id === chatId ? { ...c, unreadCount: res.unreadCount, readSeq } : c,
-              ),
-            );
-          }
+          if (!mountedRef.current || !res.ok) return;
+          applyReadCursorUpdate(chatId, topicId, res.unreadCount, readSeq);
         })
         .catch(() => undefined);
     },
-    [api.im],
+    [api.im, applyReadCursorUpdate],
   );
+
+  // When returning to the Agent IM tab, mark the currently viewed scope read if unseen canonical messages exist
+  const prevIsActiveRef = useRef<boolean>(isActive);
+  useEffect(() => {
+    const wasActive = prevIsActiveRef.current;
+    prevIsActiveRef.current = isActive;
+    if (!isActive || wasActive) return;
+    const chatId = selectedChatIdRef.current;
+    if (!chatId) return;
+    const topicId = selectedTopicIdRef.current;
+    const scope = chatScopeKey(chatId, topicId);
+    const list = messagesByScopeRef.current[scope];
+    if (!list || list.length === 0) return;
+    let maxCanonical = 0;
+    for (const m of list) {
+      if (!m._optimistic && !m._isStreamPlaceholder && m.seq > maxCanonical) {
+        maxCanonical = m.seq;
+      }
+    }
+    if (maxCanonical <= 0) return;
+    const currentReadSeq = topicId
+      ? (topicsByChatIdRef.current[chatId]?.find((t) => t.id === topicId)?.readSeq ?? 0)
+      : (chatsRef.current.find((c) => c.id === chatId)?.readSeq ?? 0);
+    if (maxCanonical > currentReadSeq) {
+      markScopeRead(chatId, topicId, maxCanonical);
+    }
+  }, [isActive, markScopeRead]);
 
   const loadTopicsForForum = useCallback(
     async (chatId: string): Promise<LocalImTopic[]> => {
+      const reqSeq = ++loadTopicsSeqRef.current;
+      loadTopicsSeqByChatRef.current.set(chatId, reqSeq);
       setLoadingTopics(true);
       try {
         const res = await api.im.listTopics(chatId);
-        if (!mountedRef.current) return [];
+        if (!mountedRef.current || loadTopicsSeqByChatRef.current.get(chatId) !== reqSeq) {
+          return [];
+        }
         if (res.ok) {
           const sorted = sortTopicsTelegramStyle(res.topics);
+          const prefix = `${chatId}::`;
+          for (const key of Array.from(appliedTopicReadRef.current.keys())) {
+            if (key.startsWith(prefix)) appliedTopicReadRef.current.delete(key);
+          }
+          topicsByChatIdRef.current = { ...topicsByChatIdRef.current, [chatId]: sorted };
           setTopicsByChatId((prev) => ({ ...prev, [chatId]: sorted }));
           for (const topic of sorted) {
             if (topic.draftText) {
@@ -280,12 +548,12 @@ export function useLocalImStore({
         setErrorBanner(res.message);
         return [];
       } catch (error: unknown) {
-        if (mountedRef.current) {
+        if (mountedRef.current && loadTopicsSeqByChatRef.current.get(chatId) === reqSeq) {
           setErrorBanner(getErrorMessage(error, '加载专题列表失败'));
         }
         return [];
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && loadTopicsSeqRef.current === reqSeq) {
           setLoadingTopics(false);
         }
       }
@@ -309,12 +577,12 @@ export function useLocalImStore({
         if (res.ok) {
           // NOTE: Do NOT advance latestPtsRef from single-scope HTTP getMessages (U1)
           for (const msg of res.messages) {
-            seenMessageIdsRef.current.add(msg.id);
+            recordSeenMessageId(seenMessageIdsRef.current, msg.id);
           }
           // Merge into existing scope list so in-flight SSE messages & earlier pages survive (U5),
           // while pruning any stale terminal ephemeral placeholders that never got a canonical row.
           setMessagesByScope((prev) => {
-            let merged: ImDisplayMessage[] = (prev[scope] ?? []).filter(
+            let merged: ImDisplayMessage[] = (prev[scope] ?? EMPTY_MESSAGES).filter(
               (m) => !(m._isStreamPlaceholder && m.status !== 'streaming'),
             );
             for (const msg of res.messages) {
@@ -335,6 +603,46 @@ export function useLocalImStore({
             [scope]: prev[scope] === false ? false : res.hasMore,
           }));
           setSessionByScope((prev) => ({ ...prev, [scope]: res.session }));
+
+          // Reconcile streamingScopesRef with authoritative session runtime status
+          const sessionRunning = res.session.status === 'running';
+          if (sessionRunning) {
+            streamingScopesRef.current.add(scope);
+          } else {
+            streamingScopesRef.current.delete(scope);
+          }
+          const chatPrefix = `${chatId}::`;
+          const chatStillRunning = Array.from(streamingScopesRef.current).some((s) =>
+            s.startsWith(chatPrefix),
+          );
+          if (topicId) {
+            setTopicsByChatId((prev) => {
+              const list = prev[chatId];
+              if (!list) return prev;
+              let changed = false;
+              const nextList = list.map((t) => {
+                if (t.id === topicId && t.isRunning !== sessionRunning) {
+                  changed = true;
+                  return { ...t, isRunning: sessionRunning };
+                }
+                return t;
+              });
+              return changed ? { ...prev, [chatId]: nextList } : prev;
+            });
+          } else {
+            setChats((prev) => {
+              let changed = false;
+              const nextChats = prev.map((c) => {
+                if (c.id === chatId && c.isRunning !== chatStillRunning) {
+                  changed = true;
+                  return { ...c, isRunning: chatStillRunning };
+                }
+                return c;
+              });
+              return changed ? nextChats : prev;
+            });
+          }
+
           setErrorBanner(null);
 
           const maxSeq = res.messages.reduce((acc, m) => Math.max(acc, m.seq), 0);
@@ -361,67 +669,107 @@ export function useLocalImStore({
 
   const hydrateChats = useCallback(
     async (preferredSelectChatId?: string | null): Promise<void> => {
-      const bootToken = selectionTokenRef.current;
-      setLoadingChats(true);
-      try {
-        const res = await api.im.listChats('all');
-        if (!mountedRef.current) return;
-        if (res.ok) {
-          // Advance cursor to snapshot's latestPts so reconnect/cold hydrate never double-counts via sync
-          latestPtsRef.current = Math.max(latestPtsRef.current, res.latestPts);
-          const sorted = sortChatsTelegramStyle(res.chats);
-          setChats(sorted);
-          setHasHydratedChats(true);
-          for (const chat of sorted) {
-            if (chat.draftText) {
-              applyRemoteImDraftUpdate(composerCacheRef.current, chat.id, null, chat.draftText);
-            }
-          }
-          setErrorBanner(null);
-
-          // Respect any user/notification selection that occurred while listChats was in flight (U4)
-          if (selectionTokenRef.current !== bootToken) {
-            return;
-          }
-
-          const currentSelected = preferredSelectChatId ?? selectedChatIdRef.current;
-          const stillExists = currentSelected && sorted.some((c) => c.id === currentSelected);
-          if (!stillExists && sorted.length > 0) {
-            const mainOrFirst =
-              sorted.find((c) => c.id === 'assistant:main') ??
-              sorted.find((c) => c.kind !== 'forum') ??
-              sorted[0]!;
-            const nextToken = ++selectionTokenRef.current;
-            selectedChatIdRef.current = mainOrFirst.id;
-            setSelectedChatId(mainOrFirst.id);
-            if (mainOrFirst.kind === 'forum') {
-              setDrilledForumChatId(mainOrFirst.id);
-              selectedTopicIdRef.current = null;
-              setSelectedTopicId(null);
-              const topics = await loadTopicsForForum(mainOrFirst.id);
-              if (!mountedRef.current || selectionTokenRef.current !== nextToken) return;
-              if (topics.length > 0) {
-                selectedTopicIdRef.current = topics[0]!.id;
-                setSelectedTopicId(topics[0]!.id);
-                void loadMessagesForScope(mainOrFirst.id, topics[0]!.id);
+      if (hydrateInFlightRef.current && !preferredSelectChatId) {
+        return hydrateInFlightRef.current;
+      }
+      const run = (async (): Promise<void> => {
+        const bootToken = selectionTokenRef.current;
+        setLoadingChats(true);
+        try {
+          const res = await api.im.listChats('all');
+          if (!mountedRef.current) return;
+          if (res.ok) {
+            // Advance cursor to snapshot's latestPts so reconnect/cold hydrate never double-counts via sync
+            latestPtsRef.current = Math.max(latestPtsRef.current, res.latestPts);
+            hasInitializedPtsRef.current = true;
+            streamingScopesRef.current.clear();
+            appliedTopicReadRef.current.clear();
+            const sorted = sortChatsTelegramStyle(res.chats);
+            setChats(sorted);
+            setHasHydratedChats(true);
+            for (const chat of sorted) {
+              if (chat.draftText) {
+                applyRemoteImDraftUpdate(composerCacheRef.current, chat.id, null, chat.draftText);
               }
-            } else {
-              setDrilledForumChatId(null);
-              selectedTopicIdRef.current = null;
-              setSelectedTopicId(null);
-              void loadMessagesForScope(mainOrFirst.id, null);
             }
+            setErrorBanner(null);
+
+            // Drain any im_pts events buffered while initial hydration was in flight
+            if (bufferedPtsEventsRef.current.length > 0) {
+              const pending = bufferedPtsEventsRef.current.splice(0);
+              pending.sort((a, b) => a.pts - b.pts);
+              let needsSync = false;
+              for (let i = 0; i < pending.length; i += 1) {
+                const ev = pending[i]!;
+                if (ev.pts <= latestPtsRef.current) continue;
+                if (ev.pts === latestPtsRef.current + 1) {
+                  applyPtsEventRef.current(ev);
+                } else {
+                  for (let j = i; j < pending.length; j += 1) {
+                    pushBoundedPtsEvent(bufferedPtsEventsRef.current, pending[j]!);
+                  }
+                  needsSync = true;
+                  break;
+                }
+              }
+              if (needsSync) {
+                void syncIncrementalRef.current();
+              }
+            }
+
+            // Respect any user/notification selection that occurred while listChats was in flight (U4)
+            if (selectionTokenRef.current !== bootToken) {
+              return;
+            }
+
+            const currentSelected = preferredSelectChatId ?? selectedChatIdRef.current;
+            const stillExists = currentSelected && sorted.some((c) => c.id === currentSelected);
+            if (!stillExists && sorted.length > 0) {
+              const mainOrFirst =
+                sorted.find((c) => c.id === 'assistant:main') ??
+                sorted.find((c) => c.kind !== 'forum') ??
+                sorted[0]!;
+              const nextToken = ++selectionTokenRef.current;
+              selectedChatIdRef.current = mainOrFirst.id;
+              setSelectedChatId(mainOrFirst.id);
+              if (mainOrFirst.kind === 'forum') {
+                setDrilledForumChatId(mainOrFirst.id);
+                selectedTopicIdRef.current = null;
+                setSelectedTopicId(null);
+                const topics = await loadTopicsForForum(mainOrFirst.id);
+                if (!mountedRef.current || selectionTokenRef.current !== nextToken) return;
+                if (topics.length > 0) {
+                  selectedTopicIdRef.current = topics[0]!.id;
+                  setSelectedTopicId(topics[0]!.id);
+                  void loadMessagesForScope(mainOrFirst.id, topics[0]!.id);
+                }
+              } else {
+                setDrilledForumChatId(null);
+                selectedTopicIdRef.current = null;
+                setSelectedTopicId(null);
+                void loadMessagesForScope(mainOrFirst.id, null);
+              }
+            }
+          } else {
+            setErrorBanner(res.message);
           }
-        } else {
-          setErrorBanner(res.message);
+        } catch (error: unknown) {
+          if (mountedRef.current) {
+            setErrorBanner(getErrorMessage(error, '加载会话列表失败'));
+          }
+        } finally {
+          if (mountedRef.current) {
+            setLoadingChats(false);
+          }
         }
-      } catch (error: unknown) {
-        if (mountedRef.current) {
-          setErrorBanner(getErrorMessage(error, '加载会话列表失败'));
-        }
+      })();
+
+      hydrateInFlightRef.current = run;
+      try {
+        await run;
       } finally {
-        if (mountedRef.current) {
-          setLoadingChats(false);
+        if (hydrateInFlightRef.current === run) {
+          hydrateInFlightRef.current = null;
         }
       }
     },
@@ -461,6 +809,7 @@ export function useLocalImStore({
             delete next[chatId];
             return next;
           });
+          purgeChatLocalState(chatId);
           if (selectedChatIdRef.current === chatId) {
             selectionTokenRef.current += 1;
             selectedChatIdRef.current = null;
@@ -498,7 +847,10 @@ export function useLocalImStore({
                 (m) => m.id === msg.id && !m._isStreamPlaceholder && !m._optimistic,
               ) ??
                 false);
-            seenMessageIdsRef.current.add(msg.id);
+            recordSeenMessageId(seenMessageIdsRef.current, msg.id);
+            if (eventType === 'message_created') {
+              appliedTopicReadRef.current.delete(msgScope);
+            }
 
             const bufferedReaction = pendingReactionsByMsgIdRef.current.get(msg.id);
             const hydratedMsg =
@@ -510,7 +862,7 @@ export function useLocalImStore({
             }
 
             setMessagesByScope((prev) => {
-              const existing = prev[msgScope] ?? [];
+              const existing = prev[msgScope] ?? EMPTY_MESSAGES;
               return {
                 ...prev,
                 [msgScope]: reconcileCanonicalMessage(existing, hydratedMsg),
@@ -523,12 +875,65 @@ export function useLocalImStore({
                 (msg.status === 'final' || msg.status === 'aborted' || msg.status === 'failed')) ||
               (msg.senderRole === 'system' && msg.status === 'aborted');
             let nextChatRunning: boolean | undefined;
-            if (isTerminalAssistant && streamingScopesRef.current.has(msgScope)) {
+            if (isTerminalAssistant) {
               streamingScopesRef.current.delete(msgScope);
               const chatPrefix = `${msg.chatId}::`;
               nextChatRunning = Array.from(streamingScopesRef.current).some((s) =>
                 s.startsWith(chatPrefix),
               );
+            }
+
+            // Keep sessionByScope synced with approval & terminal lifecycle so header badges never stick
+            const approvalCard = msg.card?.approval;
+            if (approvalCard || isTerminalAssistant) {
+              setSessionByScope((prev) => {
+                const existingSession = prev[msgScope];
+                if (!existingSession) return prev;
+                let nextStatus = existingSession.status;
+                let nextApprovalState = existingSession.approvalState;
+
+                if (approvalCard) {
+                  if (approvalCard.status === 'pending') {
+                    nextStatus = 'awaiting_approval';
+                    nextApprovalState = 'awaiting_approval';
+                  } else {
+                    nextApprovalState = approvalCard.status === 'approved' ? 'approved' : 'none';
+                    if (nextStatus === 'awaiting_approval') {
+                      nextStatus =
+                        approvalCard.status === 'approved' &&
+                        streamingScopesRef.current.has(msgScope)
+                          ? 'running'
+                          : 'idle';
+                    }
+                  }
+                } else if (isTerminalAssistant) {
+                  if (
+                    (msg.senderRole === 'system' && msg.status === 'aborted') ||
+                    msg.status === 'aborted' ||
+                    msg.status === 'failed'
+                  ) {
+                    nextStatus = 'idle';
+                    nextApprovalState = 'none';
+                  } else if (nextStatus === 'running') {
+                    nextStatus = 'idle';
+                  }
+                }
+
+                if (
+                  nextStatus === existingSession.status &&
+                  nextApprovalState === existingSession.approvalState
+                ) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  [msgScope]: {
+                    ...existingSession,
+                    status: nextStatus,
+                    approvalState: nextApprovalState,
+                  },
+                };
+              });
             }
 
             const isViewingThisScope =
@@ -664,28 +1069,7 @@ export function useLocalImStore({
           const rec = asRecord(payload);
           const unreadCount = typeof rec?.unreadCount === 'number' ? rec.unreadCount : 0;
           const readSeq = typeof rec?.readSeq === 'number' ? rec.readSeq : undefined;
-          if (topicId) {
-            setTopicsByChatId((prev) => {
-              const list = prev[chatId];
-              if (!list) return prev;
-              return {
-                ...prev,
-                [chatId]: list.map((t) =>
-                  t.id === topicId
-                    ? { ...t, unreadCount, readSeq: readSeq ?? t.readSeq }
-                    : t,
-                ),
-              };
-            });
-          } else {
-            setChats((prev) =>
-              prev.map((c) =>
-                c.id === chatId
-                  ? { ...c, unreadCount, readSeq: readSeq ?? c.readSeq }
-                  : c,
-              ),
-            );
-          }
+          applyReadCursorUpdate(chatId, topicId ?? null, unreadCount, readSeq);
           break;
         }
 
@@ -693,15 +1077,21 @@ export function useLocalImStore({
           assertNever(eventType, 'Unhandled LocalImPtsEventType');
       }
     },
-    [markScopeRead],
+    [applyReadCursorUpdate, markScopeRead, purgeChatLocalState],
   );
+  applyPtsEventRef.current = applyPtsEvent;
 
   // Single-flight incremental sync with event buffering during in-flight requests (U1)
   const syncIncremental = useCallback(async (): Promise<void> => {
     if (syncInFlightRef.current) {
       return;
     }
+    if (syncRetryTimerRef.current !== null) {
+      clearTimeout(syncRetryTimerRef.current);
+      syncRetryTimerRef.current = null;
+    }
     syncInFlightRef.current = true;
+    let scheduleRetry = false;
     try {
       let needsAnotherPass = true;
       let passCount = 0;
@@ -716,6 +1106,9 @@ export function useLocalImStore({
         }
         if (res.fullResyncRequired && res.snapshot) {
           latestPtsRef.current = res.latestPts;
+          hasInitializedPtsRef.current = true;
+          streamingScopesRef.current.clear();
+          appliedTopicReadRef.current.clear();
           setChats(sortChatsTelegramStyle(res.snapshot.chats));
           setHasHydratedChats(true);
           const grouped: Record<string, LocalImTopic[]> = {};
@@ -751,18 +1144,26 @@ export function useLocalImStore({
         if (bufferedPtsEventsRef.current.length > 0) {
           const pending = bufferedPtsEventsRef.current.splice(0);
           pending.sort((a, b) => a.pts - b.pts);
-          for (const ev of pending) {
+          for (let i = 0; i < pending.length; i += 1) {
+            const ev = pending[i]!;
             if (ev.pts <= latestPtsRef.current) {
               continue;
             }
             if (ev.pts === latestPtsRef.current + 1) {
               applyPtsEvent(ev);
             } else {
+              // Re-queue unapplied events (bounded) so pass-4 exit never silently drops them
+              for (let j = i; j < pending.length; j += 1) {
+                pushBoundedPtsEvent(bufferedPtsEventsRef.current, pending[j]!);
+              }
               needsAnotherPass = true;
               break;
             }
           }
         }
+      }
+      if (needsAnotherPass && mountedRef.current) {
+        scheduleRetry = true;
       }
     } catch (error: unknown) {
       if (mountedRef.current) {
@@ -770,8 +1171,17 @@ export function useLocalImStore({
       }
     } finally {
       syncInFlightRef.current = false;
+      if (scheduleRetry && mountedRef.current) {
+        syncRetryTimerRef.current = setTimeout(() => {
+          syncRetryTimerRef.current = null;
+          if (mountedRef.current) {
+            void syncIncrementalRef.current();
+          }
+        }, SYNC_RETRY_DELAY_MS);
+      }
     }
   }, [api.im, applyPtsEvent, loadMessagesForScope]);
+  syncIncrementalRef.current = syncIncremental;
 
   // Initial bootstrap load
   useEffect(() => {
@@ -815,7 +1225,9 @@ export function useLocalImStore({
       switch (event.type) {
         case 'im_status': {
           setStatus(event.status);
-          if (event.status.connected && chatsRef.current.length === 0) {
+          if (!event.status.connected) {
+            streamingScopesRef.current.clear();
+          } else if (chatsRef.current.length === 0) {
             void hydrateChats();
           }
           break;
@@ -833,12 +1245,16 @@ export function useLocalImStore({
           break;
         }
         case 'im_pts': {
-          if (syncInFlightRef.current) {
-            bufferedPtsEventsRef.current.push(event.event);
+          if (
+            syncInFlightRef.current ||
+            hydrateInFlightRef.current !== null ||
+            !hasInitializedPtsRef.current
+          ) {
+            pushBoundedPtsEvent(bufferedPtsEventsRef.current, event.event);
           } else if (event.event.pts <= latestPtsRef.current) {
             // Already applied
-          } else if (latestPtsRef.current > 0 && event.event.pts > latestPtsRef.current + 1) {
-            bufferedPtsEventsRef.current.push(event.event);
+          } else if (event.event.pts > latestPtsRef.current + 1) {
+            pushBoundedPtsEvent(bufferedPtsEventsRef.current, event.event);
             void syncIncremental();
           } else {
             applyPtsEvent(event.event);
@@ -848,14 +1264,22 @@ export function useLocalImStore({
         case 'im_stream': {
           const { frame } = event;
           const scope = chatScopeKey(frame.chatId, frame.topicId ?? null);
-          setMessagesByScope((prev) => ({
-            ...prev,
-            [scope]: applyStreamFrameToMessages(prev[scope] ?? [], frame),
-          }));
+          setMessagesByScope((prev) => {
+            const prevList = prev[scope] ?? EMPTY_MESSAGES;
+            const nextList = applyStreamFrameToMessages(prevList, frame);
+            if (nextList === prevList) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [scope]: nextList,
+            };
+          });
           const isStreaming =
             frame.status !== 'final' &&
             frame.status !== 'completed' &&
             frame.status !== 'failed' &&
+            frame.status !== 'error' &&
             frame.status !== 'aborted';
 
           if (isStreaming) {
@@ -864,23 +1288,74 @@ export function useLocalImStore({
             streamingScopesRef.current.delete(scope);
           }
 
+          // Keep sessionByScope synced with live stream lifecycle so header "运行中" never sticks
+          setSessionByScope((prev) => {
+            const existingSession = prev[scope];
+            if (!existingSession) return prev;
+            let nextStatus = existingSession.status;
+            let nextApprovalState = existingSession.approvalState;
+            if (isStreaming) {
+              nextStatus = 'running';
+            } else if (
+              frame.status === 'aborted' ||
+              frame.status === 'failed' ||
+              frame.status === 'error'
+            ) {
+              nextStatus = 'idle';
+              nextApprovalState = 'none';
+            } else if (existingSession.status === 'running') {
+              nextStatus = 'idle';
+            }
+            if (
+              nextStatus === existingSession.status &&
+              nextApprovalState === existingSession.approvalState
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [scope]: {
+                ...existingSession,
+                status: nextStatus,
+                approvalState: nextApprovalState,
+              },
+            };
+          });
+
           // Multi-topic safe running check (m7): chat stays running if ANY other topic is streaming
           const chatPrefix = `${frame.chatId}::`;
           const chatStillRunning = Array.from(streamingScopesRef.current).some((s) =>
             s.startsWith(chatPrefix),
           );
 
-          setChats((prev) =>
-            prev.map((c) =>
+          // Bailout guard: return prev unchanged when isRunning didn't flip (eliminates 25Hz sidebar re-renders)
+          setChats((prev) => {
+            let changed = false;
+            for (const c of prev) {
+              if (c.id === frame.chatId && c.isRunning !== chatStillRunning) {
+                changed = true;
+                break;
+              }
+            }
+            if (!changed) return prev;
+            return prev.map((c) =>
               c.id === frame.chatId && c.isRunning !== chatStillRunning
                 ? { ...c, isRunning: chatStillRunning }
                 : c,
-            ),
-          );
+            );
+          });
           if (frame.topicId) {
             setTopicsByChatId((prev) => {
               const list = prev[frame.chatId];
               if (!list) return prev;
+              let changed = false;
+              for (const t of list) {
+                if (t.id === frame.topicId && t.isRunning !== isStreaming) {
+                  changed = true;
+                  break;
+                }
+              }
+              if (!changed) return prev;
               return {
                 ...prev,
                 [frame.chatId]: list.map((t) =>
@@ -906,6 +1381,7 @@ export function useLocalImStore({
   // Handle focusTarget forwarded from App.tsx (e.g. macOS notification click)
   useEffect(() => {
     if (!focusTarget) return;
+    flushDraftPreviews();
     const selToken = ++selectionTokenRef.current;
     selectedChatIdRef.current = focusTarget.chatId;
     selectedTopicIdRef.current = focusTarget.topicId ?? null;
@@ -924,7 +1400,14 @@ export function useLocalImStore({
       }
     });
     onClearFocusTarget();
-  }, [focusTarget, highlightMessage, loadMessagesForScope, loadTopicsForForum, onClearFocusTarget]);
+  }, [
+    flushDraftPreviews,
+    focusTarget,
+    highlightMessage,
+    loadMessagesForScope,
+    loadTopicsForForum,
+    onClearFocusTarget,
+  ]);
 
   // Debounced FTS5 search
   useEffect(() => {
@@ -1002,6 +1485,7 @@ export function useLocalImStore({
   // Selection handlers (guarded with monotonic selectionTokenRef for U4 fast-switch safety)
   const handleSelectChat = useCallback(
     async (chatId: string): Promise<void> => {
+      flushDraftPreviews();
       const selToken = ++selectionTokenRef.current;
       const target = chatsRef.current.find((c) => c.id === chatId);
       selectedChatIdRef.current = chatId;
@@ -1025,11 +1509,12 @@ export function useLocalImStore({
         void loadMessagesForScope(chatId, null);
       }
     },
-    [loadMessagesForScope, loadTopicsForForum],
+    [flushDraftPreviews, loadMessagesForScope, loadTopicsForForum],
   );
 
   const handleSelectTopic = useCallback(
     (chatId: string, topicId: string): void => {
+      flushDraftPreviews();
       selectionTokenRef.current += 1;
       selectedChatIdRef.current = chatId;
       selectedTopicIdRef.current = topicId;
@@ -1037,7 +1522,7 @@ export function useLocalImStore({
       setSelectedTopicId(topicId);
       void loadMessagesForScope(chatId, topicId);
     },
-    [loadMessagesForScope],
+    [flushDraftPreviews, loadMessagesForScope],
   );
 
   const handleExitForumDrill = useCallback((): void => {
@@ -1046,6 +1531,7 @@ export function useLocalImStore({
 
   const handleSelectSearchResult = useCallback(
     async (item: LocalImSearchResultItem): Promise<void> => {
+      flushDraftPreviews();
       const selToken = ++selectionTokenRef.current;
       selectedChatIdRef.current = item.chatId;
       selectedTopicIdRef.current = item.topicId ?? null;
@@ -1063,15 +1549,16 @@ export function useLocalImStore({
         highlightMessage(item.message.id);
       }
     },
-    [highlightMessage, loadMessagesForScope, loadTopicsForForum],
+    [flushDraftPreviews, highlightMessage, loadMessagesForScope, loadTopicsForForum],
   );
 
   const handleLoadEarlier = useCallback(async (): Promise<void> => {
     const chatId = selectedChatIdRef.current;
     const topicId = selectedTopicIdRef.current;
-    if (!chatId || loadingEarlierRef.current) return;
+    if (!chatId) return;
     const scope = chatScopeKey(chatId, topicId);
-    const currentList = messagesByScopeRef.current[scope] ?? [];
+    if (loadingEarlierScopesRef.current.has(scope)) return;
+    const currentList = messagesByScopeRef.current[scope] ?? EMPTY_MESSAGES;
     const earliestSeq = currentList.reduce(
       (min, m) => (!m._optimistic && m.seq > 0 && m.seq < min ? m.seq : min),
       Number.MAX_SAFE_INTEGER,
@@ -1079,8 +1566,8 @@ export function useLocalImStore({
     if (!Number.isFinite(earliestSeq) || earliestSeq === Number.MAX_SAFE_INTEGER) {
       return;
     }
-    loadingEarlierRef.current = true;
-    setLoadingEarlier(true);
+    loadingEarlierScopesRef.current.add(scope);
+    setLoadingEarlierScopes(new Set(loadingEarlierScopesRef.current));
     try {
       const res = await api.im.getMessages({
         chatId,
@@ -1091,10 +1578,10 @@ export function useLocalImStore({
       if (!mountedRef.current) return;
       if (res.ok) {
         for (const msg of res.messages) {
-          seenMessageIdsRef.current.add(msg.id);
+          recordSeenMessageId(seenMessageIdsRef.current, msg.id);
         }
         setMessagesByScope((prev) => {
-          let merged = prev[scope] ?? [];
+          let merged = prev[scope] ?? EMPTY_MESSAGES;
           for (const msg of res.messages) {
             merged = reconcileCanonicalMessage(merged, msg);
           }
@@ -1109,9 +1596,9 @@ export function useLocalImStore({
         onNotify(getErrorMessage(error, '加载更早消息失败'), 'crimson');
       }
     } finally {
-      loadingEarlierRef.current = false;
+      loadingEarlierScopesRef.current.delete(scope);
       if (mountedRef.current) {
-        setLoadingEarlier(false);
+        setLoadingEarlierScopes(new Set(loadingEarlierScopesRef.current));
       }
     }
   }, [api.im, onNotify]);
@@ -1141,7 +1628,7 @@ export function useLocalImStore({
       // Optimistically insert anchored BEFORE any incoming SSE assistant frame
       setMessagesByScope((prev) => ({
         ...prev,
-        [scope]: insertOptimisticUserMessage(prev[scope] ?? [], {
+        [scope]: insertOptimisticUserMessage(prev[scope] ?? EMPTY_MESSAGES, {
           chatId: input.chatId,
           topicId: input.topicId,
           clientMsgId,
@@ -1163,7 +1650,7 @@ export function useLocalImStore({
         });
         if (!mountedRef.current) return false;
         if (res.ok) {
-          seenMessageIdsRef.current.add(res.message.id);
+          recordSeenMessageId(seenMessageIdsRef.current, res.message.id);
           const bufferedReaction = pendingReactionsByMsgIdRef.current.get(res.message.id);
           const hydratedMsg =
             bufferedReaction !== undefined && res.message.reactionState === null
@@ -1174,7 +1661,7 @@ export function useLocalImStore({
           }
           setMessagesByScope((prev) => ({
             ...prev,
-            [scope]: reconcileCanonicalMessage(prev[scope] ?? [], hydratedMsg),
+            [scope]: reconcileCanonicalMessage(prev[scope] ?? EMPTY_MESSAGES, hydratedMsg),
           }));
           // Clear entity draftText on send so sidebar never shows stale server draft
           if (input.topicId) {
@@ -1193,11 +1680,12 @@ export function useLocalImStore({
               prev.map((c) => (c.id === input.chatId ? { ...c, draftText: null } : c)),
             );
           }
+          flushDraftPreviews();
           return true;
         }
         setMessagesByScope((prev) => ({
           ...prev,
-          [scope]: markOptimisticMessageFailed(prev[scope] ?? [], clientMsgId),
+          [scope]: markOptimisticMessageFailed(prev[scope] ?? EMPTY_MESSAGES, clientMsgId),
         }));
         onNotify(res.message, 'crimson');
         return false;
@@ -1205,7 +1693,7 @@ export function useLocalImStore({
         if (mountedRef.current) {
           setMessagesByScope((prev) => ({
             ...prev,
-            [scope]: markOptimisticMessageFailed(prev[scope] ?? [], clientMsgId),
+            [scope]: markOptimisticMessageFailed(prev[scope] ?? EMPTY_MESSAGES, clientMsgId),
           }));
           onNotify(getErrorMessage(error, '发送消息失败'), 'crimson');
         }
@@ -1215,12 +1703,14 @@ export function useLocalImStore({
         notifyImComposerCache(cache);
       }
     },
-    [api.im, onNotify],
+    [api.im, flushDraftPreviews, onNotify],
   );
 
   // Actions: approval / model_select / effort_select / stop / retry / workspace_set
   const handleSendAction = useCallback(
     async (chatId: string, action: LocalImActionPayload, successToast?: string): Promise<void> => {
+      if (actionInFlightRef.current) return;
+      actionInFlightRef.current = true;
       setActionBusy(true);
       try {
         const res = await api.im.sendAction({ chatId, action });
@@ -1229,12 +1719,17 @@ export function useLocalImStore({
           const scope = chatScopeKey(chatId, action.topicId ?? null);
           if (res.session) {
             setSessionByScope((prev) => ({ ...prev, [scope]: res.session! }));
+            if (res.session.status === 'running') {
+              streamingScopesRef.current.add(scope);
+            } else {
+              streamingScopesRef.current.delete(scope);
+            }
           }
           if (res.updatedMessage) {
-            seenMessageIdsRef.current.add(res.updatedMessage.id);
+            recordSeenMessageId(seenMessageIdsRef.current, res.updatedMessage.id);
             setMessagesByScope((prev) => ({
               ...prev,
-              [scope]: reconcileCanonicalMessage(prev[scope] ?? [], res.updatedMessage!),
+              [scope]: reconcileCanonicalMessage(prev[scope] ?? EMPTY_MESSAGES, res.updatedMessage!),
             }));
           }
           if (successToast || res.message) {
@@ -1248,6 +1743,7 @@ export function useLocalImStore({
           onNotify(getErrorMessage(error, '执行操作失败'), 'crimson');
         }
       } finally {
+        actionInFlightRef.current = false;
         if (mountedRef.current) {
           setActionBusy(false);
         }
@@ -1264,6 +1760,7 @@ export function useLocalImStore({
         const res = await api.im.createChat(input);
         if (!mountedRef.current) return false;
         if (res.ok) {
+          flushDraftPreviews();
           selectionTokenRef.current += 1;
           setChats((prev) =>
             sortChatsTelegramStyle([res.chat, ...prev.filter((c) => c.id !== res.chat.id)]),
@@ -1297,7 +1794,7 @@ export function useLocalImStore({
         }
       }
     },
-    [api.im, loadMessagesForScope, loadTopicsForForum, onNotify],
+    [api.im, flushDraftPreviews, loadMessagesForScope, loadTopicsForForum, onNotify],
   );
 
   const handleCreateTopic = useCallback(
@@ -1307,6 +1804,7 @@ export function useLocalImStore({
         const res = await api.im.createTopic(input);
         if (!mountedRef.current) return false;
         if (res.ok) {
+          flushDraftPreviews();
           selectionTokenRef.current += 1;
           setTopicsByChatId((prev) => ({
             ...prev,
@@ -1336,7 +1834,7 @@ export function useLocalImStore({
         }
       }
     },
-    [api.im, loadMessagesForScope, onNotify],
+    [api.im, flushDraftPreviews, loadMessagesForScope, onNotify],
   );
 
   const handleTogglePinChat = useCallback(
@@ -1395,6 +1893,13 @@ export function useLocalImStore({
         if (!mountedRef.current) return false;
         if (res.ok) {
           setChats((prev) => prev.filter((c) => c.id !== chat.id));
+          setTopicsByChatId((prev) => {
+            if (!(chat.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[chat.id];
+            return next;
+          });
+          purgeChatLocalState(chat.id);
           if (selectedChatIdRef.current === chat.id) {
             selectionTokenRef.current += 1;
             selectedChatIdRef.current = null;
@@ -1415,65 +1920,57 @@ export function useLocalImStore({
         return false;
       }
     },
+    [api.im, onNotify, purgeChatLocalState],
+  );
+
+  const handlePatchTopic = useCallback(
+    async (input: LocalImPatchTopicInput): Promise<boolean> => {
+      try {
+        const res = await api.im.patchTopic(input);
+        if (!mountedRef.current) return false;
+        if (res.ok) {
+          setTopicsByChatId((prev) => ({
+            ...prev,
+            [input.chatId]: sortTopicsTelegramStyle(
+              (prev[input.chatId] ?? []).map((t) => (t.id === res.topic.id ? res.topic : t)),
+            ),
+          }));
+          return true;
+        }
+        onNotify(res.message, 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotify(getErrorMessage(error, '更新专题状态失败'), 'crimson');
+        }
+        return false;
+      }
+    },
     [api.im, onNotify],
   );
 
   const handleTogglePinTopic = useCallback(
     async (topic: LocalImTopic): Promise<void> => {
-      try {
-        const nextRank = topic.pinnedRank > 0 ? 0 : 10;
-        const res = await api.im.patchTopic({
-          chatId: topic.chatId,
-          topicId: topic.id,
-          pinnedRank: nextRank,
-        });
-        if (!mountedRef.current) return;
-        if (res.ok) {
-          setTopicsByChatId((prev) => ({
-            ...prev,
-            [topic.chatId]: sortTopicsTelegramStyle(
-              (prev[topic.chatId] ?? []).map((t) => (t.id === res.topic.id ? res.topic : t)),
-            ),
-          }));
-        } else {
-          onNotify(res.message, 'crimson');
-        }
-      } catch (error: unknown) {
-        if (mountedRef.current) {
-          onNotify(getErrorMessage(error, '更新专题置顶失败'), 'crimson');
-        }
-      }
+      const nextRank = topic.pinnedRank > 0 ? 0 : 10;
+      await handlePatchTopic({
+        chatId: topic.chatId,
+        topicId: topic.id,
+        pinnedRank: nextRank,
+      });
     },
-    [api.im, onNotify],
+    [handlePatchTopic],
   );
 
   const handleToggleCloseTopic = useCallback(
     async (topic: LocalImTopic): Promise<void> => {
-      try {
-        const nextStatus = topic.status === 'closed' ? 'open' : 'closed';
-        const res = await api.im.patchTopic({
-          chatId: topic.chatId,
-          topicId: topic.id,
-          status: nextStatus,
-        });
-        if (!mountedRef.current) return;
-        if (res.ok) {
-          setTopicsByChatId((prev) => ({
-            ...prev,
-            [topic.chatId]: sortTopicsTelegramStyle(
-              (prev[topic.chatId] ?? []).map((t) => (t.id === res.topic.id ? res.topic : t)),
-            ),
-          }));
-        } else {
-          onNotify(res.message, 'crimson');
-        }
-      } catch (error: unknown) {
-        if (mountedRef.current) {
-          onNotify(getErrorMessage(error, '更新专题状态失败'), 'crimson');
-        }
-      }
+      const nextStatus = topic.status === 'closed' ? 'open' : 'closed';
+      await handlePatchTopic({
+        chatId: topic.chatId,
+        topicId: topic.id,
+        status: nextStatus,
+      });
     },
-    [api.im, onNotify],
+    [handlePatchTopic],
   );
 
   const handleReconnect = useCallback(async (): Promise<void> => {
@@ -1599,9 +2096,10 @@ export function useLocalImStore({
   }, [selectedChatId, selectedTopicId, topicsByChatId]);
 
   const activeScope = selectedChat ? chatScopeKey(selectedChat.id, selectedTopic?.id ?? null) : null;
-  const activeMessages = activeScope ? (messagesByScope[activeScope] ?? []) : [];
+  const activeMessages = activeScope ? (messagesByScope[activeScope] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const activeHasMore = activeScope ? Boolean(hasMoreByScope[activeScope]) : false;
   const activeSession = activeScope ? (sessionByScope[activeScope] ?? null) : null;
+  const loadingEarlier = activeScope ? loadingEarlierScopes.has(activeScope) : false;
 
   return {
     status,
@@ -1655,6 +2153,7 @@ export function useLocalImStore({
     handleTogglePinChat,
     handleToggleMuteChat,
     handleDeleteChat,
+    handlePatchTopic,
     handleTogglePinTopic,
     handleToggleCloseTopic,
     handleReconnect,

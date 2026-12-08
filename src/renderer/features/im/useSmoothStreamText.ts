@@ -1,19 +1,77 @@
 import { useEffect, useRef, useState } from 'react';
 
-function isInstantSmoothBypass(): boolean {
+const INLINE_CODE_SPAN_RE = /`[^`]*`/g;
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (!haystack || !needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count += 1;
+    pos += needle.length;
+  }
+  return count;
+}
+
+function isStaticInstantBypass(): boolean {
   if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') {
     return true;
   }
   if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) {
     return true;
   }
-  if (
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  ) {
-    return true;
-  }
   return false;
+}
+
+// Module-level cached prefers-reduced-motion media query listener (avoids 60x/sec matchMedia calls)
+let reducedMotionInitialized = false;
+let cachedReducedMotion = false;
+const reducedMotionListeners = new Set<() => void>();
+
+function getCachedReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  if (!reducedMotionInitialized) {
+    reducedMotionInitialized = true;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    cachedReducedMotion = mq.matches;
+    const onChange = (event: MediaQueryListEvent): void => {
+      cachedReducedMotion = event.matches;
+      for (const listener of reducedMotionListeners) {
+        listener();
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+    } else if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+    }
+  }
+  return cachedReducedMotion;
+}
+
+// Module-level cached document.hidden listener (pauses 60fps rAF when window/tab is hidden)
+let visibilityInitialized = false;
+let cachedDocHidden = false;
+const visibilityListeners = new Set<() => void>();
+
+function getCachedDocHidden(): boolean {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+  if (!visibilityInitialized) {
+    visibilityInitialized = true;
+    cachedDocHidden = Boolean(document.hidden);
+    const onVisibilityChange = (): void => {
+      cachedDocHidden = Boolean(document.hidden);
+      for (const listener of visibilityListeners) {
+        listener();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  return cachedDocHidden;
 }
 
 /**
@@ -42,33 +100,67 @@ function snapSafeEndIndex(text: string, rawIndex: number): number {
 export function stabilizeStreamingMarkdown(text: string): string {
   if (!text) return text;
   // Never alter content inside an unclosed fenced code block
-  const fenceCount = (text.match(/```/g) ?? []).length;
-  if (fenceCount % 2 === 1) {
+  if (countOccurrences(text, '```') % 2 === 1) {
     return text;
   }
   const lastNewline = text.lastIndexOf('\n');
-  const tail = lastNewline === -1 ? text : text.slice(lastNewline + 1);
+  let tail = lastNewline === -1 ? text : text.slice(lastNewline + 1);
+  let out = text;
 
-  const inlineTickCount = (tail.match(/`/g) ?? []).length;
-  if (inlineTickCount % 2 === 1) {
-    return `${text}\``;
+  if (countOccurrences(tail, '`') % 2 === 1) {
+    out = `${out}\``;
+    tail = `${tail}\``;
   }
 
-  const boldCount = (tail.match(/\*\*/g) ?? []).length;
-  if (boldCount % 2 === 1 && !tail.endsWith('**')) {
-    return `${text}**`;
+  // Count bold markers outside inline code spans so `` `**foo `` doesn't emit stray `**`
+  const tailWithoutCode = tail.replace(INLINE_CODE_SPAN_RE, '');
+  if (
+    countOccurrences(tailWithoutCode, '**') % 2 === 1 &&
+    !tailWithoutCode.trimEnd().endsWith('**')
+  ) {
+    out = `${out}**`;
   }
 
-  return text;
+  return out;
 }
 
 /**
  * 60fps adaptive typewriter smoother for live SSE streaming text.
  * Turns bursty 40ms–400ms CLI stdout chunks into continuous, jitter-free text reveal
- * while keeping lag under ~150ms on fast bursts and zero overhead when inactive.
+ * while keeping lag under ~150ms on fast bursts and zero overhead when inactive,
+ * when the view is hidden (`!isViewActive`), or when `document.hidden` is true.
  */
-export function useSmoothStreamText(targetText: string, active: boolean): string {
-  const bypass = !active || isInstantSmoothBypass();
+export function useSmoothStreamText(
+  targetText: string,
+  active: boolean,
+  isViewActive: boolean = true,
+): string {
+  const staticBypass = isStaticInstantBypass();
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+    staticBypass ? false : getCachedReducedMotion(),
+  );
+  const [docHidden, setDocHidden] = useState<boolean>(() =>
+    staticBypass ? false : getCachedDocHidden(),
+  );
+
+  // Only attach shared module-level listeners while actively streaming in a visible view
+  useEffect(() => {
+    if (!active || !isViewActive || staticBypass) {
+      return undefined;
+    }
+    const syncReduced = (): void => setReducedMotion(getCachedReducedMotion());
+    const syncHidden = (): void => setDocHidden(getCachedDocHidden());
+    syncReduced();
+    syncHidden();
+    reducedMotionListeners.add(syncReduced);
+    visibilityListeners.add(syncHidden);
+    return () => {
+      reducedMotionListeners.delete(syncReduced);
+      visibilityListeners.delete(syncHidden);
+    };
+  }, [active, isViewActive, staticBypass]);
+
+  const bypass = !active || !isViewActive || staticBypass || reducedMotion || docHidden;
   const [displayedLen, setDisplayedLen] = useState<number>(() =>
     bypass ? targetText.length : 0,
   );
@@ -110,6 +202,9 @@ export function useSmoothStreamText(targetText: string, active: boolean): string
 
     const tick = (now: number): void => {
       rafIdRef.current = null;
+      if (getCachedDocHidden()) {
+        return;
+      }
       const full = targetRef.current;
       const cur = displayedLenRef.current;
       const backlog = full.length - cur;
@@ -117,7 +212,10 @@ export function useSmoothStreamText(targetText: string, active: boolean): string
         return;
       }
 
-      const dt = lastFrameTsRef.current > 0 ? Math.min(48, Math.max(8, now - lastFrameTsRef.current)) : 16.67;
+      const dt =
+        lastFrameTsRef.current > 0
+          ? Math.min(48, Math.max(8, now - lastFrameTsRef.current))
+          : 16.67;
       lastFrameTsRef.current = now;
       const frameScale = dt / 16.67;
 

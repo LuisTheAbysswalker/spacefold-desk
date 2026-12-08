@@ -14,7 +14,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
@@ -41,6 +41,7 @@ const ManagedProcessRecordSchema = z.object({
   projectPath: z.string().min(1),
   startedAt: z.number().int().nonnegative(),
   logPath: z.string().min(1),
+  processStartTime: z.string().min(1).optional(),
 });
 type ManagedProcessRecord = z.infer<typeof ManagedProcessRecordSchema>;
 
@@ -87,6 +88,7 @@ export interface LocalImLauncherOptions {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly probeNodeVersion?: (nodePath: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
   readonly readProcessCommand?: (pid: number) => Promise<string | null>;
+  readonly readProcessStartTime?: (pid: number) => Promise<string | null>;
   readonly signalProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
   readonly spawnDetached?: (
     command: string,
@@ -183,6 +185,21 @@ async function defaultReadProcessCommand(pid: number): Promise<string | null> {
   }
   try {
     const { stdout } = await execFileAsync('/bin/ps', ['-p', String(pid), '-o', 'command='], {
+      timeout: 2_000,
+    });
+    const trimmed = stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultReadProcessStartTime(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
       timeout: 2_000,
     });
     const trimmed = stdout.trim();
@@ -458,20 +475,77 @@ export async function resolveNode22Binary(options?: {
   };
 }
 
-function isCommandMatchingProject(commandLine: string, projectPath: string): boolean {
-  const normalizedCmd = commandLine.toLowerCase();
-  const normalizedProj = projectPath.toLowerCase();
-  const hasEntryMarker =
-    normalizedCmd.includes('dist/index.js') ||
-    normalizedCmd.includes('src/index.ts') ||
-    normalizedCmd.includes('local-im-agent');
-  if (!hasEntryMarker) {
-    return false;
-  }
-  if (normalizedProj.length > 0 && normalizedCmd.includes(normalizedProj)) {
+const AUTH_ERROR_CODES = new Set(['AUTH_REQUIRED', 'INVALID_TOKEN', 'UNAUTHORIZED', 'FORBIDDEN']);
+
+function isAuthErrorStatus(status: LocalImStatus): boolean {
+  if (status.errorCode && AUTH_ERROR_CODES.has(status.errorCode.toUpperCase())) {
     return true;
   }
-  return normalizedCmd.includes('local-im-agent');
+  return Boolean(status.error && /\b(401|403)\b|令牌|token|未授权/i.test(status.error));
+}
+
+function isNodeOrTsxExecutableName(name: string): boolean {
+  return (
+    name === 'node' ||
+    name === 'node.exe' ||
+    name === 'tsx' ||
+    name === 'tsx.cmd' ||
+    /^node(?:v?\d+)?$/.test(name)
+  );
+}
+
+export function isCommandMatchingProject(commandLine: string, projectPath: string): boolean {
+  const trimmed = commandLine.trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  // Require Node or tsx runtime as the process executable (reject vim/tail/cat/etc.).
+  const rawFirstToken = trimmed.split(/\s+/)[0] ?? '';
+  let execBase = basename(rawFirstToken.replace(/^['"]|['"]$/g, '')).toLowerCase();
+  if (!isNodeOrTsxExecutableName(execBase) && trimmed.startsWith('/')) {
+    // Support absolute paths to node containing spaces (e.g. "/Users/My Name/bin/node /proj/dist/index.js")
+    const execCandidate = trimmed.split(/\s+(?=[-/])/)[0] ?? '';
+    execBase = basename(execCandidate.replace(/^['"]|['"]$/g, '')).toLowerCase();
+  }
+  if (!isNodeOrTsxExecutableName(execBase)) {
+    return false;
+  }
+
+  const normalizedCmd = trimmed.replace(/\\/g, '/').toLowerCase();
+  const normalizedProj = projectPath.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+  const matchesTokenBoundary = (entry: string): boolean => {
+    let fromIndex = 0;
+    while (fromIndex < normalizedCmd.length) {
+      const idx = normalizedCmd.indexOf(entry, fromIndex);
+      if (idx === -1) {
+        return false;
+      }
+      const before = idx === 0 ? ' ' : normalizedCmd[idx - 1];
+      const after = normalizedCmd[idx + entry.length];
+      const beforeOk = before === ' ' || before === '\t' || before === '"' || before === "'";
+      const afterOk =
+        after === undefined || after === ' ' || after === '\t' || after === '"' || after === "'";
+      if (beforeOk && afterOk) {
+        return true;
+      }
+      fromIndex = idx + 1;
+    }
+    return false;
+  };
+
+  if (normalizedProj.length > 0) {
+    return (
+      matchesTokenBoundary(`${normalizedProj}/dist/index.js`) ||
+      matchesTokenBoundary(`${normalizedProj}/src/index.ts`)
+    );
+  }
+
+  return (
+    /(?:^|[\s/])dist\/index\.js(?:\s|$)/.test(normalizedCmd) ||
+    /(?:^|[\s/])src\/index\.ts(?:\s|$)/.test(normalizedCmd)
+  );
 }
 
 async function readTailLines(filePath: string, maxLines: number): Promise<string[]> {
@@ -540,6 +614,7 @@ export class LocalImLauncherService {
     env: NodeJS.ProcessEnv,
   ) => Promise<string | null>;
   private readonly readProcessCommand: (pid: number) => Promise<string | null>;
+  private readonly readProcessStartTime: (pid: number) => Promise<string | null>;
   private readonly signalProcess: (pid: number, signal: NodeJS.Signals | 0) => void;
   private readonly spawnDetached: (
     command: string,
@@ -551,6 +626,7 @@ export class LocalImLauncherService {
   private managed: ManagedProcessRecord | null = null;
   private state: LocalImServiceState = 'idle';
   private cachedNodePath: string | null = null;
+  private cachedNodeVersion: string | null = null;
   private lastError: string | null = null;
   private opInFlight: Promise<unknown> | null = null;
   private disposed = false;
@@ -566,6 +642,7 @@ export class LocalImLauncherService {
     this.sleep = options.sleep ?? defaultSleep;
     this.probeNodeVersion = options.probeNodeVersion ?? defaultProbeNodeVersion;
     this.readProcessCommand = options.readProcessCommand ?? defaultReadProcessCommand;
+    this.readProcessStartTime = options.readProcessStartTime ?? defaultReadProcessStartTime;
     this.signalProcess = options.signalProcess ?? defaultSignalProcess;
     this.spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
     this.projectPath = (options.initialProjectPath ?? '').trim();
@@ -633,6 +710,44 @@ export class LocalImLauncherService {
     }
   }
 
+  private signalManagedProcess(pid: number, signal: NodeJS.Signals): void {
+    if (process.platform !== 'win32') {
+      try {
+        this.signalProcess(-pid, signal);
+        return;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ESRCH') {
+          throw err;
+        }
+        // Fallback to direct PID if process group does not exist
+      }
+    }
+    this.signalProcess(pid, signal);
+  }
+
+  private async verifyRecordIdentity(
+    record: ManagedProcessRecord,
+  ): Promise<'match' | 'mismatch' | 'unverifiable'> {
+    const cmd = await this.readProcessCommand(record.pid);
+    if (!cmd) {
+      return 'unverifiable';
+    }
+    if (!isCommandMatchingProject(cmd, record.projectPath)) {
+      return 'mismatch';
+    }
+    if (record.processStartTime) {
+      const currentStartTime = await this.readProcessStartTime(record.pid);
+      if (!currentStartTime) {
+        return 'unverifiable';
+      }
+      if (currentStartTime !== record.processStartTime) {
+        return 'mismatch';
+      }
+    }
+    return 'match';
+  }
+
   private async verifyManagedAlive(): Promise<ManagedProcessRecord | null> {
     const record = await this.loadManagedRecord();
     if (!record) {
@@ -642,10 +757,14 @@ export class LocalImLauncherService {
       await this.clearManagedRecord();
       return null;
     }
-    const cmd = await this.readProcessCommand(record.pid);
-    if (cmd && !isCommandMatchingProject(cmd, record.projectPath)) {
+    const verdict = await this.verifyRecordIdentity(record);
+    if (verdict === 'mismatch') {
       // PID was recycled by another unrelated process — never touch it!
       await this.clearManagedRecord();
+      return null;
+    }
+    if (verdict !== 'match') {
+      // Fail-closed: cannot verify PID command/start time — never treat as owned or signal it.
       return null;
     }
     return record;
@@ -765,19 +884,31 @@ export class LocalImLauncherService {
       };
     }
 
-    const nodeRes = await resolveNode22Binary({
-      homeDir: this.homeDir,
-      env: this.env,
-      probeNodeVersion: this.probeNodeVersion,
-    });
-    if (!nodeRes.ok) {
-      this.lastError = nodeRes.message;
-      this.state = 'error';
-      const service = await this.getStatus();
-      this.emitStatus(service);
-      return { ok: false, message: nodeRes.message, service };
+    let resolvedNodePath: string;
+    let resolvedNodeVersion: string;
+    if (this.cachedNodePath && (await fileExists(this.cachedNodePath))) {
+      resolvedNodePath = this.cachedNodePath;
+      resolvedNodeVersion = this.cachedNodeVersion ?? 'cached';
+    } else {
+      const nodeRes = await resolveNode22Binary({
+        homeDir: this.homeDir,
+        env: this.env,
+        probeNodeVersion: this.probeNodeVersion,
+      });
+      if (!nodeRes.ok) {
+        this.cachedNodePath = null;
+        this.cachedNodeVersion = null;
+        this.lastError = nodeRes.message;
+        this.state = 'error';
+        const service = await this.getStatus();
+        this.emitStatus(service);
+        return { ok: false, message: nodeRes.message, service };
+      }
+      this.cachedNodePath = nodeRes.nodePath;
+      this.cachedNodeVersion = nodeRes.version;
+      resolvedNodePath = nodeRes.nodePath;
+      resolvedNodeVersion = nodeRes.version;
     }
-    this.cachedNodePath = nodeRes.nodePath;
 
     const runsDir = join(validation.resolvedPath, '.agent-runs');
     await mkdir(runsDir, { recursive: true, mode: 0o700 });
@@ -790,7 +921,7 @@ export class LocalImLauncherService {
     } catch {
       // Log file does not exist yet
     }
-    const startHeader = `\n=== Spacefold Desk launch @ ${new Date(this.now()).toISOString()} (${nodeRes.version}) ===\n`;
+    const startHeader = `\n=== Spacefold Desk launch @ ${new Date(this.now()).toISOString()} (${resolvedNodeVersion}) ===\n`;
     await writeFile(logPath, startHeader, { flag: 'a', mode: 0o600 }).catch(() => undefined);
 
     const args = validation.hasDistBuild
@@ -800,7 +931,7 @@ export class LocalImLauncherService {
           join(validation.resolvedPath, 'src', 'index.ts'),
         ];
 
-    const childEnv = buildEnrichedNodeEnv(this.homeDir, nodeRes.nodePath, this.env);
+    const childEnv = buildEnrichedNodeEnv(this.homeDir, resolvedNodePath, this.env);
 
     this.state = 'starting';
     this.emitStatus(await this.getStatus());
@@ -814,12 +945,14 @@ export class LocalImLauncherService {
     };
     let child: LauncherChildLike;
     try {
-      child = this.spawnDetached(nodeRes.nodePath, args, {
+      child = this.spawnDetached(resolvedNodePath, args, {
         cwd: validation.resolvedPath,
         env: childEnv,
         logPath,
       });
     } catch (err: unknown) {
+      this.cachedNodePath = null;
+      this.cachedNodeVersion = null;
       const msg = err instanceof Error ? `拉起进程失败：${err.message}` : '拉起 local-im-agent 失败';
       this.lastError = redactLauncherSecrets(msg);
       this.state = 'error';
@@ -846,11 +979,13 @@ export class LocalImLauncherService {
     }
 
     child.unref();
+    const processStartTime = await this.readProcessStartTime(pid);
     await this.saveManagedRecord({
       pid,
       projectPath: validation.resolvedPath,
       startedAt: this.now(),
       logPath,
+      ...(processStartTime ? { processStartTime } : {}),
     });
 
     const deadline = this.now() + this.startupTimeoutMs;
@@ -858,7 +993,10 @@ export class LocalImLauncherService {
       if (launchState.spawnError || launchState.exitedEarly) {
         break;
       }
-      const status = await this.options.refreshBridgeStatus();
+      const cachedBridge = this.options.getBridgeStatus();
+      const status = cachedBridge.connected
+        ? cachedBridge
+        : await this.options.refreshBridgeStatus();
       if (status.connected) {
         this.state = 'running';
         this.lastError = null;
@@ -873,7 +1011,7 @@ export class LocalImLauncherService {
         };
       }
       // If upstream responded with 401/403, the daemon IS running; token just needs to be entered!
-      if (status.error && /\b(401|403)\b|令牌|token|未授权/i.test(status.error)) {
+      if (isAuthErrorStatus(status)) {
         this.state = 'running';
         this.lastError = null;
         const service = await this.getStatus();
@@ -882,7 +1020,7 @@ export class LocalImLauncherService {
           ok: true,
           service,
           status,
-          message: `服务已启动（PID ${pid}），但需要匹配认证令牌：${status.error}`,
+          message: `服务已启动（PID ${pid}），但需要匹配认证令牌：${status.error ?? status.errorCode ?? '认证失败'}`,
         };
       }
       await this.sleep(this.pollIntervalMs);
@@ -907,7 +1045,10 @@ export class LocalImLauncherService {
 
     // Still alive after timeout, maybe slow boot or different port
     const stillAlive = await this.verifyManagedAlive();
-    const finalBridge = await this.options.refreshBridgeStatus();
+    const cachedFinalBridge = this.options.getBridgeStatus();
+    const finalBridge = cachedFinalBridge.connected
+      ? cachedFinalBridge
+      : await this.options.refreshBridgeStatus();
     if (finalBridge.connected) {
       this.state = 'running';
       this.lastError = null;
@@ -965,7 +1106,7 @@ export class LocalImLauncherService {
     this.emitStatus(await this.getStatus());
 
     try {
-      this.signalProcess(managedAlive.pid, 'SIGTERM');
+      this.signalManagedProcess(managedAlive.pid, 'SIGTERM');
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'ESRCH') {
@@ -987,12 +1128,15 @@ export class LocalImLauncherService {
     }
 
     if (this.isPidSignallable(managedAlive.pid)) {
-      try {
-        this.signalProcess(managedAlive.pid, 'SIGKILL');
-      } catch {
-        // Already exited
+      const verdict = await this.verifyRecordIdentity(managedAlive);
+      if (verdict === 'match') {
+        try {
+          this.signalManagedProcess(managedAlive.pid, 'SIGKILL');
+        } catch {
+          // Already exited
+        }
+        await this.sleep(200);
       }
-      await this.sleep(200);
     }
 
     await this.clearManagedRecord();

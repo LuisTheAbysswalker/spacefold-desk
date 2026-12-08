@@ -18,6 +18,8 @@
   --sf-im-backdrop: rgba(247, 247, 250, 0.90);
   --sf-im-bubble-assistant: rgba(255, 255, 255, 0.96);
   --sf-im-bubble-user: rgba(234, 236, 243, 0.96);
+  --sf-im-inset: rgba(20, 20, 27, 0.052);
+  --sf-im-code-bg: rgba(20, 20, 27, 0.068);
   --sf-border: rgba(20, 20, 27, 0.075);
   --sf-border-subtle: rgba(20, 20, 27, 0.045);
   --sf-border-strong: rgba(20, 20, 27, 0.14);
@@ -103,6 +105,8 @@
   --sf-im-backdrop: rgba(11, 11, 16, 0.84);
   --sf-im-bubble-assistant: rgba(20, 21, 28, 0.94);
   --sf-im-bubble-user: rgba(35, 37, 48, 0.96);
+  --sf-im-inset: rgba(8, 8, 13, 0.52);
+  --sf-im-code-bg: rgba(6, 6, 11, 0.68);
   --sf-border: rgba(255, 255, 255, 0.062);
   --sf-border-subtle: rgba(255, 255, 255, 0.036);
   --sf-border-strong: rgba(255, 255, 255, 0.12);
@@ -235,6 +239,10 @@
 .sf-input:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.sf-input::-webkit-search-cancel-button {
+  display: none;
 }
 
 /* Mobile-aligned flagship moonlight / obsidian primary button */

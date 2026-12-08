@@ -170,7 +170,7 @@ export const ImChatList = memo(function ImChatList({
     onDismiss: closeRowMenu,
   });
 
-  const openChatRowMenu = useCallback((chat: LocalImChat, event: ReactMouseEvent<HTMLDivElement>): void => {
+  const openChatRowMenu = useCallback((chat: LocalImChat, event: ReactMouseEvent<HTMLElement>): void => {
     event.preventDefault();
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
@@ -182,7 +182,7 @@ export const ImChatList = memo(function ImChatList({
     });
   }, []);
 
-  const openTopicRowMenu = useCallback((topic: LocalImTopic, event: ReactMouseEvent<HTMLDivElement>): void => {
+  const openTopicRowMenu = useCallback((topic: LocalImTopic, event: ReactMouseEvent<HTMLElement>): void => {
     event.preventDefault();
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
@@ -203,23 +203,16 @@ export const ImChatList = memo(function ImChatList({
     const timeText = formatImListTime(chat.lastMessageAt ?? chat.updatedAt);
 
     return (
-      <div
+      <button
         key={chat.id}
-        role="button"
-        tabIndex={0}
-        aria-selected={selected}
+        type="button"
+        aria-current={selected ? 'true' : undefined}
         onClick={() => onSelectChat(chat.id)}
         onContextMenu={(e) => openChatRowMenu(chat, e)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onSelectChat(chat.id);
-          }
-        }}
-        className={`group relative flex cursor-pointer items-center gap-3 rounded-xl border px-2.5 py-2.5 transition-all duration-150 ${
+        className={`group relative flex w-full cursor-pointer items-center gap-3 rounded-xl border px-2.5 py-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
           selected
-            ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-            : 'border-transparent hover:bg-sf-accent-soft text-sf-text'
+            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+            : 'border-transparent hover:bg-sf-recessed text-sf-text'
         }`}
       >
         {selected ? (
@@ -293,7 +286,7 @@ export const ImChatList = memo(function ImChatList({
             </div>
           </div>
         </div>
-      </div>
+      </button>
     );
   };
 
@@ -323,6 +316,7 @@ export const ImChatList = memo(function ImChatList({
               variant="secondary"
               size="xs"
               icon="plus"
+              disabled={disconnected}
               onClick={() => onOpenCreateTopic(drilledForum)}
             >
               新建专题
@@ -397,6 +391,7 @@ export const ImChatList = memo(function ImChatList({
             ) : null}
             <button
               type="button"
+              aria-pressed={ftsMode}
               title={ftsMode ? '当前：全文消息搜索 (FTS5)，点击切回本地筛选' : '点击启用 FTS5 全文消息搜索'}
               onClick={() => onToggleFtsMode(!ftsMode)}
               className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
@@ -457,7 +452,7 @@ export const ImChatList = memo(function ImChatList({
       </div>
 
       {/* Main Scrollable Body: FTS5 Results OR Topic Drill-down OR Chat List */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+      <div onScroll={closeRowMenu} className="flex-1 overflow-y-auto p-2 space-y-1">
         {ftsMode && searchQuery.trim().length > 0 ? (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between px-1.5 py-0.5">
@@ -526,6 +521,7 @@ export const ImChatList = memo(function ImChatList({
                   variant="primary"
                   size="xs"
                   icon="plus"
+                  disabled={disconnected}
                   onClick={() => onOpenCreateTopic(drilledForum)}
                 >
                   新建专题
@@ -539,25 +535,24 @@ export const ImChatList = memo(function ImChatList({
               const draftText = (localDraftTextByScope[scope] ?? topic.draftText ?? '').trim();
               const preview = formatImPlainPreview(topic.lastMessagePreview ?? '') || '暂无消息';
               return (
-                <div
+                <button
                   key={topic.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-selected={active}
+                  type="button"
+                  aria-current={active ? 'true' : undefined}
                   onClick={() => onSelectTopic(drilledForum.id, topic.id)}
                   onContextMenu={(e) => openTopicRowMenu(topic, e)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectTopic(drilledForum.id, topic.id);
-                    }
-                  }}
-                  className={`group relative flex cursor-pointer items-center gap-2.5 rounded-xl border px-2.5 py-2.5 transition-all duration-150 ${
+                  className={`group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-2.5 py-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
                     active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-                      : 'border-transparent hover:bg-sf-accent-soft text-sf-text'
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-transparent hover:bg-sf-recessed text-sf-text'
                   } ${topic.status === 'closed' ? 'opacity-65' : ''}`}
                 >
+                  {active ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0.5 top-1/2 h-5 w-[2.5px] -translate-y-1/2 rounded-full bg-sf-accent"
+                    />
+                  ) : null}
                   <ImAvatar
                     chat={drilledForum}
                     topic={topic}
@@ -593,7 +588,7 @@ export const ImChatList = memo(function ImChatList({
                       ) : null}
                     </div>
                   </div>
-                </div>
+                </button>
               );
             })
           )

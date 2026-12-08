@@ -154,7 +154,7 @@ export function SpacefoldModal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`sf-sheet w-full ${maxWidthClass} rounded-2xl border border-[var(--sf-border-strong)] shadow-sf-glass overflow-hidden flex flex-col max-h-[85vh] outline-none`}
+        className={`sf-popover w-full ${maxWidthClass} rounded-2xl border border-[var(--sf-border-strong)] shadow-sf-glass overflow-hidden flex flex-col max-h-[85vh] outline-none`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--sf-border-subtle)] px-5 py-4">
           <div className="min-w-0">

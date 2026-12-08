@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -45,6 +46,7 @@ export interface ImComposerProps {
   readonly chat: LocalImChat;
   readonly topic: LocalImTopic | null;
   readonly disabled: boolean;
+  readonly disabledReason?: string | null;
   readonly composerCacheRef: RefObject<ImComposerCache>;
   readonly onSendMessage: (input: {
     readonly chatId: string;
@@ -73,11 +75,42 @@ function readBlobAsBase64(blob: Blob): Promise<string> {
   });
 }
 
+const uploadRefCountByCache = new WeakMap<ImComposerCache, Map<string, number>>();
+
+function acquireUploadScope(cache: ImComposerCache, scope: string): void {
+  let counts = uploadRefCountByCache.get(cache);
+  if (!counts) {
+    counts = new Map<string, number>();
+    uploadRefCountByCache.set(cache, counts);
+  }
+  const next = (counts.get(scope) ?? 0) + 1;
+  counts.set(scope, next);
+  cache.uploadingScopes.add(scope);
+  notifyImComposerCache(cache);
+}
+
+function releaseUploadScope(cache: ImComposerCache, scope: string): void {
+  const counts = uploadRefCountByCache.get(cache);
+  const next = Math.max(0, (counts?.get(scope) ?? 1) - 1);
+  if (counts) {
+    if (next === 0) {
+      counts.delete(scope);
+    } else {
+      counts.set(scope, next);
+    }
+  }
+  if (next === 0) {
+    cache.uploadingScopes.delete(scope);
+  }
+  notifyImComposerCache(cache);
+}
+
 export const ImComposer = memo(function ImComposer({
   api,
   chat,
   topic,
   disabled,
+  disabledReason,
   composerCacheRef,
   onSendMessage,
   onNotify,
@@ -100,15 +133,25 @@ export const ImComposer = memo(function ImComposer({
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const closeAttachMenu = useCallback((): void => {
     setAttachMenuOpen(false);
+  }, []);
+  const closeSlashPalette = useCallback((): void => {
+    setActiveSlash(null);
   }, []);
 
   useDismissableLayer({
     open: attachMenuOpen,
     containerRef: attachMenuRef,
     onDismiss: closeAttachMenu,
+  });
+
+  useDismissableLayer({
+    open: activeSlash !== null,
+    containerRef: composerRootRef,
+    onDismiss: closeSlashPalette,
   });
 
   // Subscribe to parent-owned composer cache so drafts & in-flight locks survive scope/tab switches
@@ -140,13 +183,45 @@ export const ImComposer = memo(function ImComposer({
     };
   }, [api.im, chat.id, composerCacheRef, topic?.id]);
 
-  // Auto-resize textarea smoothly up to 160px (36px single-line height aligns cleanly with 36px icon buttons)
-  useEffect(() => {
+  // Auto-resize textarea synchronously before paint + re-measure on container width resize
+  const syncTextareaHeight = useCallback((): void => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(160, Math.max(36, el.scrollHeight))}px`;
-  }, [draftEntry.text, scopeKey]);
+  }, []);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [draftEntry.text, scopeKey, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    let prevWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== prevWidth) {
+        prevWidth = el.clientWidth;
+        syncTextareaHeight();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [syncTextareaHeight]);
+
+  // Focus textarea automatically when a new quote-reply target is set in the active scope
+  const prevReplyStateRef = useRef<{ readonly scopeKey: string; readonly replyId: string | null }>({
+    scopeKey,
+    replyId: draftEntry.replyTo?.id ?? null,
+  });
+  useEffect(() => {
+    const nextReplyId = draftEntry.replyTo?.id ?? null;
+    const prev = prevReplyStateRef.current;
+    prevReplyStateRef.current = { scopeKey, replyId: nextReplyId };
+    if (prev.scopeKey === scopeKey && nextReplyId && nextReplyId !== prev.replyId && !disabled) {
+      textareaRef.current?.focus();
+    }
+  }, [disabled, draftEntry.replyTo?.id, scopeKey]);
 
   const visibleSlashCommands = useMemo<readonly ImSlashCommandSpec[]>(() => {
     if (!activeSlash) {
@@ -235,8 +310,7 @@ export const ImComposer = memo(function ImComposer({
     if (disabled || cache.uploadingScopes.has(scopeKey)) {
       return;
     }
-    cache.uploadingScopes.add(scopeKey);
-    notifyImComposerCache(cache);
+    acquireUploadScope(cache, scopeKey);
     try {
       const res = await api.im.pickAndUploadAttachments();
       if (!res.canceled) {
@@ -248,8 +322,7 @@ export const ImComposer = memo(function ImComposer({
     } catch (error: unknown) {
       onNotify(getErrorMessage(error, '上传附件失败'), 'crimson');
     } finally {
-      cache.uploadingScopes.delete(scopeKey);
-      notifyImComposerCache(cache);
+      releaseUploadScope(cache, scopeKey);
     }
   }, [api.im, appendAttachmentsToScope, composerCacheRef, disabled, onNotify, scopeKey]);
 
@@ -258,8 +331,7 @@ export const ImComposer = memo(function ImComposer({
       if (disabled || files.length === 0) return;
       const targetScope = scopeKey;
       const cache = composerCacheRef.current;
-      cache.uploadingScopes.add(targetScope);
-      notifyImComposerCache(cache);
+      acquireUploadScope(cache, targetScope);
 
       void (async () => {
         try {
@@ -290,8 +362,7 @@ export const ImComposer = memo(function ImComposer({
         } catch (error: unknown) {
           onNotify(getErrorMessage(error, '上传附件失败'), 'crimson');
         } finally {
-          cache.uploadingScopes.delete(targetScope);
-          notifyImComposerCache(cache);
+          releaseUploadScope(cache, targetScope);
         }
       })();
     },
@@ -583,19 +654,36 @@ export const ImComposer = memo(function ImComposer({
 
   return (
     <div
+      ref={composerRootRef}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative shrink-0 border-t bg-[var(--sf-hud-sheet)] transition-colors ${
+      className={`relative shrink-0 border-t bg-[var(--sf-hud-sheet)] transition-colors focus-within:border-[var(--sf-border-strong)] ${
         dragOver
-          ? 'border-[var(--sf-border-strong)] bg-sf-elevated'
+          ? 'border-[var(--sf-border-strong)]'
           : 'border-[var(--sf-border)]'
       }`}
     >
-      {/* Drag-and-Drop Overlay Hint */}
+      {/* Drag-and-Drop Overlay Hint (.sf-popover opaque surface with dashed border & upload icon) */}
       {dragOver ? (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-sf-elevated text-xs font-medium text-sf-text">
-          松开鼠标即可添加图片或文件附件
+        <div className="sf-popover pointer-events-none absolute inset-1 z-20 flex items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--sf-border-strong)] text-xs font-medium text-sf-text shadow-sf-card">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="shrink-0 text-sf-muted"
+            aria-hidden="true"
+          >
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          <span>松开鼠标即可添加图片或文件附件</span>
         </div>
       ) : null}
 
@@ -699,6 +787,14 @@ export const ImComposer = memo(function ImComposer({
               <span>上传附件中…</span>
             </span>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* Contextual Disabled Reason Hint (when composer is disabled with explicit reason) */}
+      {disabled && disabledReason ? (
+        <div className="flex items-center gap-1.5 border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-1.5 text-[11px] text-sf-muted">
+          <CosmicIcon glyph="warning" size={11} className="shrink-0 text-sf-muted" />
+          <span className="truncate">{disabledReason}</span>
         </div>
       ) : null}
 
@@ -846,7 +942,7 @@ export const ImComposer = memo(function ImComposer({
           }
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder="输入消息…"
+          placeholder={disabled && disabledReason ? disabledReason : '输入消息…'}
           aria-label="发送消息输入框"
           className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-[7px] text-[13.5px] leading-[1.48] text-sf-text placeholder:text-sf-muted/65 focus:outline-none disabled:opacity-50"
         />

@@ -305,6 +305,7 @@ export const LocalImStatusSchema = z.object({
   unreadTotal: z.number().int().nonnegative(),
   activeRunsCount: z.number().int().nonnegative(),
   error: z.string().nullish(),
+  errorCode: z.string().nullish(),
   defaultBackend: LocalImBackendSchema.nullish(),
   defaultModel: z.string().nullish(),
   defaultEffort: LocalImEffortSchema.nullish(),
@@ -471,7 +472,7 @@ export const LocalImPatchChatBodySchema = z.object({
   subtitle: z.string().max(240).nullable().optional(),
   pinnedRank: z.number().int().min(0).max(10000).optional(),
   mutedUntil: z.number().int().nonnegative().nullable().optional(),
-  defaultBackend: LocalImBackendSchema.optional(),
+  defaultBackend: LocalImBackendSchema.nullable().optional(),
   defaultModel: z.string().trim().min(1).max(128).nullable().optional(),
   defaultEffort: LocalImEffortSchema.nullable().optional(),
   workspacePath: z.string().max(1024).nullable().optional(),
@@ -630,7 +631,12 @@ export type LocalImSearchInput = z.infer<typeof LocalImSearchInputSchema>;
 
 export type LocalImResult<T> =
   | ({ readonly ok: true } & T)
-  | { readonly ok: false; readonly message: string; readonly statusCode?: number };
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly statusCode?: number;
+      readonly errorCode?: string;
+    };
 
 export const LocalImListChatsDataSchema = z.object({
   latestPts: z.number().int().nonnegative(),
@@ -774,7 +780,7 @@ export const LocalImBriefingProfileSchema = z.object({
   weatherCities: z.array(z.string()).optional().default([]),
   intelTopicIds: z.array(z.string()).optional().default([]),
   nextRunAt: z.string().nullish(),
-  lastDeliveredAt: z.string().nullish(),
+  lastSentAt: z.string().nullish(),
   lastError: z.string().nullish(),
 });
 export type LocalImBriefingProfile = z.infer<typeof LocalImBriefingProfileSchema>;

@@ -26,6 +26,7 @@ import {
   CosmicIcon,
   EmptyErrorState,
   SpacefoldButton,
+  SpacefoldOrb,
   StatusPill,
   type StatusTone,
 } from '../../components/ui';
@@ -123,9 +124,16 @@ export const ImChannelPane = memo(function ImChannelPane({
   const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
 
   const [selectedIntelTopicId, setSelectedIntelTopicId] = useState<string | null>(null);
+  const [switchingIntelTopic, setSwitchingIntelTopic] = useState(false);
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const activeChannelIdRef = useRef<LocalImManagedChannelId>(channelId);
+  activeChannelIdRef.current = channelId;
+  const feedRef = useRef<LocalImChannelFeed | null>(null);
+  const loadedChannelIdRef = useRef<LocalImManagedChannelId | null>(null);
+  const busyActionRef = useRef<string | null>(null);
+  const prevIntelTopicIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -136,41 +144,75 @@ export const ImChannelPane = memo(function ImChannelPane({
 
   // Reset per-channel local sub-state when switching channels
   useEffect(() => {
+    feedRef.current = null;
+    loadedChannelIdRef.current = null;
+    busyActionRef.current = null;
+    prevIntelTopicIdRef.current = null;
     setFeed(null);
+    setLoading(true);
     setErrorText(null);
+    setBusyAction(null);
     setShowCreateCron(false);
     setConfirmDeleteJobId(null);
     setSelectedIntelTopicId(null);
+    setSwitchingIntelTopic(false);
   }, [channelId]);
 
   const loadFeed = useCallback(
-    async (opts?: { readonly silent?: boolean; readonly topicId?: string | null }): Promise<void> => {
+    async (opts?: {
+      readonly silent?: boolean;
+      readonly topicId?: string | null;
+      readonly topicSwitch?: boolean;
+    }): Promise<void> => {
+      const targetChannelId = channelId;
       const seq = ++loadSeqRef.current;
       if (!opts?.silent) {
         setLoading(true);
       }
+      if (opts?.topicSwitch) {
+        setSwitchingIntelTopic(true);
+      }
       setErrorText(null);
       try {
         const topicIdParam =
-          channelId === 'channel:intel'
+          targetChannelId === 'channel:intel'
             ? (opts?.topicId !== undefined ? opts.topicId : selectedIntelTopicId) ?? undefined
             : undefined;
         const res = await api.im.getChannelFeed({
-          channelId,
+          channelId: targetChannelId,
           ...(topicIdParam ? { topicId: topicIdParam } : {}),
         });
-        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        if (
+          !mountedRef.current ||
+          loadSeqRef.current !== seq ||
+          activeChannelIdRef.current !== targetChannelId
+        ) {
+          return;
+        }
         if (!res.ok) {
           setErrorText(res.message);
           return;
         }
+        feedRef.current = res.feed;
+        loadedChannelIdRef.current = targetChannelId;
         setFeed(res.feed);
       } catch (err: unknown) {
-        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        if (
+          !mountedRef.current ||
+          loadSeqRef.current !== seq ||
+          activeChannelIdRef.current !== targetChannelId
+        ) {
+          return;
+        }
         setErrorText(getErrorMessage(err, '加载频道数据失败'));
       } finally {
-        if (mountedRef.current && loadSeqRef.current === seq) {
+        if (
+          mountedRef.current &&
+          loadSeqRef.current === seq &&
+          activeChannelIdRef.current === targetChannelId
+        ) {
           setLoading(false);
+          setSwitchingIntelTopic(false);
         }
       }
     },
@@ -180,41 +222,71 @@ export const ImChannelPane = memo(function ImChannelPane({
   useEffect(() => {
     if (disconnected) {
       setLoading(false);
+      setSwitchingIntelTopic(false);
       return;
     }
-    void loadFeed({ silent: feed !== null });
+    const hasLoadedCurrentChannel =
+      loadedChannelIdRef.current === channelId && feedRef.current !== null;
+    const isIntelTopicSwitch =
+      channelId === 'channel:intel' &&
+      hasLoadedCurrentChannel &&
+      prevIntelTopicIdRef.current !== selectedIntelTopicId;
+    prevIntelTopicIdRef.current = selectedIntelTopicId;
+    void loadFeed({
+      silent: hasLoadedCurrentChannel,
+      topicSwitch: isIntelTopicSwitch,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channelId, disconnected, refreshSignal, selectedIntelTopicId]);
 
   const runAction = useCallback(
     async (actionKey: string, action: LocalImChannelActionPayload): Promise<boolean> => {
-      if (busyAction !== null || disconnected) return false;
+      if (busyActionRef.current !== null || disconnected) return false;
+      const targetChannelId = channelId;
+      const actionLoadSeq = ++loadSeqRef.current;
+      busyActionRef.current = actionKey;
       setBusyAction(actionKey);
       try {
-        const res = await api.im.runChannelAction({ channelId, action });
-        if (!mountedRef.current) return false;
+        const res = await api.im.runChannelAction({ channelId: targetChannelId, action });
+        if (!mountedRef.current || activeChannelIdRef.current !== targetChannelId) {
+          return false;
+        }
         if (!res.ok) {
           onNotify(res.message, 'crimson');
           return false;
         }
-        setFeed(res.feed);
-        setErrorText(null);
+        if (loadSeqRef.current === actionLoadSeq && activeChannelIdRef.current === targetChannelId) {
+          feedRef.current = res.feed;
+          loadedChannelIdRef.current = targetChannelId;
+          setFeed(res.feed);
+          setErrorText(null);
+        }
         if (res.message) {
           onNotify(res.message, 'emerald');
         }
         return true;
       } catch (err: unknown) {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeChannelIdRef.current === targetChannelId) {
           onNotify(getErrorMessage(err, '频道操作执行失败'), 'crimson');
         }
         return false;
       } finally {
-        if (mountedRef.current) {
+        if (busyActionRef.current === actionKey) {
+          busyActionRef.current = null;
+        }
+        if (mountedRef.current && activeChannelIdRef.current === targetChannelId) {
           setBusyAction(null);
         }
       }
     },
-    [api.im, busyAction, channelId, disconnected, onNotify],
+    [api.im, channelId, disconnected, onNotify],
+  );
+
+  const handleCopyCode = useCallback(
+    (code: string): void => {
+      onCopyText(code, '已复制代码片段');
+    },
+    [onCopyText],
   );
 
   const handleAddTodoSubmit = useCallback(
@@ -559,7 +631,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                 return (
                   <article
                     key={alert.id}
-                    className={`rounded-xl border border-[var(--sf-border)] border-l-2 ${leftAccent} bg-sf-recessed px-4 py-3 transition-opacity ${
+                    className={`rounded-xl border border-[var(--sf-border)] border-l-2 ${leftAccent} bg-[var(--sf-im-bubble-assistant)] px-4 py-3 transition-opacity ${
                       acked ? 'opacity-65' : ''
                     }`}
                   >
@@ -569,7 +641,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                           {severityLabel(alert.severity)}
                         </StatusPill>
                         <h3 className="text-[13px] font-semibold text-sf-text">{alert.title}</h3>
-                        <code className="rounded bg-sf-surface px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
+                        <code className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
                           {alert.ruleKey}
                         </code>
                         {acked ? (
@@ -625,7 +697,7 @@ export const ImChannelPane = memo(function ImChannelPane({
               {data.rules.map((rule) => (
                 <div
                   key={rule.ruleKey}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -633,7 +705,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                       <StatusPill tone={severityTone(rule.severity)} size="sm">
                         {severityLabel(rule.severity)}
                       </StatusPill>
-                      <code className="rounded bg-sf-surface px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
+                      <code className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
                         {rule.ruleKey}
                       </code>
                     </div>
@@ -675,11 +747,11 @@ export const ImChannelPane = memo(function ImChannelPane({
     return (
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
         {/* Top 2-column full-width live strip: Todos + Today's Calendar */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] gap-4">
           {/* Today's Open Todos */}
           <section
             aria-label="今日待办"
-            className="flex flex-col rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-4 space-y-3"
+            className="flex flex-col rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] p-4 space-y-3"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold tracking-tight text-sf-text">
@@ -706,7 +778,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                 className={`h-8 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
                   newTodoPriority === 'high'
                     ? 'border-sf-amber/40 bg-[var(--sf-amber-soft)] text-sf-amber'
-                    : 'border-[var(--sf-border)] bg-sf-surface text-sf-muted hover:text-sf-text'
+                    : 'border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] text-sf-muted hover:text-sf-text'
                 }`}
               >
                 {newTodoPriority === 'high' ? '高优' : '普通'}
@@ -729,7 +801,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                 {data.todayTodos.map((todo) => (
                   <li
                     key={todo.id}
-                    className="group flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-surface px-2.5 py-2"
+                    className="group flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-2.5 py-2"
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <button
@@ -761,7 +833,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                     <button
                       type="button"
                       onClick={() => askAboutTodo(todo)}
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-sf-muted opacity-0 transition group-hover:opacity-100 hover:bg-sf-accent-soft hover:text-sf-text"
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-sf-muted opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:bg-sf-accent-soft hover:text-sf-text"
                     >
                       交给助手 →
                     </button>
@@ -774,7 +846,7 @@ export const ImChannelPane = memo(function ImChannelPane({
           {/* Today's Calendar Events */}
           <section
             aria-label="今日日程"
-            className="flex flex-col rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-4 space-y-3"
+            className="flex flex-col rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] p-4 space-y-3"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold tracking-tight text-sf-text">
@@ -799,7 +871,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                 {data.todayEvents.map((ev) => (
                   <li
                     key={`${ev.feedId}:${ev.uid}:${ev.startAt}`}
-                    className="rounded-lg border border-[var(--sf-border-subtle)] bg-sf-surface px-3 py-2"
+                    className="rounded-lg border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-3 py-2"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-xs font-medium text-sf-text">{ev.title}</span>
@@ -855,7 +927,7 @@ export const ImChannelPane = memo(function ImChannelPane({
               {data.briefings.map((msg) => (
                 <article
                   key={msg.id}
-                  className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-5 py-4 space-y-3"
+                  className="rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-5 py-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] pb-2.5">
                     <div className="flex items-center gap-2">
@@ -871,7 +943,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                         variant="ghost"
                         size="xs"
                         icon="holoCopy"
-                        onClick={() => onCopyText(msg.textMd, '早报内容')}
+                        onClick={() => onCopyText(msg.textMd, '已复制早报内容')}
                       >
                         复制
                       </SpacefoldButton>
@@ -889,7 +961,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                     text={msg.textMd}
                     onOpenUrl={onOpenUrl}
                     onOpenFileChip={onOpenFileChip}
-                    onCopyCode={(code) => onCopyText(code, '代码片段')}
+                    onCopyCode={handleCopyCode}
                   />
                 </article>
               ))}
@@ -941,7 +1013,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                   className={`rounded-md border px-2 py-0.5 text-[10.5px] transition-colors ${
                     cronExpr.trim() === preset.expr
                       ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-                      : 'border-[var(--sf-border-subtle)] bg-sf-surface text-sf-muted hover:text-sf-text'
+                      : 'border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] text-sf-muted hover:text-sf-text'
                   }`}
                 >
                   {preset.label}
@@ -964,7 +1036,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                   type="checkbox"
                   checked={cronOneShot}
                   onChange={(e) => setCronOneShot(e.target.checked)}
-                  className="rounded border-[var(--sf-border-strong)]"
+                  className="rounded border-[var(--sf-border-strong)] accent-[var(--sf-accent)]"
                 />
                 <span>仅执行一次后自动关闭（One-Shot）</span>
               </label>
@@ -1051,7 +1123,7 @@ export const ImChannelPane = memo(function ImChannelPane({
               data.jobs.map((job) => (
                 <article
                   key={job.id}
-                  className={`rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3.5 space-y-2.5 ${
+                  className={`rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3.5 space-y-2.5 ${
                     job.enabled ? '' : 'opacity-70'
                   }`}
                 >
@@ -1059,7 +1131,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-[13px] font-semibold text-sf-text">{job.name}</h3>
-                        <code className="rounded bg-sf-surface px-1.5 py-0.5 font-mono text-[10.5px] text-sf-muted">
+                        <code className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 font-mono text-[10.5px] text-sf-muted">
                           {job.cronExpr}
                         </code>
                         <span className="text-[11px] text-sf-muted">{job.cronDescription}</span>
@@ -1123,21 +1195,31 @@ export const ImChannelPane = memo(function ImChannelPane({
                         {job.enabled ? '已启用' : '已暂停'}
                       </SpacefoldButton>
                       {confirmDeleteJobId === job.id ? (
-                        <SpacefoldButton
-                          variant="danger"
-                          size="xs"
-                          icon="trash"
-                          loading={busyAction === `del:${job.id}`}
-                          disabled={busyAction !== null || disconnected}
-                          onClick={() => {
-                            void runAction(`del:${job.id}`, {
-                              type: 'delete_cron',
-                              jobId: job.id,
-                            }).then(() => setConfirmDeleteJobId(null));
-                          }}
-                        >
-                          确认删除
-                        </SpacefoldButton>
+                        <div className="inline-flex items-center gap-1">
+                          <SpacefoldButton
+                            variant="danger"
+                            size="xs"
+                            icon="trash"
+                            loading={busyAction === `del:${job.id}`}
+                            disabled={busyAction !== null || disconnected}
+                            onClick={() => {
+                              void runAction(`del:${job.id}`, {
+                                type: 'delete_cron',
+                                jobId: job.id,
+                              }).then(() => setConfirmDeleteJobId(null));
+                            }}
+                          >
+                            确认删除
+                          </SpacefoldButton>
+                          <SpacefoldButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={busyAction === `del:${job.id}`}
+                            onClick={() => setConfirmDeleteJobId(null)}
+                          >
+                            取消
+                          </SpacefoldButton>
+                        </div>
                       ) : (
                         <SpacefoldButton
                           variant="ghost"
@@ -1151,7 +1233,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                     </div>
                   </div>
 
-                  <p className="rounded-lg border border-[var(--sf-border-subtle)] bg-sf-surface px-3 py-2 text-xs leading-relaxed text-sf-text/90">
+                  <p className="rounded-lg border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-3 py-2 text-xs leading-relaxed text-sf-text/90">
                     {job.prompt}
                   </p>
                   {job.lastError ? (
@@ -1182,7 +1264,7 @@ export const ImChannelPane = memo(function ImChannelPane({
             data.runs.map((run) => (
               <article
                 key={run.id}
-                className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3 space-y-2"
+                className="rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3 space-y-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1267,6 +1349,16 @@ export const ImChannelPane = memo(function ImChannelPane({
         ) : null}
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          {switchingIntelTopic ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-3 py-1.5 text-[11px] text-sf-muted"
+            >
+              <SpacefoldOrb size={12} />
+              <span>正在加载所选主题情报…</span>
+            </div>
+          ) : null}
           {!data.available ? (
             <EmptyErrorState
               kind="empty"
@@ -1278,7 +1370,7 @@ export const ImChannelPane = memo(function ImChannelPane({
             <>
               {/* Selected Topic Controls Bar */}
               {activeTopic ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3">
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-[13px] font-semibold text-sf-text">{activeTopic.name}</h3>
@@ -1357,14 +1449,14 @@ export const ImChannelPane = memo(function ImChannelPane({
                     return (
                       <article
                         key={topic.id}
-                        className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-5 py-4 space-y-3"
+                        className="rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-5 py-4 space-y-3"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] pb-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-semibold text-sf-text">
                               {digest.title || topic.name}
                             </span>
-                            <span className="rounded bg-sf-surface px-1.5 py-0.5 text-[10px] text-sf-muted">
+                            <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] text-sf-muted">
                               {digest.itemCount} 条来源
                             </span>
                             <span className="text-[11px] text-sf-muted sf-tabular">
@@ -1402,7 +1494,7 @@ export const ImChannelPane = memo(function ImChannelPane({
                           text={digest.content}
                           onOpenUrl={onOpenUrl}
                           onOpenFileChip={onOpenFileChip}
-                          onCopyCode={(code) => onCopyText(code, '代码片段')}
+                          onCopyCode={handleCopyCode}
                         />
                       </article>
                     );
@@ -1459,16 +1551,16 @@ export const ImChannelPane = memo(function ImChannelPane({
                     {data.items.map((item) => (
                       <article
                         key={`${item.topicId}:${item.itemHash}`}
-                        className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3 space-y-1.5"
+                        className="rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3 space-y-1.5"
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="rounded bg-sf-surface px-1.5 py-0.5 text-[10px] font-medium text-sf-muted">
+                              <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] font-medium text-sf-muted">
                                 {item.sourceLabel}
                               </span>
                               {item.category ? (
-                                <span className="rounded bg-sf-surface px-1.5 py-0.5 text-[10px] text-sf-muted">
+                                <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] text-sf-muted">
                                   {item.category}
                                 </span>
                               ) : null}
@@ -1541,6 +1633,37 @@ export const ImChannelPane = memo(function ImChannelPane({
         </div>
         {renderHeaderActions()}
       </header>
+
+      {/* Inline dismissible error banner when cached feed exists */}
+      {errorText && feed ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-5 py-2 text-xs text-sf-crimson"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+            <span className="truncate">{errorText}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="orbitalSync"
+              disabled={disconnected}
+              onClick={() => void loadFeed({ silent: true })}
+            >
+              重试
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              icon="closeX"
+              aria-label="关闭频道错误提示"
+              onClick={() => setErrorText(null)}
+            />
+          </div>
+        </div>
+      ) : null}
 
       {/* Channel Body */}
       {loading && !feed ? (

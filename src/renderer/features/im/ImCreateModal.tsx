@@ -179,6 +179,7 @@ export const ImCreateModal = memo(function ImCreateModal({
           <input
             id="im-create-title"
             type="text"
+            autoFocus
             value={title}
             maxLength={120}
             disabled={busy}
@@ -201,6 +202,7 @@ export const ImCreateModal = memo(function ImCreateModal({
               <button
                 key={item}
                 type="button"
+                aria-pressed={glyph === item}
                 disabled={busy}
                 title={item === 'mascot' ? '默认 Agent 橘猫形象' : item}
                 onClick={() => setGlyph(item)}

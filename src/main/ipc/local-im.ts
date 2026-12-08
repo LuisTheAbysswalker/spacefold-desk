@@ -114,6 +114,8 @@ function normalizeUserLocalFilePath(rawInput: string, homeReal: string): string 
       return null;
     }
   }
+  // Strip trailing `:line` or `:line:col` suffix after `file://` decoding
+  candidate = candidate.replace(/:\d+(?::\d+)?$/, '');
   if (candidate === '~') {
     return homeReal;
   }

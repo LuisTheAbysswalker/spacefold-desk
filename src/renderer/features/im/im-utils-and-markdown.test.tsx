@@ -297,6 +297,81 @@ describe('ImMarkdownContent', () => {
 
     expect(stabilizeStreamingMarkdown('正在分析 **核心架构')).toBe('正在分析 **核心架构**');
     expect(stabilizeStreamingMarkdown('执行 `pnpm build')).toBe('执行 `pnpm build`');
+    expect(stabilizeStreamingMarkdown('**修改 `ImComposer')).toBe('**修改 `ImComposer`**');
+    expect(stabilizeStreamingMarkdown('执行 `**not bold')).toBe('执行 `**not bold`');
     expect(stabilizeStreamingMarkdown('```ts\nconst x = `unclosed')).toBe('```ts\nconst x = `unclosed');
+  });
+
+  it('renders bold, italic, and strikethrough wrapping inline code and links without leaking markers', () => {
+    const onOpenUrl = vi.fn();
+    const onOpenFileChip = vi.fn();
+
+    const md = [
+      '请 **修改 `ImComposer.tsx` 文件** 并查阅 **[官方文档](https://example.com/docs)**。',
+      '同时 **[设计稿](file:///workspace/docs/spec.md)** 与 ~~移除 `legacyFn` 接口~~ 以及 *强调 `token` 参数*。',
+    ].join('\n');
+
+    const { container } = render(
+      <ImMarkdownContent
+        text={md}
+        onOpenUrl={onOpenUrl}
+        onOpenFileChip={onOpenFileChip}
+      />,
+    );
+
+    // Zero leaked emphasis markers
+    expect(container.textContent).not.toContain('**');
+    expect(container.textContent).not.toContain('~~');
+
+    const strongs = Array.from(container.querySelectorAll('strong'));
+    expect(strongs).toHaveLength(3);
+    expect(strongs[0]?.querySelector('code')?.textContent).toBe('ImComposer.tsx');
+    expect(strongs[0]?.textContent).toBe('修改 ImComposer.tsx 文件');
+
+    const docBtn = strongs[1]?.querySelector('button');
+    expect(docBtn?.textContent).toBe('官方文档');
+    fireEvent.click(docBtn!);
+    expect(onOpenUrl).toHaveBeenCalledWith('https://example.com/docs');
+
+    const fileBtn = strongs[2]?.querySelector('button');
+    expect(fileBtn?.textContent).toBe('设计稿');
+    fireEvent.click(fileBtn!);
+    expect(onOpenFileChip).toHaveBeenCalledWith('file:///workspace/docs/spec.md', '设计稿');
+
+    const delEl = container.querySelector('del');
+    expect(delEl?.querySelector('code')?.textContent).toBe('legacyFn');
+
+    const emEl = container.querySelector('em');
+    expect(emEl?.querySelector('code')?.textContent).toBe('token');
+  });
+
+  it('renders H4-H6 headings cleanly and handles single-line & incremental streaming fences', () => {
+    const md = [
+      '#### 四级小节',
+      '##### 五级标题',
+      '###### 六级标题',
+      '```ts',
+    ].join('\n');
+
+    const { container, rerender } = render(<ImMarkdownContent text={md} />);
+
+    expect(container.textContent).toContain('四级小节');
+    expect(container.textContent).toContain('五级标题');
+    expect(container.textContent).toContain('六级标题');
+    expect(container.textContent).not.toContain('####');
+    expect(container.textContent).not.toContain('#####');
+    expect(container.textContent).not.toContain('######');
+    // Unclosed single-line streaming fence renders as a code block (never raw ```ts text)
+    expect(container.textContent).not.toContain('```');
+    expect(container.querySelector('pre code')).toBeInTheDocument();
+
+    // Incremental update appends code body while keeping completed headings intact
+    rerender(
+      <ImMarkdownContent
+        text={`${md}\nconst ready = true;\n\`\`\`\n\n完成收尾段落`}
+      />,
+    );
+    expect(container.querySelector('pre code')?.textContent).toBe('const ready = true;');
+    expect(container.textContent).toContain('完成收尾段落');
   });
 });

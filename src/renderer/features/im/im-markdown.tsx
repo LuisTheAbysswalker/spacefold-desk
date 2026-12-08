@@ -1,4 +1,14 @@
-import { Fragment, memo, useCallback, useState, type ReactElement, type ReactNode } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { CosmicIcon } from '../../components/ui';
 
 export interface ImMarkdownContentProps {
@@ -29,6 +39,39 @@ type MarkdownBlock =
     }
   | { readonly kind: 'paragraph'; readonly lines: readonly string[] };
 
+// Module-scope hoisted regexes (zero per-frame regex compilation)
+const CRLF_RE = /\r\n?/g;
+const CLOSED_FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g;
+const OPEN_FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*(?:\n([\s\S]*))?$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const HEADING_START_RE = /^#{1,6}\s+/;
+const TABLE_SEP_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/;
+const QUOTE_RE = /^>\s?/;
+const LIST_ITEM_RE = /^\s*([-*•]|\d+\.)\s+(.+)$/;
+const TASK_ITEM_RE = /^\[(x|X| )\]\s+(.+)$/;
+const FILE_SCHEME_PREFIX_RE = /^file:\/\//;
+const TRAILING_SLASH_RE = /\/$/;
+const LEADING_PIPE_RE = /^\|/;
+const TRAILING_PIPE_RE = /\|$/;
+const EDGE_NEWLINES_RE = /^\n+|\n+$/g;
+const LEADING_NEWLINES_RE = /^\n+/;
+const TRAILING_URL_PUNCT_RE = /[.,!?;:)\]}]+$/;
+const ALNUM_OR_STAR_RE = /[A-Za-z0-9*]/;
+const WHITESPACE_CHAR_RE = /\s/;
+const BARE_URL_STOP_RE = /[\s<>()]/;
+
+const PLAIN_FENCE_RE = /```(?:[a-zA-Z0-9_+-]+)?\s*\n?([\s\S]*?)```/g;
+const PLAIN_LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g;
+const PLAIN_HEADING_RE = /^#{1,6}\s+/gm;
+const PLAIN_QUOTE_RE = /^>\s?/gm;
+const PLAIN_BOLD_RE = /\*\*([^*]+)\*\*/g;
+const PLAIN_STRIKE_RE = /~~([^~]+)~~/g;
+const PLAIN_CODE_RE = /`([^`\n]+)`/g;
+const PLAIN_WS_RE = /\s+/g;
+
+const MAX_INLINE_DEPTH = 4;
+
 function isSafeHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -46,7 +89,7 @@ export function extractFileChipLabel(fileUrl: string, explicitLabel?: string): s
   if (explicitLabel && explicitLabel.trim().length > 0) {
     return explicitLabel.trim();
   }
-  const clean = fileUrl.replace(/^file:\/\//, '');
+  const clean = fileUrl.replace(FILE_SCHEME_PREFIX_RE, '');
   try {
     const decoded = decodeURIComponent(clean);
     const segments = decoded.split('/').filter(Boolean);
@@ -66,7 +109,10 @@ function formatHttpLinkLabel(url: string, explicitLabel?: string): string {
   }
   try {
     const parsed = new URL(url);
-    const compact = `${parsed.host}${parsed.pathname}${parsed.search}`.replace(/\/$/, '');
+    const compact = `${parsed.host}${parsed.pathname}${parsed.search}`.replace(
+      TRAILING_SLASH_RE,
+      '',
+    );
     return compact.length > 60 ? `${compact.slice(0, 57)}…` : compact;
   } catch {
     return url.length > 60 ? `${url.slice(0, 57)}…` : url;
@@ -74,7 +120,7 @@ function formatHttpLinkLabel(url: string, explicitLabel?: string): string {
 }
 
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  const trimmed = line.trim().replace(LEADING_PIPE_RE, '').replace(TRAILING_PIPE_RE, '');
   return trimmed.split('|').map((cell) => cell.trim());
 }
 
@@ -83,13 +129,131 @@ function isTableSeparatorLine(line: string): boolean {
   if (!trimmed.includes('-')) {
     return false;
   }
-  return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/.test(trimmed);
+  return TABLE_SEP_RE.test(trimmed);
+}
+
+/**
+ * Splits a non-fenced Markdown text segment into individual raw block strings so
+ * completed blocks stay strictly equal (`===`) across 60fps streaming frames and
+ * can be frozen behind `React.memo`.
+ */
+function pushRawTextBlocks(segment: string, out: string[]): void {
+  const lines = segment.split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    if (line.trim().length === 0) {
+      i += 1;
+      continue;
+    }
+
+    if (HR_RE.test(line)) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    if (HEADING_RE.test(line)) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      isTableSeparatorLine(lines[i + 1] ?? '')
+    ) {
+      const start = i;
+      i += 2;
+      while (i < lines.length) {
+        const cur = lines[i] ?? '';
+        if (cur.trim().length === 0 || !cur.includes('|')) {
+          break;
+        }
+        i += 1;
+      }
+      out.push(lines.slice(start, i).join('\n'));
+      continue;
+    }
+
+    if (QUOTE_RE.test(line)) {
+      const start = i;
+      while (i < lines.length && QUOTE_RE.test(lines[i] ?? '')) {
+        i += 1;
+      }
+      out.push(lines.slice(start, i).join('\n'));
+      continue;
+    }
+
+    if (LIST_ITEM_RE.test(line)) {
+      const start = i;
+      while (i < lines.length && LIST_ITEM_RE.test(lines[i] ?? '')) {
+        i += 1;
+      }
+      out.push(lines.slice(start, i).join('\n'));
+      continue;
+    }
+
+    const start = i;
+    while (i < lines.length) {
+      const cur = lines[i] ?? '';
+      if (
+        cur.trim().length === 0 ||
+        HEADING_START_RE.test(cur) ||
+        QUOTE_RE.test(cur) ||
+        HR_RE.test(cur) ||
+        LIST_ITEM_RE.test(cur) ||
+        (cur.includes('|') &&
+          i + 1 < lines.length &&
+          isTableSeparatorLine(lines[i + 1] ?? ''))
+      ) {
+        break;
+      }
+      i += 1;
+    }
+    if (i > start) {
+      out.push(lines.slice(start, i).join('\n'));
+    }
+  }
+}
+
+function splitRawMarkdownBlocks(raw: string): readonly string[] {
+  if (!raw) return [];
+  const normalized = raw.includes('\r') ? raw.replace(CRLF_RE, '\n') : raw;
+  const out: string[] = [];
+  CLOSED_FENCE_RE.lastIndex = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = CLOSED_FENCE_RE.exec(normalized)) !== null) {
+    if (match.index > lastIndex) {
+      pushRawTextBlocks(normalized.slice(lastIndex, match.index), out);
+    }
+    out.push(match[0]);
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < normalized.length) {
+    const remaining = normalized.slice(lastIndex);
+    const openFence = OPEN_FENCE_RE.exec(remaining);
+    if (openFence && openFence.index !== undefined) {
+      if (openFence.index > 0) {
+        pushRawTextBlocks(remaining.slice(0, openFence.index), out);
+      }
+      out.push(remaining.slice(openFence.index));
+    } else {
+      pushRawTextBlocks(remaining, out);
+    }
+  }
+
+  return out;
 }
 
 function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
-  const normalized = raw.replace(/\r\n?/g, '\n');
+  const normalized = raw.includes('\r') ? raw.replace(CRLF_RE, '\n') : raw;
   const blocks: MarkdownBlock[] = [];
-  const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g;
+  CLOSED_FENCE_RE.lastIndex = 0;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -104,14 +268,14 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
       }
 
       // Horizontal rule
-      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      if (HR_RE.test(line)) {
         blocks.push({ kind: 'hr' });
         i += 1;
         continue;
       }
 
-      // Heading
-      const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+      // Heading (H1–H6, visual level clamped to 1–3)
+      const headingMatch = HEADING_RE.exec(line);
       if (headingMatch && headingMatch[1] && headingMatch[2]) {
         const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
         blocks.push({ kind: 'heading', level, text: headingMatch[2].trim() });
@@ -141,10 +305,10 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
       }
 
       // Blockquote
-      if (/^>\s?/.test(line)) {
+      if (QUOTE_RE.test(line)) {
         const quoteLines: string[] = [];
-        while (i < lines.length && /^>\s?/.test(lines[i] ?? '')) {
-          quoteLines.push((lines[i] ?? '').replace(/^>\s?/, ''));
+        while (i < lines.length && QUOTE_RE.test(lines[i] ?? '')) {
+          quoteLines.push((lines[i] ?? '').replace(QUOTE_RE, ''));
           i += 1;
         }
         blocks.push({ kind: 'quote', lines: quoteLines });
@@ -152,19 +316,18 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
       }
 
       // List (bullet, numbered, or task list)
-      const listMatch = line.match(/^\s*([-*•]|\d+\.)\s+(.+)$/);
-      if (listMatch) {
+      if (LIST_ITEM_RE.test(line)) {
         const items: {
           readonly bullet: string;
           readonly text: string;
           readonly checked?: boolean;
         }[] = [];
         while (i < lines.length) {
-          const lm = (lines[i] ?? '').match(/^\s*([-*•]|\d+\.)\s+(.+)$/);
+          const lm = LIST_ITEM_RE.exec(lines[i] ?? '');
           if (!lm || !lm[1] || !lm[2]) {
             break;
           }
-          const taskMatch = lm[2].match(/^\[(x|X| )\]\s+(.+)$/);
+          const taskMatch = TASK_ITEM_RE.exec(lm[2]);
           if (taskMatch && taskMatch[2]) {
             items.push({
               bullet: '•',
@@ -189,10 +352,10 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
         const cur = lines[i] ?? '';
         if (
           cur.trim().length === 0 ||
-          /^#{1,3}\s+/.test(cur) ||
-          /^>\s?/.test(cur) ||
-          /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(cur) ||
-          /^\s*([-*•]|\d+\.)\s+(.+)$/.test(cur) ||
+          HEADING_START_RE.test(cur) ||
+          QUOTE_RE.test(cur) ||
+          HR_RE.test(cur) ||
+          LIST_ITEM_RE.test(cur) ||
           (cur.includes('|') &&
             i + 1 < lines.length &&
             isTableSeparatorLine(lines[i + 1] ?? ''))
@@ -208,20 +371,20 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
     }
   };
 
-  while ((match = fenceRe.exec(normalized)) !== null) {
+  while ((match = CLOSED_FENCE_RE.exec(normalized)) !== null) {
     if (match.index > lastIndex) {
       pushTextSegment(normalized.slice(lastIndex, match.index));
     }
     const lang = (match[1] ?? '').trim();
-    const code = (match[2] ?? '').replace(/^\n+|\n+$/g, '');
+    const code = (match[2] ?? '').replace(EDGE_NEWLINES_RE, '');
     blocks.push({ kind: 'code', lang, code });
     lastIndex = match.index + match[0].length;
   }
 
   if (lastIndex < normalized.length) {
-    // Handle an unclosed streaming code fence gracefully
+    // Handle both multi-line and single-line unclosed streaming code fences cleanly
     const remaining = normalized.slice(lastIndex);
-    const openFence = remaining.match(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*)$/);
+    const openFence = OPEN_FENCE_RE.exec(remaining);
     if (openFence && openFence.index !== undefined) {
       if (openFence.index > 0) {
         pushTextSegment(remaining.slice(0, openFence.index));
@@ -229,7 +392,7 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
       blocks.push({
         kind: 'code',
         lang: (openFence[1] ?? '').trim(),
-        code: (openFence[2] ?? '').replace(/^\n+/, ''),
+        code: (openFence[2] ?? '').replace(LEADING_NEWLINES_RE, ''),
       });
     } else {
       pushTextSegment(remaining);
@@ -265,46 +428,306 @@ function renderFileChip(
   );
 }
 
-function renderInlineEmphasis(
-  segment: string,
-  keyPrefix: string,
-  opts: InlineOptions,
-): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  const tokenRe =
-    /(file:\/\/\/[^\s<>()]+)|(https?:\/\/[^\s<>()]+)|(\*\*[^\n*]+?\*\*)|(~~[^\n~]+?~~)|(^|[^A-Za-z0-9*])(\*[^\s*](?:[^\n*]*?[^\s*])?\*)(?=$|[^A-Za-z0-9*])/g;
+interface ParsedMarkdownLink {
+  readonly label: string;
+  readonly href: string;
+  readonly endIndex: number;
+}
 
-  let cursor = 0;
-  let idx = 0;
-  let match: RegExpExecArray | null;
+function matchMarkdownLinkAt(text: string, start: number): ParsedMarkdownLink | null {
+  if (text[start] !== '[') return null;
+  const closeBracket = text.indexOf(']', start + 1);
+  if (closeBracket === -1 || closeBracket === start + 1) return null;
+  const label = text.slice(start + 1, closeBracket);
+  if (label.includes('\n')) return null;
+  if (text[closeBracket + 1] !== '(') return null;
+  const hrefStart = closeBracket + 2;
+  let cursor = hrefStart;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === ')') {
+      if (cursor === hrefStart) return null;
+      return {
+        label,
+        href: text.slice(hrefStart, cursor),
+        endIndex: cursor + 1,
+      };
+    }
+    if (WHITESPACE_CHAR_RE.test(ch)) {
+      return null;
+    }
+    cursor += 1;
+  }
+  return null;
+}
 
-  while ((match = tokenRe.exec(segment)) !== null) {
-    if (match.index > cursor) {
-      nodes.push(segment.slice(cursor, match.index));
+function findInlineCodeEnd(text: string, openIdx: number): number {
+  let cursor = openIdx + 1;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === '\n') return -1;
+    if (ch === '`') {
+      return cursor > openIdx + 1 ? cursor : -1;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+/**
+ * Finds the matching closing emphasis delimiter (`**`, `~~`, or `*`) on the same line
+ * while skipping nested inline `` `code` `` spans and `[label](url)` links so delimiters
+ * inside code/links never split outer emphasis.
+ */
+function findClosingEmphasis(text: string, startIdx: number, delim: '**' | '~~' | '*'): number {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\n') {
+      return -1;
     }
 
-    const bareFile = match[1];
-    const bareUrl = match[2];
-    const boldToken = match[3];
-    const strikeToken = match[4];
-    const italicLead = match[5];
-    const italicToken = match[6];
-
-    if (bareFile) {
-      const cleaned = bareFile.replace(/[.,!?;:)\]}]+$/, '');
-      const trailing = bareFile.slice(cleaned.length);
-      if (isFileSchemeUrl(cleaned)) {
-        nodes.push(renderFileChip(cleaned, undefined, `${keyPrefix}-fc-${idx}`, opts));
-        if (trailing) {
-          nodes.push(trailing);
-        }
-      } else {
-        nodes.push(bareFile);
+    // Skip over inline code spans
+    if (ch === '`') {
+      const codeEnd = findInlineCodeEnd(text, i);
+      if (codeEnd !== -1) {
+        i = codeEnd + 1;
+        continue;
       }
-    } else if (bareUrl) {
-      const cleaned = bareUrl.replace(/[.,!?;:)\]}]+$/, '');
-      const trailing = bareUrl.slice(cleaned.length);
+    }
+
+    // Skip over Markdown links
+    if (ch === '[') {
+      const link = matchMarkdownLinkAt(text, i);
+      if (link) {
+        i = link.endIndex;
+        continue;
+      }
+    }
+
+    if (delim === '**') {
+      if (ch === '*' && text[i + 1] === '*') {
+        // For `***bold italic***`, prefer the trailing `**` so inner `*...*` stays intact
+        if (text[i + 2] === '*' && i > startIdx) {
+          i += 1;
+          continue;
+        }
+        if (i > startIdx && text.slice(startIdx, i).trim().length > 0) {
+          return i;
+        }
+        return -1;
+      }
+    } else if (delim === '~~') {
+      if (ch === '~' && text[i + 1] === '~') {
+        if (i > startIdx && text.slice(startIdx, i).trim().length > 0) {
+          return i;
+        }
+        return -1;
+      }
+    } else {
+      // Single `*` italic closing check
+      if (
+        ch === '*' &&
+        text[i + 1] !== '*' &&
+        text[i - 1] !== '*' &&
+        i > startIdx &&
+        !WHITESPACE_CHAR_RE.test(text[i - 1]!) &&
+        (i + 1 >= text.length || !ALNUM_OR_STAR_RE.test(text[i + 1]!))
+      ) {
+        return i;
+      }
+    }
+
+    i += 1;
+  }
+  return -1;
+}
+
+function scanBareUrlEnd(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && !BARE_URL_STOP_RE.test(text[end]!)) {
+    end += 1;
+  }
+  return end;
+}
+
+function renderInlineMarkdown(
+  line: string,
+  keyPrefix: string,
+  opts: InlineOptions,
+  depth: number = 0,
+): ReactNode[] {
+  if (!line) return [];
+  const nodes: ReactNode[] = [];
+  let plainStart = 0;
+  let i = 0;
+  let idx = 0;
+
+  const flushPlain = (end: number): void => {
+    if (end > plainStart) {
+      nodes.push(line.slice(plainStart, end));
+    }
+  };
+
+  while (i < line.length) {
+    const ch = line[i]!;
+
+    // 1. Inline code (`code`) — contents are literal (or file:/// chip)
+    if (ch === '`') {
+      const codeEnd = findInlineCodeEnd(line, i);
+      if (codeEnd !== -1) {
+        flushPlain(i);
+        const inlineCode = line.slice(i + 1, codeEnd);
+        if (isFileSchemeUrl(inlineCode.trim())) {
+          nodes.push(
+            renderFileChip(inlineCode.trim(), undefined, `${keyPrefix}-cf-${idx}`, opts),
+          );
+        } else {
+          nodes.push(
+            <code
+              key={`${keyPrefix}-c-${idx}`}
+              className="rounded-md border border-[var(--sf-border)] bg-[var(--sf-im-code-bg)] px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
+            >
+              {inlineCode}
+            </code>,
+          );
+        }
+        idx += 1;
+        i = codeEnd + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 2. Markdown link [label](url)
+    if (ch === '[') {
+      const link = matchMarkdownLinkAt(line, i);
+      if (link) {
+        if (isFileSchemeUrl(link.href)) {
+          flushPlain(i);
+          nodes.push(renderFileChip(link.href, link.label, `${keyPrefix}-lf-${idx}`, opts));
+          idx += 1;
+          i = link.endIndex;
+          plainStart = i;
+          continue;
+        }
+        if (isSafeHttpUrl(link.href)) {
+          flushPlain(i);
+          nodes.push(
+            <button
+              key={`${keyPrefix}-la-${idx}`}
+              type="button"
+              title={link.href}
+              onClick={() => opts.onOpenUrl?.(link.href)}
+              className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
+            >
+              {formatHttpLinkLabel(link.href, link.label)}
+            </button>,
+          );
+          idx += 1;
+          i = link.endIndex;
+          plainStart = i;
+          continue;
+        }
+        // Unsafe scheme (e.g. javascript:): keep inert plain text and skip past `)`
+        i = link.endIndex;
+        continue;
+      }
+    }
+
+    // 3. Bold (**...**) — supports nested inline code, links, italic, strikethrough
+    if (ch === '*' && line[i + 1] === '*' && depth < MAX_INLINE_DEPTH) {
+      const closeIdx = findClosingEmphasis(line, i + 2, '**');
+      if (closeIdx !== -1) {
+        flushPlain(i);
+        const inner = line.slice(i + 2, closeIdx);
+        nodes.push(
+          <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-sf-text">
+            {renderInlineMarkdown(inner, `${keyPrefix}-b-${idx}`, opts, depth + 1)}
+          </strong>,
+        );
+        idx += 1;
+        i = closeIdx + 2;
+        plainStart = i;
+        continue;
+      }
+      // Unclosed `**`: skip both asterisks so the second `*` isn't misread as italic
+      i += 2;
+      continue;
+    }
+
+    // 4. Strikethrough (~~...~~) — supports nested inline code & links
+    if (ch === '~' && line[i + 1] === '~' && depth < MAX_INLINE_DEPTH) {
+      const closeIdx = findClosingEmphasis(line, i + 2, '~~');
+      if (closeIdx !== -1) {
+        flushPlain(i);
+        const inner = line.slice(i + 2, closeIdx);
+        nodes.push(
+          <del key={`${keyPrefix}-s-${idx}`} className="line-through text-sf-muted">
+            {renderInlineMarkdown(inner, `${keyPrefix}-s-${idx}`, opts, depth + 1)}
+          </del>,
+        );
+        idx += 1;
+        i = closeIdx + 2;
+        plainStart = i;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    // 5. Italic (*...*) — supports nested inline code & links
+    if (
+      ch === '*' &&
+      line[i + 1] !== '*' &&
+      depth < MAX_INLINE_DEPTH &&
+      (i === 0 || !ALNUM_OR_STAR_RE.test(line[i - 1]!)) &&
+      i + 1 < line.length &&
+      !WHITESPACE_CHAR_RE.test(line[i + 1]!)
+    ) {
+      const closeIdx = findClosingEmphasis(line, i + 1, '*');
+      if (closeIdx !== -1) {
+        flushPlain(i);
+        const inner = line.slice(i + 1, closeIdx);
+        nodes.push(
+          <em key={`${keyPrefix}-i-${idx}`} className="italic">
+            {renderInlineMarkdown(inner, `${keyPrefix}-i-${idx}`, opts, depth + 1)}
+          </em>,
+        );
+        idx += 1;
+        i = closeIdx + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 6. Bare file:/// URL
+    if (ch === 'f' && line.startsWith('file:///', i)) {
+      const end = scanBareUrlEnd(line, i);
+      const rawUrl = line.slice(i, end);
+      const cleaned = rawUrl.replace(TRAILING_URL_PUNCT_RE, '');
+      if (isFileSchemeUrl(cleaned)) {
+        flushPlain(i);
+        nodes.push(renderFileChip(cleaned, undefined, `${keyPrefix}-fc-${idx}`, opts));
+        idx += 1;
+        i = i + cleaned.length;
+        plainStart = i;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+
+    // 7. Bare http:// or https:// URL
+    if (
+      ch === 'h' &&
+      (line.startsWith('https://', i) || line.startsWith('http://', i))
+    ) {
+      const end = scanBareUrlEnd(line, i);
+      const rawUrl = line.slice(i, end);
+      const cleaned = rawUrl.replace(TRAILING_URL_PUNCT_RE, '');
       if (isSafeHttpUrl(cleaned)) {
+        flushPlain(i);
         nodes.push(
           <button
             key={`${keyPrefix}-u-${idx}`}
@@ -316,112 +739,19 @@ function renderInlineEmphasis(
             {formatHttpLinkLabel(cleaned)}
           </button>,
         );
-        if (trailing) {
-          nodes.push(trailing);
-        }
-      } else {
-        nodes.push(bareUrl);
+        idx += 1;
+        i = i + cleaned.length;
+        plainStart = i;
+        continue;
       }
-    } else if (boldToken) {
-      nodes.push(
-        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-sf-text">
-          {boldToken.slice(2, -2)}
-        </strong>,
-      );
-    } else if (strikeToken) {
-      nodes.push(
-        <del key={`${keyPrefix}-s-${idx}`} className="line-through text-sf-muted">
-          {strikeToken.slice(2, -2)}
-        </del>,
-      );
-    } else if (italicToken) {
-      if (italicLead) {
-        nodes.push(italicLead);
-      }
-      nodes.push(
-        <em key={`${keyPrefix}-i-${idx}`} className="italic">
-          {italicToken.slice(1, -1)}
-        </em>,
-      );
+      i = end;
+      continue;
     }
 
-    cursor = match.index + match[0].length;
-    idx += 1;
+    i += 1;
   }
 
-  if (cursor < segment.length) {
-    nodes.push(segment.slice(cursor));
-  }
-
-  return nodes;
-}
-
-function renderInlineMarkdown(
-  line: string,
-  keyPrefix: string,
-  opts: InlineOptions,
-): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  // Primary pass: inline `code` and Markdown links [label](url)
-  const primaryRe = /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g;
-  let cursor = 0;
-  let idx = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = primaryRe.exec(line)) !== null) {
-    if (match.index > cursor) {
-      nodes.push(
-        ...renderInlineEmphasis(line.slice(cursor, match.index), `${keyPrefix}-t-${idx}`, opts),
-      );
-    }
-
-    const inlineCode = match[1];
-    const linkLabel = match[2];
-    const linkHref = match[3];
-
-    if (inlineCode !== undefined) {
-      if (isFileSchemeUrl(inlineCode.trim())) {
-        nodes.push(
-          renderFileChip(inlineCode.trim(), undefined, `${keyPrefix}-cf-${idx}`, opts),
-        );
-      } else {
-        nodes.push(
-          <code
-            key={`${keyPrefix}-c-${idx}`}
-            className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
-          >
-            {inlineCode}
-          </code>,
-        );
-      }
-    } else if (linkLabel !== undefined && linkHref !== undefined) {
-      if (isFileSchemeUrl(linkHref)) {
-        nodes.push(renderFileChip(linkHref, linkLabel, `${keyPrefix}-lf-${idx}`, opts));
-      } else if (isSafeHttpUrl(linkHref)) {
-        nodes.push(
-          <button
-            key={`${keyPrefix}-la-${idx}`}
-            type="button"
-            title={linkHref}
-            onClick={() => opts.onOpenUrl?.(linkHref)}
-            className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
-          >
-            {formatHttpLinkLabel(linkHref, linkLabel)}
-          </button>,
-        );
-      } else {
-        nodes.push(match[0]);
-      }
-    }
-
-    cursor = match.index + match[0].length;
-    idx += 1;
-  }
-
-  if (cursor < line.length) {
-    nodes.push(...renderInlineEmphasis(line.slice(cursor), `${keyPrefix}-tail`, opts));
-  }
-
+  flushPlain(line.length);
   return nodes;
 }
 
@@ -437,6 +767,16 @@ const ImCodeBlock = memo(function ImCodeBlock({
   onCopyCode,
 }: CodeBlockProps): ReactElement {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = useCallback((): void => {
     if (onCopyCode) {
@@ -445,11 +785,17 @@ const ImCodeBlock = memo(function ImCodeBlock({
       void navigator.clipboard.writeText(code).catch(() => undefined);
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1600);
   }, [code, onCopyCode]);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed">
+    <div className="overflow-hidden rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-code-bg)]">
       <div className="flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-3 py-1.5">
         <span className="font-mono text-[10px] uppercase tracking-wider text-sf-muted">
           {lang || 'code'}
@@ -470,47 +816,40 @@ const ImCodeBlock = memo(function ImCodeBlock({
   );
 });
 
-export function formatImPlainPreview(rawMd: string): string {
-  if (!rawMd) {
-    return '';
-  }
-  return rawMd
-    .replace(/```(?:[a-zA-Z0-9_+-]+)?\s*\n?([\s\S]*?)```/g, (_m, code: string) => {
-      const compact = code.trim().replace(/\s+/g, ' ');
-      return compact ? `[代码: ${compact.slice(0, 42)}]` : '[代码]';
-    })
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^>\s?/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/`([^`\n]+)`/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
+interface BlockSegmentProps {
+  readonly raw: string;
+  readonly blockIndex: number;
+  readonly onOpenUrl?: (url: string) => void;
+  readonly onOpenFileChip?: (fileUrl: string, label: string) => void;
+  readonly onCopyCode?: (code: string) => void;
 }
 
-export const ImMarkdownContent = memo(function ImMarkdownContent({
-  text,
+/**
+ * Memoized single-block Markdown renderer. During 60fps streaming, all completed
+ * preceding blocks receive an unchanged `raw` string and skip both parsing and reconciliation.
+ */
+const ImMarkdownBlockSegment = memo(function ImMarkdownBlockSegment({
+  raw,
+  blockIndex,
   onOpenUrl,
   onOpenFileChip,
   onCopyCode,
-  className = '',
-}: ImMarkdownContentProps): ReactElement {
-  const blocks = parseMarkdownBlocks(text);
-  const opts: InlineOptions = { onOpenUrl, onOpenFileChip };
-
-  if (blocks.length === 0) {
-    return <p className={`text-xs italic text-sf-muted ${className}`.trim()}>(无内容)</p>;
-  }
+}: BlockSegmentProps): ReactElement {
+  const blocks = useMemo(() => parseMarkdownBlocks(raw), [raw]);
+  const opts = useMemo<InlineOptions>(
+    () => ({ onOpenUrl, onOpenFileChip }),
+    [onOpenFileChip, onOpenUrl],
+  );
 
   return (
-    <div className={`space-y-2.5 break-words text-[14px] leading-[1.68] text-sf-text ${className}`.trim()}>
-      {blocks.map((block, bIdx) => {
+    <>
+      {blocks.map((block, subIdx) => {
+        const keyBase = `${blockIndex}-${subIdx}`;
         switch (block.kind) {
           case 'code':
             return (
               <ImCodeBlock
-                key={`b-${bIdx}`}
+                key={`b-${keyBase}`}
                 lang={block.lang}
                 code={block.code}
                 onCopyCode={onCopyCode}
@@ -525,24 +864,24 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
                   ? 'text-[15px] font-semibold tracking-tight text-sf-text pt-0.5'
                   : 'text-[14px] font-semibold text-sf-text';
             return (
-              <p key={`b-${bIdx}`} className={cls}>
-                {renderInlineMarkdown(block.text, `h-${bIdx}`, opts)}
+              <p key={`b-${keyBase}`} className={cls}>
+                {renderInlineMarkdown(block.text, `h-${keyBase}`, opts)}
               </p>
             );
           }
 
           case 'hr':
-            return <hr key={`b-${bIdx}`} className="border-[var(--sf-border)] my-1.5" />;
+            return <hr key={`b-${keyBase}`} className="border-[var(--sf-border)] my-1.5" />;
 
           case 'quote':
             return (
               <blockquote
-                key={`b-${bIdx}`}
+                key={`b-${keyBase}`}
                 className="space-y-1 border-l-2 border-[var(--sf-border-strong)] pl-3 text-sf-muted"
               >
                 {block.lines.map((line, lIdx) => (
-                  <p key={`q-${bIdx}-${lIdx}`}>
-                    {renderInlineMarkdown(line, `q-${bIdx}-${lIdx}`, opts)}
+                  <p key={`q-${keyBase}-${lIdx}`}>
+                    {renderInlineMarkdown(line, `q-${keyBase}-${lIdx}`, opts)}
                   </p>
                 ))}
               </blockquote>
@@ -550,9 +889,9 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
 
           case 'list':
             return (
-              <ul key={`b-${bIdx}`} className="space-y-1.5 pl-1">
+              <ul key={`b-${keyBase}`} className="space-y-1.5 pl-1">
                 {block.items.map((item, lIdx) => (
-                  <li key={`li-${bIdx}-${lIdx}`} className="flex items-start gap-2">
+                  <li key={`li-${keyBase}-${lIdx}`} className="flex items-start gap-2">
                     {item.checked !== undefined ? (
                       <span
                         aria-hidden="true"
@@ -570,7 +909,7 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
                       </span>
                     )}
                     <span className="min-w-0 flex-1">
-                      {renderInlineMarkdown(item.text, `li-${bIdx}-${lIdx}`, opts)}
+                      {renderInlineMarkdown(item.text, `li-${keyBase}-${lIdx}`, opts)}
                     </span>
                   </li>
                 ))}
@@ -580,15 +919,18 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
           case 'table':
             return (
               <div
-                key={`b-${bIdx}`}
+                key={`b-${keyBase}`}
                 className="overflow-x-auto rounded-xl border border-[var(--sf-border)]"
               >
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-[var(--sf-border)] bg-sf-recessed">
+                    <tr className="border-b border-[var(--sf-border)] bg-[var(--sf-im-code-bg)]">
                       {block.headers.map((header, hIdx) => (
-                        <th key={`th-${bIdx}-${hIdx}`} className="px-2.5 py-1.5 font-semibold text-sf-text">
-                          {renderInlineMarkdown(header, `th-${bIdx}-${hIdx}`, opts)}
+                        <th
+                          key={`th-${keyBase}-${hIdx}`}
+                          className="px-2.5 py-1.5 font-semibold text-sf-text"
+                        >
+                          {renderInlineMarkdown(header, `th-${keyBase}-${hIdx}`, opts)}
                         </th>
                       ))}
                     </tr>
@@ -596,12 +938,19 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
                   <tbody>
                     {block.rows.map((row, rIdx) => (
                       <tr
-                        key={`tr-${bIdx}-${rIdx}`}
+                        key={`tr-${keyBase}-${rIdx}`}
                         className="border-b border-[var(--sf-border-subtle)] last:border-b-0"
                       >
                         {block.headers.map((_h, cIdx) => (
-                          <td key={`td-${bIdx}-${rIdx}-${cIdx}`} className="px-2.5 py-1.5 text-sf-text/90">
-                            {renderInlineMarkdown(row[cIdx] ?? '', `td-${bIdx}-${rIdx}-${cIdx}`, opts)}
+                          <td
+                            key={`td-${keyBase}-${rIdx}-${cIdx}`}
+                            className="px-2.5 py-1.5 text-sf-text/90"
+                          >
+                            {renderInlineMarkdown(
+                              row[cIdx] ?? '',
+                              `td-${keyBase}-${rIdx}-${cIdx}`,
+                              opts,
+                            )}
                           </td>
                         ))}
                       </tr>
@@ -613,17 +962,67 @@ export const ImMarkdownContent = memo(function ImMarkdownContent({
 
           case 'paragraph':
             return (
-              <p key={`b-${bIdx}`}>
+              <p key={`b-${keyBase}`}>
                 {block.lines.map((line, lIdx) => (
-                  <Fragment key={`p-${bIdx}-${lIdx}`}>
+                  <Fragment key={`p-${keyBase}-${lIdx}`}>
                     {lIdx > 0 ? <br /> : null}
-                    {renderInlineMarkdown(line, `p-${bIdx}-${lIdx}`, opts)}
+                    {renderInlineMarkdown(line, `p-${keyBase}-${lIdx}`, opts)}
                   </Fragment>
                 ))}
               </p>
             );
         }
       })}
+    </>
+  );
+});
+
+export function formatImPlainPreview(rawMd: string): string {
+  if (!rawMd) {
+    return '';
+  }
+  return rawMd
+    .replace(PLAIN_FENCE_RE, (_m, code: string) => {
+      const compact = code.trim().replace(PLAIN_WS_RE, ' ');
+      return compact ? `[代码: ${compact.slice(0, 42)}]` : '[代码]';
+    })
+    .replace(PLAIN_LINK_RE, '$1')
+    .replace(PLAIN_HEADING_RE, '')
+    .replace(PLAIN_QUOTE_RE, '')
+    .replace(PLAIN_BOLD_RE, '$1')
+    .replace(PLAIN_STRIKE_RE, '$1')
+    .replace(PLAIN_CODE_RE, '$1')
+    .replace(PLAIN_WS_RE, ' ')
+    .trim();
+}
+
+export const ImMarkdownContent = memo(function ImMarkdownContent({
+  text,
+  onOpenUrl,
+  onOpenFileChip,
+  onCopyCode,
+  className = '',
+}: ImMarkdownContentProps): ReactElement {
+  const rawBlocks = useMemo(() => splitRawMarkdownBlocks(text), [text]);
+
+  if (rawBlocks.length === 0) {
+    return <p className={`text-xs italic text-sf-muted ${className}`.trim()}>(无内容)</p>;
+  }
+
+  return (
+    <div
+      className={`space-y-2.5 break-words text-[14px] leading-[1.68] text-sf-text ${className}`.trim()}
+    >
+      {rawBlocks.map((rawBlock, bIdx) => (
+        <ImMarkdownBlockSegment
+          key={bIdx}
+          blockIndex={bIdx}
+          raw={rawBlock}
+          onOpenUrl={onOpenUrl}
+          onOpenFileChip={onOpenFileChip}
+          onCopyCode={onCopyCode}
+        />
+      ))}
     </div>
   );
 });

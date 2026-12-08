@@ -3,7 +3,6 @@ import type { IpcRendererEvent } from 'electron';
 import {
   AgyPushEventSchema,
   DesktopUpdatePushEventSchema,
-  LocalImPushEventSchema,
   MobileBridgePushEventSchema,
   SlackPushEventSchema,
   SshSessionEventSchema,
@@ -230,15 +229,55 @@ interface LocalImListenerEntry {
 
 const localImEventListeners = new Set<LocalImListenerEntry>();
 
+const LOCAL_IM_PUSH_EVENT_TYPES = new Set<LocalImPushEvent['type']>([
+  'im_status',
+  'im_service',
+  'im_ready',
+  'im_pts',
+  'im_stream',
+  'im_navigate',
+]);
+
+// Lightweight tag/shape guard for trusted Main->Preload push events (already Zod-validated at the
+// untrusted HTTP/SSE boundary in LocalImBridgeService) to avoid redundant 25Hz renderer-thread parsing.
+function isLocalImPushEvent(rawPayload: unknown): rawPayload is LocalImPushEvent {
+  if (typeof rawPayload !== 'object' || rawPayload === null) {
+    return false;
+  }
+  const rec = rawPayload as Record<string, unknown>;
+  if (
+    typeof rec.type !== 'string' ||
+    !LOCAL_IM_PUSH_EVENT_TYPES.has(rec.type as LocalImPushEvent['type'])
+  ) {
+    return false;
+  }
+  switch (rec.type) {
+    case 'im_status':
+      return typeof rec.status === 'object' && rec.status !== null;
+    case 'im_service':
+      return typeof rec.service === 'object' && rec.service !== null;
+    case 'im_ready':
+      return (
+        typeof rec.latestPts === 'number' && Number.isFinite(rec.latestPts) && rec.latestPts >= 0
+      );
+    case 'im_pts':
+      return typeof rec.event === 'object' && rec.event !== null;
+    case 'im_stream':
+      return typeof rec.frame === 'object' && rec.frame !== null;
+    case 'im_navigate':
+      return typeof rec.chatId === 'string' && rec.chatId.length > 0;
+    default:
+      return false;
+  }
+}
+
 const handleLocalImIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): void => {
-  const parsed = LocalImPushEventSchema.safeParse(rawPayload);
-  if (!parsed.success) {
+  if (!isLocalImPushEvent(rawPayload)) {
     return;
   }
-  const event = parsed.data;
   for (const entry of Array.from(localImEventListeners)) {
     try {
-      entry.fn(event);
+      entry.fn(rawPayload);
     } catch {
       // Isolate individual listener errors so other Local IM subscribers stay healthy
     }

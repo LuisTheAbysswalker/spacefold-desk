@@ -33,6 +33,7 @@ export interface ImContextHeaderProps {
   readonly onTogglePin: () => void;
   readonly onToggleMute: () => void;
   readonly onOpenSearch: () => void;
+  readonly onReopenTopic?: () => void;
 }
 
 function compactWorkspacePath(path: string): string {
@@ -98,6 +99,7 @@ export const ImContextHeader = memo(function ImContextHeader({
   onTogglePin,
   onToggleMute,
   onOpenSearch,
+  onReopenTopic,
 }: ImContextHeaderProps): ReactElement {
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
@@ -132,7 +134,17 @@ export const ImContextHeader = memo(function ImContextHeader({
   useEffect(() => {
     if (!modelPopoverOpen && !workspacePopoverOpen) return;
     window.addEventListener('resize', updatePopoverPositions);
-    return () => window.removeEventListener('resize', updatePopoverPositions);
+    const anchorEl = modelPopoverRef.current ?? workspacePopoverRef.current;
+    const mainEl = anchorEl?.closest('main') ?? null;
+    let observer: ResizeObserver | null = null;
+    if (mainEl && typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(updatePopoverPositions);
+      observer.observe(mainEl);
+    }
+    return () => {
+      window.removeEventListener('resize', updatePopoverPositions);
+      observer?.disconnect();
+    };
   }, [modelPopoverOpen, workspacePopoverOpen, updatePopoverPositions]);
 
   const closeModelPopover = useCallback((): void => {
@@ -219,17 +231,20 @@ export const ImContextHeader = memo(function ImContextHeader({
               {topic ? topic.title : chat.title}
             </h2>
             {topic ? (
-              <span className="shrink-0 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+              <span
+                title={chat.title}
+                className="max-w-[120px] shrink-0 truncate rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted"
+              >
                 {chat.title}
               </span>
             ) : null}
             {personaKey ? (
               <span
                 title={`Persona: ${personaKey}`}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted"
+                className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted"
               >
-                <CosmicIcon glyph="sparkle" size={10} />
-                <span>{personaKey}</span>
+                <CosmicIcon glyph="sparkle" size={10} className="shrink-0" />
+                <span className="truncate">{personaKey}</span>
               </span>
             ) : null}
           </div>
@@ -238,7 +253,7 @@ export const ImContextHeader = memo(function ImContextHeader({
           ) : null}
         </div>
 
-        {/* Live running / approval status pill + Stop button */}
+        {/* Live running / approval / closed-topic status pill + action */}
         {awaitingApproval ? (
           <StatusPill tone="amber" indicator="pulse" size="sm">
             等待写入审批
@@ -255,8 +270,26 @@ export const ImContextHeader = memo(function ImContextHeader({
               onClick={onStopRun}
               title="停止当前执行"
             >
-              ⏹ 停止
+              <span aria-hidden="true" className="inline-block h-2 w-2 rounded-[1.5px] bg-current" />
+              <span>停止</span>
             </SpacefoldButton>
+          </div>
+        ) : topic?.status === 'closed' ? (
+          <div className="flex items-center gap-1.5">
+            <StatusPill tone="neutral" indicator="dot" size="sm">
+              已关闭
+            </StatusPill>
+            {onReopenTopic ? (
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                disabled={actionBusy}
+                onClick={onReopenTopic}
+                title="重新打开专题以继续对话"
+              >
+                重新打开
+              </SpacefoldButton>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -271,14 +304,12 @@ export const ImContextHeader = memo(function ImContextHeader({
             aria-expanded={modelPopoverOpen}
             aria-haspopup="dialog"
             onClick={() => {
+              const next = !modelPopoverOpen;
               setWorkspacePopoverOpen(false);
-              setModelPopoverOpen((prev) => {
-                const next = !prev;
-                if (next) {
-                  setModelPopoverStyle(computePopoverHorizontalStyle(modelPopoverRef.current, 340));
-                }
-                return next;
-              });
+              if (next) {
+                setModelPopoverStyle(computePopoverHorizontalStyle(modelPopoverRef.current, 340));
+              }
+              setModelPopoverOpen(next);
             }}
             title="点击切换执行后端、模型与思考深度"
             className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 text-[11px] font-medium text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:opacity-50"
@@ -442,16 +473,14 @@ export const ImContextHeader = memo(function ImContextHeader({
             aria-haspopup="dialog"
             title={workspacePath ? `工作区：${workspacePath}（点击切换）` : '设置工作区目录'}
             onClick={() => {
+              const next = !workspacePopoverOpen;
               setModelPopoverOpen(false);
-              setWorkspacePopoverOpen((prev) => {
-                const next = !prev;
-                if (next) {
-                  setWorkspacePopoverStyle(
-                    computePopoverHorizontalStyle(workspacePopoverRef.current, 320),
-                  );
-                }
-                return next;
-              });
+              if (next) {
+                setWorkspacePopoverStyle(
+                  computePopoverHorizontalStyle(workspacePopoverRef.current, 320),
+                );
+              }
+              setWorkspacePopoverOpen(next);
             }}
             className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 font-mono text-[10.5px] text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:text-sf-text disabled:opacity-50"
           >

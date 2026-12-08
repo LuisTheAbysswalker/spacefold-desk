@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useState,
   type MouseEvent as ReactMouseEvent,
   type ReactElement,
@@ -261,7 +262,21 @@ function resolveReactionBadge(state: LocalImReactionState): ReactionBadgeSpec | 
   }
 }
 
+const VALID_IM_EFFORTS: ReadonlySet<string> = new Set<LocalImEffort>([
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]);
+
+function isLocalImEffort(value: string): value is LocalImEffort {
+  return VALID_IM_EFFORTS.has(value);
+}
+
 interface CompactCheckTick {
+  readonly kind: 'sending' | 'failed' | 'done' | 'sent';
   readonly symbol: string;
   readonly label: string;
   readonly toneClass: string;
@@ -270,21 +285,22 @@ interface CompactCheckTick {
 function resolveCompactUserCheck(message: LocalImMessage): CompactCheckTick | null {
   if (message.senderRole !== 'user') return null;
   if (message.status === 'sending') {
-    return { symbol: '⏱', label: '发送中', toneClass: 'text-sf-muted' };
+    return { kind: 'sending', symbol: '', label: '发送中', toneClass: 'text-sf-muted' };
   }
   if (message.status === 'failed' || message.reactionState === 'error') {
-    return { symbol: '!', label: '发送或执行失败', toneClass: 'text-sf-crimson font-semibold' };
+    return { kind: 'failed', symbol: '!', label: '发送或执行失败', toneClass: 'text-sf-crimson font-semibold' };
   }
   if (message.reactionState === 'done') {
-    return { symbol: '✓✓', label: '已完成', toneClass: 'text-sf-emerald' };
+    return { kind: 'done', symbol: '✓✓', label: '已完成', toneClass: 'text-sf-emerald' };
   }
-  return { symbol: '✓', label: '已送达', toneClass: 'text-sf-muted' };
+  return { kind: 'sent', symbol: '✓', label: '已送达', toneClass: 'text-sf-muted' };
 }
 
 export interface ImMessageBubbleProps {
   readonly api: SpacefoldDeskApi;
   readonly message: ImDisplayMessage;
   readonly groupedWithPrev?: boolean;
+  readonly isActive?: boolean;
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
   readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
@@ -316,6 +332,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   api,
   message,
   groupedWithPrev = false,
+  isActive = true,
   highlighted,
   actionBusy,
   imageCacheRef,
@@ -346,13 +363,16 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const footerText = message.card?.footerText ?? null;
   const showStop = Boolean(message.card?.showStopButton) || isStreaming;
 
-  const streamingView = isStreaming
-    ? parseStreamingContent(message.textMd, message._activeTool)
-    : null;
+  const isStreamLike = isStreaming || Boolean(message._isStreamPlaceholder);
+  const streamingView = useMemo(
+    () => (isStreamLike ? parseStreamingContent(message.textMd, message._activeTool) : null),
+    [isStreamLike, message.textMd, message._activeTool],
+  );
   const rawBodyMd = streamingView ? streamingView.bodyMd : message.textMd;
   const smoothBodyMd = useSmoothStreamText(
     rawBodyMd,
     isStreaming && !streamingView?.isThinkingPlaceholder,
+    isActive,
   );
   const displayBodyMd =
     isStreaming && !streamingView?.isThinkingPlaceholder
@@ -405,7 +425,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       !picker &&
       imageAttachments.length === 0 &&
       fileAttachments.length === 0 &&
-      streamingView?.isThinkingPlaceholder,
+      (streamingView?.isThinkingPlaceholder || smoothBodyMd.trim().length === 0),
   );
 
   if (showCompactThinkingCapsule && streamingView) {
@@ -420,7 +440,11 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           <ImAvatar forceMascot size="xs" className="mt-0.5" />
         )}
 
-        <div className="relative max-w-[82%] overflow-hidden rounded-[18px] rounded-bl-[5px] border border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] px-3.5 py-2.5 shadow-sm">
+        <div
+          className={`relative max-w-[82%] overflow-hidden rounded-[18px] border border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] px-3.5 py-2.5 shadow-sm ${
+            groupedWithPrev ? '' : 'rounded-bl-[5px]'
+          }`}
+        >
           {/* Ultra-subtle liquid obsidian bottom warp-beam */}
           <div
             aria-hidden="true"
@@ -449,7 +473,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
                 onClick={onStopRun}
                 aria-label="停止生成"
                 title="停止生成"
-                className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--sf-border)] bg-sf-surface text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
+                className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
               >
                 <span
                   aria-hidden="true"
@@ -461,7 +485,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
           {/* Inline tool trace steps while still thinking */}
           {traceSteps.length > 0 ? (
-            <div className="mt-2 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-surface">
+            <div className="mt-2 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)]">
               <button
                 type="button"
                 aria-expanded={traceExpanded}
@@ -524,7 +548,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
       <div
         className={`flex max-w-[82%] flex-col ${isUser ? 'items-end' : 'items-start'} ${
-          isStreaming && !isUser ? 'min-w-[min(360px,78%)]' : ''
+          isStreaming && !isUser ? 'min-w-[180px]' : ''
         }`}
       >
       <div
@@ -532,14 +556,12 @@ export const ImMessageBubble = memo(function ImMessageBubble({
         className={`relative w-full rounded-[18px] border px-4 py-2.5 transition-colors duration-150 ${
           groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
         } ${
-          highlighted
-            ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] ring-2 ring-sf-accent/40'
-            : isAlert
-              ? 'border-sf-amber/35 bg-[var(--sf-amber-soft)]'
-              : isUser
-                ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-user)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-                : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
-        }`}
+          isAlert
+            ? 'border-sf-amber/35 bg-[var(--sf-amber-soft)]'
+            : isUser
+              ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-user)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+              : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
+        } ${highlighted ? 'ring-2 ring-sf-accent/45 border-[var(--sf-accent)]' : ''}`}
       >
         {/* Sender header for Assistant / Alert messages (hidden on grouped continuation bubbles) */}
         {!isUser && !groupedWithPrev ? (
@@ -562,7 +584,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           <button
             type="button"
             onClick={() => onJumpToMessage(message.replyTo!.id)}
-            className="mb-2 flex w-full flex-col items-start rounded-lg border-l-2 border-[var(--sf-border-strong)] bg-sf-surface px-2.5 py-1.5 text-left transition hover:bg-sf-accent-soft"
+            className="mb-2 flex w-full flex-col items-start rounded-lg border border-[var(--sf-border)] border-l-2 border-l-[var(--sf-border-strong)] bg-[var(--sf-im-inset)] px-2.5 py-1.5 text-left transition hover:bg-sf-accent-soft"
           >
             <span className="text-[10.5px] font-semibold text-sf-text">
               {message.replyTo.senderName || (message.replyTo.senderRole === 'user' ? '我' : 'Agent')}
@@ -573,7 +595,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
         {/* Collapsible Thinking & Tool Trace Accordion */}
         {traceSteps.length > 0 ? (
-          <div className="mb-2.5 rounded-xl border border-[var(--sf-border)] bg-sf-recessed">
+          <div className="mb-2.5 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)]">
             <button
               type="button"
               aria-expanded={traceExpanded}
@@ -652,7 +674,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             {fileAttachments.map((att) => (
               <div
                 key={att.id}
-                className="flex items-center justify-between gap-2.5 rounded-xl border border-[var(--sf-border)] bg-sf-surface px-2.5 py-2"
+                className="flex items-center justify-between gap-2.5 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2.5 py-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <CosmicIcon glyph="stellarVault" size={14} className="shrink-0 text-sf-muted" />
@@ -673,7 +695,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
         {/* High-Contrast Write-Approval Card */}
         {approval ? (
-          <div className="mt-3 rounded-xl border border-sf-amber/35 bg-sf-surface p-3 space-y-2.5">
+          <div className="mt-3 rounded-xl border border-sf-amber/35 bg-[var(--sf-im-inset)] p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-sf-text">
                 <CosmicIcon glyph="daemonShield" size={14} className="text-sf-amber" />
@@ -726,7 +748,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
         {/* Native Inline Keyboard Picker Card */}
         {picker ? (
-          <div className="mt-3 rounded-xl border border-[var(--sf-border)] bg-sf-surface p-3 space-y-2.5">
+          <div className="mt-3 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)] p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-sf-text">
                 {picker.kind === 'model' ? '快速切换模型' : '快速调整思考深度'}
@@ -760,21 +782,23 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[10px] text-sf-muted">深度：</span>
                 {picker.efforts.map((eff) => {
-                  const effortKey = eff as LocalImEffort;
+                  if (!isLocalImEffort(eff)) {
+                    return null;
+                  }
                   const active = picker.activeEffort === eff;
                   return (
                     <button
                       key={eff}
                       type="button"
                       disabled={actionBusy}
-                      onClick={() => onPickerSelectEffort(message, picker.activeBackend, effortKey)}
+                      onClick={() => onPickerSelectEffort(message, picker.activeBackend, eff)}
                       className={`rounded-lg border px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
                         active
                           ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
                           : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
                       }`}
                     >
-                      {IM_EFFORT_LABELS[effortKey] ?? eff}
+                      {IM_EFFORT_LABELS[eff] ?? eff}
                     </button>
                   );
                 })}
@@ -815,7 +839,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
                   onClick={onStopRun}
                   aria-label="停止生成"
                   title="停止生成"
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-surface px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
                 >
                   <span aria-hidden="true" className="h-1.5 w-1.5 rounded-[1.5px] bg-current" />
                   <span>停止</span>
@@ -836,9 +860,26 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               <span
                 title={tick.label}
                 aria-label={tick.label}
-                className={`leading-none ${tick.toneClass}`}
+                className={`inline-flex items-center leading-none ${tick.toneClass}`}
               >
-                {tick.symbol}
+                {tick.kind === 'sending' ? (
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="8" cy="8" r="6" />
+                    <path d="M8 4.8V8l2.2 1.4" />
+                  </svg>
+                ) : (
+                  tick.symbol
+                )}
               </span>
             ) : null}
           </div>
@@ -849,9 +890,14 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       {reactionBadge ? (
         <div
           key={message.reactionState ?? 'none'}
+          role="status"
           title={reactionBadge.label}
           aria-label={reactionBadge.label}
-          className="sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] py-0.5 pl-2 pr-1 shadow-sm select-none"
+          className={`sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-2 pr-1 shadow-sm select-none ${
+            message.reactionState === 'error'
+              ? 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)]'
+              : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)]'
+          }`}
         >
           <span className="text-[13px] leading-none" aria-hidden="true">
             {reactionBadge.emoji}

@@ -12,6 +12,7 @@ import type {
   SpacefoldDeskImApi,
 } from '../../../shared/types';
 import { LocalImView } from './LocalImView';
+import { applyStreamFrameToMessages, type ImDisplayMessage } from './im-ui-utils';
 
 afterEach(() => {
   cleanup();
@@ -1097,7 +1098,7 @@ describe('LocalImView', () => {
       });
     });
     // channel:alerts unread badge went from 0 -> 1 despite prior im_stream placeholder
-    const alertRow = screen.getByText('系统告警').closest('[role="button"]');
+    const alertRow = screen.getByText('系统告警').closest('button');
     expect(alertRow).toHaveTextContent('1');
   });
 
@@ -1231,7 +1232,7 @@ describe('LocalImView', () => {
     expect(screen.getByText(/回复 我/)).toBeInTheDocument();
 
     // Right-click on sidebar chat row opens 会话操作菜单
-    const alertRow = screen.getByText('系统告警').closest('[role="button"]');
+    const alertRow = screen.getByText('系统告警').closest('button');
     expect(alertRow).not.toBeNull();
     fireEvent.contextMenu(alertRow!, { clientX: 100, clientY: 160 });
     expect(screen.getByRole('menu', { name: '会话操作菜单' })).toBeInTheDocument();
@@ -1319,5 +1320,307 @@ describe('LocalImView', () => {
       });
     });
     expect(screen.getByText('已停止当前任务')).toBeInTheDocument();
+  });
+
+  it('Batch 1 regressions: preserves reference identity on no-op im_stream frames, clears sticky running session on terminal im_stream, supports closed-topic reopen + disabled reason, surfaces cached-feed channel errors, and guards cross-channel actions', async () => {
+    // 0. applyStreamFrameToMessages returns exact original reference on no-op branches
+    const canonicalList: ImDisplayMessage[] = [
+      { ...SAMPLE_MESSAGES[0]! },
+      { ...SAMPLE_MESSAGES[1]! },
+    ];
+    expect(
+      applyStreamFrameToMessages(canonicalList, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'msg-2',
+        textMd: 'late trailing chunk',
+        status: 'streaming',
+      }),
+    ).toBe(canonicalList);
+    expect(
+      applyStreamFrameToMessages(canonicalList, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'unknown-msg',
+        textMd: '',
+        status: 'aborted',
+      }),
+    ).toBe(canonicalList);
+    expect(
+      applyStreamFrameToMessages(canonicalList, {
+        chatId: 'assistant:main',
+        topicId: null,
+        messageId: 'unknown-msg',
+        textMd: 'orphan final',
+        status: 'final',
+      }),
+    ).toBe(canonicalList);
+
+    // 1. Setup: assistant:main without pending approval so header renders '运行中' while running
+    const harness = createImTestHarness({ connected: true });
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 10,
+      chats: [
+        { ...SAMPLE_CHATS[0]!, hasPendingApproval: false, isRunning: true },
+        SAMPLE_CHATS[1]!,
+        SAMPLE_CHATS[2]!,
+        {
+          ...SAMPLE_CHATS[2]!,
+          id: 'channel:cron',
+          title: '定时任务',
+          pinnedRank: 40,
+        },
+      ],
+    });
+    vi.mocked(harness.imApi.listTopics).mockResolvedValue({
+      ok: true,
+      topics: [
+        {
+          ...SAMPLE_TOPICS[0]!,
+          id: 'topic-closed',
+          title: '已归档专题',
+          status: 'closed',
+          unreadCount: 1,
+          readSeq: 0,
+          lastSeq: 2,
+        },
+      ],
+    });
+    vi.mocked(harness.imApi.getMessages).mockResolvedValueOnce({
+      ok: true,
+      messages: [...SAMPLE_MESSAGES],
+      hasMore: false,
+      latestPts: 10,
+      session: { ...SAMPLE_SESSION, status: 'running' },
+    });
+
+    const onNotify = vi.fn();
+    const { rerender } = render(
+      <LocalImView
+        api={harness.api}
+        isActive={true}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Wait for initial assistant:main load (session starts in 'running' -> header shows 运行中)
+    await waitFor(() => {
+      expect(screen.getByText('运行中')).toBeInTheDocument();
+    });
+
+    // Repeated streaming frames while already running must keep running without churn, and terminal frame must clear sticky '运行中'
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-run-1',
+          textMd: 'chunk 1',
+          status: 'streaming',
+        },
+      });
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-run-1',
+          textMd: 'chunk 1 + 2',
+          status: 'streaming',
+        },
+      });
+    });
+    expect(screen.getByText('运行中')).toBeInTheDocument();
+
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-run-1',
+          textMd: 'chunk 1 + 2 done',
+          status: 'final',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('运行中')).toBeNull();
+    });
+
+    // 2. Background message while isActive=false increments unread; returning (isActive=true) marks viewed scope read
+    rerender(
+      <LocalImView
+        api={harness.api}
+        isActive={false}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+    const markReadBeforeReturn = vi.mocked(harness.imApi.markRead).mock.calls.length;
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 11,
+          eventType: 'message_created',
+          chatId: 'assistant:main',
+          topicId: null,
+          payload: {
+            message: {
+              ...SAMPLE_MESSAGES[1]!,
+              id: 'msg-bg-3',
+              seq: 3,
+              card: null,
+              textMd: '后台到达的新消息',
+            },
+          },
+        },
+      });
+    });
+    expect(vi.mocked(harness.imApi.markRead).mock.calls.length).toBe(markReadBeforeReturn);
+
+    rerender(
+      <LocalImView
+        api={harness.api}
+        isActive={true}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+    await waitFor(() => {
+      expect(harness.imApi.markRead).toHaveBeenCalledWith({
+        chatId: 'assistant:main',
+        topicId: undefined,
+        readSeq: 3,
+      });
+    });
+
+    // 3. Drill into Forum with closed topic -> composer disabled with contextual reason + header has 重新打开
+    fireEvent.click(screen.getByText('研发专题组'));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '已归档专题' })).toBeInTheDocument();
+    });
+    const closedTextarea = screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement;
+    expect(closedTextarea).toBeDisabled();
+    expect(
+      screen.getByText(/该专题已关闭，点击顶部「重新打开」后可继续对话/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '重新打开' }));
+    await waitFor(() => {
+      expect(harness.imApi.patchTopic).toHaveBeenCalledWith({
+        chatId: 'forum:proj',
+        topicId: 'topic-closed',
+        status: 'open',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('发送消息输入框')).not.toBeDisabled();
+    });
+
+    // 4. Exit forum drill-down (parent forum unreadCount decremented from 1 -> 0 after reading topic-closed!)
+    fireEvent.click(screen.getByRole('button', { name: /←/ }));
+    const forumRow = screen
+      .getAllByText('研发专题组')
+      .map((el) => el.closest('button'))
+      .find((btn): btn is HTMLButtonElement => btn !== null);
+    expect(forumRow).toBeDefined();
+    expect(forumRow!.textContent).toMatch(/专题更新$/);
+
+    // 5. Switch to channel:alerts -> cached feed refresh error surfaces dismissible inline banner
+    fireEvent.click(screen.getByText('系统告警'));
+    await waitFor(() => {
+      expect(screen.getByText('Telegram Bot 长轮询超时 3 次')).toBeInTheDocument();
+    });
+
+    vi.mocked(harness.imApi.getChannelFeed).mockResolvedValueOnce({
+      ok: false,
+      message: '上游频道接口超时 504',
+    });
+    fireEvent.click(screen.getByRole('button', { name: '刷新频道内容' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('上游频道接口超时 504');
+    });
+    expect(screen.getByText('Telegram Bot 长轮询超时 3 次')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '关闭频道错误提示' }));
+    expect(screen.queryByText('上游频道接口超时 504')).toBeNull();
+
+    // 6. Cross-channel runAction race: start slow action on alerts, switch to cron, late alerts response must NOT overwrite cron
+    let resolveSlowAlertAction: (() => void) | null = null;
+    vi.mocked(harness.imApi.runChannelAction).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowAlertAction = () =>
+            resolve({
+              ok: true,
+              message: '已确认告警 #101',
+              feed: {
+                kind: 'alerts',
+                channelId: 'channel:alerts',
+                available: true,
+                unackedCount: 0,
+                alerts: [],
+                rules: [],
+              },
+            });
+        }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '确认已读' }));
+    fireEvent.click(screen.getByText('定时任务'));
+    await waitFor(() => {
+      expect(screen.getByText('每日仓库巡检')).toBeInTheDocument();
+    });
+    await act(async () => {
+      resolveSlowAlertAction?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('每日仓库巡检')).toBeInTheDocument();
+    expect(screen.queryByText('告警规则')).toBeNull();
+  });
+
+  it('Batch 1 regressions: disabledByUser offline pane promotes settings CTA and hides manual-start copy', async () => {
+    const harness = createImTestHarness({ connected: false });
+    vi.mocked(harness.imApi.getStatus).mockResolvedValue({
+      connected: false,
+      enabled: false,
+      url: 'http://127.0.0.1:3890',
+      hasToken: false,
+      version: null,
+      latestPts: 0,
+      unreadTotal: 0,
+      activeRunsCount: 0,
+      error: null,
+      defaultBackend: 'antigravity',
+      defaultModel: 'gemini-4-hydrogen',
+      defaultEffort: 'medium',
+    });
+    const onOpenSettings = vi.fn();
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Agent IM 桌面桥接已关闭')).toBeInTheDocument();
+    });
+    const enableBtn = screen.getByRole('button', { name: '前往设置开启桥接' });
+    expect(enableBtn).toBeInTheDocument();
+    expect(screen.queryByText('npm start')).toBeNull();
+
+    fireEvent.click(enableBtn);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
 });

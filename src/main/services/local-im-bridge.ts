@@ -128,6 +128,7 @@ export type LocalImAttachmentDownloadResult =
       readonly ok: false;
       readonly message: string;
       readonly statusCode?: number;
+      readonly errorCode?: string;
     };
 
 export interface LocalImBridgeServiceOptions {
@@ -206,31 +207,50 @@ function extractFilenameFromDisposition(headerValue: string | undefined): string
   return 'attachment';
 }
 
-function extractErrorMessage(bodyText: string, statusCode: number): string {
+function extractErrorInfo(
+  bodyText: string,
+  statusCode: number,
+): { readonly message: string; readonly errorCode?: string } {
+  let errorCode: string | undefined;
   try {
     const parsed: unknown = JSON.parse(bodyText);
     if (typeof parsed === 'object' && parsed !== null) {
       const rec = parsed as Record<string, unknown>;
+      if (typeof rec.code === 'string' && rec.code.trim().length > 0) {
+        errorCode = rec.code.trim();
+      }
       if (typeof rec.message === 'string' && rec.message.trim().length > 0) {
-        return rec.message.trim();
+        return { message: rec.message.trim(), ...(errorCode ? { errorCode } : {}) };
       }
       if (typeof rec.error === 'string' && rec.error.trim().length > 0) {
-        return rec.error.trim();
+        return { message: rec.error.trim(), ...(errorCode ? { errorCode } : {}) };
       }
     }
   } catch {
     // Non-JSON error body
   }
   if (statusCode === 401 || statusCode === 403) {
-    return 'Agent IM 认证失败，请检查设置中的访问令牌（Token）';
+    return {
+      message: 'Agent IM 认证失败，请检查设置中的访问令牌（Token）',
+      ...(errorCode ? { errorCode } : {}),
+    };
   }
   if (statusCode === 404) {
-    return '请求的 Agent IM 资源不存在';
+    return {
+      message: '请求的 Agent IM 资源不存在',
+      ...(errorCode ? { errorCode } : {}),
+    };
   }
   if (statusCode === 413) {
-    return '上传内容超过 16 MiB 大小限制';
+    return {
+      message: '上传内容超过 16 MiB 大小限制',
+      ...(errorCode ? { errorCode } : {}),
+    };
   }
-  return `Agent IM 请求失败 (HTTP ${statusCode})`;
+  return {
+    message: `Agent IM 请求失败 (HTTP ${statusCode})`,
+    ...(errorCode ? { errorCode } : {}),
+  };
 }
 
 function compactPreview(text: string, maxLen = 140): string {
@@ -274,6 +294,11 @@ export class LocalImBridgeService {
 
   private sseRequest: ClientRequest | null = null;
   private sseResponse: IncomingMessage | null = null;
+  private sseConnected = false;
+  private refreshInFlight: {
+    readonly generation: number;
+    readonly promise: Promise<LocalImStatus>;
+  } | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private statusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -312,6 +337,7 @@ export class LocalImBridgeService {
       unreadTotal: 0,
       activeRunsCount: 0,
       error: urlCheck.ok ? null : urlCheck.message,
+      errorCode: null,
       defaultBackend: null,
       defaultModel: null,
       defaultEffort: null,
@@ -333,6 +359,7 @@ export class LocalImBridgeService {
         connected: false,
         enabled: false,
         error: null,
+        errorCode: null,
       });
       return;
     }
@@ -344,6 +371,7 @@ export class LocalImBridgeService {
   stop(): void {
     this.started = false;
     this.generation += 1;
+    this.refreshInFlight = null;
     this.clearReconnectTimer();
     this.clearStatusRefreshTimer();
     this.abortSse();
@@ -361,6 +389,7 @@ export class LocalImBridgeService {
     this.disposed = true;
     this.started = false;
     this.generation += 1;
+    this.refreshInFlight = null;
     this.clearReconnectTimer();
     this.clearStatusRefreshTimer();
     this.abortSse();
@@ -376,6 +405,7 @@ export class LocalImBridgeService {
     }
     this.started = true;
     this.generation += 1;
+    this.refreshInFlight = null;
     this.clearReconnectTimer();
     this.clearStatusRefreshTimer();
     this.abortSse();
@@ -385,6 +415,7 @@ export class LocalImBridgeService {
         connected: false,
         enabled: false,
         error: null,
+        errorCode: null,
       });
       return this.getStatus();
     }
@@ -398,6 +429,7 @@ export class LocalImBridgeService {
       return;
     }
     this.generation += 1;
+    this.refreshInFlight = null;
     this.clearReconnectTimer();
     this.clearStatusRefreshTimer();
     this.abortSse();
@@ -426,6 +458,7 @@ export class LocalImBridgeService {
     }
 
     this.generation += 1;
+    this.refreshInFlight = null;
     this.clearReconnectTimer();
     this.clearStatusRefreshTimer();
     this.abortSse();
@@ -438,6 +471,7 @@ export class LocalImBridgeService {
         url: this.url,
         hasToken: this.cachedToken !== null,
         error: null,
+        errorCode: null,
       });
       return { ok: true, status: this.getStatus() };
     }
@@ -448,6 +482,7 @@ export class LocalImBridgeService {
       url: this.url,
       hasToken: this.cachedToken !== null,
       error: null,
+      errorCode: null,
     });
 
     if (!this.disposed && this.started) {
@@ -459,60 +494,90 @@ export class LocalImBridgeService {
   }
 
   async refreshStatus(): Promise<LocalImStatus> {
-    if (!this.tokenLoaded) {
-      await this.reloadToken();
-    }
-    if (!this.enabled) {
-      this.updateStatus({
-        connected: false,
-        enabled: false,
-        url: this.url,
-        hasToken: this.cachedToken !== null,
-        error: null,
-      });
-      return this.getStatus();
+    const gen = this.generation;
+    if (this.refreshInFlight && this.refreshInFlight.generation === gen) {
+      return this.refreshInFlight.promise;
     }
 
-    const res = await this.requestJson(
-      'GET',
-      '/api/im/v1/status',
-      UpstreamStatusResponseSchema,
-    );
-    if (!res.ok) {
+    const run = (async (): Promise<LocalImStatus> => {
+      if (!this.tokenLoaded) {
+        await this.reloadToken();
+      }
+      if (gen !== this.generation || this.disposed) {
+        return this.getStatus();
+      }
+      if (!this.enabled) {
+        this.updateStatus({
+          connected: false,
+          enabled: false,
+          url: this.url,
+          hasToken: this.cachedToken !== null,
+          error: null,
+          errorCode: null,
+        });
+        return this.getStatus();
+      }
+
+      const res = await this.requestJson(
+        'GET',
+        '/api/im/v1/status',
+        UpstreamStatusResponseSchema,
+      );
+      if (gen !== this.generation || this.disposed || !this.enabled) {
+        return this.getStatus();
+      }
+      if (!res.ok) {
+        // Never overwrite an active live SSE stream's connected state with a transient status-poll failure.
+        if (this.sseConnected && this.sseResponse !== null && !this.sseResponse.destroyed) {
+          return this.getStatus();
+        }
+        this.updateStatus({
+          connected: false,
+          enabled: true,
+          url: this.url,
+          hasToken: this.cachedToken !== null,
+          error: res.message,
+          errorCode: res.errorCode ?? null,
+        });
+        return this.getStatus();
+      }
+
+      const raw = res.data;
+      const latestPts = raw.latestPts ?? this.status.latestPts;
+      const unreadTotal = raw.unreadTotal ?? this.status.unreadTotal;
+      const activeRunsCount = raw.activeRunsCount ?? this.status.activeRunsCount;
+
       this.updateStatus({
-        connected: false,
+        connected: true,
         enabled: true,
         url: this.url,
         hasToken: this.cachedToken !== null,
-        error: res.message,
+        version: raw.version !== undefined ? raw.version : this.status.version,
+        latestPts: Math.max(this.status.latestPts, latestPts),
+        unreadTotal,
+        activeRunsCount,
+        error: null,
+        errorCode: null,
+        defaultBackend:
+          raw.defaultBackend !== undefined ? raw.defaultBackend : this.status.defaultBackend,
+        defaultModel:
+          raw.defaultModel !== undefined ? raw.defaultModel : this.status.defaultModel,
+        defaultEffort:
+          raw.defaultEffort !== undefined ? raw.defaultEffort : this.status.defaultEffort,
       });
+
       return this.getStatus();
+    })();
+
+    const entry = { generation: gen, promise: run };
+    this.refreshInFlight = entry;
+    try {
+      return await run;
+    } finally {
+      if (this.refreshInFlight === entry) {
+        this.refreshInFlight = null;
+      }
     }
-
-    const raw = res.data;
-    const latestPts = raw.latestPts ?? this.status.latestPts;
-    const unreadTotal = raw.unreadTotal ?? this.status.unreadTotal;
-    const activeRunsCount = raw.activeRunsCount ?? this.status.activeRunsCount;
-
-    this.updateStatus({
-      connected: true,
-      enabled: true,
-      url: this.url,
-      hasToken: this.cachedToken !== null,
-      version: raw.version !== undefined ? raw.version : this.status.version,
-      latestPts: Math.max(this.status.latestPts, latestPts),
-      unreadTotal,
-      activeRunsCount,
-      error: null,
-      defaultBackend:
-        raw.defaultBackend !== undefined ? raw.defaultBackend : this.status.defaultBackend,
-      defaultModel:
-        raw.defaultModel !== undefined ? raw.defaultModel : this.status.defaultModel,
-      defaultEffort:
-        raw.defaultEffort !== undefined ? raw.defaultEffort : this.status.defaultEffort,
-    });
-
-    return this.getStatus();
   }
 
   // -------------------------------------------------------------------------
@@ -805,14 +870,11 @@ export class LocalImBridgeService {
     if (decodedBytes.length > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
       return { ok: false, message: '附件大小超过 16 MiB 上限', statusCode: 413 };
     }
-    const res = await this.requestJson(
-      'POST',
-      '/api/im/v1/attachments',
-      LocalImUploadAttachmentDataSchema,
-      parsed.data,
-      this.uploadTimeoutMs,
-    );
-    return res.ok ? { ok: true, ...res.data } : res;
+    return this.uploadAttachmentBuffer({
+      name: parsed.data.name,
+      mimeType: parsed.data.mimeType,
+      buffer: decodedBytes,
+    });
   }
 
   async uploadAttachmentBuffer(input: {
@@ -983,6 +1045,7 @@ export class LocalImBridgeService {
       this.updateStatus({
         connected: false,
         error: parsedTarget.message,
+        errorCode: null,
       });
       return;
     }
@@ -1037,20 +1100,22 @@ export class LocalImBridgeService {
             if (gen !== this.generation || this.disposed) {
               return;
             }
-            const msg = this.redactToken(
-              extractErrorMessage(Buffer.concat(errChunks).toString('utf8'), statusCode),
-            );
-            this.handleSseDisconnected(msg);
+            const errInfo = extractErrorInfo(Buffer.concat(errChunks).toString('utf8'), statusCode);
+            const msg = this.redactToken(errInfo.message);
+            const code = errInfo.errorCode ? this.redactToken(errInfo.errorCode) : null;
+            this.handleSseDisconnected(msg, code);
           });
           return;
         }
 
         // SSE stream established
+        this.sseConnected = true;
         this.reconnectAttempt = 0;
         this.updateStatus({
           connected: true,
           enabled: true,
           error: null,
+          errorCode: null,
         });
 
         const decoder = new StringDecoder('utf8');
@@ -1160,7 +1225,8 @@ export class LocalImBridgeService {
     req.end();
   }
 
-  private handleSseDisconnected(errorMessage: string): void {
+  private handleSseDisconnected(errorMessage: string, errorCode: string | null = null): void {
+    this.sseConnected = false;
     this.sseRequest = null;
     this.sseResponse = null;
     if (this.disposed || !this.started || !this.enabled) {
@@ -1170,6 +1236,7 @@ export class LocalImBridgeService {
       connected: false,
       enabled: true,
       error: errorMessage,
+      errorCode,
     });
     this.scheduleReconnect();
   }
@@ -1227,6 +1294,7 @@ export class LocalImBridgeService {
   }
 
   private abortSse(): void {
+    this.sseConnected = false;
     const res = this.sseResponse;
     this.sseResponse = null;
     if (res && !res.destroyed) {
@@ -1271,6 +1339,7 @@ export class LocalImBridgeService {
         enabled: true,
         latestPts: Math.max(this.status.latestPts, latestPts),
         error: null,
+        errorCode: null,
       });
       this.emitEvent({ type: 'im_ready', latestPts });
       void this.refreshStatus().catch(() => undefined);
@@ -1519,6 +1588,7 @@ export class LocalImBridgeService {
       prev.unreadTotal !== next.unreadTotal ||
       prev.activeRunsCount !== next.activeRunsCount ||
       prev.error !== next.error ||
+      prev.errorCode !== next.errorCode ||
       prev.defaultBackend !== next.defaultBackend ||
       prev.defaultModel !== next.defaultModel ||
       prev.defaultEffort !== next.defaultEffort;
@@ -1535,7 +1605,10 @@ export class LocalImBridgeService {
     schema: z.ZodType<T, z.ZodTypeDef, unknown>,
     body?: unknown,
     timeoutMs: number = this.requestTimeoutMs,
-  ): Promise<{ ok: true; data: T } | { ok: false; message: string; statusCode?: number }> {
+  ): Promise<
+    | { ok: true; data: T }
+    | { ok: false; message: string; statusCode?: number; errorCode?: string }
+  > {
     const bodyBuffer =
       body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : undefined;
     const headers: Record<string, string> = {
@@ -1582,7 +1655,7 @@ export class LocalImBridgeService {
     readonly maxResponseBytes: number;
   }): Promise<
     | { ok: true; bytes: Buffer; headers: http.IncomingHttpHeaders; statusCode: number }
-    | { ok: false; message: string; statusCode?: number }
+    | { ok: false; message: string; statusCode?: number; errorCode?: string }
   > {
     if (!this.tokenLoaded) {
       await this.reloadToken();
@@ -1617,7 +1690,7 @@ export class LocalImBridgeService {
       const finish = (
         result:
           | { ok: true; bytes: Buffer; headers: http.IncomingHttpHeaders; statusCode: number }
-          | { ok: false; message: string; statusCode?: number },
+          | { ok: false; message: string; statusCode?: number; errorCode?: string },
       ): void => {
         if (settled) return;
         settled = true;
@@ -1683,13 +1756,13 @@ export class LocalImBridgeService {
               });
               return;
             }
-            const errMsg = this.redactToken(
-              extractErrorMessage(bodyBuf.toString('utf8'), statusCode),
-            );
+            const errInfo = extractErrorInfo(bodyBuf.toString('utf8'), statusCode);
+            const errMsg = this.redactToken(errInfo.message);
             finish({
               ok: false,
               message: errMsg,
               statusCode: statusCode || 502,
+              ...(errInfo.errorCode ? { errorCode: this.redactToken(errInfo.errorCode) } : {}),
             });
           });
         },

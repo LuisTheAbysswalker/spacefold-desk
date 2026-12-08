@@ -269,7 +269,7 @@ export function insertOptimisticUserMessage(
       (m) => m.id === input.clientMsgId || (m.clientMsgId && m.clientMsgId === input.clientMsgId),
     )
   ) {
-    return [...existing];
+    return existing as ImDisplayMessage[];
   }
   const baseSeq = maxCanonicalSeq(existing);
   const pendingCount = existing.filter(
@@ -406,22 +406,34 @@ export function applyStreamFrameToMessages(
     if (idx >= 0 && existing[idx]!._isStreamPlaceholder) {
       return existing.filter((m) => m.id !== frame.messageId);
     }
-    return [...existing];
+    return existing as ImDisplayMessage[];
   }
 
   if (idx >= 0) {
     const prev = existing[idx]!;
     // Once a canonical persisted message owns this ID, never overwrite it with a trailing ephemeral frame.
     if (!prev._isStreamPlaceholder) {
-      return [...existing];
+      return existing as ImDisplayMessage[];
     }
     if (nextStatus === 'final' && !frame.textMd.trim()) {
       return existing.filter((m) => m.id !== frame.messageId);
     }
+    const nextActiveTool = nextStatus === 'streaming' ? (frame.activeTool ?? null) : null;
+    const nextShowStop = nextStatus === 'streaming';
+    const nextTraceSteps = frame.traceSteps ?? prev.card?.traceSteps;
+    if (
+      prev.textMd === frame.textMd &&
+      prev.status === nextStatus &&
+      (prev._activeTool ?? null) === nextActiveTool &&
+      Boolean(prev.card?.showStopButton) === nextShowStop &&
+      nextTraceSteps === prev.card?.traceSteps
+    ) {
+      return existing as ImDisplayMessage[];
+    }
     const nextCard = {
       ...(prev.card ?? {}),
-      traceSteps: frame.traceSteps ?? prev.card?.traceSteps,
-      showStopButton: nextStatus === 'streaming',
+      traceSteps: nextTraceSteps,
+      showStopButton: nextShowStop,
     };
     const next = [...existing];
     next[idx] = {
@@ -429,14 +441,14 @@ export function applyStreamFrameToMessages(
       textMd: frame.textMd,
       status: nextStatus,
       card: nextCard,
-      _activeTool: nextStatus === 'streaming' ? (frame.activeTool ?? null) : null,
+      _activeTool: nextActiveTool,
     };
     return next;
   }
 
   // Never conjure a brand-new phantom placeholder when a terminal frame arrives without an active stream.
   if (nextStatus !== 'streaming') {
-    return [...existing];
+    return existing as ImDisplayMessage[];
   }
 
   const baseSeq = maxCanonicalSeq(existing);

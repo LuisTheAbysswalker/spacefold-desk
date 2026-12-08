@@ -93,22 +93,22 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
       maxWidthClass="max-w-3xl"
       onClose={onClose}
       footer={
-        <div className="flex w-full items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[11px] text-sf-muted font-mono sf-tabular">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-sf-muted font-mono sf-tabular">
             {state.status === 'ready' ? (
               <>
-                <span>{state.data.language || 'text'}</span>
+                <span className="truncate">{state.data.language || 'text'}</span>
                 <span>·</span>
-                <span>{formatFileSize(state.data.sizeBytes)}</span>
+                <span className="shrink-0">{formatFileSize(state.data.sizeBytes)}</span>
                 {state.data.truncated ? (
-                  <span className="rounded bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[10px] text-sf-amber">
+                  <span className="shrink-0 rounded bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[10px] text-sf-amber">
                     已截断预览
                   </span>
                 ) : null}
               </>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {isMarkdown ? (
               <SpacefoldButton
                 variant="ghost"
@@ -185,7 +185,7 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
                 <span className="w-9 shrink-0 select-none text-right text-sf-muted/55 sf-tabular">
                   {idx + 1}
                 </span>
-                <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">{line || ' '}</span>
+                <span className="min-w-0 flex-1 whitespace-pre">{line || ' '}</span>
               </div>
             ))}
           </pre>

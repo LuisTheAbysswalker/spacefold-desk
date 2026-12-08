@@ -4033,7 +4033,8 @@ export class MobileCompanionServer {
       const active = requireBridgeOr503();
       if (!active) return true;
       const contentType = normalizeHeaderMime(req.headers['content-type']);
-      if (contentType === 'application/json') {
+      const hasRawFilenameHeader = Boolean(firstHeaderString(req.headers['x-filename'])?.trim());
+      if (contentType === 'application/json' && !hasRawFilenameHeader) {
         const maxJsonBytes = Math.ceil((LOCAL_IM_MAX_ATTACHMENT_BYTES * 4) / 3) + 64 * 1024;
         const body = await this.readJsonBodyOrRespond(req, res, false, maxJsonBytes);
         if (body === undefined) return true;
@@ -4046,8 +4047,8 @@ export class MobileCompanionServer {
           });
           return true;
         }
-        const decodedLen = Buffer.from(parsed.data.dataBase64, 'base64').length;
-        if (decodedLen === 0) {
+        const decodedBytes = Buffer.from(parsed.data.dataBase64, 'base64');
+        if (decodedBytes.length === 0) {
           this.sendJson(res, 400, {
             ok: false,
             error: 'invalid_request',
@@ -4055,7 +4056,7 @@ export class MobileCompanionServer {
           });
           return true;
         }
-        if (decodedLen > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
+        if (decodedBytes.length > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
           this.sendJson(res, 413, {
             ok: false,
             error: 'payload_too_large',
@@ -4063,7 +4064,11 @@ export class MobileCompanionServer {
           });
           return true;
         }
-        const result = await active.uploadAttachment(parsed.data);
+        const result = await active.uploadAttachmentBuffer({
+          name: parsed.data.name,
+          mimeType: parsed.data.mimeType,
+          buffer: decodedBytes,
+        });
         this.sendLocalImResult(res, result);
         return true;
       }
@@ -4171,6 +4176,7 @@ export class MobileCompanionServer {
         lowerMime === 'application/xhtml+xml' ||
         lowerMime === 'text/javascript' ||
         lowerMime === 'application/javascript' ||
+        lowerMime === 'application/x-javascript' ||
         lowerMime === 'application/ecmascript' ||
         lowerMime === 'text/xml' ||
         lowerMime === 'application/xml';
