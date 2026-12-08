@@ -4,6 +4,14 @@ import {
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_SYNC_HOURS,
 } from './constants';
+import {
+  DEFAULT_LOCAL_IM_URL,
+  LocalImPushEventSchema,
+  LocalImUrlSchema,
+  type SpacefoldDeskImApi,
+} from './local-im-types';
+
+export * from './local-im-types';
 
 // ---------------------------------------------------------------------------
 // Theme & Preferences
@@ -130,6 +138,8 @@ export const DeskPreferencesSchema = z.object({
   slackDndEnd: DndTimeStringSchema.default(''),
   mobileCompanionEnabled: z.boolean().default(false),
   mobileCompanionPort: z.number().int().min(1024).max(65535).default(DEFAULT_MOBILE_COMPANION_PORT),
+  localImEnabled: z.boolean().default(true),
+  localImUrl: LocalImUrlSchema.default(DEFAULT_LOCAL_IM_URL),
 });
 export type DeskPreferences = z.infer<typeof DeskPreferencesSchema>;
 
@@ -156,6 +166,8 @@ export function createDefaultDeskPreferences(): DeskPreferences {
     slackDndEnd: '',
     mobileCompanionEnabled: false,
     mobileCompanionPort: DEFAULT_MOBILE_COMPANION_PORT,
+    localImEnabled: true,
+    localImUrl: DEFAULT_LOCAL_IM_URL,
   };
 }
 
@@ -1465,6 +1477,7 @@ export type AgyPushEvent = z.infer<typeof AgyPushEventSchema>;
 export const MobileCompanionSseEventSchema = z.union([
   MobileBridgePushEventSchema,
   AgyPushEventSchema,
+  LocalImPushEventSchema,
 ]);
 export type MobileCompanionSseEvent = z.infer<typeof MobileCompanionSseEventSchema>;
 
@@ -1691,6 +1704,9 @@ export interface SpacefoldDeskApi {
   cancelDesktopUpdate: () => Promise<ActionResult>;
   setDesktopUpdateFeedUrl: (feedUrl: string) => Promise<DesktopUpdateStatus>;
   onDesktopUpdateEvent: (listener: (event: DesktopUpdatePushEvent) => void) => () => void;
+
+  // Local Agent IM Bridge (local-im-agent)
+  readonly im: SpacefoldDeskImApi;
 
   // Preferences & window
   getPreferences: () => Promise<DeskPreferences>;

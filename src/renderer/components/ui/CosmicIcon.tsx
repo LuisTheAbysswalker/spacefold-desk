@@ -40,7 +40,8 @@ export type CosmicGlyph =
   | 'addReaction'
   | 'sparkle'
   | 'clipboard'
-  | 'fileUpload';
+  | 'fileUpload'
+  | 'agentIm';
 
 export interface CosmicIconProps {
   readonly glyph: CosmicGlyph;
@@ -725,6 +726,30 @@ function renderGlyph(glyph: CosmicGlyph): ReactElement {
           fill="currentColor"
           fillOpacity={0.16}
         />
+      );
+
+    case 'agentIm':
+      return (
+        <>
+          <path d="M 13.4 4.2 L 6.4 4.2 Q 3.6 4.2 3.6 7.0 L 3.6 14.4 Q 3.6 17.2 6.4 17.2 L 7.4 17.2 L 7.4 20.2 L 11.4 17.2 L 17.6 17.2 Q 20.4 17.2 20.4 14.4 L 20.4 11.2" />
+          <line
+            x1="7.4"
+            y1="9.4"
+            x2="13.8"
+            y2="9.4"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={GUIDE_OPACITY}
+          />
+          <line
+            x1="7.4"
+            y1="12.8"
+            x2="15.8"
+            y2="12.8"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={GUIDE_OPACITY}
+          />
+          <path d={star4Path(18.2, 6.0, 2.75)} fill="currentColor" stroke="none" />
+        </>
       );
 
     default:

@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { DEFAULT_SEND_CLIPBOARD_SHORTCUT } from '../shared/types';
 import { MainServiceContainer } from './bootstrap';
 import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
+import { registerLocalImIpc } from './ipc/local-im';
 import { registerMobileCompanionIpc } from './ipc/mobile-companion';
 import { configureTrustedIpcOrigin } from './ipc/origin-guard';
 import { registerPreferencesIpc } from './ipc/preferences';
@@ -18,6 +19,7 @@ function registerAllIpcHandlers(container: MainServiceContainer): void {
   registerSshAndTunnelIpc(container);
   registerSlackIpc(container);
   registerMobileCompanionIpc(container);
+  registerLocalImIpc(container);
   registerDesktopUpdaterIpc(container);
   registerPreferencesIpc(container);
 }
@@ -108,6 +110,7 @@ function bootstrapMainProcess(): void {
     });
 
     activeContainer.startMobileCompanionIfEnabled();
+    activeContainer.startLocalImBridge();
 
     void activeContainer
       .initSlackRuntime(false)

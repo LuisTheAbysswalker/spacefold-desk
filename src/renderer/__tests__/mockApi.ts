@@ -4,6 +4,7 @@ import {
   DEFAULT_DESKTOP_RELEASES_PAGE_URL,
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DEFAULT_KEEP_AWAKE_MINUTES,
+  DEFAULT_LOCAL_IM_URL,
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   type AgyPushEvent,
   type AgyRespondPermissionIpcInput,
@@ -12,6 +13,8 @@ import {
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
+  type LocalImPushEvent,
+  type LocalImStatus,
   type MacKeepAwakeInput,
   type MacSystemStatus,
   type MobileBridgePushEvent,
@@ -97,6 +100,8 @@ export const SAMPLE_PREFERENCES: DeskPreferences = {
   slackDndEnd: '',
   mobileCompanionEnabled: false,
   mobileCompanionPort: 19488,
+  localImEnabled: true,
+  localImUrl: DEFAULT_LOCAL_IM_URL,
 };
 
 export const SAMPLE_DAEMON_INFO: TailscaleDaemonInfo = {
@@ -258,6 +263,7 @@ export interface MockDeskHarness {
   readonly emitSlackEvent: (event: SlackPushEvent) => void;
   readonly emitMobileBridgeEvent: (event: MobileBridgePushEvent) => void;
   readonly emitAgyEvent: (event: AgyPushEvent) => void;
+  readonly emitLocalImEvent: (event: LocalImPushEvent) => void;
   readonly getLastSshSessionId: () => string | null;
 }
 
@@ -278,7 +284,22 @@ export function createMockDeskApi(
   const slackListeners = new Set<(event: SlackPushEvent) => void>();
   const mobileBridgeListeners = new Set<(event: MobileBridgePushEvent) => void>();
   const agyListeners = new Set<(event: AgyPushEvent) => void>();
+  const localImListeners = new Set<(event: LocalImPushEvent) => void>();
   const desktopUpdateListeners = new Set<(event: DesktopUpdatePushEvent) => void>();
+  let localImStatus: LocalImStatus = {
+    connected: true,
+    enabled: true,
+    url: DEFAULT_LOCAL_IM_URL,
+    hasToken: false,
+    version: '1.0.0',
+    latestPts: 0,
+    unreadTotal: 0,
+    activeRunsCount: 0,
+    error: null,
+    defaultBackend: 'antigravity',
+    defaultModel: 'gemini-4-hydrogen',
+    defaultEffort: 'medium',
+  };
   let desktopUpdateStatus: DesktopUpdateStatus = {
     currentVersion: '0.1.0',
     currentRuntimeFingerprint: 'a'.repeat(64),
@@ -752,6 +773,56 @@ export function createMockDeskApi(
         agyListeners.delete(listener);
       };
     }),
+    im: {
+      getStatus: vi.fn(async () => ({ ...localImStatus })),
+      reconnect: vi.fn(async () => ({ ...localImStatus })),
+      updateConfig: vi.fn(async (input) => {
+        localImStatus = {
+          ...localImStatus,
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          ...(input.url !== undefined ? { url: input.url } : {}),
+          ...(input.token !== undefined
+            ? { hasToken: Boolean(input.token && input.token.trim().length > 0) }
+            : {}),
+        };
+        return { ok: true as const, status: { ...localImStatus } };
+      }),
+      sync: vi.fn(async () => ({
+        ok: true as const,
+        latestPts: localImStatus.latestPts,
+        fullResyncRequired: false,
+        events: [],
+      })),
+      listChats: vi.fn(async () => ({
+        ok: true as const,
+        latestPts: localImStatus.latestPts,
+        chats: [],
+      })),
+      createChat: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      patchChat: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      deleteChat: vi.fn(async () => ({ ok: true as const, pts: 1 })),
+      listTopics: vi.fn(async () => ({ ok: true as const, topics: [] })),
+      createTopic: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      patchTopic: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      getSession: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      getMessages: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      sendMessage: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      sendAction: vi.fn(async () => ({ ok: true as const })),
+      markRead: vi.fn(async () => ({ ok: true as const, unreadCount: 0, pts: 1 })),
+      saveDraft: vi.fn(async () => ({ ok: true as const, pts: 1 })),
+      uploadAttachment: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      pickAndUploadAttachments: vi.fn(async () => ({ canceled: true as const })),
+      getAttachmentData: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      search: vi.fn(async () => ({ ok: true as const, results: [] })),
+      readLocalFilePreview: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      revealLocalFile: vi.fn(async () => ({ ok: true as const })),
+      onEvent: vi.fn((listener: (event: LocalImPushEvent) => void) => {
+        localImListeners.add(listener);
+        return () => {
+          localImListeners.delete(listener);
+        };
+      }),
+    },
     ...overrides,
   };
 
@@ -774,6 +845,11 @@ export function createMockDeskApi(
     },
     emitAgyEvent: (event) => {
       for (const listener of agyListeners) {
+        listener(event);
+      }
+    },
+    emitLocalImEvent: (event) => {
+      for (const listener of localImListeners) {
         listener(event);
       }
     },

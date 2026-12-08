@@ -87,8 +87,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
     expect(screen.queryByText(/SSH 会话已断开/)).not.toBeInTheDocument();
 
-    // Cmd+4 switches to modular SettingsView (defaults to 外观与通用)
-    fireEvent.keyDown(window, { key: '4', metaKey: true });
+    // Cmd+5 switches to modular SettingsView (defaults to 外观与通用)
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('tablist', { name: '系统设置模块' })).toBeInTheDocument();
     });
@@ -135,12 +135,12 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
     expect(document.body.textContent ?? '').not.toMatch(/xox[a-z]-/i);
 
-    // Switch away to Devices (Cmd+1) and return to Settings (Cmd+4) -> active module & Doctor report persist!
+    // Switch away to Devices (Cmd+1) and return to Settings (Cmd+5) -> active module & Doctor report persist!
     fireEvent.keyDown(window, { key: '1', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
     });
-    fireEvent.keyDown(window, { key: '4', metaKey: true });
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('全部核心检查通过')).toBeInTheDocument();
       expect(screen.queryByText('尚未运行 Slack 收件箱自检')).not.toBeInTheDocument();
@@ -241,7 +241,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     expect(hiddenContainer).toHaveClass('hidden');
     expect(hiddenContainer).toHaveAttribute('aria-hidden', 'true');
 
-    fireEvent.keyDown(window, { key: '4', metaKey: true });
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('tablist', { name: '系统设置模块' })).toBeInTheDocument();
     });
@@ -280,7 +280,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
 
     // Open Settings -> General
-    fireEvent.keyDown(window, { key: '4', metaKey: true });
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('radiogroup', { name: '外观主题选择' })).toBeInTheDocument();
     });

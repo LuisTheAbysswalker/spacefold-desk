@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -15,6 +15,7 @@ import {
   UpsertPortPresetInputSchema,
   clampAgyEffortForModel,
   stripAgyEffortSuffix,
+  validateLocalImUrl,
   type DeskPreferences,
   type SavePeerConfigInput,
   type SlackAgyConfigInput,
@@ -26,6 +27,24 @@ import {
 import { isValidIpAddress, isValidSshUsername } from './net-validation';
 
 const PREFERENCES_FILENAME = 'spacefold-desk.json';
+const LOCAL_IM_TOKEN_FILENAME = 'local-im-token.enc';
+const MAX_LOCAL_IM_TOKEN_LEN = 512;
+
+export interface SafeStorageLike {
+  isEncryptionAvailable(): boolean;
+  encryptString(plainText: string): Buffer;
+  decryptString(encrypted: Buffer): string;
+}
+
+export interface PreferencesStoreOptions {
+  readonly safeStorage?: SafeStorageLike;
+}
+
+const StoredTokenRecordSchema = z.object({
+  version: z.literal(1),
+  mode: z.enum(['safeStorage', 'plain-fallback']),
+  data: z.string().min(1),
+});
 const ShortcutInputSchema = z
   .string()
   .max(128, '快捷键配置过长')
@@ -49,15 +68,23 @@ function recoverPreferencesPerField(rawObj: Record<string, unknown>): DeskPrefer
 
 export class PreferencesStore {
   private readonly filePath: string;
+  private readonly localImTokenPath: string;
+  private readonly safeStorage?: SafeStorageLike;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastBackedUpCorruptRaw: string | null = null;
 
-  constructor(baseDir: string) {
+  constructor(baseDir: string, options?: PreferencesStoreOptions) {
     this.filePath = join(baseDir, PREFERENCES_FILENAME);
+    this.localImTokenPath = join(baseDir, LOCAL_IM_TOKEN_FILENAME);
+    this.safeStorage = options?.safeStorage;
   }
 
   get path(): string {
     return this.filePath;
+  }
+
+  get tokenPath(): string {
+    return this.localImTokenPath;
   }
 
   async drainWrites(): Promise<void> {
@@ -213,6 +240,131 @@ export class PreferencesStore {
   async setMobileCompanionEnabled(enabled: boolean): Promise<DeskPreferences> {
     const validated = z.boolean().parse(enabled);
     return this.update((prev) => ({ ...prev, mobileCompanionEnabled: validated }));
+  }
+
+  async setLocalImSettings(patch: {
+    readonly enabled?: boolean;
+    readonly url?: string;
+  }): Promise<DeskPreferences> {
+    let nextEnabled: boolean | undefined;
+    if (patch.enabled !== undefined) {
+      nextEnabled = z.boolean().parse(patch.enabled);
+    }
+    let nextUrl: string | undefined;
+    if (patch.url !== undefined) {
+      const validatedUrl = validateLocalImUrl(patch.url);
+      if (!validatedUrl.ok) {
+        throw new Error(validatedUrl.message);
+      }
+      nextUrl = validatedUrl.normalizedUrl;
+    }
+    return this.update((prev) => ({
+      ...prev,
+      ...(nextEnabled !== undefined ? { localImEnabled: nextEnabled } : {}),
+      ...(nextUrl !== undefined ? { localImUrl: nextUrl } : {}),
+    }));
+  }
+
+  async getLocalImToken(): Promise<string | null> {
+    let raw: string;
+    try {
+      raw = await readFile(this.localImTokenPath, 'utf8');
+    } catch {
+      return null;
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const parsed = StoredTokenRecordSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return null;
+    }
+    const buf = Buffer.from(parsed.data.data, 'base64');
+    if (buf.length === 0) {
+      return null;
+    }
+    try {
+      let decoded: string;
+      if (parsed.data.mode === 'safeStorage') {
+        if (!this.safeStorage || !this.safeStorage.isEncryptionAvailable()) {
+          return null;
+        }
+        decoded = this.safeStorage.decryptString(buf);
+      } else {
+        decoded = buf.toString('utf8');
+      }
+      const trimmed = decoded.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async hasLocalImToken(): Promise<boolean> {
+    const token = await this.getLocalImToken();
+    return token !== null;
+  }
+
+  async setLocalImToken(token: string | null): Promise<boolean> {
+    if (token !== null) {
+      if (typeof token !== 'string') {
+        throw new Error('Agent IM Token 必须是字符串');
+      }
+      if (token.length > MAX_LOCAL_IM_TOKEN_LEN || /[\0\r\n]/.test(token)) {
+        throw new Error('Agent IM Token 包含非法字符或超过长度上限');
+      }
+    }
+    const trimmed = token === null ? '' : token.trim();
+    let hasToken = false;
+    await this.enqueueWrite(async () => {
+      if (trimmed.length === 0) {
+        await unlink(this.localImTokenPath).catch((err: unknown) => {
+          if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+            throw err;
+          }
+        });
+        hasToken = false;
+        return;
+      }
+
+      let encoded:
+        | { version: 1; mode: 'safeStorage'; data: string }
+        | { version: 1; mode: 'plain-fallback'; data: string };
+
+      if (this.safeStorage !== undefined) {
+        if (!this.safeStorage.isEncryptionAvailable()) {
+          throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝以明文保存 Agent IM 令牌');
+        }
+        encoded = {
+          version: 1 as const,
+          mode: 'safeStorage' as const,
+          data: this.safeStorage.encryptString(trimmed).toString('base64'),
+        };
+      } else {
+        encoded = {
+          version: 1 as const,
+          mode: 'plain-fallback' as const,
+          data: Buffer.from(trimmed, 'utf8').toString('base64'),
+        };
+      }
+
+      await mkdir(dirname(this.localImTokenPath), { recursive: true });
+      const tmpPath = `${this.localImTokenPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      const payload = `${JSON.stringify(encoded)}\n`;
+      try {
+        await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+        await chmod(tmpPath, 0o600);
+        await rename(tmpPath, this.localImTokenPath);
+        hasToken = true;
+      } catch (err: unknown) {
+        await unlink(tmpPath).catch(() => undefined);
+        throw err;
+      }
+    });
+    return hasToken;
   }
 
   async setSendClipboardShortcut(shortcut: string): Promise<DeskPreferences> {

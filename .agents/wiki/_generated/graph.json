@@ -1,10 +1,12 @@
 {
-  "generatedAt": "2026-12-07T12:11:15.344Z",
+  "generatedAt": "2026-12-08T05:04:04.508Z",
   "parser": "typescript-5.9.3",
-  "totalFiles": 110,
+  "totalFiles": 128,
   "importedBy": {
     "src/shared/ipc-channels.ts": [
       "src/main/bootstrap.ts",
+      "src/main/ipc/desktop-updater.ts",
+      "src/main/ipc/local-im.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -17,6 +19,8 @@
     "src/shared/types.ts": [
       "src/main/bootstrap.ts",
       "src/main/index.ts",
+      "src/main/ipc/desktop-updater.ts",
+      "src/main/ipc/local-im.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -26,6 +30,7 @@
       "src/main/services/agy-acp-bridge.ts",
       "src/main/services/agy-assist.ts",
       "src/main/services/agy-desktop-history.ts",
+      "src/main/services/desktop-updater.ts",
       "src/main/services/mac-power-control.ts",
       "src/main/services/mac-window-control.ts",
       "src/main/services/mobile-companion.ts",
@@ -50,6 +55,12 @@
       "src/renderer/features/devices/DevicesView.tsx",
       "src/renderer/features/devices/PeerConfigModal.tsx",
       "src/renderer/features/devices/PortForwardModal.tsx",
+      "src/renderer/features/im/ImComposer.tsx",
+      "src/renderer/features/im/ImFilePreviewModal.tsx",
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/LocalImView.tsx",
+      "src/renderer/features/im/useLocalImStore.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
@@ -93,6 +104,13 @@
       "src/main/bootstrap.ts",
       "src/main/services/mobile-companion.ts"
     ],
+    "src/main/services/desktop-updater.ts": [
+      "src/main/bootstrap.ts"
+    ],
+    "src/main/services/local-im-bridge.ts": [
+      "src/main/bootstrap.ts",
+      "src/main/services/mobile-companion.ts"
+    ],
     "src/main/services/mac-power-control.ts": [
       "src/main/bootstrap.ts",
       "src/main/services/mobile-companion.ts"
@@ -102,7 +120,8 @@
       "src/main/services/mobile-companion.ts"
     ],
     "src/main/services/mobile-companion.ts": [
-      "src/main/bootstrap.ts"
+      "src/main/bootstrap.ts",
+      "src/main/services/desktop-updater.ts"
     ],
     "src/main/services/mobile-drop-store.ts": [
       "src/main/bootstrap.ts",
@@ -157,6 +176,8 @@
     ],
     "src/main/bootstrap.ts": [
       "src/main/index.ts",
+      "src/main/ipc/desktop-updater.ts",
+      "src/main/ipc/local-im.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -164,11 +185,19 @@
       "src/main/ipc/ssh.ts",
       "src/main/ipc/tailscale.ts"
     ],
+    "src/main/ipc/desktop-updater.ts": [
+      "src/main/index.ts"
+    ],
+    "src/main/ipc/local-im.ts": [
+      "src/main/index.ts"
+    ],
     "src/main/ipc/mobile-companion.ts": [
       "src/main/index.ts"
     ],
     "src/main/ipc/origin-guard.ts": [
       "src/main/index.ts",
+      "src/main/ipc/desktop-updater.ts",
+      "src/main/ipc/local-im.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -206,6 +235,15 @@
       "src/main/ipc/slack.ts",
       "src/main/slack/inbox-service.ts",
       "src/main/slack/listener.ts"
+    ],
+    "src/shared/local-im-types.ts": [
+      "src/main/services/local-im-bridge.ts",
+      "src/renderer/features/im/ImChatList.tsx",
+      "src/renderer/features/im/ImContextHeader.tsx",
+      "src/renderer/features/im/ImCreateModal.tsx",
+      "src/renderer/features/im/ImFolderRail.tsx",
+      "src/renderer/features/im/im-ui-utils.ts",
+      "src/shared/types.ts"
     ],
     "src/main/services/mobile-update-store.ts": [
       "src/main/services/mobile-companion.ts"
@@ -291,6 +329,18 @@
       "src/renderer/features/devices/DevicesView.tsx",
       "src/renderer/features/devices/PeerConfigModal.tsx",
       "src/renderer/features/devices/PortForwardModal.tsx",
+      "src/renderer/features/im/ImChatList.tsx",
+      "src/renderer/features/im/ImComposer.tsx",
+      "src/renderer/features/im/ImContextHeader.tsx",
+      "src/renderer/features/im/ImCreateModal.tsx",
+      "src/renderer/features/im/ImFilePreviewModal.tsx",
+      "src/renderer/features/im/ImFolderRail.tsx",
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/LocalImView.tsx",
+      "src/renderer/features/im/im-markdown.tsx",
+      "src/renderer/features/im/im-ui-utils.ts",
+      "src/renderer/features/im/useLocalImStore.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
@@ -323,6 +373,9 @@
       "src/renderer/App.tsx",
       "src/renderer/hooks/useSystemEngines.ts"
     ],
+    "src/renderer/features/im/LocalImView.tsx": [
+      "src/renderer/App.tsx"
+    ],
     "src/renderer/features/settings/SettingsView.tsx": [
       "src/renderer/App.tsx"
     ],
@@ -342,6 +395,13 @@
       "src/renderer/features/devices/DevicesView.tsx",
       "src/renderer/features/devices/PeerConfigModal.tsx",
       "src/renderer/features/devices/PortForwardModal.tsx",
+      "src/renderer/features/im/ImComposer.tsx",
+      "src/renderer/features/im/ImFilePreviewModal.tsx",
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/LocalImView.tsx",
+      "src/renderer/features/im/im-ui-utils.ts",
+      "src/renderer/features/im/useLocalImStore.ts",
+      "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
       "src/renderer/features/settings/sections/NetworkSettingsSection.tsx",
       "src/renderer/features/settings/sections/RemoteSettingsSection.tsx",
@@ -372,6 +432,7 @@
       "src/renderer/components/ui/StatusPill.tsx",
       "src/renderer/features/bridge/MobileBridgePopover.tsx",
       "src/renderer/features/devices/DevicesView.tsx",
+      "src/renderer/features/im/useLocalImStore.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/NetworkSettingsSection.tsx",
       "src/renderer/features/settings/sections/SlackSettingsSection.tsx",
@@ -459,6 +520,7 @@
     ],
     "src/renderer/lib/useDismissableLayer.ts": [
       "src/renderer/features/bridge/MobileBridgePopover.tsx",
+      "src/renderer/features/im/ImContextHeader.tsx",
       "src/renderer/features/slack/SlackReactionBar.tsx",
       "src/renderer/features/slack/SlackReplyComposer.tsx"
     ],
@@ -467,6 +529,57 @@
     ],
     "src/renderer/features/devices/PortForwardModal.tsx": [
       "src/renderer/features/devices/DevicesView.tsx"
+    ],
+    "src/renderer/features/im/im-markdown.tsx": [
+      "src/renderer/features/im/ImChatList.tsx",
+      "src/renderer/features/im/ImFilePreviewModal.tsx",
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/useLocalImStore.ts"
+    ],
+    "src/renderer/features/im/im-ui-utils.ts": [
+      "src/renderer/features/im/ImChatList.tsx",
+      "src/renderer/features/im/ImComposer.tsx",
+      "src/renderer/features/im/ImContextHeader.tsx",
+      "src/renderer/features/im/ImCreateModal.tsx",
+      "src/renderer/features/im/ImFilePreviewModal.tsx",
+      "src/renderer/features/im/ImFolderRail.tsx",
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/useLocalImStore.ts"
+    ],
+    "src/renderer/features/im/im-slash-commands.ts": [
+      "src/renderer/features/im/ImComposer.tsx"
+    ],
+    "src/renderer/features/im/ImFilePreviewModal.tsx": [
+      "src/renderer/features/im/ImMessageBubble.tsx",
+      "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/ImMessageBubble.tsx": [
+      "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/useLocalImStore.ts"
+    ],
+    "src/renderer/features/im/ImChatList.tsx": [
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/ImComposer.tsx": [
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/ImContextHeader.tsx": [
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/ImCreateModal.tsx": [
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/ImFolderRail.tsx": [
+      "src/renderer/features/im/LocalImView.tsx",
+      "src/renderer/features/im/useLocalImStore.ts"
+    ],
+    "src/renderer/features/im/ImMessageStream.tsx": [
+      "src/renderer/features/im/LocalImView.tsx"
+    ],
+    "src/renderer/features/im/useLocalImStore.ts": [
+      "src/renderer/features/im/LocalImView.tsx"
     ],
     "src/renderer/features/settings/sections/GeneralSettingsSection.tsx": [
       "src/renderer/features/settings/SettingsView.tsx"
@@ -599,6 +712,8 @@
         "src/main/services/agy-acp-bridge.ts",
         "src/main/services/agy-assist.ts",
         "src/main/services/agy-desktop-history.ts",
+        "src/main/services/desktop-updater.ts",
+        "src/main/services/local-im-bridge.ts",
         "src/main/services/mac-power-control.ts",
         "src/main/services/mac-window-control.ts",
         "src/main/services/mobile-companion.ts",
@@ -622,6 +737,8 @@
       "deps": [
         "src/shared/types.ts",
         "src/main/bootstrap.ts",
+        "src/main/ipc/desktop-updater.ts",
+        "src/main/ipc/local-im.ts",
         "src/main/ipc/mobile-companion.ts",
         "src/main/ipc/origin-guard.ts",
         "src/main/ipc/preferences.ts",
@@ -634,6 +751,32 @@
       "components": [],
       "hooks": [],
       "exports": []
+    },
+    "src/main/ipc/desktop-updater.ts": {
+      "deps": [
+        "src/shared/ipc-channels.ts",
+        "src/shared/types.ts",
+        "src/main/bootstrap.ts",
+        "src/main/ipc/origin-guard.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "registerDesktopUpdaterIpc"
+      ]
+    },
+    "src/main/ipc/local-im.ts": {
+      "deps": [
+        "src/shared/ipc-channels.ts",
+        "src/shared/types.ts",
+        "src/main/bootstrap.ts",
+        "src/main/ipc/origin-guard.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "registerLocalImIpc"
+      ]
     },
     "src/main/ipc/mobile-companion.ts": {
       "deps": [
@@ -770,6 +913,30 @@
         "stripDesktopUserBoilerplate"
       ]
     },
+    "src/main/services/desktop-updater.ts": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/main/services/mobile-companion.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "validateDesktopUpdateUrl",
+        "compareSemver",
+        "resolvePackagedAppBundlePath",
+        "readEmbeddedRuntimeFingerprint",
+        "selectDesktopUpdateMode",
+        "assertExtractedTreeContained"
+      ]
+    },
+    "src/main/services/local-im-bridge.ts": {
+      "deps": [
+        "src/shared/local-im-types.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": []
+    },
     "src/main/services/mac-power-control.ts": {
       "deps": [
         "src/shared/types.ts"
@@ -804,6 +971,7 @@
         "src/main/slack/env.ts",
         "src/main/services/agy-acp-bridge.ts",
         "src/main/services/agy-desktop-history.ts",
+        "src/main/services/local-im-bridge.ts",
         "src/main/services/mac-power-control.ts",
         "src/main/services/mac-window-control.ts",
         "src/main/services/mobile-drop-store.ts",
@@ -1292,6 +1460,7 @@
         "src/renderer/components/ui/index.ts",
         "src/renderer/features/bridge/MobileBridgePopover.tsx",
         "src/renderer/features/devices/DevicesView.tsx",
+        "src/renderer/features/im/LocalImView.tsx",
         "src/renderer/features/settings/SettingsView.tsx",
         "src/renderer/hooks/useSshSessions.ts",
         "src/renderer/hooks/useSystemEngines.ts",
@@ -2138,6 +2307,850 @@
       "hooks": [],
       "exports": []
     },
+    "src/renderer/features/im/ImChatList.tsx": {
+      "deps": [
+        "src/shared/local-im-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/im/im-markdown.tsx",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImChatList",
+          "props": [
+            {
+              "name": "activeFolder",
+              "optional": false,
+              "type": "LocalImFolder"
+            },
+            {
+              "name": "chats",
+              "optional": false,
+              "type": "readonly LocalImChat[]"
+            },
+            {
+              "name": "topicsByChatId",
+              "optional": false,
+              "type": "Readonly<Record<string, readonly LocalImTopic[]>>"
+            },
+            {
+              "name": "selectedChatId",
+              "optional": false,
+              "type": "string | null"
+            },
+            {
+              "name": "selectedTopicId",
+              "optional": false,
+              "type": "string | null"
+            },
+            {
+              "name": "drilledForumChatId",
+              "optional": false,
+              "type": "string | null"
+            },
+            {
+              "name": "loadingChats",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "loadingTopics",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "localDraftTextByScope",
+              "optional": false,
+              "type": "Readonly<Record<string, string>>"
+            },
+            {
+              "name": "searchQuery",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "ftsMode",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "ftsLoading",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "ftsResults",
+              "optional": false,
+              "type": "readonly LocalImSearchResultItem[]"
+            },
+            {
+              "name": "ftsError",
+              "optional": false,
+              "type": "string | null"
+            },
+            {
+              "name": "searchInputRef",
+              "optional": false,
+              "type": "RefObject<HTMLInputElement | null>"
+            },
+            {
+              "name": "onChangeSearchQuery",
+              "optional": false,
+              "type": "(query: string) => void"
+            },
+            {
+              "name": "onToggleFtsMode",
+              "optional": false,
+              "type": "(enabled: boolean) => void"
+            },
+            {
+              "name": "onSelectChat",
+              "optional": false,
+              "type": "(chatId: string) => void | Promise<void>"
+            },
+            {
+              "name": "onSelectTopic",
+              "optional": false,
+              "type": "(chatId: string, topicId: string) => void"
+            },
+            {
+              "name": "onExitForumDrill",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onSelectSearchResult",
+              "optional": false,
+              "type": "(item: LocalImSearchResultItem) => void | Promise<void>"
+            },
+            {
+              "name": "onOpenCreateTopic",
+              "optional": false,
+              "type": "(chat: LocalImChat) => void"
+            },
+            {
+              "name": "onTogglePinChat",
+              "optional": false,
+              "type": "(chat: LocalImChat) => void | Promise<void>"
+            },
+            {
+              "name": "onToggleMuteChat",
+              "optional": false,
+              "type": "(chat: LocalImChat) => void | Promise<void>"
+            },
+            {
+              "name": "onDeleteChat",
+              "optional": false,
+              "type": "(chat: LocalImChat) => void"
+            },
+            {
+              "name": "onTogglePinTopic",
+              "optional": false,
+              "type": "(topic: LocalImTopic) => void | Promise<void>"
+            },
+            {
+              "name": "onToggleCloseTopic",
+              "optional": false,
+              "type": "(topic: LocalImTopic) => void | Promise<void>"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImComposer.tsx": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/features/im/im-slash-commands.ts",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImComposer",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "chat",
+              "optional": false,
+              "type": "LocalImChat"
+            },
+            {
+              "name": "topic",
+              "optional": false,
+              "type": "LocalImTopic | null"
+            },
+            {
+              "name": "disabled",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "composerCacheRef",
+              "optional": false,
+              "type": "RefObject<ImComposerCache>"
+            },
+            {
+              "name": "onSendMessage",
+              "optional": false,
+              "type": "(input: { readonly chatId: string; readonly topicId: string | null; readonly te…"
+            },
+            {
+              "name": "onNotify",
+              "optional": false,
+              "type": "(message: string, tone: StatusTone) => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImContextHeader.tsx": {
+      "deps": [
+        "src/shared/local-im-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/useDismissableLayer.ts",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImContextHeader",
+          "props": [
+            {
+              "name": "chat",
+              "optional": false,
+              "type": "LocalImChat"
+            },
+            {
+              "name": "topic",
+              "optional": false,
+              "type": "LocalImTopic | null"
+            },
+            {
+              "name": "session",
+              "optional": false,
+              "type": "LocalImSessionRuntime | null"
+            },
+            {
+              "name": "actionBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "onSelectModel",
+              "optional": false,
+              "type": "(backend: LocalImBackend, model?: string, switchBackend?: boolean) => void"
+            },
+            {
+              "name": "onSelectEffort",
+              "optional": false,
+              "type": "(backend: LocalImBackend, effort: LocalImEffort) => void"
+            },
+            {
+              "name": "onSetWorkspace",
+              "optional": false,
+              "type": "(workspacePath: string) => void"
+            },
+            {
+              "name": "onStopRun",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onTogglePin",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onToggleMute",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenSearch",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImCreateModal.tsx": {
+      "deps": [
+        "src/shared/local-im-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImCreateModal",
+          "props": [
+            {
+              "name": "mode",
+              "optional": false,
+              "type": "ImCreateModalMode"
+            },
+            {
+              "name": "status",
+              "optional": false,
+              "type": "LocalImStatus | null"
+            },
+            {
+              "name": "busy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "onCreateChat",
+              "optional": false,
+              "type": "(input: LocalImCreateChatInput) => Promise<boolean>"
+            },
+            {
+              "name": "onCreateTopic",
+              "optional": false,
+              "type": "(input: LocalImCreateTopicInput) => Promise<boolean>"
+            },
+            {
+              "name": "onClose",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImFilePreviewModal.tsx": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/features/im/im-markdown.tsx",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImFilePreviewModal",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "target",
+              "optional": false,
+              "type": "ImFilePreviewTarget"
+            },
+            {
+              "name": "onOpenUrl",
+              "optional": true,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onCopyText",
+              "optional": false,
+              "type": "(text: string, toastLabel?: string) => void"
+            },
+            {
+              "name": "onClose",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        },
+        {
+          "name": "ImImageLightboxModal",
+          "props": [
+            {
+              "name": "image",
+              "optional": false,
+              "type": "ImLightboxImage"
+            },
+            {
+              "name": "onClose",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImFolderRail.tsx": {
+      "deps": [
+        "src/shared/local-im-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImFolderRail",
+          "props": [
+            {
+              "name": "activeFolder",
+              "optional": false,
+              "type": "LocalImFolder"
+            },
+            {
+              "name": "counts",
+              "optional": false,
+              "type": "ImFolderCounts"
+            },
+            {
+              "name": "status",
+              "optional": false,
+              "type": "LocalImStatus | null"
+            },
+            {
+              "name": "onSelectFolder",
+              "optional": false,
+              "type": "(folder: LocalImFolder) => void"
+            },
+            {
+              "name": "onOpenCreateModal",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenSettings",
+              "optional": true,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImMessageBubble.tsx": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/features/im/ImFilePreviewModal.tsx",
+        "src/renderer/features/im/im-markdown.tsx",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImMessageBubble",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "message",
+              "optional": false,
+              "type": "ImDisplayMessage"
+            },
+            {
+              "name": "highlighted",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "actionBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "imageCacheRef",
+              "optional": false,
+              "type": "RefObject<Map<string, CachedImImage>>"
+            },
+            {
+              "name": "onReply",
+              "optional": false,
+              "type": "(message: LocalImMessage) => void"
+            },
+            {
+              "name": "onJumpToMessage",
+              "optional": false,
+              "type": "(messageId: string) => void"
+            },
+            {
+              "name": "onCopyText",
+              "optional": false,
+              "type": "(text: string, toastLabel?: string) => void"
+            },
+            {
+              "name": "onOpenUrl",
+              "optional": false,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onOpenFileChip",
+              "optional": false,
+              "type": "(fileUrl: string, label: string) => void"
+            },
+            {
+              "name": "onOpenLightbox",
+              "optional": false,
+              "type": "(image: ImLightboxImage) => void"
+            },
+            {
+              "name": "onApprovalDecision",
+              "optional": false,
+              "type": "(message: LocalImMessage, approved: boolean) => void"
+            },
+            {
+              "name": "onPickerSelectModel",
+              "optional": false,
+              "type": "( message: LocalImMessage, backend: LocalImBackend, model: string, ) => void"
+            },
+            {
+              "name": "onPickerSelectEffort",
+              "optional": false,
+              "type": "( message: LocalImMessage, backend: LocalImBackend, effort: LocalImEffort, ) =>…"
+            },
+            {
+              "name": "onRetryAction",
+              "optional": false,
+              "type": "(message: LocalImMessage, retryKey: string) => void"
+            },
+            {
+              "name": "onStopRun",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/ImMessageStream.tsx": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/im/ImFilePreviewModal.tsx",
+        "src/renderer/features/im/ImMessageBubble.tsx",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "ImMessageStream",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "chat",
+              "optional": false,
+              "type": "LocalImChat"
+            },
+            {
+              "name": "topic",
+              "optional": false,
+              "type": "LocalImTopic | null"
+            },
+            {
+              "name": "messages",
+              "optional": false,
+              "type": "readonly ImDisplayMessage[]"
+            },
+            {
+              "name": "loading",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "loadingMore",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "hasMore",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "actionBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "composerDisabled",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "highlightedMessageId",
+              "optional": false,
+              "type": "string | null"
+            },
+            {
+              "name": "highlightNonce",
+              "optional": false,
+              "type": "number"
+            },
+            {
+              "name": "imageCacheRef",
+              "optional": false,
+              "type": "RefObject<Map<string, CachedImImage>>"
+            },
+            {
+              "name": "onLoadEarlier",
+              "optional": false,
+              "type": "() => void | Promise<void>"
+            },
+            {
+              "name": "onReply",
+              "optional": false,
+              "type": "(message: LocalImMessage) => void"
+            },
+            {
+              "name": "onJumpToMessage",
+              "optional": false,
+              "type": "(messageId: string) => void"
+            },
+            {
+              "name": "onCopyText",
+              "optional": false,
+              "type": "(text: string, toastLabel?: string) => void"
+            },
+            {
+              "name": "onOpenUrl",
+              "optional": false,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onOpenFileChip",
+              "optional": false,
+              "type": "(fileUrl: string, label: string) => void"
+            },
+            {
+              "name": "onOpenLightbox",
+              "optional": false,
+              "type": "(image: ImLightboxImage) => void"
+            },
+            {
+              "name": "onApprovalDecision",
+              "optional": false,
+              "type": "(message: LocalImMessage, approved: boolean) => void"
+            },
+            {
+              "name": "onPickerSelectModel",
+              "optional": false,
+              "type": "( message: LocalImMessage, backend: LocalImBackend, model: string, ) => void"
+            },
+            {
+              "name": "onPickerSelectEffort",
+              "optional": false,
+              "type": "( message: LocalImMessage, backend: LocalImBackend, effort: LocalImEffort, ) =>…"
+            },
+            {
+              "name": "onRetryAction",
+              "optional": false,
+              "type": "(message: LocalImMessage, retryKey: string) => void"
+            },
+            {
+              "name": "onStopRun",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onQuickPrompt",
+              "optional": false,
+              "type": "(prompt: string) => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/im/LocalImView.tsx": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/features/im/ImChatList.tsx",
+        "src/renderer/features/im/ImComposer.tsx",
+        "src/renderer/features/im/ImContextHeader.tsx",
+        "src/renderer/features/im/ImCreateModal.tsx",
+        "src/renderer/features/im/ImFilePreviewModal.tsx",
+        "src/renderer/features/im/ImFolderRail.tsx",
+        "src/renderer/features/im/ImMessageStream.tsx",
+        "src/renderer/features/im/useLocalImStore.ts"
+      ],
+      "components": [
+        {
+          "name": "LocalImView",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "isActive",
+              "optional": true,
+              "type": "boolean"
+            },
+            {
+              "name": "focusTarget",
+              "optional": false,
+              "type": "ImFocusTarget | null"
+            },
+            {
+              "name": "onClearFocusTarget",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onUnreadTotalChange",
+              "optional": true,
+              "type": "(total: number) => void"
+            },
+            {
+              "name": "onOpenSettings",
+              "optional": true,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenExternalUrl",
+              "optional": true,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onNotify",
+              "optional": false,
+              "type": "(message: string, tone: StatusTone) => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": [
+        "ImFocusTarget"
+      ]
+    },
+    "src/renderer/features/im/im-markdown.tsx": {
+      "deps": [
+        "src/renderer/components/ui/index.ts"
+      ],
+      "components": [
+        {
+          "name": "ImMarkdownContent",
+          "props": [
+            {
+              "name": "text",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "onOpenUrl",
+              "optional": true,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onOpenFileChip",
+              "optional": true,
+              "type": "(fileUrl: string, label: string) => void"
+            },
+            {
+              "name": "onCopyCode",
+              "optional": true,
+              "type": "(code: string) => void"
+            },
+            {
+              "name": "className",
+              "optional": true,
+              "type": "string"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": [
+        "isFileSchemeUrl",
+        "extractFileChipLabel",
+        "formatImPlainPreview"
+      ]
+    },
+    "src/renderer/features/im/im-slash-commands.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "IM_SLASH_COMMANDS",
+        "detectActiveSlashCommand",
+        "filterSlashCommands",
+        "applySlashCommandSelection"
+      ]
+    },
+    "src/renderer/features/im/im-ui-utils.ts": {
+      "deps": [
+        "src/shared/local-im-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "IM_FOLDERS",
+        "IM_EFFORT_LABELS",
+        "IM_BACKEND_LABELS",
+        "chatScopeKey",
+        "isChatProtected",
+        "isChatMuted",
+        "parseIsoMs",
+        "formatImListTime",
+        "formatImClock",
+        "formatImDayLabel",
+        "formatFileSize",
+        "sortChatsTelegramStyle",
+        "sortTopicsTelegramStyle",
+        "resolveDeliveryTick",
+        "effectiveSortSeq",
+        "insertOptimisticUserMessage",
+        "reconcileCanonicalMessage",
+        "applyStreamFrameToMessages",
+        "markOptimisticMessageFailed",
+        "IM_DRAFT_DEBOUNCE_MS",
+        "createImComposerCache",
+        "notifyImComposerCache",
+        "getDraftEntry",
+        "flushPendingImDraft",
+        "flushAllPendingImDrafts",
+        "schedulePersistImDraft",
+        "applyRemoteImDraftUpdate"
+      ]
+    },
+    "src/renderer/features/im/useLocalImStore.ts": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/lib/exhaustive.ts",
+        "src/renderer/features/im/ImFolderRail.tsx",
+        "src/renderer/features/im/ImMessageBubble.tsx",
+        "src/renderer/features/im/im-markdown.tsx",
+        "src/renderer/features/im/im-ui-utils.ts"
+      ],
+      "components": [],
+      "hooks": [
+        "useLocalImStore"
+      ],
+      "exports": []
+    },
     "src/renderer/features/settings/SettingsView.tsx": {
       "deps": [
         "src/shared/constants.ts",
@@ -2363,6 +3376,36 @@
               "name": "onRefreshMacSystemStatus",
               "optional": true,
               "type": "() => Promise<void>"
+            },
+            {
+              "name": "desktopUpdateStatus",
+              "optional": true,
+              "type": "DesktopUpdateStatus | null"
+            },
+            {
+              "name": "onCheckDesktopUpdates",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onInstallDesktopUpdate",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onCancelDesktopUpdate",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onSetDesktopUpdateFeedUrl",
+              "optional": true,
+              "type": "(feedUrl: string) => Promise<void>"
+            },
+            {
+              "name": "onOpenExternalUrl",
+              "optional": true,
+              "type": "(url: string) => Promise<void>"
             }
           ]
         }
@@ -2373,7 +3416,8 @@
     "src/renderer/features/settings/sections/GeneralSettingsSection.tsx": {
       "deps": [
         "src/shared/types.ts",
-        "src/renderer/components/ui/index.ts"
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts"
       ],
       "components": [
         {
@@ -2398,6 +3442,36 @@
               "name": "onChangeSshFontSize",
               "optional": true,
               "type": "(size: number) => Promise<void>"
+            },
+            {
+              "name": "desktopUpdateStatus",
+              "optional": true,
+              "type": "DesktopUpdateStatus | null"
+            },
+            {
+              "name": "onCheckDesktopUpdates",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onInstallDesktopUpdate",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onCancelDesktopUpdate",
+              "optional": true,
+              "type": "() => Promise<void>"
+            },
+            {
+              "name": "onSetDesktopUpdateFeedUrl",
+              "optional": true,
+              "type": "(feedUrl: string) => Promise<void>"
+            },
+            {
+              "name": "onOpenExternalUrl",
+              "optional": true,
+              "type": "(url: string) => Promise<void>"
             }
           ]
         }
@@ -4485,6 +5559,80 @@
         "IPC_CHANNELS"
       ]
     },
+    "src/shared/local-im-types.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "DEFAULT_LOCAL_IM_URL",
+        "LOCAL_IM_MAX_ATTACHMENT_BYTES",
+        "validateLocalImUrl",
+        "LocalImUrlSchema",
+        "LocalImFolderSchema",
+        "LocalImChatFolderSchema",
+        "LocalImChatKindSchema",
+        "LocalImMessageKindSchema",
+        "LocalImReactionStateSchema",
+        "LocalImMessageStatusSchema",
+        "LocalImBackendSchema",
+        "LocalImEffortSchema",
+        "LocalImChatSchema",
+        "LocalImTopicSchema",
+        "LocalImAttachmentSchema",
+        "LocalImQuotedMessageSchema",
+        "LocalImTraceStepSchema",
+        "LocalImApprovalCardSchema",
+        "LocalImPickerChoiceSchema",
+        "LocalImPickerCardSchema",
+        "LocalImCardDataSchema",
+        "LocalImMessageSchema",
+        "LocalImModelOptionSchema",
+        "LocalImSessionRuntimeSchema",
+        "LocalImStatusSchema",
+        "LocalImPtsEventTypeSchema",
+        "LocalImPtsEventSchema",
+        "LocalImStreamFrameSchema",
+        "LocalImSyncResponseSchema",
+        "LocalImSearchResultItemSchema",
+        "LocalImPushEventSchema",
+        "LocalImIdSchema",
+        "LocalImConfigUpdateInputSchema",
+        "LocalImCreateChatInputSchema",
+        "LocalImPatchChatBodySchema",
+        "LocalImPatchChatInputSchema",
+        "LocalImCreateTopicBodySchema",
+        "LocalImCreateTopicInputSchema",
+        "LocalImPatchTopicBodySchema",
+        "LocalImPatchTopicInputSchema",
+        "LocalImGetSessionInputSchema",
+        "LocalImGetMessagesInputSchema",
+        "LocalImSendMessageBodySchema",
+        "LocalImSendMessageInputSchema",
+        "LocalImActionPayloadSchema",
+        "LocalImActionInputSchema",
+        "LocalImMarkReadBodySchema",
+        "LocalImMarkReadInputSchema",
+        "LocalImSaveDraftBodySchema",
+        "LocalImSaveDraftInputSchema",
+        "LocalImUploadAttachmentInputSchema",
+        "LocalImSearchInputSchema",
+        "LocalImListChatsDataSchema",
+        "LocalImCreateChatDataSchema",
+        "LocalImPatchChatDataSchema",
+        "LocalImDeleteChatDataSchema",
+        "LocalImListTopicsDataSchema",
+        "LocalImCreateTopicDataSchema",
+        "LocalImPatchTopicDataSchema",
+        "LocalImGetSessionDataSchema",
+        "LocalImGetMessagesDataSchema",
+        "LocalImSendMessageDataSchema",
+        "LocalImActionResponseDataSchema",
+        "LocalImMarkReadDataSchema",
+        "LocalImSaveDraftDataSchema",
+        "LocalImUploadAttachmentDataSchema",
+        "LocalImSearchDataSchema"
+      ]
+    },
     "src/shared/slack-emoji.ts": {
       "deps": [],
       "components": [],
@@ -4515,7 +5663,8 @@
     },
     "src/shared/types.ts": {
       "deps": [
-        "src/shared/constants.ts"
+        "src/shared/constants.ts",
+        "src/shared/local-im-types.ts"
       ],
       "components": [],
       "hooks": [],
@@ -4550,6 +5699,9 @@
         "DEFAULT_SEND_CLIPBOARD_SHORTCUT",
         "DndTimeStringSchema",
         "SlackPreferencesPatchSchema",
+        "DEFAULT_DESKTOP_UPDATE_REPO",
+        "DEFAULT_DESKTOP_UPDATE_FEED_URL",
+        "DEFAULT_DESKTOP_RELEASES_PAGE_URL",
         "DeskPreferencesSchema",
         "createDefaultDeskPreferences",
         "DEFAULT_DESK_PREFERENCES",
@@ -4640,6 +5792,7 @@
         "AgyWorkspaceOptionSchema",
         "AgyDirectoryEntrySchema",
         "AgyDirectoryListingSchema",
+        "AgyFilePreviewSchema",
         "AgyModelOptionSchema",
         "AgyModeOptionSchema",
         "AgySessionStatusSchema",
@@ -4676,7 +5829,14 @@
         "MacKeepAwakeStateSchema",
         "MacSystemStatusSchema",
         "MacKeepAwakeInputSchema",
-        "MacSystemStatusResultSchema"
+        "MacSystemStatusResultSchema",
+        "DesktopUpdatePackageSchema",
+        "DesktopUpdateManifestSchema",
+        "DesktopUpdateModeSchema",
+        "DesktopUpdatePhaseSchema",
+        "DesktopUpdateStatusSchema",
+        "DesktopUpdatePushEventSchema",
+        "DesktopUpdateFeedUrlInputSchema"
       ]
     },
     "src/test-setup.ts": {

@@ -1,0 +1,430 @@
+import { memo, useCallback, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import type {
+  LocalImBackend,
+  LocalImChat,
+  LocalImEffort,
+  LocalImSessionRuntime,
+  LocalImTopic,
+} from '../../../shared/local-im-types';
+import { CosmicIcon, SpacefoldButton, StatusPill } from '../../components/ui';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
+import { IM_BACKEND_LABELS, IM_EFFORT_LABELS, isChatMuted } from './im-ui-utils';
+
+export interface ImContextHeaderProps {
+  readonly chat: LocalImChat;
+  readonly topic: LocalImTopic | null;
+  readonly session: LocalImSessionRuntime | null;
+  readonly actionBusy: boolean;
+  readonly onSelectModel: (backend: LocalImBackend, model?: string, switchBackend?: boolean) => void;
+  readonly onSelectEffort: (backend: LocalImBackend, effort: LocalImEffort) => void;
+  readonly onSetWorkspace: (workspacePath: string) => void;
+  readonly onStopRun: () => void;
+  readonly onTogglePin: () => void;
+  readonly onToggleMute: () => void;
+  readonly onOpenSearch: () => void;
+}
+
+function compactWorkspacePath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return '未设置工作区';
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length <= 2) return trimmed;
+  return `…/${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+export const ImContextHeader = memo(function ImContextHeader({
+  chat,
+  topic,
+  session,
+  actionBusy,
+  onSelectModel,
+  onSelectEffort,
+  onSetWorkspace,
+  onStopRun,
+  onTogglePin,
+  onToggleMute,
+  onOpenSearch,
+}: ImContextHeaderProps): ReactElement {
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
+  const [customWorkspace, setCustomWorkspace] = useState('');
+  const [selectedBackendTab, setSelectedBackendTab] = useState<LocalImBackend | null>(null);
+
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
+  const workspacePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const closeModelPopover = useCallback((): void => {
+    setModelPopoverOpen(false);
+    setSelectedBackendTab(null);
+  }, []);
+
+  const closeWorkspacePopover = useCallback((): void => {
+    setWorkspacePopoverOpen(false);
+  }, []);
+
+  useDismissableLayer({
+    open: modelPopoverOpen,
+    containerRef: modelPopoverRef,
+    onDismiss: closeModelPopover,
+  });
+
+  useDismissableLayer({
+    open: workspacePopoverOpen,
+    containerRef: workspacePopoverRef,
+    onDismiss: closeWorkspacePopover,
+  });
+
+  const activeBackend: LocalImBackend =
+    session?.backend ?? chat.defaultBackend ?? 'antigravity';
+  const popoverBackend: LocalImBackend = selectedBackendTab ?? activeBackend;
+  const activeModel = session?.model ?? chat.defaultModel ?? '默认模型';
+  const activeEffort: LocalImEffort | null =
+    session?.effort ?? chat.defaultEffort ?? null;
+  const workspacePath = session?.workspacePath ?? chat.workspacePath ?? '';
+  const personaKey = session?.personaKey ?? chat.personaKey ?? null;
+  const isRunning =
+    topic ? topic.isRunning || session?.status === 'running' : chat.isRunning || session?.status === 'running';
+  const awaitingApproval =
+    session?.approvalState === 'awaiting_approval' ||
+    session?.status === 'awaiting_approval' ||
+    (topic ? topic.hasPendingApproval : chat.hasPendingApproval);
+  const muted = isChatMuted(chat);
+
+  const availableBackends: readonly LocalImBackend[] =
+    session?.availableBackends && session.availableBackends.length > 0
+      ? session.availableBackends
+      : ['antigravity', 'codex'];
+  const modelsForPopover = session?.availableModels[popoverBackend] ?? [];
+  const effortsForPopover = session?.availableEfforts[popoverBackend] ?? [
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+  ];
+
+  const activeModelLabel =
+    (session?.availableModels[activeBackend] ?? []).find((m) => m.slug === activeModel)
+      ?.shortLabel ??
+    (session?.availableModels[activeBackend] ?? []).find((m) => m.slug === activeModel)?.label ??
+    activeModel;
+
+  const handleWorkspaceSubmit = useCallback(
+    (e: FormEvent<HTMLFormElement>): void => {
+      e.preventDefault();
+      const trimmed = customWorkspace.trim();
+      if (!trimmed) return;
+      onSetWorkspace(trimmed);
+      setCustomWorkspace('');
+      setWorkspacePopoverOpen(false);
+    },
+    [customWorkspace, onSetWorkspace],
+  );
+
+  return (
+    <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] bg-sf-surface px-4 py-2.5">
+      {/* Left: Chat/Topic Title & Live Status */}
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--sf-border)] bg-sf-elevated text-xs font-semibold text-sf-text">
+          {topic ? topic.iconGlyph || '#' : chat.avatarGlyph || chat.title.slice(0, 1)}
+        </div>
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h2 className="truncate text-[13px] font-semibold tracking-tight text-sf-text">
+              {topic ? topic.title : chat.title}
+            </h2>
+            {topic ? (
+              <span className="shrink-0 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+                {chat.title}
+              </span>
+            ) : null}
+            {personaKey ? (
+              <span
+                title={`Persona: ${personaKey}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted"
+              >
+                <CosmicIcon glyph="sparkle" size={10} />
+                <span>{personaKey}</span>
+              </span>
+            ) : null}
+          </div>
+          {chat.subtitle && !topic ? (
+            <p className="truncate text-[11px] text-sf-muted">{chat.subtitle}</p>
+          ) : null}
+        </div>
+
+        {/* Live running / approval status pill + Stop button */}
+        {awaitingApproval ? (
+          <StatusPill tone="amber" indicator="pulse" size="sm">
+            等待写入审批
+          </StatusPill>
+        ) : isRunning ? (
+          <div className="flex items-center gap-1.5">
+            <StatusPill tone="emerald" indicator="orb" size="sm">
+              运行中
+            </StatusPill>
+            <SpacefoldButton
+              variant="danger"
+              size="xs"
+              disabled={actionBusy}
+              onClick={onStopRun}
+              title="停止当前执行"
+            >
+              ⏹ 停止
+            </SpacefoldButton>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Right: Live Session Context Pill (Backend · Model · Effort) + Workspace + Quick Actions */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {/* Context Pill Popover */}
+        <div ref={modelPopoverRef} className="relative">
+          <button
+            type="button"
+            disabled={actionBusy}
+            aria-expanded={modelPopoverOpen}
+            aria-haspopup="dialog"
+            onClick={() => {
+              setWorkspacePopoverOpen(false);
+              setModelPopoverOpen((prev) => !prev);
+            }}
+            title="点击切换执行后端、模型与思考深度"
+            className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 text-[11px] font-medium text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:opacity-50"
+          >
+            <CosmicIcon
+              glyph={activeBackend === 'antigravity' ? 'antigravity' : 'cosmicTerminal'}
+              size={12}
+              className="shrink-0 text-sf-muted"
+            />
+            <span className="truncate max-w-[160px]">
+              {IM_BACKEND_LABELS[activeBackend]} · {activeModelLabel}
+              {activeEffort ? ` · ${IM_EFFORT_LABELS[activeEffort] ?? activeEffort}` : ''}
+            </span>
+          </button>
+
+          {modelPopoverOpen ? (
+            <div
+              role="dialog"
+              aria-label="切换后端、模型与思考深度"
+              className="sf-popover absolute right-0 top-full z-30 mt-2 w-[340px] max-w-[calc(100vw-48px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-3"
+            >
+              {/* Backend Switcher */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[10.5px] font-medium text-sf-muted">执行后端</p>
+                  {popoverBackend !== activeBackend ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectModel(popoverBackend, undefined, true);
+                        closeModelPopover();
+                      }}
+                      className="text-[10.5px] font-medium text-sf-text underline decoration-sf-muted/60 underline-offset-2 hover:decoration-sf-text"
+                    >
+                      切换到 {IM_BACKEND_LABELS[popoverBackend]}
+                    </button>
+                  ) : null}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {availableBackends.map((b) => {
+                    const selected = popoverBackend === b;
+                    const isCurrent = activeBackend === b;
+                    return (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => {
+                          setSelectedBackendTab(b);
+                        }}
+                        className={`flex items-center justify-between rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          selected
+                            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                            : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-muted hover:text-sf-text'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <CosmicIcon
+                            glyph={b === 'antigravity' ? 'antigravity' : 'cosmicTerminal'}
+                            size={13}
+                          />
+                          <span>{IM_BACKEND_LABELS[b]}</span>
+                        </span>
+                        {isCurrent ? (
+                          <span className="h-1.5 w-1.5 rounded-full bg-sf-emerald" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Model List */}
+              {modelsForPopover.length > 0 ? (
+                <div className="space-y-1.5">
+                  <p className="text-[10.5px] font-medium text-sf-muted">模型</p>
+                  <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                    {modelsForPopover.map((opt) => {
+                      const isSelected =
+                        popoverBackend === activeBackend && activeModel === opt.slug;
+                      return (
+                        <button
+                          key={opt.slug}
+                          type="button"
+                          onClick={() => {
+                            onSelectModel(
+                              popoverBackend,
+                              opt.slug,
+                              popoverBackend !== activeBackend,
+                            );
+                            closeModelPopover();
+                          }}
+                          className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            isSelected
+                              ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft font-semibold text-sf-text'
+                              : 'border-transparent bg-sf-recessed text-sf-text/85 hover:border-[var(--sf-border)] hover:bg-sf-accent-soft'
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          {isSelected ? (
+                            <CosmicIcon glyph="checkMark" size={13} className="shrink-0 text-sf-text" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Effort Pills */}
+              <div className="space-y-1.5">
+                <p className="text-[10.5px] font-medium text-sf-muted">思考深度 (Effort)</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {effortsForPopover.map((eff) => {
+                    const isSelected =
+                      popoverBackend === activeBackend && activeEffort === eff;
+                    return (
+                      <button
+                        key={eff}
+                        type="button"
+                        onClick={() => {
+                          onSelectEffort(popoverBackend, eff);
+                          closeModelPopover();
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          isSelected
+                            ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
+                            : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
+                        }`}
+                      >
+                        {IM_EFFORT_LABELS[eff] ?? eff}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Workspace Path Badge + Switcher */}
+        <div ref={workspacePopoverRef} className="relative">
+          <button
+            type="button"
+            disabled={actionBusy}
+            aria-expanded={workspacePopoverOpen}
+            aria-haspopup="dialog"
+            title={workspacePath ? `工作区：${workspacePath}（点击切换）` : '设置工作区目录'}
+            onClick={() => {
+              setModelPopoverOpen(false);
+              setWorkspacePopoverOpen((prev) => !prev);
+            }}
+            className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2.5 font-mono text-[10.5px] text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:text-sf-text disabled:opacity-50"
+          >
+            <CosmicIcon glyph="stellarVault" size={11} className="shrink-0" />
+            <span className="truncate">{compactWorkspacePath(workspacePath)}</span>
+          </button>
+
+          {workspacePopoverOpen ? (
+            <div
+              role="dialog"
+              aria-label="切换工作区路径"
+              className="sf-popover absolute right-0 top-full z-30 mt-2 w-[320px] max-w-[calc(100vw-48px)] rounded-2xl border border-[var(--sf-border-strong)] p-3 shadow-sf-glass space-y-2.5"
+            >
+              <p className="text-[11px] font-semibold text-sf-text">切换会话工作区</p>
+              {workspacePath ? (
+                <p className="break-all rounded-lg bg-sf-recessed px-2 py-1.5 font-mono text-[10.5px] text-sf-muted">
+                  当前：{workspacePath}
+                </p>
+              ) : null}
+              {session?.cdAllowedRoots && session.cdAllowedRoots.length > 0 ? (
+                <div className="space-y-1">
+                  <p className="text-[10px] text-sf-muted">允许的根目录</p>
+                  <div className="max-h-32 space-y-1 overflow-y-auto">
+                    {session.cdAllowedRoots.map((root) => (
+                      <button
+                        key={root}
+                        type="button"
+                        onClick={() => {
+                          onSetWorkspace(root);
+                          setWorkspacePopoverOpen(false);
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-1.5 text-left font-mono text-[11px] text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft"
+                      >
+                        <CosmicIcon glyph="stellarVault" size={11} className="shrink-0 text-sf-muted" />
+                        <span className="truncate">{root}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              <form onSubmit={handleWorkspaceSubmit} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={customWorkspace}
+                  onChange={(e) => setCustomWorkspace(e.target.value)}
+                  placeholder="输入目标路径…"
+                  className="sf-input h-8 flex-1 rounded-lg px-2.5 font-mono text-[11px]"
+                />
+                <SpacefoldButton variant="primary" size="xs" type="submit">
+                  切换
+                </SpacefoldButton>
+              </form>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Utility Icons */}
+        <SpacefoldButton
+          variant="ghost"
+          size="xs"
+          icon="search"
+          aria-label="在会话中搜索"
+          title="搜索消息 (⌘F)"
+          onClick={onOpenSearch}
+        />
+        <SpacefoldButton
+          variant="ghost"
+          size="xs"
+          icon="snoozeClock"
+          aria-label={muted ? '取消静音' : '静音会话'}
+          title={muted ? '取消静音' : '静音 24 小时'}
+          onClick={onToggleMute}
+          className={muted ? 'text-sf-amber' : ''}
+        />
+        <button
+          type="button"
+          onClick={onTogglePin}
+          title={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
+          aria-label={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
+          className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+            chat.pinnedRank > 0
+              ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+              : 'border-transparent text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text'
+          }`}
+        >
+          {chat.pinnedRank > 0 ? '已置顶' : '置顶'}
+        </button>
+      </div>
+    </header>
+  );
+});

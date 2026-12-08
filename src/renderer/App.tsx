@@ -7,6 +7,7 @@ import {
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
+  type LocalImPushEvent,
   type MacKeepAwakeInput,
   type MacSystemStatus,
   type MobileBridgePushEvent,
@@ -40,6 +41,7 @@ import {
 } from './components/ui';
 import { MobileBridgePopover } from './features/bridge/MobileBridgePopover';
 import { DevicesView } from './features/devices/DevicesView';
+import type { ImFocusTarget } from './features/im/LocalImView';
 import type { SettingsSection } from './features/settings/SettingsView';
 import { useSshSessions } from './hooks/useSshSessions';
 
@@ -51,6 +53,11 @@ const LazyTerminalWorkspace = lazy(() =>
 const LazySlackInboxView = lazy(() =>
   import('./features/slack/SlackInboxView').then((m) => ({
     default: m.SlackInboxView,
+  })),
+);
+const LazyLocalImView = lazy(() =>
+  import('./features/im/LocalImView').then((m) => ({
+    default: m.LocalImView,
   })),
 );
 const LazySettingsView = lazy(() =>
@@ -69,7 +76,7 @@ import {
   saveCachedSlackDoctor,
 } from './lib/slack-doctor-cache';
 
-type NavTab = 'devices' | 'terminal' | 'slack' | 'settings';
+type NavTab = 'devices' | 'terminal' | 'slack' | 'im' | 'settings';
 
 interface NavItemSpec {
   readonly id: NavTab;
@@ -87,13 +94,14 @@ const PRIMARY_NAV_ITEMS: readonly NavItemSpec[] = [
   { id: 'devices', label: '设备星图', glyph: 'deviceCluster', shortcut: '⌘1' },
   { id: 'terminal', label: 'SSH 终端', glyph: 'cosmicTerminal', shortcut: '⌘2' },
   { id: 'slack', label: 'Slack 收件箱', glyph: 'slackInbox', shortcut: '⌘3' },
+  { id: 'im', label: 'Agent IM', glyph: 'agentIm', shortcut: '⌘4' },
 ];
 
 const SETTINGS_NAV_ITEM: NavItemSpec = {
   id: 'settings',
   label: '系统设置',
   glyph: 'astrolabe',
-  shortcut: '⌘4',
+  shortcut: '⌘5',
 };
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'spacefold-desk:sidebar-collapsed';
@@ -173,6 +181,8 @@ function navTabTitle(tab: NavTab): string {
       return '内嵌 SSH 终端';
     case 'slack':
       return 'Slack 待办收件箱';
+    case 'im':
+      return 'Agent IM 协作中心';
     case 'settings':
       return '系统与核心守护设置';
     default:
@@ -227,6 +237,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [activeTab, setActiveTab] = useState<NavTab>('devices');
   const [hasVisitedTerminal, setHasVisitedTerminal] = useState<boolean>(false);
   const [hasVisitedSlack, setHasVisitedSlack] = useState<boolean>(false);
+  const [hasVisitedIm, setHasVisitedIm] = useState<boolean>(false);
+  const [imUnreadTotal, setImUnreadTotal] = useState<number>(0);
+  const [imFocusTarget, setImFocusTarget] = useState<ImFocusTarget | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const activeTabRef = useRef<NavTab>('devices');
   activeTabRef.current = activeTab;
@@ -381,6 +394,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       if (nextTab === 'slack') {
         setHasVisitedSlack(true);
       }
+      if (nextTab === 'im') {
+        setHasVisitedIm(true);
+      }
       if (nextTab === activeTabRef.current) {
         return;
       }
@@ -404,35 +420,45 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     onOpenTerminalTab: openTerminalTab,
   });
 
-  // Global Cmd+1..4 navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
+  // Global Cmd+1..5 navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
+  const navigateToTabRef = useRef(navigateToTab);
+  navigateToTabRef.current = navigateToTab;
+  const toggleSidebarRef = useRef(toggleSidebar);
+  toggleSidebarRef.current = toggleSidebar;
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
         return;
       }
       if (event.key === '1') {
         event.preventDefault();
-        navigateToTab('devices');
+        navigateToTabRef.current('devices');
       } else if (event.key === '2') {
         event.preventDefault();
-        navigateToTab('terminal');
+        navigateToTabRef.current('terminal');
       } else if (event.key === '3') {
         event.preventDefault();
-        navigateToTab('slack');
+        navigateToTabRef.current('slack');
       } else if (event.key === '4') {
         event.preventDefault();
-        navigateToTab('settings');
+        navigateToTabRef.current('im');
+      } else if (event.key === '5') {
+        event.preventDefault();
+        navigateToTabRef.current('settings');
       } else if (
         event.key === '\\' ||
         (event.key.toLowerCase() === 'b' && !isEditableKeyboardTarget(event.target))
       ) {
         event.preventDefault();
-        toggleSidebar();
+        toggleSidebarRef.current();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigateToTab, toggleSidebar]);
+  }, []);
 
   const refreshMobileCompanionStatus = useCallback(async (): Promise<void> => {
     const reqSeq = ++mobileStatusReqSeqRef.current;
@@ -494,7 +520,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       api.getSlackListenerState(),
       api.listSlackTodos('pending'),
       api.getDesktopUpdateStatus(),
-    ]).then(([prefRes, listenerRes, slackListRes, updateStatusRes]) => {
+      api.im ? api.im.getStatus() : Promise.resolve(null),
+    ]).then(([prefRes, listenerRes, slackListRes, updateStatusRes, imStatusRes]) => {
       if (!active) {
         return;
       }
@@ -509,6 +536,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       }
       if (updateStatusRes.status === 'fulfilled') {
         setDesktopUpdateStatus(updateStatusRes.value);
+      }
+      if (imStatusRes.status === 'fulfilled' && imStatusRes.value) {
+        setImUnreadTotal(imStatusRes.value.unreadTotal);
       }
     });
 
@@ -601,6 +631,36 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     refreshMacSystemStatus,
     refreshMobileCompanionStatus,
   ]);
+
+  // App-level Agent IM push listener for global unread badge & macOS notification jump-to-chat
+  useEffect(() => {
+    if (!api.im) {
+      return undefined;
+    }
+    const unsubscribe = api.im.onEvent((event: LocalImPushEvent) => {
+      switch (event.type) {
+        case 'im_status':
+          setImUnreadTotal(event.status.unreadTotal);
+          break;
+        case 'im_navigate':
+          setImFocusTarget({
+            chatId: event.chatId,
+            topicId: event.topicId ?? null,
+            messageId: event.messageId ?? null,
+          });
+          navigateToTab('im');
+          break;
+        case 'im_ready':
+        case 'im_pts':
+        case 'im_stream':
+          // Consumed by mounted LocalImView
+          break;
+        default:
+          assertNever(event, 'Unhandled LocalImPushEvent');
+      }
+    });
+    return unsubscribe;
+  }, [api, navigateToTab]);
 
   // App-level AGY push listener for desktop permission & error alerts across all tabs
   useEffect(() => {
@@ -1172,6 +1232,14 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     openSettingsSection('slack');
   }, [openSettingsSection]);
 
+  const openGeneralSettings = useCallback((): void => {
+    openSettingsSection('general');
+  }, [openSettingsSection]);
+
+  const handleClearImFocusTarget = useCallback((): void => {
+    setImFocusTarget(null);
+  }, []);
+
   const goToDevicesTab = useCallback((): void => {
     navigateToTab('devices');
   }, [navigateToTab]);
@@ -1199,6 +1267,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
           : null;
       case 'slack':
         return slackCounts.pending > 0 ? { value: slackCounts.pending, emphasize: true } : null;
+      case 'im':
+        return imUnreadTotal > 0 ? { value: imUnreadTotal, emphasize: true } : null;
       case 'settings':
         return null;
       default:
@@ -1497,6 +1567,39 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     onDoctorReport={handleDoctorReportFromInbox}
                     onNotify={pushToast}
                     onOpenSettings={openSlackSettings}
+                  />
+                </Suspense>
+              </div>
+            ) : null}
+
+            {/* Lazy-load LocalImView on first visit and keep alive via CSS hidden so drafts & SSE sync survive tab switches */}
+            {hasVisitedIm || activeTab === 'im' ? (
+              <div
+                data-testid="im-keepalive-container"
+                className={activeTab === 'im' ? 'h-full w-full' : 'hidden'}
+                aria-hidden={activeTab !== 'im' || undefined}
+              >
+                <Suspense
+                  fallback={
+                    <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                      <EmptyErrorState
+                        kind="loading"
+                        variant="bare"
+                        title="正在加载 Agent IM 协作中心…"
+                        description="正在按需初始化三栏实时消息工作区。"
+                      />
+                    </div>
+                  }
+                >
+                  <LazyLocalImView
+                    api={api}
+                    isActive={activeTab === 'im'}
+                    focusTarget={imFocusTarget}
+                    onClearFocusTarget={handleClearImFocusTarget}
+                    onUnreadTotalChange={setImUnreadTotal}
+                    onOpenSettings={openGeneralSettings}
+                    onOpenExternalUrl={handleOpenExternalUrl}
+                    onNotify={notify}
                   />
                 </Suspense>
               </div>

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
+import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,6 +13,7 @@ import {
   AgyDirectoryListingSchema,
   AgySessionDetailSchema,
   AgyStatusSchema,
+  LOCAL_IM_MAX_ATTACHMENT_BYTES,
   SlackActionResultSchema,
   SlackContextResultSchema,
   SlackListResultSchema,
@@ -24,6 +25,7 @@ import {
 } from '../../shared/types';
 import { AgyAcpBridgeService, type AcpChildProcessLike } from './agy-acp-bridge';
 import { AgyDesktopHistoryService } from './agy-desktop-history';
+import { LocalImBridgeService } from './local-im-bridge';
 import {
   SlackInboxService,
   type SlackInboxApiLike,
@@ -3306,5 +3308,349 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     bridgeSse.close();
     await server.dispose();
     store.close();
+  });
+
+  it('exposes allowlisted /api/v1/im/* proxy routes, rejects unknown paths/traversal/oversized uploads, and muxes IM SSE onto /bridge/events only', async () => {
+    const dir = await makeTempDir();
+    const store = new SlackInboxStore(join(dir, 'im-proxy-slack.db'));
+    const stubApi = createStubApi();
+    const slackService = new SlackInboxService({
+      store,
+      listener: createStubListener(stubApi, store),
+    });
+
+    const imToken = 'agent-loopback-secret-42';
+    let rejectUpstreamAuth = false;
+    const upstreamServer = createServer((req, res) => {
+      if (rejectUpstreamAuth || req.headers.authorization !== `Bearer ${imToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'unauthorized' }));
+        return;
+      }
+      const reqUrl = req.url ?? '/';
+      if (reqUrl === '/api/im/v1/status' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: '1.0.0',
+            latestPts: 7,
+            unreadTotal: 2,
+            activeRunsCount: 0,
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/chats?folder=all' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            latestPts: 7,
+            chats: [
+              {
+                id: 'assistant:main',
+                kind: 'dm',
+                title: '主助手',
+                folder: 'chats',
+                pinnedRank: 100,
+                mutedUntil: null,
+                unreadCount: 1,
+                readSeq: 1,
+                lastSeq: 2,
+                isRunning: false,
+                hasPendingApproval: false,
+                createdAt: '2026-12-08T00:00:00Z',
+                updatedAt: '2026-12-08T00:00:00Z',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/chats/assistant%3Amain/actions' && req.method === 'POST') {
+        req.resume();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, pts: 8 }));
+        return;
+      }
+      if (reqUrl === '/api/im/v1/attachments' && req.method === 'POST') {
+        req.resume();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            attachment: {
+              id: 'att-77',
+              kind: 'image',
+              name: 'pic.png',
+              mimeType: 'image/png',
+              sizeBytes: 3,
+              url: '/api/im/v1/attachments/att-77',
+            },
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/attachments/att-77' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Disposition': 'inline; filename="pic.png"',
+        });
+        res.end(Buffer.from([0x89, 0x50, 0x4e]));
+        return;
+      }
+      if (reqUrl === '/api/im/v1/attachments/att-svg' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml',
+          'Content-Disposition': 'inline; filename="xss.svg"',
+        });
+        res.end(Buffer.from('<svg></svg>', 'utf8'));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'not found' }));
+    });
+
+    await new Promise<void>((resolve) => {
+      upstreamServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const upstreamAddr = upstreamServer.address();
+    if (!upstreamAddr || typeof upstreamAddr === 'string') {
+      throw new Error('Expected upstream TCP address');
+    }
+
+    const imBridge = new LocalImBridgeService({
+      enabled: true,
+      url: `http://127.0.0.1:${upstreamAddr.port}`,
+      loadToken: async () => imToken,
+    });
+
+    const server = new MobileCompanionServer({
+      userDataPath: dir,
+      enabled: true,
+      port: 0,
+      allowLoopbackForTest: true,
+      resolveClientIp: () => '100.64.2.5',
+      resolveBindHost: async () => '127.0.0.1',
+      slackInboxService: slackService,
+      localImBridge: imBridge,
+      getAgyConfig: () => ({ model: 'gemini-4-hydrogen', effort: 'low' }),
+      updateAgyConfig: async (input) => input,
+      getSyncHours: () => 24,
+      getCounts: () => store.getCounts(),
+    });
+
+    try {
+      const status = await server.start();
+      expect(status.running).toBe(true);
+      const pair = await server.createPairingSession();
+      expect(pair.ok).toBe(true);
+      if (!pair.ok) throw new Error('expected pair ok');
+      const pairRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/pair',
+        body: { code: pair.pairing.code, deviceName: 'IM Test Phone' },
+      });
+      expect(pairRes.status).toBe(200);
+      const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
+
+      // 1. Allowlisted GET /api/v1/im/status & /api/v1/im/chats
+      const imStatusRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/status',
+        token,
+      });
+      expect(imStatusRes.status).toBe(200);
+      expect((imStatusRes.body as Record<string, unknown>).latestPts).toBe(7);
+
+      const chatsRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/chats?folder=all',
+        token,
+      });
+      expect(chatsRes.status).toBe(200);
+      expect(((chatsRes.body as Record<string, unknown>).chats as unknown[]).length).toBe(1);
+
+      // 2. Validated action route with encoded chatId (`assistant:main`)
+      const actionRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/chats/assistant%3Amain/actions',
+        token,
+        body: { type: 'approval', approved: true },
+      });
+      expect(actionRes.status).toBe(200);
+
+      // 3. Binary attachment upload + download with X-Content-Type-Options: nosniff
+      const uploadRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/attachments',
+        token,
+        rawBody: Buffer.from([0x89, 0x50, 0x4e]),
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Filename': 'pic.png',
+        },
+      });
+      expect(uploadRes.status).toBe(200);
+
+      const downloadRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/attachments/att-77',
+        token,
+      });
+      expect(downloadRes.status).toBe(200);
+      expect(downloadRes.headers['x-content-type-options']).toBe('nosniff');
+      expect(downloadRes.headers['content-security-policy']).toBe('sandbox');
+      expect(downloadRes.rawBuffer).toEqual(Buffer.from([0x89, 0x50, 0x4e]));
+
+      // Unsafe SVG/HTML MIME downgraded to application/octet-stream + CSP sandbox
+      const svgDownloadRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/attachments/att-svg',
+        token,
+      });
+      expect(svgDownloadRes.status).toBe(200);
+      expect(svgDownloadRes.headers['content-type']).toBe('application/octet-stream');
+      expect(svgDownloadRes.headers['content-security-policy']).toBe('sandbox');
+      expect(svgDownloadRes.headers['x-content-type-options']).toBe('nosniff');
+
+      // Upstream IM 401/403 mapped to 502 im_upstream_auth_failed (never 401 device-revoked)
+      rejectUpstreamAuth = true;
+      const upstreamAuthChats = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/chats?folder=all',
+        token,
+      });
+      expect(upstreamAuthChats.status).toBe(502);
+      expect(upstreamAuthChats.body).toMatchObject({
+        ok: false,
+        error: 'im_upstream_auth_failed',
+      });
+      const upstreamAuthAtt = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/attachments/att-77',
+        token,
+      });
+      expect(upstreamAuthAtt.status).toBe(502);
+      expect(upstreamAuthAtt.body).toMatchObject({
+        ok: false,
+        error: 'im_upstream_auth_failed',
+      });
+      rejectUpstreamAuth = false;
+
+      // 4. Fail-closed: reject unknown /api/v1/im/* path (no blind proxy!), traversal ID, and >16 MiB attachment
+      const unknownRoute = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/admin/secrets',
+        token,
+      });
+      expect(unknownRoute.status).toBe(404);
+
+      const traversalRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/attachments/..%2F..%2Fetc%2Fpasswd',
+        token,
+      });
+      expect(traversalRes.status).toBe(400);
+
+      const tooLargeStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: status.port,
+            method: 'POST',
+            path: '/api/v1/im/attachments',
+            agent: false,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+              'X-Filename': 'huge.bin',
+              'Content-Length': LOCAL_IM_MAX_ATTACHMENT_BYTES + 1,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => {
+              if (!req.destroyed) req.destroy();
+              resolve(res.statusCode ?? 0);
+            });
+          },
+        );
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') {
+            reject(err);
+          }
+        });
+        req.on('socket', (socket) => {
+          socket.on('error', () => undefined);
+        });
+        req.write(Buffer.alloc(64 * 1024));
+      });
+      expect(tooLargeStatus).toBe(413);
+
+      // 5. SSE mux: im_pts / im_stream / im_status delivered on /api/v1/bridge/events, NEVER on /api/v1/slack/events, and im_navigate excluded
+      const slackSse = await openSseConnection(status.port, token, '/api/v1/slack/events');
+      const bridgeSse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+
+      server.broadcastImEvent({
+        type: 'im_navigate',
+        chatId: 'assistant:main',
+      });
+      server.broadcastImEvent({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          messageId: 'm-99',
+          textMd: 'IM_STREAM_DELTA',
+          status: 'streaming',
+        },
+      });
+      server.broadcastImEvent({
+        type: 'im_pts',
+        event: {
+          pts: 9,
+          eventType: 'message_created',
+          chatId: 'assistant:main',
+          payload: { preview: 'IM_PTS_PAYLOAD' },
+        },
+      });
+      server.broadcastSlackEvent({
+        type: 'todos_updated',
+        counts: { pending: 0, snoozed: 0, replied: 0, done: 0, ignored: 0, total: 0 },
+      });
+
+      await bridgeSse.waitForText('IM_PTS_PAYLOAD');
+      await slackSse.waitForText('"type":"todos_updated"');
+      const bridgeText = bridgeSse.chunks.join('');
+      const slackText = slackSse.chunks.join('');
+      expect(bridgeText).toContain('event: im_stream');
+      expect(bridgeText).toContain('IM_STREAM_DELTA');
+      expect(bridgeText).toContain('event: im_pts');
+      expect(bridgeText).not.toContain('im_navigate');
+      expect(slackText).not.toContain('IM_STREAM_DELTA');
+      expect(slackText).not.toContain('IM_PTS_PAYLOAD');
+
+      slackSse.close();
+      bridgeSse.close();
+    } finally {
+      imBridge.dispose();
+      await server.dispose();
+      store.close();
+      await new Promise<void>((resolve) => {
+        upstreamServer.close(() => resolve());
+        if (typeof upstreamServer.closeAllConnections === 'function') {
+          upstreamServer.closeAllConnections();
+        }
+      });
+    }
   });
 });

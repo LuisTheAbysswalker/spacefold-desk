@@ -3,6 +3,7 @@ import type { IpcRendererEvent } from 'electron';
 import {
   AgyPushEventSchema,
   DesktopUpdatePushEventSchema,
+  LocalImPushEventSchema,
   MobileBridgePushEventSchema,
   SlackPushEventSchema,
   SshSessionEventSchema,
@@ -15,6 +16,42 @@ import {
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
+  type LocalImActionInput,
+  type LocalImActionResponseData,
+  type LocalImAttachmentDataResult,
+  type LocalImConfigUpdateInput,
+  type LocalImCreateChatData,
+  type LocalImCreateChatInput,
+  type LocalImCreateTopicData,
+  type LocalImCreateTopicInput,
+  type LocalImDeleteChatData,
+  type LocalImFilePreviewResult,
+  type LocalImFolder,
+  type LocalImGetMessagesData,
+  type LocalImGetMessagesInput,
+  type LocalImGetSessionData,
+  type LocalImGetSessionInput,
+  type LocalImListChatsData,
+  type LocalImListTopicsData,
+  type LocalImMarkReadData,
+  type LocalImMarkReadInput,
+  type LocalImPatchChatData,
+  type LocalImPatchChatInput,
+  type LocalImPatchTopicData,
+  type LocalImPatchTopicInput,
+  type LocalImPickAttachmentsResult,
+  type LocalImPushEvent,
+  type LocalImResult,
+  type LocalImSaveDraftData,
+  type LocalImSaveDraftInput,
+  type LocalImSearchData,
+  type LocalImSearchInput,
+  type LocalImSendMessageData,
+  type LocalImSendMessageInput,
+  type LocalImStatus,
+  type LocalImSyncResponse,
+  type LocalImUploadAttachmentData,
+  type LocalImUploadAttachmentInput,
   type MacKeepAwakeInput,
   type MacPrivacyPane,
   type MacSystemStatusResult,
@@ -175,6 +212,27 @@ const handleAgyIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): vo
       entry.fn(event);
     } catch {
       // Isolate individual listener errors so other AGY subscribers stay healthy
+    }
+  }
+};
+
+interface LocalImListenerEntry {
+  readonly fn: (event: LocalImPushEvent) => void;
+}
+
+const localImEventListeners = new Set<LocalImListenerEntry>();
+
+const handleLocalImIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): void => {
+  const parsed = LocalImPushEventSchema.safeParse(rawPayload);
+  if (!parsed.success) {
+    return;
+  }
+  const event = parsed.data;
+  for (const entry of Array.from(localImEventListeners)) {
+    try {
+      entry.fn(event);
+    } catch {
+      // Isolate individual listener errors so other Local IM subscribers stay healthy
     }
   }
 };
@@ -433,6 +491,86 @@ const api: SpacefoldDeskApi = {
         ipcRenderer.removeListener(IPC_CHANNELS.DESKTOP_UPDATE_EVENT, handleDesktopUpdateIpcEvent);
       }
     };
+  },
+
+  // Local Agent IM Bridge (local-im-agent)
+  im: {
+    getStatus: (): Promise<LocalImStatus> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_STATUS),
+    reconnect: (): Promise<LocalImStatus> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_RECONNECT),
+    updateConfig: (
+      input: LocalImConfigUpdateInput,
+    ): Promise<LocalImResult<{ readonly status: LocalImStatus }>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_UPDATE_CONFIG, input),
+    sync: (sincePts: number): Promise<LocalImResult<LocalImSyncResponse>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SYNC, sincePts),
+    listChats: (folder?: LocalImFolder): Promise<LocalImResult<LocalImListChatsData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_LIST_CHATS, folder),
+    createChat: (input: LocalImCreateChatInput): Promise<LocalImResult<LocalImCreateChatData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_CREATE_CHAT, input),
+    patchChat: (input: LocalImPatchChatInput): Promise<LocalImResult<LocalImPatchChatData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_PATCH_CHAT, input),
+    deleteChat: (chatId: string): Promise<LocalImResult<LocalImDeleteChatData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_DELETE_CHAT, chatId),
+    listTopics: (chatId: string): Promise<LocalImResult<LocalImListTopicsData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_LIST_TOPICS, chatId),
+    createTopic: (
+      input: LocalImCreateTopicInput,
+    ): Promise<LocalImResult<LocalImCreateTopicData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_CREATE_TOPIC, input),
+    patchTopic: (input: LocalImPatchTopicInput): Promise<LocalImResult<LocalImPatchTopicData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_PATCH_TOPIC, input),
+    getSession: (
+      input: LocalImGetSessionInput,
+    ): Promise<LocalImResult<LocalImGetSessionData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_SESSION, input),
+    getMessages: (
+      input: LocalImGetMessagesInput,
+    ): Promise<LocalImResult<LocalImGetMessagesData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_MESSAGES, input),
+    sendMessage: (
+      input: LocalImSendMessageInput,
+    ): Promise<LocalImResult<LocalImSendMessageData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SEND_MESSAGE, input),
+    sendAction: (
+      input: LocalImActionInput,
+    ): Promise<LocalImResult<LocalImActionResponseData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SEND_ACTION, input),
+    markRead: (input: LocalImMarkReadInput): Promise<LocalImResult<LocalImMarkReadData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_MARK_READ, input),
+    saveDraft: (input: LocalImSaveDraftInput): Promise<LocalImResult<LocalImSaveDraftData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SAVE_DRAFT, input),
+    uploadAttachment: (
+      input: LocalImUploadAttachmentInput,
+    ): Promise<LocalImResult<LocalImUploadAttachmentData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_UPLOAD_ATTACHMENT, input),
+    pickAndUploadAttachments: (): Promise<LocalImPickAttachmentsResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_PICK_AND_UPLOAD_ATTACHMENTS),
+    getAttachmentData: (attachmentId: string): Promise<LocalImAttachmentDataResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_GET_ATTACHMENT_DATA, attachmentId),
+    search: (input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_SEARCH, input),
+    readLocalFilePreview: (filePath: string): Promise<LocalImFilePreviewResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_READ_LOCAL_FILE_PREVIEW, filePath),
+    revealLocalFile: (filePath: string): Promise<ActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_REVEAL_LOCAL_FILE, filePath),
+    onEvent: (listener: (event: LocalImPushEvent) => void): (() => void) => {
+      const entry: LocalImListenerEntry = { fn: listener };
+      if (localImEventListeners.size === 0) {
+        ipcRenderer.on(IPC_CHANNELS.IM_EVENT, handleLocalImIpcEvent);
+      }
+      localImEventListeners.add(entry);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        localImEventListeners.delete(entry);
+        if (localImEventListeners.size === 0) {
+          ipcRenderer.removeListener(IPC_CHANNELS.IM_EVENT, handleLocalImIpcEvent);
+        }
+      };
+    },
   },
 
   // Preferences

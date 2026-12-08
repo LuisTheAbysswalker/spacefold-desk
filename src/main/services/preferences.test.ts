@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PreferencesStore } from './preferences';
+import { PreferencesStore, type SafeStorageLike } from './preferences';
 
 describe('PreferencesStore', () => {
   const dirs: string[] = [];
@@ -49,6 +49,8 @@ describe('PreferencesStore', () => {
       slackDndEnd: '',
       mobileCompanionEnabled: false,
       mobileCompanionPort: 19488,
+      localImEnabled: true,
+      localImUrl: 'http://127.0.0.1:3890',
     });
 
     await writeFile(store.path, '{corrupted json', 'utf8');
@@ -281,5 +283,78 @@ describe('PreferencesStore', () => {
 
     const files = await readdir(dir);
     expect(files.some((name) => name.startsWith('spacefold-desk.json.corrupt.'))).toBe(true);
+  });
+
+  it('validates loopback-only localImUrl and stores localImToken encrypted outside DeskPreferences JSON', async () => {
+    const dir = await makeTempDir();
+    const fakeSafeStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain) => Buffer.from(`enc:${plain}`, 'utf8'),
+      decryptString: (buf) => buf.toString('utf8').replace(/^enc:/, ''),
+    };
+    const store = new PreferencesStore(dir, { safeStorage: fakeSafeStorage });
+
+    const updated = await store.setLocalImSettings({
+      enabled: false,
+      url: 'http://[::1]:3999/',
+    });
+    expect(updated.localImEnabled).toBe(false);
+    expect(updated.localImUrl).toBe('http://[::1]:3999');
+
+    await expect(
+      store.setLocalImSettings({ url: 'http://192.168.1.10:3890' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setLocalImSettings({ url: 'https://127.0.0.1:3890' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setLocalImSettings({ url: 'http://user:pass@127.0.0.1:3890' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setLocalImSettings({ url: 'http://127.0.0.1:3890/api' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setLocalImSettings({ url: 'http://127.1:3890' }),
+    ).rejects.toThrow();
+
+    expect(await store.hasLocalImToken()).toBe(false);
+    expect(await store.setLocalImToken('secret-im-token-xyz')).toBe(true);
+    expect(await store.hasLocalImToken()).toBe(true);
+    expect(await store.getLocalImToken()).toBe('secret-im-token-xyz');
+
+    const prefsRaw = await readFile(store.path, 'utf8');
+    expect(prefsRaw).not.toContain('secret-im-token-xyz');
+    expect(prefsRaw).not.toContain('localImToken');
+
+    const tokenFileStat = await stat(store.tokenPath);
+    expect(tokenFileStat.mode & 0o777).toBe(0o600);
+    const tokenRaw = await readFile(store.tokenPath, 'utf8');
+    expect(tokenRaw).not.toContain('secret-im-token-xyz');
+    expect(tokenRaw).toContain('"safeStorage"');
+
+    expect(await store.setLocalImToken(null)).toBe(false);
+    expect(await store.hasLocalImToken()).toBe(false);
+    expect(await store.getLocalImToken()).toBeNull();
+  });
+
+  it('fails closed when Electron safeStorage is injected but encryption is unavailable', async () => {
+    const dir = await makeTempDir();
+    const unavailableSafeStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => false,
+      encryptString: () => {
+        throw new Error('should not be called');
+      },
+      decryptString: () => {
+        throw new Error('should not be called');
+      },
+    };
+    const store = new PreferencesStore(dir, { safeStorage: unavailableSafeStorage });
+
+    await expect(store.setLocalImToken('must-not-write-plaintext')).rejects.toThrow(
+      /safeStorage/,
+    );
+    expect(await store.hasLocalImToken()).toBe(false);
+    const files = await readdir(dir);
+    expect(files).not.toContain('local-im-token.enc');
   });
 });

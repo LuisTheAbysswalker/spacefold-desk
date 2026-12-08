@@ -1,7 +1,10 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import {
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
+  DEFAULT_LOCAL_IM_URL,
+  validateLocalImUrl,
   type DesktopUpdateStatus,
+  type LocalImStatus,
   type ThemeMode,
 } from '../../../../shared/types';
 import {
@@ -12,7 +15,7 @@ import {
   SpacefoldProgressBar,
   StatusPill,
 } from '../../../components/ui';
-import { formatRelativeTime } from '../../../lib/bridge';
+import { formatRelativeTime, getBridgeState, getErrorMessage } from '../../../lib/bridge';
 
 export interface GeneralSettingsSectionProps {
   readonly theme: ThemeMode;
@@ -61,6 +64,168 @@ export function GeneralSettingsSection({
   const [feedEditorOpen, setFeedEditorOpen] = useState(false);
   const [feedDraft, setFeedDraft] = useState(desktopUpdateStatus?.customFeedUrl ?? '');
   const [savingFeed, setSavingFeed] = useState(false);
+
+  // Agent IM (local-im-agent) loopback connection state
+  const [imStatus, setImStatus] = useState<LocalImStatus | null>(null);
+  const [imEnabledDraft, setImEnabledDraft] = useState(true);
+  const [imUrlDraft, setImUrlDraft] = useState(DEFAULT_LOCAL_IM_URL);
+  const [imTokenDraft, setImTokenDraft] = useState('');
+  const [imSaving, setImSaving] = useState(false);
+  const [imReconnecting, setImReconnecting] = useState(false);
+  const [imFeedback, setImFeedback] = useState<{
+    readonly tone: 'neutral' | 'error';
+    readonly text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im) {
+      return;
+    }
+    let active = true;
+    void bridge.api.im
+      .getStatus()
+      .then((status) => {
+        if (!active) return;
+        setImStatus(status);
+        setImEnabledDraft(status.enabled ?? true);
+        setImUrlDraft(status.url || DEFAULT_LOCAL_IM_URL);
+      })
+      .catch(() => undefined);
+
+    const unsubscribe = bridge.api.im.onEvent((event) => {
+      if (!active) return;
+      if (event.type === 'im_status') {
+        setImStatus(event.status);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const handleToggleImEnabled = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im || imSaving) return;
+    const nextEnabled = !imEnabledDraft;
+    setImEnabledDraft(nextEnabled);
+    setImSaving(true);
+    setImFeedback(null);
+    try {
+      const res = await bridge.api.im.updateConfig({ enabled: nextEnabled });
+      if (res.ok) {
+        setImStatus(res.status);
+        setImEnabledDraft(res.status.enabled ?? nextEnabled);
+        setImFeedback({
+          tone: 'neutral',
+          text: nextEnabled ? '已启用 Agent IM 自动连接' : '已停用 Agent IM 连接',
+        });
+      } else {
+        setImEnabledDraft(!nextEnabled);
+        setImFeedback({ tone: 'error', text: res.message });
+      }
+    } catch (err: unknown) {
+      setImEnabledDraft(!nextEnabled);
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '切换 Agent IM 状态失败') });
+    } finally {
+      setImSaving(false);
+    }
+  };
+
+  const handleSaveImConfig = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im || imSaving) return;
+    const urlCheck = validateLocalImUrl(imUrlDraft);
+    if (!urlCheck.ok) {
+      setImFeedback({ tone: 'error', text: urlCheck.message });
+      return;
+    }
+    setImSaving(true);
+    setImFeedback(null);
+    try {
+      const trimmedToken = imTokenDraft.trim();
+      const res = await bridge.api.im.updateConfig({
+        enabled: imEnabledDraft,
+        url: urlCheck.normalizedUrl,
+        ...(trimmedToken.length > 0 ? { token: trimmedToken } : {}),
+      });
+      if (res.ok) {
+        setImStatus(res.status);
+        setImUrlDraft(res.status.url);
+        setImTokenDraft('');
+        setImFeedback({
+          tone: 'neutral',
+          text: trimmedToken.length > 0 ? '连接地址与加密令牌已保存' : '连接配置已保存',
+        });
+      } else {
+        setImFeedback({ tone: 'error', text: res.message });
+      }
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '保存 Agent IM 配置失败') });
+    } finally {
+      setImSaving(false);
+    }
+  };
+
+  const handleClearImToken = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im || imSaving) return;
+    setImSaving(true);
+    setImFeedback(null);
+    try {
+      const res = await bridge.api.im.updateConfig({ token: null });
+      if (res.ok) {
+        setImStatus(res.status);
+        setImTokenDraft('');
+        setImFeedback({ tone: 'neutral', text: '已清除本地加密令牌' });
+      } else {
+        setImFeedback({ tone: 'error', text: res.message });
+      }
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '清除令牌失败') });
+    } finally {
+      setImSaving(false);
+    }
+  };
+
+  const handleReconnectIm = async (): Promise<void> => {
+    const bridge = getBridgeState();
+    if (bridge.status !== 'available' || !bridge.api.im || imReconnecting) return;
+    setImReconnecting(true);
+    setImFeedback(null);
+    try {
+      const next = await bridge.api.im.reconnect();
+      setImStatus(next);
+      setImFeedback({
+        tone: next.connected ? 'neutral' : 'error',
+        text: next.connected
+          ? '已重新连接本地 Agent IM 服务'
+          : (next.error ?? '未能连接到本地 Agent IM 服务'),
+      });
+    } catch (err: unknown) {
+      setImFeedback({ tone: 'error', text: getErrorMessage(err, '重连失败') });
+    } finally {
+      setImReconnecting(false);
+    }
+  };
+
+  const imEnabled = imStatus?.enabled ?? imEnabledDraft;
+  const imStatusTone = !imEnabled
+    ? 'neutral'
+    : imStatus?.connected
+      ? 'emerald'
+      : imStatus?.error
+        ? 'crimson'
+        : 'amber';
+  const imStatusLabel = !imEnabled
+    ? '已停用'
+    : imStatus?.connected
+      ? '已连接'
+      : imReconnecting
+        ? '重连中'
+        : '未连接';
 
   const currentCustomFeed = desktopUpdateStatus?.customFeedUrl ?? '';
   useEffect(() => {
@@ -211,6 +376,144 @@ export function GeneralSettingsSection({
             >
               A+
             </SpacefoldButton>
+          </div>
+        </div>
+      </GlassCard>
+
+      {/* Agent IM Loopback Connection Card */}
+      <GlassCard
+        variant="surface"
+        padding="md"
+        header={
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CosmicIcon glyph="orbitalSync" size={16} />
+              <h2 className="text-xs font-semibold text-sf-text">Agent IM 本地连接</h2>
+            </div>
+            <StatusPill
+              tone={imStatusTone}
+              indicator={imStatus?.connected ? 'pulse' : 'dot'}
+            >
+              {imStatusLabel}
+            </StatusPill>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-xs font-medium text-sf-text">
+                自动连接本机 <span className="font-mono">local-im-agent</span> 守护进程
+              </p>
+              <p className="text-[11px] text-sf-muted">
+                {imStatus?.connected
+                  ? `已同步至 pts #${imStatus.latestPts} · 活跃任务 ${imStatus.activeRunsCount} · 令牌${imStatus.hasToken ? '已加密保存' : '未设置'}`
+                  : imStatus?.error
+                    ? imStatus.error
+                    : '仅允许本机回环地址（127.0.0.1 / [::1] / localhost），令牌通过 macOS Keychain 加密存储。'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={imEnabledDraft}
+                aria-label="启用 Agent IM 本地连接"
+                disabled={imSaving}
+                onClick={() => void handleToggleImEnabled()}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                  imEnabledDraft
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent'
+                    : 'border-[var(--sf-border)] bg-sf-recessed'
+                } disabled:opacity-50`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                    imEnabledDraft
+                      ? 'translate-x-4 bg-[var(--sf-canvas)]'
+                      : 'translate-x-0.5 bg-sf-muted'
+                  }`}
+                />
+              </button>
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                loading={imReconnecting}
+                disabled={imReconnecting || !imEnabledDraft}
+                onClick={() => void handleReconnectIm()}
+              >
+                立即重连
+              </SpacefoldButton>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-sf-muted">
+                回环服务地址（Loopback URL）
+              </span>
+              <input
+                type="text"
+                aria-label="Agent IM 回环服务地址"
+                value={imUrlDraft}
+                onChange={(e) => setImUrlDraft(e.target.value)}
+                placeholder={DEFAULT_LOCAL_IM_URL}
+                className="w-full rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 font-mono text-[11px] text-sf-text placeholder:text-sf-muted/60 focus:border-[var(--sf-border-strong)] focus:outline-none"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-sf-muted">
+                  访问令牌（Bearer Token）
+                </span>
+                {imStatus?.hasToken ? (
+                  <span className="rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
+                    已配置加密令牌
+                  </span>
+                ) : null}
+              </div>
+              <input
+                type="password"
+                autoComplete="off"
+                aria-label="Agent IM 访问令牌"
+                value={imTokenDraft}
+                onChange={(e) => setImTokenDraft(e.target.value)}
+                placeholder={imStatus?.hasToken ? '留空保持当前令牌，输入则覆盖' : '可选：输入 LOCAL_IM_TOKEN'}
+                className="w-full rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 font-mono text-[11px] text-sf-text placeholder:text-sf-muted/60 focus:border-[var(--sf-border-strong)] focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span
+              className={`text-[11px] ${
+                imFeedback?.tone === 'error' ? 'text-sf-crimson' : 'text-sf-muted'
+              }`}
+            >
+              {imFeedback ? imFeedback.text : '修改地址或令牌后点击保存并自动重连。'}
+            </span>
+            <div className="flex items-center gap-2">
+              {imStatus?.hasToken ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={imSaving}
+                  onClick={() => void handleClearImToken()}
+                >
+                  清除令牌
+                </SpacefoldButton>
+              ) : null}
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                loading={imSaving}
+                disabled={imSaving}
+                onClick={() => void handleSaveImConfig()}
+              >
+                保存配置
+              </SpacefoldButton>
+            </div>
           </div>
         </div>
       </GlassCard>

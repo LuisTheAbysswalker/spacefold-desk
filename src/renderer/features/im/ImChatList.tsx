@@ -1,0 +1,595 @@
+import { memo, useCallback, useMemo, type ReactElement, type RefObject } from 'react';
+import type {
+  LocalImChat,
+  LocalImFolder,
+  LocalImSearchResultItem,
+  LocalImTopic,
+} from '../../../shared/local-im-types';
+import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { formatImPlainPreview } from './im-markdown';
+import {
+  chatScopeKey,
+  formatImListTime,
+  isChatMuted,
+  isChatProtected,
+  sortChatsTelegramStyle,
+  sortTopicsTelegramStyle,
+} from './im-ui-utils';
+
+export interface ImChatListProps {
+  readonly activeFolder: LocalImFolder;
+  readonly chats: readonly LocalImChat[];
+  readonly topicsByChatId: Readonly<Record<string, readonly LocalImTopic[]>>;
+  readonly selectedChatId: string | null;
+  readonly selectedTopicId: string | null;
+  readonly drilledForumChatId: string | null;
+  readonly loadingChats: boolean;
+  readonly loadingTopics: boolean;
+  readonly localDraftTextByScope: Readonly<Record<string, string>>;
+  readonly searchQuery: string;
+  readonly ftsMode: boolean;
+  readonly ftsLoading: boolean;
+  readonly ftsResults: readonly LocalImSearchResultItem[];
+  readonly ftsError: string | null;
+  readonly searchInputRef: RefObject<HTMLInputElement | null>;
+  readonly onChangeSearchQuery: (query: string) => void;
+  readonly onToggleFtsMode: (enabled: boolean) => void;
+  readonly onSelectChat: (chatId: string) => void | Promise<void>;
+  readonly onSelectTopic: (chatId: string, topicId: string) => void;
+  readonly onExitForumDrill: () => void;
+  readonly onSelectSearchResult: (item: LocalImSearchResultItem) => void | Promise<void>;
+  readonly onOpenCreateTopic: (chat: LocalImChat) => void;
+  readonly onTogglePinChat: (chat: LocalImChat) => void | Promise<void>;
+  readonly onToggleMuteChat: (chat: LocalImChat) => void | Promise<void>;
+  readonly onDeleteChat: (chat: LocalImChat) => void;
+  readonly onTogglePinTopic: (topic: LocalImTopic) => void | Promise<void>;
+  readonly onToggleCloseTopic: (topic: LocalImTopic) => void | Promise<void>;
+}
+
+function defaultAvatarLabel(chat: LocalImChat): string {
+  if (chat.avatarGlyph && chat.avatarGlyph.trim().length > 0) {
+    return chat.avatarGlyph.trim();
+  }
+  if (chat.kind === 'forum') return '#';
+  if (chat.kind === 'channel') return '◈';
+  return chat.title.trim().slice(0, 1).toUpperCase() || 'A';
+}
+
+function folderHeading(folder: LocalImFolder): string {
+  switch (folder) {
+    case 'all':
+      return '全部会话';
+    case 'chats':
+      return '助手对话';
+    case 'topics':
+      return '专题群组';
+    case 'channels':
+      return '推送频道';
+  }
+}
+
+export const ImChatList = memo(function ImChatList({
+  activeFolder,
+  chats,
+  topicsByChatId,
+  selectedChatId,
+  selectedTopicId,
+  drilledForumChatId,
+  loadingChats,
+  loadingTopics,
+  localDraftTextByScope,
+  searchQuery,
+  ftsMode,
+  ftsLoading,
+  ftsResults,
+  ftsError,
+  searchInputRef,
+  onChangeSearchQuery,
+  onToggleFtsMode,
+  onSelectChat,
+  onSelectTopic,
+  onExitForumDrill,
+  onSelectSearchResult,
+  onOpenCreateTopic,
+  onTogglePinChat,
+  onToggleMuteChat,
+  onDeleteChat,
+  onTogglePinTopic,
+  onToggleCloseTopic,
+}: ImChatListProps): ReactElement {
+  const drilledForum = useMemo(
+    () => (drilledForumChatId ? chats.find((c) => c.id === drilledForumChatId) ?? null : null),
+    [chats, drilledForumChatId],
+  );
+
+  const filteredChats = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const byFolder =
+      activeFolder === 'all' ? chats : chats.filter((chat) => chat.folder === activeFolder);
+    const matching =
+      q.length === 0 || ftsMode
+        ? byFolder
+        : byFolder.filter(
+            (chat) =>
+              chat.title.toLowerCase().includes(q) ||
+              (chat.subtitle ?? '').toLowerCase().includes(q) ||
+              (chat.lastMessagePreview ?? '').toLowerCase().includes(q),
+          );
+    return sortChatsTelegramStyle(matching);
+  }, [activeFolder, chats, ftsMode, searchQuery]);
+
+  const pinnedChats = useMemo(
+    () => filteredChats.filter((chat) => chat.pinnedRank > 0),
+    [filteredChats],
+  );
+  const regularChats = useMemo(
+    () => filteredChats.filter((chat) => chat.pinnedRank <= 0),
+    [filteredChats],
+  );
+
+  const drilledTopics = useMemo(() => {
+    if (!drilledForum) {
+      return [];
+    }
+    const raw = topicsByChatId[drilledForum.id] ?? [];
+    const q = searchQuery.trim().toLowerCase();
+    const filtered =
+      q.length === 0 || ftsMode
+        ? raw
+        : raw.filter(
+            (topic) =>
+              topic.title.toLowerCase().includes(q) ||
+              (topic.lastMessagePreview ?? '').toLowerCase().includes(q),
+          );
+    return sortTopicsTelegramStyle(filtered);
+  }, [drilledForum, ftsMode, searchQuery, topicsByChatId]);
+
+  const handleClearSearch = useCallback((): void => {
+    onChangeSearchQuery('');
+    onToggleFtsMode(false);
+  }, [onChangeSearchQuery, onToggleFtsMode]);
+
+  const renderChatRow = (chat: LocalImChat): ReactElement => {
+    const selected = selectedChatId === chat.id && !drilledForum;
+    const muted = isChatMuted(chat);
+    const scope = chatScopeKey(chat.id, null);
+    const draftText = (localDraftTextByScope[scope] ?? chat.draftText ?? '').trim();
+    const preview = formatImPlainPreview(chat.lastMessagePreview ?? '') || chat.subtitle || '暂无消息';
+    const protectedChat = isChatProtected(chat.id);
+    const timeText = formatImListTime(chat.lastMessageAt ?? chat.updatedAt);
+
+    return (
+      <div
+        key={chat.id}
+        role="button"
+        tabIndex={0}
+        aria-selected={selected}
+        onClick={() => onSelectChat(chat.id)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectChat(chat.id);
+          }
+        }}
+        className={`group relative flex cursor-pointer items-start gap-2.5 rounded-xl border px-2.5 py-2.5 transition-colors duration-150 ${
+          selected
+            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+            : 'border-transparent hover:bg-sf-recessed text-sf-text'
+        }`}
+      >
+        {/* Avatar + Live Running Dot */}
+        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--sf-border)] bg-sf-elevated text-xs font-semibold text-sf-text">
+          <span>{defaultAvatarLabel(chat)}</span>
+          {chat.isRunning ? (
+            <span
+              title="Agent 运行中"
+              className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg"
+            >
+              <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-65" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sf-emerald" />
+            </span>
+          ) : chat.hasPendingApproval ? (
+            <span
+              title="等待写入审批"
+              className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg"
+            >
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-sf-amber" />
+            </span>
+          ) : null}
+        </div>
+
+        {/* Center text */}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex min-w-0 items-center gap-1">
+              <span className="truncate text-xs font-semibold text-sf-text">{chat.title}</span>
+              {chat.kind === 'forum' ? (
+                <span className="shrink-0 rounded bg-sf-recessed px-1 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
+                  {chat.topicCount ?? (topicsByChatId[chat.id]?.length ?? 0)} 专题
+                </span>
+              ) : null}
+              {muted ? (
+                <span title="已静音" className="shrink-0 text-sf-muted">
+                  <CosmicIcon glyph="snoozeClock" size={11} />
+                </span>
+              ) : null}
+            </div>
+            <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">{timeText}</span>
+          </div>
+
+          <div className="mt-1 flex items-center justify-between gap-2">
+            {draftText.length > 0 ? (
+              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+                <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
+                {draftText}
+              </p>
+            ) : (
+              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+                {preview}
+              </p>
+            )}
+
+            <div className="flex shrink-0 items-center gap-1">
+              {chat.hasPendingApproval ? (
+                <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-sf-amber">
+                  待审批
+                </span>
+              ) : null}
+              {chat.unreadCount > 0 ? (
+                <span
+                  className={`flex h-4 min-w-[16px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold leading-none sf-tabular ${
+                    muted
+                      ? 'bg-sf-recessed text-sf-muted border border-[var(--sf-border)]'
+                      : 'bg-sf-accent text-sf-on-accent'
+                  }`}
+                >
+                  {chat.unreadCount > 99 ? '99+' : chat.unreadCount}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {/* Hover quick actions */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute right-2 top-1.5 hidden items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5 shadow-sm group-hover:flex"
+        >
+          <button
+            type="button"
+            title={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
+            aria-label={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
+            onClick={() => onTogglePinChat(chat)}
+            className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+          >
+            {chat.pinnedRank > 0 ? '取消置顶' : '置顶'}
+          </button>
+          <button
+            type="button"
+            title={muted ? '取消静音' : '静音 24 小时'}
+            aria-label={muted ? '取消静音' : '静音'}
+            onClick={() => onToggleMuteChat(chat)}
+            className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+          >
+            {muted ? '响铃' : '静音'}
+          </button>
+          {!protectedChat ? (
+            <button
+              type="button"
+              title="删除会话"
+              aria-label="删除会话"
+              onClick={() => onDeleteChat(chat)}
+              className="rounded p-0.5 text-sf-muted hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson"
+            >
+              <CosmicIcon glyph="trash" size={11} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section
+      aria-label={drilledForum ? `${drilledForum.title} 专题列表` : '会话列表'}
+      className="flex w-[280px] shrink-0 flex-col border-r border-[var(--sf-border-subtle)] bg-sf-surface overflow-hidden"
+    >
+      {/* Top Header + Search Bar */}
+      <div className="shrink-0 space-y-2 border-b border-[var(--sf-border-subtle)] px-3 py-2.5">
+        {drilledForum ? (
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onExitForumDrill}
+              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium text-sf-muted transition hover:bg-sf-recessed hover:text-sf-text"
+            >
+              <span>←</span>
+              <span className="truncate max-w-[130px] text-sf-text font-semibold">
+                {drilledForum.title}
+              </span>
+            </button>
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="plus"
+              onClick={() => onOpenCreateTopic(drilledForum)}
+            >
+              新建专题
+            </SpacefoldButton>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold tracking-tight text-sf-text">
+              {folderHeading(activeFolder)}
+            </h2>
+            <span className="text-[10.5px] text-sf-muted sf-tabular">
+              {filteredChats.length} 个会话
+            </span>
+          </div>
+        )}
+
+        {/* Search input with local / FTS5 mode switch */}
+        <div className="relative flex items-center">
+          <CosmicIcon
+            glyph="search"
+            size={13}
+            className="pointer-events-none absolute left-2.5 text-sf-muted"
+          />
+          <input
+            ref={searchInputRef}
+            type="search"
+            value={searchQuery}
+            onChange={(e) => onChangeSearchQuery(e.target.value)}
+            placeholder={ftsMode ? '全文搜索历史消息 (FTS5)…' : '搜索会话或切换全文检索 (⌘F)'}
+            aria-label="搜索会话或消息"
+            className="sf-input h-8 w-full rounded-xl pl-8 pr-16 text-xs"
+          />
+          <div className="absolute right-1.5 flex items-center gap-1">
+            {searchQuery.length > 0 ? (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={handleClearSearch}
+                className="rounded p-0.5 text-sf-muted hover:text-sf-text"
+              >
+                <CosmicIcon glyph="closeX" size={11} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              title={ftsMode ? '当前：全文消息搜索 (FTS5)，点击切回本地筛选' : '点击启用 FTS5 全文消息搜索'}
+              onClick={() => onToggleFtsMode(!ftsMode)}
+              className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
+                ftsMode
+                  ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
+                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
+              }`}
+            >
+              全文
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Scrollable Body: FTS5 Results OR Topic Drill-down OR Chat List */}
+      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        {ftsMode && searchQuery.trim().length > 0 ? (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1.5 py-0.5">
+              <span className="text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                FTS5 全文检索结果
+              </span>
+              {ftsLoading ? <SpacefoldOrb size={13} /> : null}
+            </div>
+            {ftsError ? (
+              <p className="rounded-xl border border-sf-crimson/20 bg-[var(--sf-crimson-soft)] px-2.5 py-2 text-[11px] text-sf-crimson">
+                {ftsError}
+              </p>
+            ) : !ftsLoading && ftsResults.length === 0 ? (
+              <EmptyErrorState
+                kind="empty"
+                variant="bare"
+                size="sm"
+                title="未找到匹配消息"
+                description={`未在历史消息中检索到「${searchQuery.trim()}」`}
+              />
+            ) : (
+              ftsResults.map((item) => (
+                <button
+                  key={`${item.chatId}-${item.topicId ?? ''}-${item.message.id}`}
+                  type="button"
+                  onClick={() => onSelectSearchResult(item)}
+                  className="w-full rounded-xl border border-transparent p-2.5 text-left transition-colors hover:border-[var(--sf-border)] hover:bg-sf-recessed"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[11.5px] font-semibold text-sf-text">
+                      {item.chatTitle}
+                      {item.topicTitle ? (
+                        <span className="ml-1 font-normal text-sf-muted">/ {item.topicTitle}</span>
+                      ) : null}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
+                      {formatImListTime(item.message.createdAt)}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-sf-muted">
+                    {formatImPlainPreview(item.snippet || item.message.textMd)}
+                  </p>
+                </button>
+              ))
+            )}
+          </div>
+        ) : drilledForum ? (
+          loadingTopics && drilledTopics.length === 0 ? (
+            <div className="space-y-2 p-1">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-14 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed"
+                />
+              ))}
+            </div>
+          ) : drilledTopics.length === 0 ? (
+            <EmptyErrorState
+              kind="empty"
+              variant="bare"
+              size="sm"
+              title="暂无专题"
+              description="在该 Forum 群组内新建专题，按任务隔离上下文。"
+              actions={
+                <SpacefoldButton
+                  variant="primary"
+                  size="xs"
+                  icon="plus"
+                  onClick={() => onOpenCreateTopic(drilledForum)}
+                >
+                  新建专题
+                </SpacefoldButton>
+              }
+            />
+          ) : (
+            drilledTopics.map((topic) => {
+              const active = selectedChatId === drilledForum.id && selectedTopicId === topic.id;
+              const scope = chatScopeKey(drilledForum.id, topic.id);
+              const draftText = (localDraftTextByScope[scope] ?? topic.draftText ?? '').trim();
+              const preview = formatImPlainPreview(topic.lastMessagePreview ?? '') || '暂无消息';
+              return (
+                <div
+                  key={topic.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-selected={active}
+                  onClick={() => onSelectTopic(drilledForum.id, topic.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectTopic(drilledForum.id, topic.id);
+                    }
+                  }}
+                  className={`group relative flex cursor-pointer items-start gap-2.5 rounded-xl border px-2.5 py-2.5 transition-colors duration-150 ${
+                    active
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-transparent hover:bg-sf-recessed text-sf-text'
+                  } ${topic.status === 'closed' ? 'opacity-65' : ''}`}
+                >
+                  <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated text-xs font-medium text-sf-text">
+                    <span>{topic.iconGlyph || '#'}</span>
+                    {topic.isRunning ? (
+                      <span className="absolute -bottom-0.5 -right-0.5 flex h-2.5 w-2.5 items-center justify-center rounded-full bg-sf-bg">
+                        <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-65" />
+                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sf-emerald" />
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate text-xs font-semibold text-sf-text">
+                        {topic.title}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
+                        {formatImListTime(topic.lastMessageAt ?? topic.updatedAt)}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2">
+                      {draftText ? (
+                        <p className="min-w-0 flex-1 truncate text-[11px] text-sf-muted">
+                          <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
+                          {draftText}
+                        </p>
+                      ) : (
+                        <p className="min-w-0 flex-1 truncate text-[11px] text-sf-muted">
+                          {topic.status === 'closed' ? '[已关闭] ' : ''}
+                          {preview}
+                        </p>
+                      )}
+                      {topic.unreadCount > 0 ? (
+                        <span className="flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full bg-sf-accent px-1.5 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular">
+                          {topic.unreadCount > 99 ? '99+' : topic.unreadCount}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-2 top-1.5 hidden items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5 shadow-sm group-hover:flex"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onTogglePinTopic(topic)}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+                    >
+                      {topic.pinnedRank > 0 ? '取消置顶' : '置顶'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onToggleCloseTopic(topic)}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+                    >
+                      {topic.status === 'closed' ? '重开' : '关闭'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )
+        ) : loadingChats && chats.length === 0 ? (
+          <div className="space-y-2 p-1" aria-label="正在加载会话列表">
+            {[0, 1, 2, 3, 4].map((idx) => (
+              <div
+                key={idx}
+                className="flex items-center gap-2.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5"
+              >
+                <div className="h-9 w-9 shrink-0 rounded-xl bg-sf-accent-soft" />
+                <div className="flex-1 space-y-1.5">
+                  <div className="h-3 w-24 rounded bg-sf-accent-soft" />
+                  <div className="h-2.5 w-36 rounded bg-sf-accent-soft" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : filteredChats.length === 0 ? (
+          <EmptyErrorState
+            kind="empty"
+            variant="bare"
+            size="sm"
+            title={searchQuery.trim() ? '无匹配会话' : '当前分组暂无会话'}
+            description={
+              searchQuery.trim()
+                ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
+                : '点击左侧「+」按钮新建独立助手对话或专题群组。'
+            }
+            actions={
+              searchQuery.trim() ? (
+                <SpacefoldButton variant="secondary" size="xs" onClick={handleClearSearch}>
+                  清除筛选
+                </SpacefoldButton>
+              ) : undefined
+            }
+          />
+        ) : (
+          <>
+            {pinnedChats.length > 0 ? (
+              <div className="space-y-0.5">
+                <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                  置顶
+                </p>
+                {pinnedChats.map(renderChatRow)}
+              </div>
+            ) : null}
+
+            {regularChats.length > 0 ? (
+              <div className="space-y-0.5">
+                {pinnedChats.length > 0 ? (
+                  <p className="px-2 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                    最近对话
+                  </p>
+                ) : null}
+                {regularChats.map(renderChatRow)}
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+    </section>
+  );
+});

@@ -1,0 +1,863 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  LocalImChat,
+  LocalImMessage,
+  LocalImPushEvent,
+  LocalImSessionRuntime,
+  LocalImStatus,
+  LocalImTopic,
+  SpacefoldDeskApi,
+  SpacefoldDeskImApi,
+} from '../../../shared/types';
+import { LocalImView } from './LocalImView';
+
+afterEach(() => {
+  cleanup();
+});
+
+const SAMPLE_SESSION: LocalImSessionRuntime = {
+  sessionKey: 'localim:dm:assistant:main',
+  backend: 'antigravity',
+  model: 'gemini-4-hydrogen',
+  effort: 'medium',
+  workspacePath: '/workspace/spacefold-desk',
+  personaKey: 'architect',
+  status: 'idle',
+  approvalState: 'none',
+  availableBackends: ['antigravity', 'codex'],
+  availableModels: {
+    antigravity: [
+      { slug: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', shortLabel: 'G4-H' },
+      { slug: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', shortLabel: 'Sonnet 5.5' },
+    ],
+    codex: [{ slug: 'gpt-5-codex', label: 'GPT-5 Codex', shortLabel: 'Codex' }],
+  },
+  availableEfforts: {
+    antigravity: ['low', 'medium', 'high'],
+    codex: ['low', 'medium', 'high', 'xhigh'],
+  },
+  cdAllowedRoots: ['/workspace/spacefold-desk', '/workspace/local-im-agent'],
+};
+
+const SAMPLE_CHATS: LocalImChat[] = [
+  {
+    id: 'assistant:main',
+    kind: 'dm',
+    title: '主助手',
+    subtitle: '全能本地 Agent',
+    avatarGlyph: '✦',
+    folder: 'chats',
+    pinnedRank: 100,
+    mutedUntil: null,
+    defaultBackend: 'antigravity',
+    defaultModel: 'gemini-4-hydrogen',
+    defaultEffort: 'medium',
+    workspacePath: '/workspace/spacefold-desk',
+    personaKey: 'architect',
+    sessionKey: 'localim:dm:assistant:main',
+    unreadCount: 2,
+    readSeq: 1,
+    lastSeq: 3,
+    lastMessagePreview: '请审批写入操作',
+    lastMessageAt: '2026-12-08T10:05:00.000Z',
+    draftText: null,
+    draftReplyToId: null,
+    isRunning: false,
+    hasPendingApproval: true,
+    createdAt: '2026-12-08T09:00:00.000Z',
+    updatedAt: '2026-12-08T10:05:00.000Z',
+  },
+  {
+    id: 'forum:proj',
+    kind: 'forum',
+    title: '研发专题组',
+    subtitle: '多专题并行',
+    avatarGlyph: '#',
+    folder: 'topics',
+    pinnedRank: 0,
+    mutedUntil: null,
+    unreadCount: 1,
+    readSeq: 0,
+    lastSeq: 1,
+    lastMessagePreview: '专题更新',
+    lastMessageAt: '2026-12-08T09:50:00.000Z',
+    draftText: null,
+    draftReplyToId: null,
+    isRunning: false,
+    hasPendingApproval: false,
+    topicCount: 1,
+    createdAt: '2026-12-08T09:00:00.000Z',
+    updatedAt: '2026-12-08T09:50:00.000Z',
+  },
+  {
+    id: 'channel:alerts',
+    kind: 'channel',
+    title: '系统告警',
+    subtitle: '主动推送',
+    avatarGlyph: '◈',
+    folder: 'channels',
+    pinnedRank: 50,
+    mutedUntil: null,
+    unreadCount: 0,
+    readSeq: 1,
+    lastSeq: 1,
+    lastMessagePreview: '一切正常',
+    lastMessageAt: '2026-12-08T09:30:00.000Z',
+    draftText: null,
+    draftReplyToId: null,
+    isRunning: false,
+    hasPendingApproval: false,
+    createdAt: '2026-12-08T09:00:00.000Z',
+    updatedAt: '2026-12-08T09:30:00.000Z',
+  },
+];
+
+const SAMPLE_TOPICS: LocalImTopic[] = [
+  {
+    id: 'topic-1',
+    chatId: 'forum:proj',
+    title: '网关性能优化',
+    iconGlyph: '⚡',
+    status: 'open',
+    pinnedRank: 10,
+    sessionKey: 'localim:topic:topic-1',
+    unreadCount: 1,
+    readSeq: 0,
+    lastSeq: 1,
+    lastMessagePreview: '延迟降至 12ms',
+    lastMessageAt: '2026-12-08T09:50:00.000Z',
+    draftText: null,
+    draftReplyToId: null,
+    isRunning: false,
+    hasPendingApproval: false,
+    createdAt: '2026-12-08T09:00:00.000Z',
+    updatedAt: '2026-12-08T09:50:00.000Z',
+  },
+];
+
+const SAMPLE_MESSAGES: LocalImMessage[] = [
+  {
+    id: 'msg-1',
+    seq: 1,
+    chatId: 'assistant:main',
+    topicId: null,
+    clientMsgId: 'c-1',
+    senderRole: 'user',
+    senderName: '我',
+    msgKind: 'text',
+    textMd: '请重构登录模块并给出 diff',
+    card: null,
+    replyToId: null,
+    replyTo: null,
+    attachments: [],
+    reactionState: 'done',
+    status: 'final',
+    createdAt: '2026-12-08T10:00:00.000Z',
+    editedAt: null,
+  },
+  {
+    id: 'msg-2',
+    seq: 2,
+    chatId: 'assistant:main',
+    topicId: null,
+    clientMsgId: null,
+    senderRole: 'assistant',
+    senderName: '主助手',
+    msgKind: 'approval',
+    textMd: '已完成分析，详见 [架构说明](file:///workspace/spacefold-desk/README.md)。准备写入补丁：',
+    card: {
+      traceSteps: [
+        { id: 't1', title: 'read_file src/auth.ts', status: 'complete', durationSeconds: 0.4 },
+        { id: 't2', title: 'grep_search loginHandler', status: 'complete', durationSeconds: 0.2 },
+      ],
+      footerText: 'G4-H · 1.4s · 1.2k tok',
+      approval: {
+        sessionKey: 'localim:dm:assistant:main',
+        status: 'pending',
+      },
+      retryKey: 'retry-2',
+    },
+    replyToId: 'msg-1',
+    replyTo: {
+      id: 'msg-1',
+      senderRole: 'user',
+      senderName: '我',
+      preview: '请重构登录模块并给出 diff',
+    },
+    attachments: [],
+    reactionState: null,
+    status: 'final',
+    createdAt: '2026-12-08T10:02:00.000Z',
+    editedAt: null,
+  },
+];
+
+function createImTestHarness(options?: { readonly connected?: boolean }) {
+  const connected = options?.connected ?? true;
+  const listeners = new Set<(event: LocalImPushEvent) => void>();
+
+  const status: LocalImStatus = {
+    connected,
+    enabled: true,
+    url: 'http://127.0.0.1:3890',
+    hasToken: true,
+    version: '1.0.0',
+    latestPts: 10,
+    unreadTotal: 3,
+    activeRunsCount: 0,
+    error: connected ? null : 'ECONNREFUSED 127.0.0.1:3890',
+    defaultBackend: 'antigravity',
+    defaultModel: 'gemini-4-hydrogen',
+    defaultEffort: 'medium',
+  };
+
+  const imApi: SpacefoldDeskImApi = {
+    getStatus: vi.fn(async () => status),
+    reconnect: vi.fn(async () => ({ ...status, connected: true, error: null })),
+    updateConfig: vi.fn(async () => ({ ok: true as const, status })),
+    sync: vi.fn(async () => ({
+      ok: true as const,
+      latestPts: 10,
+      fullResyncRequired: false,
+      events: [],
+    })),
+    listChats: vi.fn(async () => ({
+      ok: true as const,
+      latestPts: 10,
+      chats: [...SAMPLE_CHATS],
+    })),
+    createChat: vi.fn(async (input) => ({
+      ok: true as const,
+      pts: 11,
+      chat: {
+        ...SAMPLE_CHATS[0]!,
+        id: 'dm:custom-1',
+        kind: input.kind,
+        title: input.title,
+        folder: input.kind === 'forum' ? ('topics' as const) : ('chats' as const),
+        pinnedRank: 0,
+        unreadCount: 0,
+        hasPendingApproval: false,
+      },
+    })),
+    patchChat: vi.fn(async (input) => {
+      const target = SAMPLE_CHATS.find((c) => c.id === input.chatId) ?? SAMPLE_CHATS[0]!;
+      return {
+        ok: true as const,
+        pts: 12,
+        chat: { ...target, pinnedRank: input.pinnedRank ?? target.pinnedRank },
+      };
+    }),
+    deleteChat: vi.fn(async () => ({ ok: true as const, pts: 13 })),
+    listTopics: vi.fn(async () => ({ ok: true as const, topics: [...SAMPLE_TOPICS] })),
+    createTopic: vi.fn(async (input) => ({
+      ok: true as const,
+      pts: 14,
+      topic: {
+        ...SAMPLE_TOPICS[0]!,
+        id: 'topic-new',
+        chatId: input.chatId,
+        title: input.title,
+        unreadCount: 0,
+      },
+    })),
+    patchTopic: vi.fn(async (input) => ({
+      ok: true as const,
+      pts: 15,
+      topic: { ...SAMPLE_TOPICS[0]!, id: input.topicId, status: input.status ?? 'open' },
+    })),
+    getSession: vi.fn(async () => ({ ok: true as const, session: SAMPLE_SESSION })),
+    getMessages: vi.fn(async () => ({
+      ok: true as const,
+      messages: [...SAMPLE_MESSAGES],
+      hasMore: false,
+      latestPts: 10,
+      session: SAMPLE_SESSION,
+    })),
+    sendMessage: vi.fn(async (input) => ({
+      ok: true as const,
+      deduplicated: false,
+      pts: 16,
+      message: {
+        id: 'msg-sent-16',
+        seq: 16,
+        chatId: input.chatId,
+        topicId: input.topicId ?? null,
+        clientMsgId: input.clientMsgId,
+        senderRole: 'user' as const,
+        senderName: '我',
+        msgKind: 'text' as const,
+        textMd: input.text,
+        card: null,
+        replyToId: input.replyToId ?? null,
+        replyTo: null,
+        attachments: [],
+        reactionState: 'queued' as const,
+        status: 'sent' as const,
+        createdAt: '2026-12-08T10:10:00.000Z',
+        editedAt: null,
+      },
+    })),
+    sendAction: vi.fn(async (input) => ({
+      ok: true as const,
+      pts: 17,
+      session:
+        input.action.type === 'model_select' && input.action.model
+          ? { ...SAMPLE_SESSION, backend: input.action.backend, model: input.action.model }
+          : SAMPLE_SESSION,
+      updatedMessage:
+        input.action.type === 'approval'
+          ? {
+              ...SAMPLE_MESSAGES[1]!,
+              card: {
+                ...SAMPLE_MESSAGES[1]!.card,
+                approval: {
+                  sessionKey: SAMPLE_SESSION.sessionKey,
+                  status: input.action.approved ? ('approved' as const) : ('rejected' as const),
+                  decidedAt: '2026-12-08T10:11:00.000Z',
+                },
+              },
+            }
+          : undefined,
+    })),
+    markRead: vi.fn(async () => ({ ok: true as const, unreadCount: 0, pts: 18 })),
+    saveDraft: vi.fn(async () => ({ ok: true as const, pts: 19 })),
+    uploadAttachment: vi.fn(async (input) => ({
+      ok: true as const,
+      attachment: {
+        id: 'att-1',
+        kind: 'image' as const,
+        name: input.name,
+        mimeType: input.mimeType,
+        sizeBytes: 128,
+        url: '/api/im/v1/attachments/att-1',
+      },
+    })),
+    pickAndUploadAttachments: vi.fn(async () => ({ canceled: true as const })),
+    getAttachmentData: vi.fn(async () => ({
+      ok: true as const,
+      dataUrl: 'data:image/png;base64,AAAA',
+      mimeType: 'image/png',
+      name: 'shot.png',
+      sizeBytes: 128,
+    })),
+    search: vi.fn(async () => ({
+      ok: true as const,
+      results: [
+        {
+          message: SAMPLE_MESSAGES[0]!,
+          chatId: 'assistant:main',
+          chatTitle: '主助手',
+          topicId: null,
+          topicTitle: null,
+          snippet: '请重构登录模块并给出 diff',
+        },
+      ],
+    })),
+    readLocalFilePreview: vi.fn(async (filePath) => ({
+      ok: true as const,
+      path: filePath,
+      name: 'README.md',
+      language: 'markdown',
+      content: '# Spacefold Desk\n\n本地 Agent IM 文档预览。',
+      truncated: false,
+      sizeBytes: 42,
+    })),
+    revealLocalFile: vi.fn(async () => ({ ok: true as const })),
+    onEvent: vi.fn((listener: (event: LocalImPushEvent) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }),
+  };
+
+  const api = {
+    im: imApi,
+    copyToClipboard: vi.fn(async () => ({ ok: true as const })),
+    openExternalUrl: vi.fn(async () => ({ ok: true as const })),
+  } as unknown as SpacefoldDeskApi;
+
+  return {
+    api,
+    imApi,
+    emit: (event: LocalImPushEvent) => {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    },
+  };
+}
+
+describe('LocalImView', () => {
+  it('renders Disconnected/Offline state with 1-click reconnect & settings navigation', async () => {
+    const harness = createImTestHarness({ connected: false });
+    const onOpenSettings = vi.fn();
+    const onNotify = vi.fn();
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('未连接到本地 Agent IM 引擎')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '前往设置配置' }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '立即重连' }));
+    await waitFor(() => {
+      expect(harness.imApi.reconnect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('renders 3-column Telegram UI, trace accordion, write-approval action, file:/// modal, context switcher, and slash commands', async () => {
+    const harness = createImTestHarness({ connected: true });
+    const onNotify = vi.fn();
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Wait for chats & initial assistant:main messages to load
+    await waitFor(() => {
+      expect(screen.getByText('已思考 · 工具 2 步')).toBeInTheDocument();
+    });
+
+    // 1. Expand trace accordion
+    fireEvent.click(screen.getByRole('button', { name: /已思考 · 工具 2 步/ }));
+    expect(screen.getByText('read_file src/auth.ts')).toBeInTheDocument();
+
+    // 2. Click file:/// chip -> opens in-app ImFilePreviewModal
+    fireEvent.click(screen.getByRole('button', { name: '架构说明' }));
+    await waitFor(() => {
+      expect(harness.imApi.readLocalFilePreview).toHaveBeenCalledWith(
+        '/workspace/spacefold-desk/README.md',
+      );
+      expect(screen.getByText('本地 Agent IM 文档预览。')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '关闭弹窗' }));
+
+    // 3. Approve Write-Approval card -> calls sendAction({ type: 'approval', approved: true })
+    fireEvent.click(screen.getByRole('button', { name: '批准执行' }));
+    await waitFor(() => {
+      expect(harness.imApi.sendAction).toHaveBeenCalledWith({
+        chatId: 'assistant:main',
+        action: {
+          type: 'approval',
+          approved: true,
+          messageId: 'msg-2',
+          topicId: undefined,
+        },
+      });
+    });
+
+    // 4. Open Live Session Context Pill popover -> switch model
+    fireEvent.click(screen.getByRole('button', { name: /Antigravity · G4-H/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Claude Sonnet 5.5' }));
+    await waitFor(() => {
+      expect(harness.imApi.sendAction).toHaveBeenCalledWith({
+        chatId: 'assistant:main',
+        action: {
+          type: 'model_select',
+          backend: 'antigravity',
+          model: 'claude-sonnet-5-5',
+          switchBackend: false,
+          topicId: undefined,
+        },
+      });
+    });
+
+    // 5. Slash command palette + message send
+    const textarea = screen.getByLabelText('发送消息输入框');
+    fireEvent.change(textarea, { target: { value: '/sta', selectionStart: 4 } });
+    expect(screen.getByRole('listbox', { name: '斜杠命令补全' })).toBeInTheDocument();
+    fireEvent.keyDown(textarea, { key: 'Tab' });
+    expect((textarea as HTMLTextAreaElement).value).toBe('/status');
+
+    // Send via Enter
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(harness.imApi.sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: 'assistant:main',
+          text: '/status',
+        }),
+      );
+    });
+
+    // 6. Live SSE streaming frame renders smoothly
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'assistant:main',
+          topicId: null,
+          messageId: 'msg-stream-99',
+          textMd: '实时流式输出中…',
+          status: 'streaming',
+          activeTool: 'run_tests',
+        },
+      });
+    });
+    expect(screen.getByText('实时流式输出中…')).toBeInTheDocument();
+    expect(screen.getByText('执行 run_tests…')).toBeInTheDocument();
+  });
+
+  it('supports Forum topic drill-down and creating a new Assistant DM', async () => {
+    const harness = createImTestHarness({ connected: true });
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('研发专题组')).toBeInTheDocument();
+    });
+
+    // Click Forum group -> drills into topics list and selects first topic
+    fireEvent.click(screen.getByText('研发专题组'));
+    await waitFor(() => {
+      expect(harness.imApi.listTopics).toHaveBeenCalledWith('forum:proj');
+      expect(screen.getByRole('heading', { name: '网关性能优化' })).toBeInTheDocument();
+    });
+
+    // Click + 新建 button -> create Assistant DM
+    fireEvent.click(screen.getByRole('button', { name: '新建助手对话或专题群组' }));
+    fireEvent.change(screen.getByLabelText(/^标题/), { target: { value: 'Rust 专家' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建助手对话' }));
+
+    await waitFor(() => {
+      expect(harness.imApi.createChat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'dm',
+          title: 'Rust 专家',
+        }),
+      );
+    });
+  });
+
+  it('preserves unsent drafts across chat switches and supports quote-reply & FTS5 search', async () => {
+    const harness = createImTestHarness({ connected: true });
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('已思考 · 工具 2 步')).toBeInTheDocument();
+    });
+
+    // Type draft in assistant:main
+    const textarea = screen.getByLabelText('发送消息输入框');
+    fireEvent.change(textarea, { target: { value: '草稿不丢失测试', selectionStart: 7 } });
+
+    // Switch to channel:alerts -> flushes draft for assistant:main
+    fireEvent.click(screen.getByText('系统告警'));
+    await waitFor(() => {
+      expect(harness.imApi.saveDraft).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: 'assistant:main',
+          text: '草稿不丢失测试',
+        }),
+      );
+    });
+    expect((screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement).value).toBe('');
+
+    // Switch back to assistant:main -> draft restored from parent ref cache
+    fireEvent.click(screen.getAllByText('主助手')[0]!);
+    await waitFor(() => {
+      expect((screen.getByLabelText('发送消息输入框') as HTMLTextAreaElement).value).toBe(
+        '草稿不丢失测试',
+      );
+    });
+
+    // Enable FTS5 backend search mode and search
+    fireEvent.click(screen.getByRole('button', { name: '全文' }));
+    fireEvent.change(screen.getByLabelText('搜索会话或消息'), { target: { value: '重构登录' } });
+    await waitFor(() => {
+      expect(harness.imApi.search).toHaveBeenCalledWith({ q: '重构登录', limit: 30 });
+    });
+  });
+
+  it('U1/U2/U4/U5/U6/m5: enforces pts cursor safety, live reaction/topic upserts, fast-switch guard, merge load, quick-prompt mutex, and getStatus error recovery', async () => {
+    // Part A: m5 — getStatus rejection renders reconnect screen
+    const failingHarness = createImTestHarness({ connected: true });
+    vi.mocked(failingHarness.imApi.getStatus).mockRejectedValueOnce(new Error('IPC timeout'));
+    render(
+      <LocalImView
+        api={failingHarness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '立即重连' })).toBeInTheDocument();
+    });
+    cleanup();
+
+    // Part B: U1 + U2 + U4 + U5
+    const harness = createImTestHarness({ connected: true });
+    let resolveDelayedTopics: ((val: { ok: true; topics: LocalImTopic[] }) => void) | null = null;
+    vi.mocked(harness.imApi.listTopics).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedTopics = resolve;
+        }),
+    );
+    // getMessages returns latestPts=25 (> listChats latestPts=10)
+    vi.mocked(harness.imApi.getMessages).mockResolvedValue({
+      ok: true,
+      messages: [...SAMPLE_MESSAGES],
+      hasMore: false,
+      latestPts: 25,
+      session: SAMPLE_SESSION,
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('已思考 · 工具 2 步')).toBeInTheDocument();
+    });
+
+    // U1: HTTP getMessages latestPts=25 MUST NOT have advanced cursor past 10 -> im_ready(25) triggers sync(10)
+    act(() => {
+      harness.emit({ type: 'im_ready', latestPts: 25 });
+    });
+    await waitFor(() => {
+      expect(harness.imApi.sync).toHaveBeenCalledWith(10);
+    });
+
+    // U2: live message_reaction updates tick on msg-1 (done -> working 👀)
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 11,
+          eventType: 'message_reaction',
+          chatId: 'assistant:main',
+          topicId: null,
+          payload: { messageId: 'msg-1', reactionState: 'working' },
+        },
+      });
+    });
+    expect(screen.getByLabelText('Agent 正在处理')).toHaveTextContent('👀');
+
+    // U2: chat_upserted & topic_upserted update sidebar live
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 12,
+          eventType: 'chat_upserted',
+          chatId: 'dm:live',
+          topicId: null,
+          payload: {
+            chat: {
+              ...SAMPLE_CHATS[0]!,
+              id: 'dm:live',
+              title: '实时新增助手',
+              pinnedRank: 0,
+              unreadCount: 0,
+              hasPendingApproval: false,
+            },
+          },
+        },
+      });
+    });
+    expect(screen.getByText('实时新增助手')).toBeInTheDocument();
+
+    // U4: Fast switch — click Forum (topics pending), exit drill-down & immediately click channel:alerts before topics resolve
+    fireEvent.click(screen.getByText('研发专题组'));
+    fireEvent.click(screen.getByRole('button', { name: /←/ }));
+    fireEvent.click(screen.getByText('系统告警'));
+    await act(async () => {
+      resolveDelayedTopics?.({ ok: true, topics: [...SAMPLE_TOPICS] });
+      await Promise.resolve();
+    });
+    // Header MUST stay on 系统告警, never hijacked by 研发专题组's topic
+    expect(screen.getByRole('heading', { name: '系统告警' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '网关性能优化' })).not.toBeInTheDocument();
+
+    // U5: Concurrent SSE message_created arriving while getMessages is in flight MUST NOT be dropped
+    let resolveInFlightMessages:
+      | ((val: {
+          ok: true;
+          messages: LocalImMessage[];
+          hasMore: boolean;
+          latestPts: number;
+          session: LocalImSessionRuntime;
+        }) => void)
+      | null = null;
+    vi.mocked(harness.imApi.getMessages).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlightMessages = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByText('实时新增助手'));
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 13,
+          eventType: 'message_created',
+          chatId: 'dm:live',
+          topicId: null,
+          payload: {
+            message: {
+              ...SAMPLE_MESSAGES[0]!,
+              id: 'msg-live-sse-99',
+              seq: 99,
+              chatId: 'dm:live',
+              senderRole: 'assistant',
+              textMd: '并发到达的 SSE 实时消息',
+            },
+          },
+        },
+      });
+    });
+    await act(async () => {
+      resolveInFlightMessages?.({
+        ok: true,
+        messages: [
+          {
+            ...SAMPLE_MESSAGES[0]!,
+            id: 'msg-live-old-1',
+            seq: 1,
+            chatId: 'dm:live',
+            textMd: '较早的历史消息',
+          },
+        ],
+        hasMore: false,
+        latestPts: 13,
+        session: SAMPLE_SESSION,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('并发到达的 SSE 实时消息')).toBeInTheDocument();
+    expect(screen.getByText('较早的历史消息')).toBeInTheDocument();
+
+    // Verify streamed assistant reply in a non-active chat STILL increments unread when canonical message_created arrives
+    act(() => {
+      harness.emit({
+        type: 'im_stream',
+        frame: {
+          chatId: 'channel:alerts',
+          topicId: null,
+          messageId: 'msg-alert-stream-1',
+          textMd: '后台流式告警…',
+          status: 'streaming',
+        },
+      });
+    });
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 14,
+          eventType: 'message_created',
+          chatId: 'channel:alerts',
+          topicId: null,
+          payload: {
+            message: {
+              ...SAMPLE_MESSAGES[0]!,
+              id: 'msg-alert-stream-1',
+              seq: 2,
+              chatId: 'channel:alerts',
+              senderRole: 'assistant',
+              status: 'final',
+              textMd: '后台流式告警已完成',
+            },
+          },
+        },
+      });
+    });
+    // channel:alerts unread badge went from 0 -> 1 despite prior im_stream placeholder
+    const alertRow = screen.getByText('系统告警').closest('[role="button"]');
+    expect(alertRow).toHaveTextContent('1');
+  });
+
+  it('U6: quick prompt buttons obey sendingScopes mutex and do not double-send', async () => {
+    const harness = createImTestHarness({ connected: true });
+    vi.mocked(harness.imApi.getMessages).mockResolvedValue({
+      ok: true,
+      messages: [],
+      hasMore: false,
+      latestPts: 10,
+      session: SAMPLE_SESSION,
+    });
+    let resolveSend: (() => void) | null = null;
+    vi.mocked(harness.imApi.sendMessage).mockImplementation(
+      (input) =>
+        new Promise((resolve) => {
+          resolveSend = () =>
+            resolve({
+              ok: true,
+              deduplicated: false,
+              pts: 16,
+              message: {
+                ...SAMPLE_MESSAGES[0]!,
+                id: 'msg-qp-1',
+                seq: 16,
+                clientMsgId: input.clientMsgId,
+                textMd: input.text,
+              },
+            });
+        }),
+    );
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '/status' })).toBeInTheDocument();
+    });
+
+    const btn = screen.getByRole('button', { name: '/status' });
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+
+    expect(harness.imApi.sendMessage).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveSend?.();
+      await Promise.resolve();
+    });
+  });
+});

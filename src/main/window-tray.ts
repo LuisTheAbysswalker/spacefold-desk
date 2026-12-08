@@ -16,6 +16,7 @@ import {
   createEmptySlackCounts,
   type AgyPushEvent,
   type DesktopUpdatePushEvent,
+  type LocalImPushEvent,
   type MobileBridgePushEvent,
   type MobileDropFileAction,
   type MobileDropItem,
@@ -188,11 +189,21 @@ export class WindowTrayController {
       | SlackPushEvent
       | MobileBridgePushEvent
       | AgyPushEvent
-      | DesktopUpdatePushEvent,
+      | DesktopUpdatePushEvent
+      | LocalImPushEvent,
   ): void {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       this.mainWindow.webContents.send(channel, payload);
     }
+  }
+
+  isMainWindowFocused(): boolean {
+    return Boolean(
+      this.mainWindow &&
+        !this.mainWindow.isDestroyed() &&
+        this.mainWindow.isVisible() &&
+        this.mainWindow.isFocused(),
+    );
   }
 
   showAndFocusWindow(): void {
@@ -360,6 +371,33 @@ export class WindowTrayController {
       title,
       body,
       silent: true,
+    });
+    notification.show();
+  }
+
+  showLocalImNotification(options: {
+    readonly title: string;
+    readonly body: string;
+    readonly chatId: string;
+    readonly topicId?: string | null;
+    readonly messageId?: string | null;
+  }): void {
+    if (this.isMainWindowFocused() || !Notification.isSupported()) {
+      return;
+    }
+    const notification = new Notification({
+      title: options.title,
+      body: options.body,
+      silent: false,
+    });
+    notification.on('click', () => {
+      this.showAndFocusWindow();
+      this.sendToRenderer(IPC_CHANNELS.IM_EVENT, {
+        type: 'im_navigate',
+        chatId: options.chatId,
+        topicId: options.topicId ?? null,
+        messageId: options.messageId ?? null,
+      });
     });
     notification.show();
   }

@@ -6,6 +6,7 @@ import {
   globalShortcut,
   nativeImage,
   powerSaveBlocker,
+  safeStorage,
   shell,
   systemPreferences,
 } from 'electron';
@@ -28,6 +29,7 @@ import { AgyAcpBridgeService } from './services/agy-acp-bridge';
 import { AgyAssistService } from './services/agy-assist';
 import { AgyDesktopHistoryService } from './services/agy-desktop-history';
 import { DesktopUpdateService } from './services/desktop-updater';
+import { LocalImBridgeService } from './services/local-im-bridge';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
 import {
@@ -188,6 +190,7 @@ export class MainServiceContainer {
   macPowerControl: MacPowerControl | null = null;
   mobileCompanionServer: MobileCompanionServer | null = null;
   desktopUpdateService: DesktopUpdateService | null = null;
+  localImBridge: LocalImBridgeService | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -214,7 +217,7 @@ export class MainServiceContainer {
     this.resourcesPath = options.resourcesPath;
     this.userDataPath = options.userDataPath;
     this.windowTray = options.windowTray;
-    this.preferencesStore = new PreferencesStore(options.userDataPath);
+    this.preferencesStore = new PreferencesStore(options.userDataPath, { safeStorage });
 
     this.slackInboxService = new SlackInboxService({
       store: () => this.slackStore,
@@ -303,6 +306,7 @@ export class MainServiceContainer {
   handleSystemResume(): void {
     this.tailscaleService?.invalidateStatusCache();
     this.slackListener?.handleSystemResume();
+    this.localImBridge?.handleSystemResume();
     if (this.mobileCompanionServer?.getStatus().enabled) {
       void this.mobileCompanionServer.handleSystemResume().catch(() => undefined);
     }
@@ -363,6 +367,10 @@ export class MainServiceContainer {
     if (this.mobileCompanionServer?.getStatus().enabled) {
       void this.mobileCompanionServer.reconcile().catch(() => undefined);
     }
+  }
+
+  startLocalImBridge(): void {
+    void this.localImBridge?.start().catch(() => undefined);
   }
 
   async triggerSendClipboardToMobile(): Promise<void> {
@@ -592,6 +600,19 @@ export class MainServiceContainer {
       getMacName: () => this.mobileCompanionServer?.getStatus().macName ?? '',
     });
 
+    this.localImBridge = new LocalImBridgeService({
+      enabled: initialPrefs.localImEnabled,
+      url: initialPrefs.localImUrl,
+      loadToken: () => this.preferencesStore.getLocalImToken(),
+      onEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.IM_EVENT, event);
+        this.mobileCompanionServer?.broadcastImEvent(event);
+      },
+      onNotification: (notice) => {
+        this.windowTray.showLocalImNotification(notice);
+      },
+    });
+
     this.mobileCompanionServer = new MobileCompanionServer({
       userDataPath: this.userDataPath,
       dropStore,
@@ -599,6 +620,7 @@ export class MainServiceContainer {
       macPowerControl: this.macPowerControl,
       agyAcpBridge: this.agyAcpBridge,
       agyDesktopHistory: this.agyDesktopHistory,
+      localImBridge: this.localImBridge,
       clipboardAdapter: createElectronClipboardAdapter(),
       openExternalUrl: (url) => shell.openExternal(url),
       onBridgeEvent: (event) => {
@@ -701,6 +723,7 @@ export class MainServiceContainer {
     }
 
     this.agyAcpBridge?.dispose();
+    this.localImBridge?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
@@ -729,6 +752,7 @@ export class MainServiceContainer {
     globalShortcut.unregisterAll();
     void this.mobileCompanionServer?.dispose();
     this.agyAcpBridge?.dispose();
+    this.localImBridge?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();

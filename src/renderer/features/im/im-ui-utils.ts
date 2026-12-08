@@ -1,0 +1,597 @@
+import type {
+  LocalImAttachment,
+  LocalImBackend,
+  LocalImChat,
+  LocalImEffort,
+  LocalImFolder,
+  LocalImMessage,
+  LocalImQuotedMessage,
+  LocalImStreamFrame,
+  LocalImTopic,
+  SpacefoldDeskImApi,
+} from '../../../shared/local-im-types';
+import type { CosmicGlyph } from '../../components/ui';
+import { formatRelativeTime } from '../../lib/bridge';
+
+export interface ImFolderSpec {
+  readonly id: LocalImFolder;
+  readonly label: string;
+  readonly glyph: CosmicGlyph;
+  readonly description: string;
+}
+
+export const IM_FOLDERS: readonly ImFolderSpec[] = [
+  { id: 'all', label: '全部', glyph: 'agentIm', description: '全部会话与推送频道' },
+  { id: 'chats', label: '对话', glyph: 'sparkle', description: '独立助手私聊对话' },
+  { id: 'topics', label: '专题', glyph: 'stellarVault', description: '多专题 Forum 群组' },
+  { id: 'channels', label: '推送', glyph: 'broadcastScreen', description: '早报、告警、定时与情报推送' },
+];
+
+export const IM_EFFORT_LABELS: Readonly<Record<LocalImEffort, string>> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+  ultra: '极致',
+};
+
+export const IM_BACKEND_LABELS: Readonly<Record<LocalImBackend, string>> = {
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+};
+
+export function chatScopeKey(chatId: string, topicId?: string | null): string {
+  return `${chatId}::${topicId ?? ''}`;
+}
+
+export function isChatProtected(chatId: string): boolean {
+  return chatId === 'assistant:main' || chatId.startsWith('channel:');
+}
+
+export function isChatMuted(chat: Pick<LocalImChat, 'mutedUntil'>, nowMs: number = Date.now()): boolean {
+  return chat.mutedUntil !== null && chat.mutedUntil > nowMs;
+}
+
+export function parseIsoMs(iso?: string | null): number {
+  if (!iso) {
+    return 0;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function formatImListTime(iso?: string | null, nowMs: number = Date.now()): string {
+  const ms = parseIsoMs(iso);
+  if (ms <= 0) {
+    return '';
+  }
+  return formatRelativeTime(ms, nowMs);
+}
+
+export function formatImClock(iso?: string | null): string {
+  const ms = parseIsoMs(iso);
+  if (ms <= 0) {
+    return '';
+  }
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatImDayLabel(iso?: string | null, nowMs: number = Date.now()): string {
+  const ms = parseIsoMs(iso);
+  if (ms <= 0) {
+    return '';
+  }
+  const d = new Date(ms);
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return '今天';
+  }
+  const yesterday = new Date(nowMs - 86_400_000);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate();
+  if (isYesterday) {
+    return '昨天';
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${mm}月${dd}日`;
+  }
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function sortChatsTelegramStyle(chats: readonly LocalImChat[]): LocalImChat[] {
+  return [...chats].sort((a, b) => {
+    const pinDiff = (b.pinnedRank || 0) - (a.pinnedRank || 0);
+    if (pinDiff !== 0) {
+      return pinDiff;
+    }
+    const timeA = Math.max(parseIsoMs(a.lastMessageAt), parseIsoMs(a.updatedAt));
+    const timeB = Math.max(parseIsoMs(b.lastMessageAt), parseIsoMs(b.updatedAt));
+    if (timeB !== timeA) {
+      return timeB - timeA;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function sortTopicsTelegramStyle(topics: readonly LocalImTopic[]): LocalImTopic[] {
+  return [...topics].sort((a, b) => {
+    // Open topics above closed unless pinned
+    const pinDiff = (b.pinnedRank || 0) - (a.pinnedRank || 0);
+    if (pinDiff !== 0) {
+      return pinDiff;
+    }
+    if (a.status !== b.status) {
+      return a.status === 'open' ? -1 : 1;
+    }
+    const timeA = Math.max(parseIsoMs(a.lastMessageAt), parseIsoMs(a.updatedAt));
+    const timeB = Math.max(parseIsoMs(b.lastMessageAt), parseIsoMs(b.updatedAt));
+    if (timeB !== timeA) {
+      return timeB - timeA;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export interface DeliveryTickSpec {
+  readonly symbol: string;
+  readonly label: string;
+  readonly toneClass: string;
+}
+
+/**
+ * Five-state delivery & agent reaction ticks for outgoing user messages:
+ * sending -> ⏱
+ * failed/error -> !
+ * queued -> 🫡
+ * working -> 👀
+ * done -> ✓✓
+ * sent/final -> ✓
+ */
+export function resolveDeliveryTick(message: LocalImMessage): DeliveryTickSpec | null {
+  if (message.senderRole !== 'user') {
+    return null;
+  }
+  if (message.status === 'sending') {
+    return { symbol: '⏱', label: '发送中', toneClass: 'text-sf-muted' };
+  }
+  if (message.status === 'failed' || message.reactionState === 'error') {
+    return { symbol: '!', label: '发送或执行失败', toneClass: 'text-sf-crimson font-bold' };
+  }
+  if (message.reactionState === 'queued') {
+    return { symbol: '🫡', label: '已入队等待执行', toneClass: 'text-sf-amber' };
+  }
+  if (message.reactionState === 'working') {
+    return { symbol: '👀', label: 'Agent 正在处理', toneClass: 'text-sf-amber' };
+  }
+  if (message.reactionState === 'done') {
+    return { symbol: '✓✓', label: 'Agent 已处理完成', toneClass: 'text-sf-emerald' };
+  }
+  return { symbol: '✓', label: '已送达', toneClass: 'text-sf-muted' };
+}
+
+// ---------------------------------------------------------------------------
+// Optimistic Message Ordering & SSE/HTTP Race Reconciliation
+// (Strictly enforces [sse/prompt-http-ordering-race])
+// ---------------------------------------------------------------------------
+
+export interface ImDisplayMessage extends LocalImMessage {
+  /** Fractional sort key used ONLY while optimistic/streaming before canonical seq lands */
+  readonly _sortSeq?: number;
+  readonly _optimistic?: boolean;
+  /** True while this entry is an ephemeral im_stream placeholder without a canonical seq yet */
+  readonly _isStreamPlaceholder?: boolean;
+  readonly _activeTool?: string | null;
+}
+
+export function effectiveSortSeq(msg: ImDisplayMessage): number {
+  if (typeof msg._sortSeq === 'number' && Number.isFinite(msg._sortSeq)) {
+    return msg._sortSeq;
+  }
+  return msg.seq;
+}
+
+function sortDisplayMessages(list: ImDisplayMessage[]): ImDisplayMessage[] {
+  return [...list].sort((a, b) => {
+    const seqDiff = effectiveSortSeq(a) - effectiveSortSeq(b);
+    if (seqDiff !== 0) {
+      return seqDiff;
+    }
+    const timeDiff = parseIsoMs(a.createdAt) - parseIsoMs(b.createdAt);
+    if (timeDiff !== 0) {
+      return timeDiff;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function maxCanonicalSeq(list: readonly ImDisplayMessage[]): number {
+  let max = 0;
+  for (const item of list) {
+    if (!item._optimistic && item.seq > max) {
+      max = item.seq;
+    }
+  }
+  return max;
+}
+
+/**
+ * Inserts an optimistic outgoing user message anchored right after the current highest
+ * canonical seq (e.g. `maxSeq + 0.1 + offset`), guaranteeing that even if an assistant SSE
+ * message (`seq = maxSeq + 2`) or stream frame (`maxSeq + 0.6`) arrives BEFORE the HTTP 200
+ * response for this user message (`seq = maxSeq + 1`), `[User, Assistant]` order is NEVER inverted.
+ */
+export function insertOptimisticUserMessage(
+  existing: readonly ImDisplayMessage[],
+  input: {
+    readonly chatId: string;
+    readonly topicId?: string | null;
+    readonly clientMsgId: string;
+    readonly text: string;
+    readonly replyTo?: LocalImQuotedMessage | null;
+    readonly attachments?: readonly LocalImAttachment[];
+  },
+): ImDisplayMessage[] {
+  if (
+    existing.some(
+      (m) => m.id === input.clientMsgId || (m.clientMsgId && m.clientMsgId === input.clientMsgId),
+    )
+  ) {
+    return [...existing];
+  }
+  const baseSeq = maxCanonicalSeq(existing);
+  const pendingCount = existing.filter(
+    (m) => m._optimistic && !m._isStreamPlaceholder && m.senderRole === 'user',
+  ).length;
+  const sortSeq = baseSeq + 0.1 + Math.min(0.39, pendingCount * 0.01);
+  const optimistic: ImDisplayMessage = {
+    id: input.clientMsgId,
+    seq: baseSeq,
+    chatId: input.chatId,
+    topicId: input.topicId ?? null,
+    clientMsgId: input.clientMsgId,
+    senderRole: 'user',
+    senderName: '我',
+    msgKind: 'text',
+    textMd: input.text,
+    card: null,
+    replyToId: input.replyTo?.id ?? null,
+    replyTo: input.replyTo ?? null,
+    attachments: input.attachments ? [...input.attachments] : [],
+    reactionState: null,
+    status: 'sending',
+    createdAt: new Date().toISOString(),
+    editedAt: null,
+    _sortSeq: sortSeq,
+    _optimistic: true,
+    _isStreamPlaceholder: false,
+  };
+  return sortDisplayMessages([...existing, optimistic]);
+}
+
+/**
+ * Reconciles a canonical server message (from HTTP 200, `getMessages`, or SSE `im_pts`)
+ * into the existing list without duplicates or `[Assistant, User]` inversions.
+ *
+ * Critically (PITFALLS [sse/prompt-http-ordering-race]):
+ * If an ephemeral `im_stream` assistant placeholder arrived before the canonical user message
+ * (`seq = base + 1`) landed, the placeholder's provisional `_sortSeq` (`base + 0.6`) would be
+ * smaller than the canonical user `seq` (`base + 1`). Whenever a canonical message lands, any
+ * active `_isStreamPlaceholder` with `_sortSeq <= incoming.seq` is bumped past `incoming.seq + 0.6`
+ * so `[User, Assistant(streaming)]` order is strictly preserved at every frame.
+ */
+export function reconcileCanonicalMessage(
+  existing: readonly ImDisplayMessage[],
+  incoming: LocalImMessage,
+): ImDisplayMessage[] {
+  const cleanIncoming: ImDisplayMessage = {
+    ...incoming,
+    _sortSeq: undefined,
+    _optimistic: false,
+    _isStreamPlaceholder: false,
+    _activeTool: undefined,
+  };
+
+  let matchedIdx = existing.findIndex((m) => m.id === incoming.id);
+  if (matchedIdx === -1 && incoming.clientMsgId) {
+    matchedIdx = existing.findIndex(
+      (m) => m.clientMsgId === incoming.clientMsgId || m.id === incoming.clientMsgId,
+    );
+  }
+
+  let nextList: ImDisplayMessage[];
+  if (matchedIdx >= 0) {
+    const prev = existing[matchedIdx]!;
+    // Preserve replyTo snippet if server omits denormalized replyTo on incremental patch
+    const merged: ImDisplayMessage = {
+      ...cleanIncoming,
+      replyTo: cleanIncoming.replyTo ?? prev.replyTo ?? null,
+    };
+    const replaced = [...existing];
+    replaced[matchedIdx] = merged;
+    // Also remove any secondary duplicate with same id or clientMsgId
+    nextList = replaced.filter((item, idx) => {
+      if (idx === matchedIdx) return true;
+      if (item.id === merged.id) return false;
+      if (merged.clientMsgId && item.clientMsgId === merged.clientMsgId) return false;
+      return true;
+    });
+  } else {
+    nextList = [...existing, cleanIncoming];
+  }
+
+  // Keep ephemeral assistant stream placeholders anchored AFTER canonical messages that
+  // were persisted prior to stream finalization (prevents [Assistant, User] inversion)
+  const adjusted = nextList.map((item) => {
+    if (
+      item._isStreamPlaceholder &&
+      item.id !== cleanIncoming.id &&
+      effectiveSortSeq(item) <= cleanIncoming.seq
+    ) {
+      return {
+        ...item,
+        seq: Math.max(item.seq, cleanIncoming.seq),
+        _sortSeq: Math.max(effectiveSortSeq(item), cleanIncoming.seq + 0.6),
+      };
+    }
+    return item;
+  });
+
+  return sortDisplayMessages(adjusted);
+}
+
+/**
+ * Applies a live `im_stream` frame onto the active stream list.
+ * If the assistant message does not yet exist in the list, inserts it at `baseSeq + 0.6`
+ * (strictly after any pending optimistic user message at `baseSeq + 0.1..0.49`, and
+ * automatically bumped past canonical user messages in `reconcileCanonicalMessage`).
+ */
+export function applyStreamFrameToMessages(
+  existing: readonly ImDisplayMessage[],
+  frame: LocalImStreamFrame,
+): ImDisplayMessage[] {
+  const idx = existing.findIndex((m) => m.id === frame.messageId);
+  const nextStatus: LocalImMessage['status'] =
+    frame.status === 'final' || frame.status === 'completed'
+      ? 'final'
+      : frame.status === 'failed' || frame.status === 'error'
+        ? 'failed'
+        : frame.status === 'aborted'
+          ? 'aborted'
+          : 'streaming';
+
+  if (idx >= 0) {
+    const prev = existing[idx]!;
+    const nextCard = {
+      ...(prev.card ?? {}),
+      traceSteps: frame.traceSteps ?? prev.card?.traceSteps,
+      showStopButton: nextStatus === 'streaming',
+    };
+    const next = [...existing];
+    next[idx] = {
+      ...prev,
+      textMd: frame.textMd,
+      status: nextStatus,
+      card: nextCard,
+      _activeTool: nextStatus === 'streaming' ? (frame.activeTool ?? null) : null,
+    };
+    return next;
+  }
+
+  const baseSeq = maxCanonicalSeq(existing);
+  const streamingMsg: ImDisplayMessage = {
+    id: frame.messageId,
+    seq: baseSeq,
+    chatId: frame.chatId,
+    topicId: frame.topicId ?? null,
+    clientMsgId: null,
+    senderRole: 'assistant',
+    senderName: 'Agent',
+    msgKind: 'stream',
+    textMd: frame.textMd,
+    card: {
+      traceSteps: frame.traceSteps,
+      showStopButton: nextStatus === 'streaming',
+    },
+    replyToId: null,
+    replyTo: null,
+    attachments: [],
+    reactionState: null,
+    status: nextStatus,
+    createdAt: new Date().toISOString(),
+    editedAt: null,
+    _sortSeq: baseSeq + 0.6,
+    _optimistic: true,
+    _isStreamPlaceholder: true,
+    _activeTool: nextStatus === 'streaming' ? (frame.activeTool ?? null) : null,
+  };
+  return sortDisplayMessages([...existing, streamingMsg]);
+}
+
+export function markOptimisticMessageFailed(
+  existing: readonly ImDisplayMessage[],
+  clientMsgId: string,
+): ImDisplayMessage[] {
+  return existing.map((m) =>
+    m.clientMsgId === clientMsgId || m.id === clientMsgId
+      ? { ...m, status: 'failed', reactionState: 'error' }
+      : m,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Parent-Owned Composer Draft & In-Flight Lock Cache
+// (Strictly enforces [react/subform-inflight-lock] & [slack/draft-sync-debounce-race])
+// ---------------------------------------------------------------------------
+
+export const IM_DRAFT_DEBOUNCE_MS = 400;
+
+export interface ImDraftEntry {
+  readonly text: string;
+  readonly replyTo: LocalImQuotedMessage | null;
+  readonly attachments: readonly LocalImAttachment[];
+}
+
+export interface ImComposerCache {
+  draftsByScope: Record<string, ImDraftEntry>;
+  readonly lastLocalEditAtByScope: Record<string, number>;
+  readonly pendingSaveTimers: Map<string, ReturnType<typeof setTimeout>>;
+  readonly sendingScopes: Set<string>;
+  readonly uploadingScopes: Set<string>;
+  readonly listeners: Set<() => void>;
+}
+
+export function createImComposerCache(): ImComposerCache {
+  return {
+    draftsByScope: {},
+    lastLocalEditAtByScope: {},
+    pendingSaveTimers: new Map(),
+    sendingScopes: new Set(),
+    uploadingScopes: new Set(),
+    listeners: new Set(),
+  };
+}
+
+export function notifyImComposerCache(cache: ImComposerCache): void {
+  for (const listener of cache.listeners) {
+    listener();
+  }
+}
+
+export function getDraftEntry(cache: ImComposerCache, scopeKey: string): ImDraftEntry {
+  return (
+    cache.draftsByScope[scopeKey] ?? {
+      text: '',
+      replyTo: null,
+      attachments: [],
+    }
+  );
+}
+
+export function flushPendingImDraft(
+  imApi: SpacefoldDeskImApi,
+  cache: ImComposerCache,
+  chatId: string,
+  topicId?: string | null,
+): void {
+  const scopeKey = chatScopeKey(chatId, topicId);
+  const timer = cache.pendingSaveTimers.get(scopeKey);
+  if (timer === undefined) {
+    return;
+  }
+  clearTimeout(timer);
+  cache.pendingSaveTimers.delete(scopeKey);
+  const entry = getDraftEntry(cache, scopeKey);
+  void imApi
+    .saveDraft({
+      chatId,
+      topicId: topicId ?? undefined,
+      text: entry.text,
+      replyToId: entry.replyTo?.id ?? null,
+    })
+    .catch(() => undefined);
+}
+
+export function flushAllPendingImDrafts(
+  imApi: SpacefoldDeskImApi,
+  cache: ImComposerCache,
+): void {
+  for (const [scopeKey, timer] of Array.from(cache.pendingSaveTimers.entries())) {
+    clearTimeout(timer);
+    cache.pendingSaveTimers.delete(scopeKey);
+    const [chatId, rawTopicId] = scopeKey.split('::');
+    if (!chatId) continue;
+    const topicId = rawTopicId && rawTopicId.length > 0 ? rawTopicId : undefined;
+    const entry = getDraftEntry(cache, scopeKey);
+    void imApi
+      .saveDraft({
+        chatId,
+        topicId,
+        text: entry.text,
+        replyToId: entry.replyTo?.id ?? null,
+      })
+      .catch(() => undefined);
+  }
+}
+
+export function schedulePersistImDraft(
+  imApi: SpacefoldDeskImApi,
+  cache: ImComposerCache,
+  chatId: string,
+  topicId?: string | null,
+): void {
+  const scopeKey = chatScopeKey(chatId, topicId);
+  const existing = cache.pendingSaveTimers.get(scopeKey);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+  }
+  const timer = setTimeout(() => {
+    cache.pendingSaveTimers.delete(scopeKey);
+    const entry = getDraftEntry(cache, scopeKey);
+    void imApi
+      .saveDraft({
+        chatId,
+        topicId: topicId ?? undefined,
+        text: entry.text,
+        replyToId: entry.replyTo?.id ?? null,
+      })
+      .catch(() => undefined);
+  }, IM_DRAFT_DEBOUNCE_MS);
+  cache.pendingSaveTimers.set(scopeKey, timer);
+}
+
+/**
+ * Safely merges a remote `draft_updated` push event into local cache without
+ * clobbering uncommitted local edits while a debounce timer is active
+ * (per [slack/draft-sync-debounce-race]).
+ */
+export function applyRemoteImDraftUpdate(
+  cache: ImComposerCache,
+  chatId: string,
+  topicId: string | null | undefined,
+  remoteText: string,
+  remoteReplyTo?: LocalImQuotedMessage | null,
+): void {
+  const scopeKey = chatScopeKey(chatId, topicId);
+  if (cache.pendingSaveTimers.has(scopeKey)) {
+    return;
+  }
+  const current = getDraftEntry(cache, scopeKey);
+  const nextReplyTo = remoteReplyTo !== undefined ? remoteReplyTo : current.replyTo;
+  if (current.text === remoteText && current.replyTo?.id === nextReplyTo?.id) {
+    return;
+  }
+  cache.draftsByScope = {
+    ...cache.draftsByScope,
+    [scopeKey]: {
+      ...current,
+      text: remoteText,
+      replyTo: nextReplyTo,
+    },
+  };
+  notifyImComposerCache(cache);
+}

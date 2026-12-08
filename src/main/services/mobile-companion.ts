@@ -26,6 +26,18 @@ import {
   AgyPromptInputSchema,
   AgySessionConfigInputSchema,
   DEFAULT_MOBILE_COMPANION_PORT,
+  LOCAL_IM_MAX_ATTACHMENT_BYTES,
+  LocalImActionPayloadSchema,
+  LocalImCreateChatInputSchema,
+  LocalImCreateTopicBodySchema,
+  LocalImFolderSchema,
+  LocalImIdSchema,
+  LocalImMarkReadBodySchema,
+  LocalImPatchChatBodySchema,
+  LocalImPatchTopicBodySchema,
+  LocalImSaveDraftBodySchema,
+  LocalImSendMessageBodySchema,
+  LocalImUploadAttachmentInputSchema,
   MAX_AGY_PROMPT_BODY_BYTES,
   MAX_KEEP_AWAKE_MINUTES,
   MacWindowLayoutSchema,
@@ -53,6 +65,38 @@ import {
   type AgySessionDetail,
   type AgySessionSummary,
   type AgyStatus,
+  type LocalImActionInput,
+  type LocalImActionResponseData,
+  type LocalImCreateChatData,
+  type LocalImCreateChatInput,
+  type LocalImCreateTopicData,
+  type LocalImCreateTopicInput,
+  type LocalImDeleteChatData,
+  type LocalImFolder,
+  type LocalImGetMessagesData,
+  type LocalImGetMessagesInput,
+  type LocalImGetSessionData,
+  type LocalImGetSessionInput,
+  type LocalImListChatsData,
+  type LocalImListTopicsData,
+  type LocalImMarkReadData,
+  type LocalImMarkReadInput,
+  type LocalImPatchChatData,
+  type LocalImPatchChatInput,
+  type LocalImPatchTopicData,
+  type LocalImPatchTopicInput,
+  type LocalImPushEvent,
+  type LocalImResult,
+  type LocalImSaveDraftData,
+  type LocalImSaveDraftInput,
+  type LocalImSearchData,
+  type LocalImSearchInput,
+  type LocalImSendMessageData,
+  type LocalImSendMessageInput,
+  type LocalImStatus,
+  type LocalImSyncResponse,
+  type LocalImUploadAttachmentData,
+  type LocalImUploadAttachmentInput,
   type MobileBridgePushEvent,
   type MobileClipboardKind,
   type MobileClipboardSource,
@@ -94,6 +138,7 @@ import type {
   ListDesktopSessionsOptions,
   ListDesktopSessionsResult,
 } from './agy-desktop-history';
+import type { LocalImAttachmentDownloadResult } from './local-im-bridge';
 import { MacPowerControl, type MacPowerControlLike } from './mac-power-control';
 import { MacWindowControl, type MacWindowControlLike } from './mac-window-control';
 import {
@@ -684,6 +729,34 @@ export interface AgyDesktopHistoryLike {
   buildForkContext(conversationId: string): Promise<BuildDesktopForkContextResult>;
 }
 
+export interface LocalImBridgeLike {
+  refreshStatus(): Promise<LocalImStatus>;
+  sync(sincePts: number): Promise<LocalImResult<LocalImSyncResponse>>;
+  listChats(folder?: LocalImFolder): Promise<LocalImResult<LocalImListChatsData>>;
+  createChat(input: LocalImCreateChatInput): Promise<LocalImResult<LocalImCreateChatData>>;
+  patchChat(input: LocalImPatchChatInput): Promise<LocalImResult<LocalImPatchChatData>>;
+  deleteChat(chatId: string): Promise<LocalImResult<LocalImDeleteChatData>>;
+  listTopics(chatId: string): Promise<LocalImResult<LocalImListTopicsData>>;
+  createTopic(input: LocalImCreateTopicInput): Promise<LocalImResult<LocalImCreateTopicData>>;
+  patchTopic(input: LocalImPatchTopicInput): Promise<LocalImResult<LocalImPatchTopicData>>;
+  getSession(input: LocalImGetSessionInput): Promise<LocalImResult<LocalImGetSessionData>>;
+  getMessages(input: LocalImGetMessagesInput): Promise<LocalImResult<LocalImGetMessagesData>>;
+  sendMessage(input: LocalImSendMessageInput): Promise<LocalImResult<LocalImSendMessageData>>;
+  sendAction(input: LocalImActionInput): Promise<LocalImResult<LocalImActionResponseData>>;
+  markRead(input: LocalImMarkReadInput): Promise<LocalImResult<LocalImMarkReadData>>;
+  saveDraft(input: LocalImSaveDraftInput): Promise<LocalImResult<LocalImSaveDraftData>>;
+  uploadAttachment(
+    input: LocalImUploadAttachmentInput,
+  ): Promise<LocalImResult<LocalImUploadAttachmentData>>;
+  uploadAttachmentBuffer(input: {
+    readonly name: string;
+    readonly mimeType: string;
+    readonly buffer: Buffer;
+  }): Promise<LocalImResult<LocalImUploadAttachmentData>>;
+  downloadAttachment(attachmentId: string): Promise<LocalImAttachmentDownloadResult>;
+  search(input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>>;
+}
+
 export interface MobileCompanionServerOptions {
   readonly userDataPath: string;
   readonly mobileUpdatesDir?: string;
@@ -692,6 +765,7 @@ export interface MobileCompanionServerOptions {
   readonly macPowerControl?: MacPowerControlLike;
   readonly agyAcpBridge?: AgyAcpBridgeLike;
   readonly agyDesktopHistory?: AgyDesktopHistoryLike;
+  readonly localImBridge?: LocalImBridgeLike;
   readonly agyFallbackHomeDir?: string;
   readonly clipboardAdapter?: BridgeClipboardAdapter;
   readonly openExternalUrl?: (url: string) => Promise<void>;
@@ -769,6 +843,7 @@ export class MobileCompanionServer {
   private readonly macPowerControl: MacPowerControlLike;
   private readonly agyAcpBridge?: AgyAcpBridgeLike;
   private readonly agyDesktopHistory?: AgyDesktopHistoryLike;
+  private readonly localImBridge?: LocalImBridgeLike;
   private readonly agyFallbackHomeDir: string;
   private readonly ownsMacPowerControl: boolean;
   private readonly clipboardAdapter: BridgeClipboardAdapter;
@@ -842,6 +917,7 @@ export class MobileCompanionServer {
     this.macPowerControl = options.macPowerControl ?? new MacPowerControl({ now: options.now });
     this.agyAcpBridge = options.agyAcpBridge;
     this.agyDesktopHistory = options.agyDesktopHistory;
+    this.localImBridge = options.localImBridge;
     this.agyFallbackHomeDir = options.agyFallbackHomeDir ?? homedir();
     this.clipboardAdapter = options.clipboardAdapter ?? createNoopClipboardAdapter();
     this.openExternalUrlFn = options.openExternalUrl ?? (async () => undefined);
@@ -1088,6 +1164,22 @@ export class MobileCompanionServer {
     }
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     // Filter AGY streaming events to /api/v1/bridge/events clients only (never duplicate onto /api/v1/slack/events)
+    this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
+  }
+
+  broadcastImEvent(event: LocalImPushEvent): void {
+    if (
+      event.type !== 'im_pts' &&
+      event.type !== 'im_stream' &&
+      event.type !== 'im_status'
+    ) {
+      return;
+    }
+    if (this.sseClients.size === 0) {
+      return;
+    }
+    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    // Multiplex IM events strictly onto /api/v1/bridge/events clients (never onto /api/v1/slack/events)
     this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
   }
 
@@ -2913,6 +3005,16 @@ export class MobileCompanionServer {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Local Agent IM Allowlisted Proxy Endpoints (`/api/v1/im/*`)
+    // -----------------------------------------------------------------------
+    if (pathname.startsWith('/api/v1/im/')) {
+      const handled = await this.handleLocalImRequest(req, res, method, pathname, parsedUrl);
+      if (handled) {
+        return;
+      }
+    }
+
     this.sendJson(res, 404, {
       ok: false,
       error: 'not_found',
@@ -3487,6 +3589,636 @@ export class MobileCompanionServer {
         forkedFromConversationId: conversationId,
         initialPromptSent: promptRes.ok,
       });
+      return true;
+    }
+
+    return false;
+  }
+
+  private sendLocalImResult<T extends object>(
+    res: ServerResponse,
+    result: LocalImResult<T>,
+  ): void {
+    if (result.ok) {
+      this.sendJson(res, 200, result);
+      return;
+    }
+    if (result.statusCode === 401 || result.statusCode === 403) {
+      this.sendJson(res, 502, {
+        ok: false,
+        error: 'im_upstream_auth_failed',
+        message: '本机 Agent IM 令牌认证失败，请在 Mac 端设置检查 Agent IM 访问令牌',
+      });
+      return;
+    }
+    const status =
+      result.statusCode && result.statusCode >= 400 && result.statusCode <= 599
+        ? result.statusCode
+        : 502;
+    this.sendJson(res, status, {
+      ok: false,
+      error: 'im_bridge_error',
+      message: result.message,
+    });
+  }
+
+  private async handleLocalImRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    parsedUrl: URL,
+  ): Promise<boolean> {
+    const bridge = this.localImBridge;
+
+    const requireBridgeOr503 = (): LocalImBridgeLike | null => {
+      if (!bridge) {
+        req.resume();
+        this.sendJson(res, 503, {
+          ok: false,
+          error: 'im_unavailable',
+          message: 'Agent IM 桥接服务未启用',
+        });
+        return null;
+      }
+      return bridge;
+    };
+
+    const decodeImId = (rawSegment: string): string | null => {
+      const decoded = this.decodeRouteSegment(rawSegment);
+      if (!decoded) return null;
+      const checked = LocalImIdSchema.safeParse(decoded);
+      return checked.success ? checked.data : null;
+    };
+
+    // GET /api/v1/im/status
+    if (pathname === '/api/v1/im/status' && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const status = await active.refreshStatus();
+      this.sendJson(res, 200, { ok: true, ...status });
+      return true;
+    }
+
+    // GET /api/v1/im/sync?sincePts=<n>
+    if (pathname === '/api/v1/im/sync' && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const parsedPts = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('sincePts'));
+      if (parsedPts === 'invalid') {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: 'sincePts 参数无效',
+        });
+        return true;
+      }
+      const result = await active.sync(parsedPts ?? 0);
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET /api/v1/im/chats?folder=<all|chats|topics|channels>
+    if (pathname === '/api/v1/im/chats' && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const folderRaw = parsedUrl.searchParams.get('folder') ?? 'all';
+      const parsedFolder = LocalImFolderSchema.safeParse(folderRaw);
+      if (!parsedFolder.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: 'folder 参数仅支持 all、chats、topics 或 channels',
+        });
+        return true;
+      }
+      const result = await active.listChats(parsedFolder.data);
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // POST /api/v1/im/chats
+    if (pathname === '/api/v1/im/chats' && method === 'POST') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImCreateChatInputSchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `创建会话参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.createChat(parsed.data);
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // PATCH|DELETE /api/v1/im/chats/:chatId
+    const chatMatch = /^\/api\/v1\/im\/chats\/([^/]+)$/.exec(pathname);
+    if (chatMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(chatMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      if (method === 'DELETE') {
+        req.resume();
+        const result = await active.deleteChat(chatId);
+        this.sendLocalImResult(res, result);
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImPatchChatBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `更新会话参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.patchChat({ chatId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET|POST /api/v1/im/chats/:chatId/topics
+    const topicsMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/topics$/.exec(pathname);
+    if (topicsMatch && (method === 'GET' || method === 'POST')) {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(topicsMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      if (method === 'GET') {
+        const result = await active.listTopics(chatId);
+        this.sendLocalImResult(res, result);
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImCreateTopicBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `创建专题参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.createTopic({ chatId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // PATCH /api/v1/im/chats/:chatId/topics/:topicId
+    const topicPatchMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/topics\/([^/]+)$/.exec(pathname);
+    if (topicPatchMatch && method === 'PATCH') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(topicPatchMatch[1] ?? '');
+      const topicId = decodeImId(topicPatchMatch[2] ?? '');
+      if (!chatId || !topicId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: '会话或专题 ID 无效',
+        });
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImPatchTopicBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `更新专题参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.patchTopic({ chatId, topicId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET /api/v1/im/chats/:chatId/session?topicId=<id>
+    const sessionMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/session$/.exec(pathname);
+    if (sessionMatch && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(sessionMatch[1] ?? '');
+      if (!chatId) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      const rawTopicId = parsedUrl.searchParams.get('topicId');
+      let topicId: string | undefined;
+      if (rawTopicId !== null && rawTopicId.trim().length > 0) {
+        const parsedTopic = LocalImIdSchema.safeParse(rawTopicId);
+        if (!parsedTopic.success) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: 'topicId 参数无效',
+          });
+          return true;
+        }
+        topicId = parsedTopic.data;
+      }
+      const result = await active.getSession({
+        chatId,
+        ...(topicId !== undefined ? { topicId } : {}),
+      });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET|POST /api/v1/im/chats/:chatId/messages
+    const messagesMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/messages$/.exec(pathname);
+    if (messagesMatch && (method === 'GET' || method === 'POST')) {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(messagesMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      if (method === 'GET') {
+        const rawTopicId = parsedUrl.searchParams.get('topicId');
+        let topicId: string | undefined;
+        if (rawTopicId !== null && rawTopicId.trim().length > 0) {
+          const parsedTopic = LocalImIdSchema.safeParse(rawTopicId);
+          if (!parsedTopic.success) {
+            this.sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_request',
+              message: 'topicId 参数无效',
+            });
+            return true;
+          }
+          topicId = parsedTopic.data;
+        }
+        const beforeSeq = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('beforeSeq'));
+        const limit = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('limit'));
+        if (beforeSeq === 'invalid' || limit === 'invalid' || (limit !== null && (limit < 1 || limit > 200))) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: '分页参数 beforeSeq / limit 无效',
+          });
+          return true;
+        }
+        const result = await active.getMessages({
+          chatId,
+          ...(topicId !== undefined ? { topicId } : {}),
+          ...(beforeSeq !== null ? { beforeSeq } : {}),
+          ...(limit !== null ? { limit } : {}),
+        });
+        this.sendLocalImResult(res, result);
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImSendMessageBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `发送消息参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.sendMessage({ chatId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // POST /api/v1/im/chats/:chatId/actions
+    const actionsMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/actions$/.exec(pathname);
+    if (actionsMatch && method === 'POST') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(actionsMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImActionPayloadSchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `交互动作参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.sendAction({ chatId, action: parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // PUT /api/v1/im/chats/:chatId/read
+    const readMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/read$/.exec(pathname);
+    if (readMatch && method === 'PUT') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(readMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImMarkReadBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `已读水位参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.markRead({ chatId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // PUT /api/v1/im/chats/:chatId/draft
+    const draftMatch = /^\/api\/v1\/im\/chats\/([^/]+)\/draft$/.exec(pathname);
+    if (draftMatch && method === 'PUT') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const chatId = decodeImId(draftMatch[1] ?? '');
+      if (!chatId) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_chat_id',
+          message: '会话 ID 无效',
+        });
+        return true;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false);
+      if (body === undefined) return true;
+      const parsed = LocalImSaveDraftBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `草稿参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        });
+        return true;
+      }
+      const result = await active.saveDraft({ chatId, ...parsed.data });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // POST /api/v1/im/attachments (JSON base64 or raw binary, 16 MiB cap)
+    if (pathname === '/api/v1/im/attachments' && method === 'POST') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const contentType = normalizeHeaderMime(req.headers['content-type']);
+      if (contentType === 'application/json') {
+        const maxJsonBytes = Math.ceil((LOCAL_IM_MAX_ATTACHMENT_BYTES * 4) / 3) + 64 * 1024;
+        const body = await this.readJsonBodyOrRespond(req, res, false, maxJsonBytes);
+        if (body === undefined) return true;
+        const parsed = LocalImUploadAttachmentInputSchema.safeParse(body);
+        if (!parsed.success) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: `附件参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+          });
+          return true;
+        }
+        const decodedLen = Buffer.from(parsed.data.dataBase64, 'base64').length;
+        if (decodedLen === 0) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_request',
+            message: '附件内容不能为空',
+          });
+          return true;
+        }
+        if (decodedLen > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
+          this.sendJson(res, 413, {
+            ok: false,
+            error: 'payload_too_large',
+            message: '附件大小超过 16 MiB 上限',
+          });
+          return true;
+        }
+        const result = await active.uploadAttachment(parsed.data);
+        this.sendLocalImResult(res, result);
+        return true;
+      }
+
+      const rawFilenameHeader = firstHeaderString(req.headers['x-filename']) ?? '';
+      let decodedName = '';
+      try {
+        decodedName = decodeURIComponent(rawFilenameHeader).trim();
+      } catch {
+        decodedName = rawFilenameHeader.trim();
+      }
+      if (
+        decodedName.length === 0 ||
+        decodedName.length > 256 ||
+        /[\0\r\n/\\]/.test(decodedName)
+      ) {
+        req.resume();
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_filename',
+          message: '二进制附件上传必须提供合法的 X-Filename 请求头',
+        });
+        return true;
+      }
+
+      let rawBytes: Buffer;
+      try {
+        rawBytes = await this.readRawBodyWithLimit(
+          req,
+          LOCAL_IM_MAX_ATTACHMENT_BYTES,
+          '附件大小超过 16 MiB 上限',
+        );
+      } catch (err: unknown) {
+        if (err instanceof PayloadTooLargeError) {
+          this.sendJson(res, 413, {
+            ok: false,
+            error: 'payload_too_large',
+            message: err.message,
+          });
+          return true;
+        }
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'bad_request',
+          message: '读取附件内容失败',
+        });
+        return true;
+      }
+      if (rawBytes.length === 0) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: '附件内容不能为空',
+        });
+        return true;
+      }
+      const result = await active.uploadAttachmentBuffer({
+        name: decodedName,
+        mimeType: contentType || 'application/octet-stream',
+        buffer: rawBytes,
+      });
+      this.sendLocalImResult(res, result);
+      return true;
+    }
+
+    // GET /api/v1/im/attachments/:attachmentId
+    const attachmentGetMatch = /^\/api\/v1\/im\/attachments\/([^/]+)$/.exec(pathname);
+    if (attachmentGetMatch && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const attachmentId = decodeImId(attachmentGetMatch[1] ?? '');
+      if (!attachmentId) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_attachment_id',
+          message: '附件 ID 无效',
+        });
+        return true;
+      }
+      const downloaded = await active.downloadAttachment(attachmentId);
+      if (!downloaded.ok) {
+        if (downloaded.statusCode === 401 || downloaded.statusCode === 403) {
+          this.sendJson(res, 502, {
+            ok: false,
+            error: 'im_upstream_auth_failed',
+            message: '本机 Agent IM 令牌认证失败，请在 Mac 端设置检查 Agent IM 访问令牌',
+          });
+          return true;
+        }
+        const status =
+          downloaded.statusCode && downloaded.statusCode >= 400 && downloaded.statusCode <= 599
+            ? downloaded.statusCode
+            : 502;
+        this.sendJson(res, status, {
+          ok: false,
+          error: 'im_attachment_failed',
+          message: downloaded.message,
+        });
+        return true;
+      }
+      const lowerMime = downloaded.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+      const isUnsafeInlineMime =
+        lowerMime === 'text/html' ||
+        lowerMime === 'image/svg+xml' ||
+        lowerMime === 'application/xhtml+xml' ||
+        lowerMime === 'text/javascript' ||
+        lowerMime === 'application/javascript' ||
+        lowerMime === 'application/ecmascript' ||
+        lowerMime === 'text/xml' ||
+        lowerMime === 'application/xml';
+      const safeContentType = isUnsafeInlineMime
+        ? 'application/octet-stream'
+        : downloaded.mimeType || 'application/octet-stream';
+      res.writeHead(200, {
+        'Content-Type': safeContentType,
+        'Content-Length': downloaded.bytes.length,
+        'Content-Disposition': buildContentDisposition(downloaded.name),
+        'Content-Security-Policy': 'sandbox',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, max-age=300',
+      });
+      res.end(downloaded.bytes);
+      return true;
+    }
+
+    // GET /api/v1/im/search?q=<query>&chatId=<optional>&limit=<n>
+    if (pathname === '/api/v1/im/search' && method === 'GET') {
+      const active = requireBridgeOr503();
+      if (!active) return true;
+      const q = (parsedUrl.searchParams.get('q') ?? '').trim();
+      if (q.length === 0 || q.length > 256) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: '搜索关键词 q 不能为空且不超过 256 字符',
+        });
+        return true;
+      }
+      const rawChatId = parsedUrl.searchParams.get('chatId');
+      let chatId: string | undefined;
+      if (rawChatId !== null && rawChatId.trim().length > 0) {
+        const parsedChat = LocalImIdSchema.safeParse(rawChatId);
+        if (!parsedChat.success) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_chat_id',
+            message: 'chatId 参数无效',
+          });
+          return true;
+        }
+        chatId = parsedChat.data;
+      }
+      const limit = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('limit'));
+      if (limit === 'invalid' || (limit !== null && (limit < 1 || limit > 100))) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: 'limit 参数须在 1–100 之间',
+        });
+        return true;
+      }
+      const result = await active.search({
+        q,
+        ...(chatId !== undefined ? { chatId } : {}),
+        ...(limit !== null ? { limit } : {}),
+      });
+      this.sendLocalImResult(res, result);
       return true;
     }
 
