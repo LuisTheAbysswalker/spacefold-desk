@@ -1,0 +1,41 @@
+{
+  "name": "spacefold-desk",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Spacefold Desk — macOS Personal Command Center unifying Tailscale, RustDesk, embedded SSH, and local Slack Todo Inbox",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "tsx scripts/dev.ts",
+    "build:electron": "esbuild src/main/index.ts --bundle --platform=node --target=node20 --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild src/preload/index.ts --bundle --platform=node --target=node20 --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:electron && pnpm run build:renderer",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "pnpm run build && electron ."
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.10.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "electron": "^35.1.5",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}

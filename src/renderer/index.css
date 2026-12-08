@@ -1,0 +1,47 @@
+@import '@xterm/xterm/css/xterm.css';
+@import './styles/tokens.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--sf-bg);
+    color: var(--sf-text);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Hiragino Sans GB', 'PingFang SC',
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 1.5px solid var(--sf-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Ensure xterm viewport blends seamlessly into obsidian workspace */
+.sf-xterm-host .xterm {
+  height: 100%;
+  padding: 10px 12px;
+}
+
+.sf-xterm-host .xterm-viewport {
+  overflow-y: auto !important;
+}
+
+/* Prevent macOS hiddenInset top drag bar from intercepting clicks while a modal is open */
+[data-sf-modal-open='true'] .sf-drag {
+  -webkit-app-region: no-drag;
+  pointer-events: none;
+}

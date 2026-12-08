@@ -1,0 +1,197 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SlackTodoItem } from '../shared/types';
+
+const { createdNotifications, MockNotification } = vi.hoisted(() => {
+  const records: Array<{
+    options: { title: string; body: string; silent: boolean };
+    shown: boolean;
+    handlers: Map<string, () => void>;
+  }> = [];
+
+  class HoistedMockNotification {
+    static isSupported = vi.fn(() => true);
+    private readonly record: {
+      options: { title: string; body: string; silent: boolean };
+      shown: boolean;
+      handlers: Map<string, () => void>;
+    };
+
+    constructor(options: { title: string; body: string; silent: boolean }) {
+      this.record = {
+        options,
+        shown: false,
+        handlers: new Map(),
+      };
+      records.push(this.record);
+    }
+
+    on(event: string, listener: () => void): void {
+      this.record.handlers.set(event, listener);
+    }
+
+    show(): void {
+      this.record.shown = true;
+    }
+  }
+
+  return {
+    createdNotifications: records,
+    MockNotification: HoistedMockNotification,
+  };
+});
+
+vi.mock('electron', () => ({
+  app: { dock: null, quit: vi.fn() },
+  BrowserWindow: vi.fn(),
+  Menu: { buildFromTemplate: vi.fn() },
+  nativeImage: {
+    createEmpty: vi.fn(),
+    createFromPath: vi.fn(),
+    createFromBuffer: vi.fn(),
+  },
+  nativeTheme: { shouldUseDarkColors: true },
+  Notification: MockNotification,
+  shell: { openExternal: vi.fn() },
+  Tray: vi.fn(),
+}));
+
+import { WindowTrayController, isWithinDndWindow } from './window-tray';
+
+function makeLocalTime(hours: number, minutes: number): Date {
+  return new Date(2026, 5, 15, hours, minutes, 0, 0);
+}
+
+function makeTodo(overrides: Partial<SlackTodoItem> = {}): SlackTodoItem {
+  return {
+    id: 1,
+    source: 'mention',
+    channelId: 'C100',
+    channelName: '#eng',
+    channelType: 'channel',
+    messageTs: '1700000100.000100',
+    threadTs: null,
+    senderId: 'U_ALICE',
+    senderName: 'Alice',
+    displayText: 'Please take a look',
+    permalink: null,
+    hasFiles: false,
+    status: 'pending',
+    snoozedUntil: null,
+    replyTs: null,
+    replyText: null,
+    note: null,
+    messageCreatedAt: 1700000100000,
+    updatedAt: 1700000100000,
+    ...overrides,
+  };
+}
+
+describe('isWithinDndWindow', () => {
+  it('returns false when start or end is empty, malformed, or equal', () => {
+    expect(isWithinDndWindow('', '08:30', makeLocalTime(1, 0))).toBe(false);
+    expect(isWithinDndWindow('22:00', '', makeLocalTime(23, 0))).toBe(false);
+    expect(isWithinDndWindow('', '', makeLocalTime(23, 0))).toBe(false);
+    expect(isWithinDndWindow('22:00', '22:00', makeLocalTime(22, 0))).toBe(false);
+    expect(isWithinDndWindow('25:00', '08:00', makeLocalTime(1, 0))).toBe(false);
+    expect(isWithinDndWindow('22:00', '8:30', makeLocalTime(1, 0))).toBe(false);
+  });
+
+  it('evaluates same-day windows as half-open [start, end)', () => {
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(11, 59))).toBe(false);
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(12, 0))).toBe(true);
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(13, 30))).toBe(true);
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(13, 59))).toBe(true);
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(14, 0))).toBe(false);
+    expect(isWithinDndWindow('12:00', '14:00', makeLocalTime(18, 0))).toBe(false);
+  });
+
+  it('evaluates midnight-wrapping windows such as 22:00-08:30 accurately', () => {
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(21, 59))).toBe(false);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(22, 0))).toBe(true);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(23, 59))).toBe(true);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(0, 0))).toBe(true);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(8, 29))).toBe(true);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(8, 30))).toBe(false);
+    expect(isWithinDndWindow('22:00', '08:30', makeLocalTime(15, 0))).toBe(false);
+  });
+});
+
+describe('WindowTrayController.showSlackNotification', () => {
+  beforeEach(() => {
+    createdNotifications.length = 0;
+    MockNotification.isSupported.mockReturnValue(true);
+  });
+
+  function createController(): WindowTrayController {
+    return new WindowTrayController({
+      appRoot: '/tmp/spacefold-test',
+      preloadPath: '/tmp/spacefold-test/preload.js',
+      resourcesPath: undefined,
+      getSlackCounts: () => null,
+      onSyncSlackNow: () => undefined,
+    });
+  }
+
+  it('silences notifications inside the DND window and shows them outside it', () => {
+    const controller = createController();
+    const dmTodo = makeTodo({ id: 10, source: 'dm', channelType: 'im', channelName: 'DM · Bob', senderName: 'Bob' });
+
+    controller.showSlackNotification([dmTodo], 'realtime', {
+      dndStart: '22:00',
+      dndEnd: '08:30',
+      nowDate: makeLocalTime(23, 15),
+    });
+    expect(createdNotifications).toHaveLength(0);
+
+    controller.showSlackNotification([dmTodo], 'realtime', {
+      dndStart: '22:00',
+      dndEnd: '08:30',
+      nowDate: makeLocalTime(9, 0),
+    });
+    expect(createdNotifications).toHaveLength(1);
+    expect(createdNotifications[0]?.shown).toBe(true);
+    expect(createdNotifications[0]?.options.title).toBe('DM · Bob · Bob');
+  });
+
+  it('filters to DM / im todos when notifyDmOnly is enabled and stays silent if none match', () => {
+    const controller = createController();
+    const channelMention = makeTodo({ id: 1, source: 'mention', channelType: 'channel' });
+    const dmBySource = makeTodo({
+      id: 2,
+      source: 'dm',
+      channelType: 'channel',
+      channelName: 'Direct · Carol',
+      senderName: 'Carol',
+      displayText: 'Ping via source',
+    });
+    const dmByChannelType = makeTodo({
+      id: 3,
+      source: 'mention',
+      channelType: 'im',
+      channelName: 'DM · Dave',
+      senderName: 'Dave',
+      displayText: 'Ping via im',
+    });
+
+    // Only non-DM mention -> silent
+    controller.showSlackNotification([channelMention], 'realtime', { notifyDmOnly: true });
+    expect(createdNotifications).toHaveLength(0);
+
+    // Mixed list -> only DM survives, rendered as single realtime DM notification
+    controller.showSlackNotification([channelMention, dmBySource], 'realtime', {
+      notifyDmOnly: true,
+    });
+    expect(createdNotifications).toHaveLength(1);
+    expect(createdNotifications[0]?.options.title).toBe('Direct · Carol · Carol');
+    expect(createdNotifications[0]?.options.body).toBe('Ping via source');
+
+    // Both DM kinds survive -> multi-todo notification mentioning only DM senders
+    controller.showSlackNotification([channelMention, dmBySource, dmByChannelType], 'realtime', {
+      notifyDmOnly: true,
+    });
+    expect(createdNotifications).toHaveLength(2);
+    expect(createdNotifications[1]?.options.title).toContain('2 条新 Slack 待办');
+    expect(createdNotifications[1]?.options.body).toContain('Carol、Dave');
+    expect(createdNotifications[1]?.options.body).not.toContain('Alice');
+  });
+});

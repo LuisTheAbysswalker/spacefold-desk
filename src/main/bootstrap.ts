@@ -1,0 +1,742 @@
+import { createHash } from 'node:crypto';
+import {
+  app,
+  clipboard,
+  dialog,
+  globalShortcut,
+  nativeImage,
+  powerSaveBlocker,
+  shell,
+  systemPreferences,
+} from 'electron';
+import { IPC_CHANNELS } from '../shared/ipc-channels';
+import {
+  DEFAULT_SLACK_AGY_EFFORT,
+  DEFAULT_SLACK_AGY_MODEL,
+  DEFAULT_SLACK_SYNC_HOURS,
+  createEmptySlackCounts,
+  type AgyEffortLevel,
+  type DeskPreferences,
+  type MobileDropBatchSendResult,
+  type SlackAgyConfigInput,
+  type SlackPreferencesPatch,
+  type SlackPushEvent,
+  type SlackSyncHours,
+  type SlackTodoCounts,
+} from '../shared/types';
+import { AgyAcpBridgeService } from './services/agy-acp-bridge';
+import { AgyAssistService } from './services/agy-assist';
+import { AgyDesktopHistoryService } from './services/agy-desktop-history';
+import { DesktopUpdateService } from './services/desktop-updater';
+import { MacPowerControl } from './services/mac-power-control';
+import { MacWindowControl } from './services/mac-window-control';
+import {
+  isTailnetIpv4,
+  MobileCompanionServer,
+  type BridgeClipboardAdapter,
+  type MobileCompanionSlackPreferences,
+} from './services/mobile-companion';
+import { MobileDropStore, defaultMobileDropStorageDir } from './services/mobile-drop-store';
+import { PreferencesStore } from './services/preferences';
+import { resolveResourceSubdir } from './services/resource-paths';
+import { RustDeskService } from './services/rustdesk';
+import { resolvePtyHelperPath, SshPtyManager, TunnelManager } from './services/ssh-pty';
+import { TailscaleService } from './services/tailscale';
+import { loadSlackEnv, redactSlackTokens, type SlackEnvConfig } from './slack/env';
+import { SlackInboxService } from './slack/inbox-service';
+import { SlackSocketListener } from './slack/listener';
+import { SlackInboxStore } from './slack/store';
+import type { WindowTrayController } from './window-tray';
+
+function hashSampledBuffer(buf: Buffer): string {
+  const hash = createHash('sha256');
+  hash.update(String(buf.length));
+  if (buf.length <= 24 * 1024) {
+    hash.update(buf);
+  } else {
+    const mid = Math.floor(buf.length / 2) - 4096;
+    hash.update(buf.subarray(0, 8192));
+    hash.update(buf.subarray(mid, mid + 8192));
+    hash.update(buf.subarray(buf.length - 8192));
+  }
+  return hash.digest('hex');
+}
+
+function createElectronClipboardAdapter(): BridgeClipboardAdapter {
+  return {
+    getChangeToken: () => {
+      const text = clipboard.readText();
+      if (text.length > 0) {
+        return `t:${text.length}:${createHash('sha256').update(text).digest('hex')}`;
+      }
+      const formats = clipboard.availableFormats();
+      const hasImageFormat = formats.some((fmt) => fmt.toLowerCase().startsWith('image/'));
+      if (!hasImageFormat) {
+        return 'empty';
+      }
+      // Cheap pasteboard raw-buffer probe avoids calling nativeImage.toPNG() every 1s
+      if (typeof clipboard.readBuffer === 'function') {
+        const rawPng = clipboard.readBuffer('public.png');
+        if (rawPng.length > 0) {
+          return `png:${hashSampledBuffer(rawPng)}`;
+        }
+        const rawTiff = clipboard.readBuffer('public.tiff');
+        if (rawTiff.length > 0) {
+          return `tiff:${hashSampledBuffer(rawTiff)}`;
+        }
+      }
+      return null;
+    },
+    readText: () => clipboard.readText(),
+    writeText: (text: string) => {
+      clipboard.writeText(text);
+    },
+    readImage: () => {
+      const formats = clipboard.availableFormats();
+      const hasImageFormat = formats.some((fmt) => fmt.toLowerCase().startsWith('image/'));
+      if (!hasImageFormat) {
+        return null;
+      }
+      // Reuse raw public.png bytes directly when already PNG-encoded on macOS pasteboard
+      if (typeof clipboard.readBuffer === 'function') {
+        const rawPng = clipboard.readBuffer('public.png');
+        if (
+          rawPng.length >= 8 &&
+          rawPng[0] === 0x89 &&
+          rawPng[1] === 0x50 &&
+          rawPng[2] === 0x4e &&
+          rawPng[3] === 0x47
+        ) {
+          const decoded = nativeImage.createFromBuffer(rawPng);
+          if (!decoded.isEmpty()) {
+            const size = decoded.getSize();
+            if (size.width > 0 && size.height > 0) {
+              return {
+                pngBytes: rawPng,
+                width: size.width,
+                height: size.height,
+              };
+            }
+          }
+        }
+      }
+      const img = clipboard.readImage();
+      if (img.isEmpty()) {
+        return null;
+      }
+      const size = img.getSize();
+      const pngBytes = img.toPNG();
+      if (pngBytes.length === 0 || size.width <= 0 || size.height <= 0) {
+        return null;
+      }
+      return {
+        pngBytes,
+        width: size.width,
+        height: size.height,
+      };
+    },
+    writeImage: (rawBytes: Buffer) => {
+      const img = nativeImage.createFromBuffer(rawBytes);
+      if (img.isEmpty()) {
+        return {
+          ok: false,
+          message: '无法解析图片数据，请确认格式为 PNG / JPEG / WebP 且文件未损坏',
+        };
+      }
+      const size = img.getSize();
+      if (size.width <= 0 || size.height <= 0) {
+        return {
+          ok: false,
+          message: '图片尺寸无效',
+        };
+      }
+      clipboard.writeImage(img);
+      return {
+        ok: true,
+        width: size.width,
+        height: size.height,
+      };
+    },
+  };
+}
+
+export interface MainServiceContainerOptions {
+  readonly appRoot: string;
+  readonly resourcesPath: string | undefined;
+  readonly userDataPath: string;
+  readonly windowTray: WindowTrayController;
+}
+
+/**
+ * Central service container replacing module-level mutable globals in Electron main process.
+ * Manages service lifecycles, Slack runtime reconciliation, and clean shutdown.
+ */
+export class MainServiceContainer {
+  readonly preferencesStore: PreferencesStore;
+  readonly windowTray: WindowTrayController;
+  readonly slackInboxService: SlackInboxService;
+
+  tailscaleService: TailscaleService | null = null;
+  rustDeskService: RustDeskService | null = null;
+  sshPtyManager: SshPtyManager | null = null;
+  tunnelManager: TunnelManager | null = null;
+  slackStore: SlackInboxStore | null = null;
+  slackListener: SlackSocketListener | null = null;
+  agyAssistService: AgyAssistService | null = null;
+  agyDesktopHistory: AgyDesktopHistoryService | null = null;
+  agyAcpBridge: AgyAcpBridgeService | null = null;
+  macPowerControl: MacPowerControl | null = null;
+  mobileCompanionServer: MobileCompanionServer | null = null;
+  desktopUpdateService: DesktopUpdateService | null = null;
+
+  configuredSlackEnvPath = '';
+  configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
+  configuredSlackAgyModel: string = DEFAULT_SLACK_AGY_MODEL;
+  configuredSlackAgyEffort: AgyEffortLevel = DEFAULT_SLACK_AGY_EFFORT;
+  configuredSlackAgyStylePrompt = '';
+  configuredSlackMutedChannelIds: string[] = [];
+  configuredSlackMutedChannelNames: Record<string, string> = {};
+  configuredSlackMutedBotIds: string[] = [];
+  configuredSlackAllowedBotIds: string[] = [];
+  configuredSlackNotifyDmOnly = false;
+  configuredSlackDndStart = '';
+  configuredSlackDndEnd = '';
+
+  private currentSlackDbPath: string | null = null;
+  private slackReconcileQueue: Promise<void> = Promise.resolve();
+  private readonly activeSlackOps = new Set<Promise<unknown>>();
+  private readonly appRoot: string;
+  private readonly resourcesPath: string | undefined;
+  private readonly userDataPath: string;
+
+  constructor(options: MainServiceContainerOptions) {
+    this.appRoot = options.appRoot;
+    this.resourcesPath = options.resourcesPath;
+    this.userDataPath = options.userDataPath;
+    this.windowTray = options.windowTray;
+    this.preferencesStore = new PreferencesStore(options.userDataPath);
+
+    this.slackInboxService = new SlackInboxService({
+      store: () => this.slackStore,
+      listener: () => this.slackListener,
+      agyAssist: () => this.agyAssistService,
+      getAgyConfig: () => ({
+        model: this.configuredSlackAgyModel,
+        effort: this.configuredSlackAgyEffort,
+        stylePrompt: this.configuredSlackAgyStylePrompt,
+      }),
+      onAssistStream: (event) => {
+        this.emitSlackEvent(event);
+      },
+      onDraftUpdated: (todoId, draft) => {
+        this.emitSlackEvent({
+          type: 'draft_updated',
+          todoId,
+          draft,
+        });
+      },
+      onCountsChanged: (counts, { broadcast }) => {
+        this.windowTray.updateTrayBadge(counts);
+        if (broadcast) {
+          this.emitSlackEvent({
+            type: 'todos_updated',
+            counts,
+          });
+        }
+      },
+    });
+  }
+
+  private getResourcesBinDir(): string {
+    return resolveResourceSubdir({
+      subdir: 'bin',
+      expectedEntry: 'spacefold-tailscaled',
+      appRoot: this.appRoot,
+      resourcesPath: this.resourcesPath,
+    });
+  }
+
+  private getResourcesRuntimeDir(): string {
+    return resolveResourceSubdir({
+      subdir: 'runtime',
+      expectedEntry: 'SpacefoldHost.app',
+      appRoot: this.appRoot,
+      resourcesPath: this.resourcesPath,
+    });
+  }
+
+  loadActiveSlackEnv(): SlackEnvConfig {
+    return loadSlackEnv({ envFilePath: this.configuredSlackEnvPath });
+  }
+
+  getSlackCounts(): SlackTodoCounts | null {
+    return this.slackStore ? this.slackStore.getCounts() : null;
+  }
+
+  async waitForSlackReady(): Promise<void> {
+    while (true) {
+      const currentQueue = this.slackReconcileQueue;
+      await currentQueue;
+      if (this.slackReconcileQueue === currentQueue) {
+        break;
+      }
+    }
+  }
+
+  async runTrackedSlackOp<T>(operation: () => Promise<T>): Promise<T> {
+    await this.waitForSlackReady();
+    const opPromise = Promise.resolve().then(operation);
+    this.activeSlackOps.add(opPromise);
+    try {
+      return await opPromise;
+    } finally {
+      this.activeSlackOps.delete(opPromise);
+    }
+  }
+
+  syncSlackNow(): void {
+    void this.runTrackedSlackOp(async () => {
+      await this.slackListener?.syncNow(this.configuredSlackSyncHours);
+    }).catch(() => undefined);
+  }
+
+  handleSystemResume(): void {
+    this.tailscaleService?.invalidateStatusCache();
+    this.slackListener?.handleSystemResume();
+    if (this.mobileCompanionServer?.getStatus().enabled) {
+      void this.mobileCompanionServer.handleSystemResume().catch(() => undefined);
+    }
+  }
+
+  private emitSlackEvent(event: SlackPushEvent): void {
+    this.windowTray.sendToRenderer(IPC_CHANNELS.SLACK_EVENT, event);
+    this.mobileCompanionServer?.broadcastSlackEvent(event);
+  }
+
+  async updateSlackAgyConfig(
+    input: SlackAgyConfigInput,
+  ): Promise<{ model: string; effort: AgyEffortLevel }> {
+    const nextPrefs = await this.preferencesStore.setSlackAgyConfig(input);
+    this.configuredSlackAgyModel = nextPrefs.slackAgyModel;
+    this.configuredSlackAgyEffort = nextPrefs.slackAgyEffort;
+    return {
+      model: nextPrefs.slackAgyModel,
+      effort: nextPrefs.slackAgyEffort,
+    };
+  }
+
+  getSlackPrefsSnapshot(): MobileCompanionSlackPreferences {
+    return {
+      slackAgyStylePrompt: this.configuredSlackAgyStylePrompt,
+      slackMutedChannelIds: [...this.configuredSlackMutedChannelIds],
+      slackMutedChannelNames: { ...this.configuredSlackMutedChannelNames },
+      slackMutedBotIds: [...this.configuredSlackMutedBotIds],
+      slackAllowedBotIds: [...this.configuredSlackAllowedBotIds],
+      slackNotifyDmOnly: this.configuredSlackNotifyDmOnly,
+      slackDndStart: this.configuredSlackDndStart,
+      slackDndEnd: this.configuredSlackDndEnd,
+    };
+  }
+
+  private applySlackSettings(prefs: DeskPreferences): void {
+    this.configuredSlackAgyStylePrompt = prefs.slackAgyStylePrompt;
+    this.configuredSlackMutedChannelIds = [...prefs.slackMutedChannelIds];
+    this.configuredSlackMutedChannelNames = { ...prefs.slackMutedChannelNames };
+    this.configuredSlackMutedBotIds = [...prefs.slackMutedBotIds];
+    this.configuredSlackAllowedBotIds = [...prefs.slackAllowedBotIds];
+    this.configuredSlackNotifyDmOnly = prefs.slackNotifyDmOnly;
+    this.configuredSlackDndStart = prefs.slackDndStart;
+    this.configuredSlackDndEnd = prefs.slackDndEnd;
+  }
+
+  async updateSlackSettings(patch: SlackPreferencesPatch): Promise<DeskPreferences> {
+    const nextPrefs = await this.preferencesStore.updateSlackSettings(patch);
+    this.applySlackSettings(nextPrefs);
+    return nextPrefs;
+  }
+
+  startSlackListener(): void {
+    void this.slackListener?.start().catch(() => undefined);
+  }
+
+  startMobileCompanionIfEnabled(): void {
+    if (this.mobileCompanionServer?.getStatus().enabled) {
+      void this.mobileCompanionServer.reconcile().catch(() => undefined);
+    }
+  }
+
+  async triggerSendClipboardToMobile(): Promise<void> {
+    const server = this.mobileCompanionServer;
+    if (!server) {
+      this.windowTray.showBridgeNotice('移动端联机未就绪', '伴侣服务尚未初始化，请稍后重试');
+      return;
+    }
+    if (!server.getStatus().enabled) {
+      this.windowTray.showBridgeNotice(
+        '移动端联机未开启',
+        '请先在设置「手机联机」中开启伴侣服务',
+      );
+      return;
+    }
+    try {
+      const result = await server.sendDesktopClipboardDrop();
+      if (result.ok) {
+        this.windowTray.showBridgeNotice('已发送到手机', result.item.title);
+      } else {
+        this.windowTray.showBridgeNotice('发送剪贴板失败', result.message);
+      }
+    } catch {
+      this.windowTray.showBridgeNotice('发送剪贴板失败', '读取或推送 Mac 剪贴板时发生异常');
+    }
+  }
+
+  async pickAndSendMobileDropFiles(): Promise<MobileDropBatchSendResult> {
+    if (!this.mobileCompanionServer) {
+      return { ok: false, message: '移动端伴侣服务尚未初始化' };
+    }
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: '选择要发送到手机的文件',
+      buttonLabel: '发送到手机',
+      properties: ['openFile', 'multiSelections'],
+    };
+    const mainWindow = this.windowTray.getMainWindow();
+    const res = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
+
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, canceled: true, message: '已取消选择' };
+    }
+
+    return this.mobileCompanionServer.sendDesktopFilesDrop(res.filePaths);
+  }
+
+  initSlackRuntime(autoStart: boolean): Promise<void> {
+    const run = this.slackReconcileQueue.then(async () => {
+      const env = this.loadActiveSlackEnv();
+      const needsStoreRebuild =
+        !this.slackStore || !this.slackListener || this.currentSlackDbPath !== env.dbPath;
+
+      if (needsStoreRebuild) {
+        const previousListener = this.slackListener;
+        const previousStore = this.slackStore;
+        // Stop old listener immediately and drain in-flight event/sync tasks before closing DB
+        this.slackListener = null;
+        this.slackStore = null;
+        this.currentSlackDbPath = null;
+
+        await previousListener?.stopAndDrain(1500);
+
+        // Wait for any in-flight syncNow / store operations on the previous store to finish
+        if (this.activeSlackOps.size > 0) {
+          await Promise.allSettled(Array.from(this.activeSlackOps));
+        }
+        previousStore?.close();
+
+        try {
+          this.slackStore = new SlackInboxStore(env.dbPath);
+          this.currentSlackDbPath = env.dbPath;
+          const counts = this.slackStore.getCounts();
+          this.windowTray.updateTrayBadge(counts);
+
+          this.slackListener = new SlackSocketListener({
+            store: this.slackStore,
+            loadEnv: () => this.loadActiveSlackEnv(),
+            getSyncHours: () => this.configuredSlackSyncHours,
+            getFilterPrefs: () => ({
+              mutedChannelIds: this.configuredSlackMutedChannelIds,
+              mutedBotIds: this.configuredSlackMutedBotIds,
+              allowedBotIds: this.configuredSlackAllowedBotIds,
+            }),
+            onStateChange: (state) => {
+              this.emitSlackEvent({
+                type: 'listener_state',
+                state,
+              });
+            },
+            onTodosUpdated: (nextCounts) => {
+              this.windowTray.updateTrayBadge(nextCounts);
+              this.emitSlackEvent({
+                type: 'todos_updated',
+                counts: nextCounts,
+              });
+            },
+            onNewTodos: (todos, source) => {
+              this.windowTray.showSlackNotification(todos, source, {
+                notifyDmOnly: this.configuredSlackNotifyDmOnly,
+                dndStart: this.configuredSlackDndStart,
+                dndEnd: this.configuredSlackDndEnd,
+              });
+              if (source === 'realtime' && todos.length > 0) {
+                const currentCounts = this.getSlackCounts() ?? createEmptySlackCounts();
+                this.mobileCompanionServer?.broadcastSlackEvent({
+                  type: 'todos_updated',
+                  counts: currentCounts,
+                  newTodos: todos.map((item) => ({
+                    id: item.id,
+                    source: item.source,
+                    channelName: item.channelName,
+                    senderName: item.senderName,
+                    displayText: item.displayText.slice(0, 180),
+                  })),
+                });
+              }
+            },
+          });
+
+          this.emitSlackEvent({
+            type: 'todos_updated',
+            counts,
+          });
+        } catch (err: unknown) {
+          console.error(
+            '[spacefold-desk] Failed to initialize Slack store:',
+            redactSlackTokens(err instanceof Error ? err.message : String(err)),
+          );
+          this.slackStore = null;
+          this.slackListener = null;
+          this.currentSlackDbPath = null;
+          this.emitSlackEvent({
+            type: 'listener_state',
+            state: {
+              status: 'error',
+              message: redactSlackTokens(
+                err instanceof Error ? `初始化 Slack 待办库失败: ${err.message}` : '初始化 Slack 待办库失败',
+              ),
+              nextRetryAt: null,
+            },
+          });
+          return;
+        }
+      } else if (autoStart && this.slackListener) {
+        await this.slackListener.stopAndDrain(1500);
+        if (this.activeSlackOps.size > 0) {
+          await Promise.allSettled(Array.from(this.activeSlackOps));
+        }
+      }
+
+      if (autoStart && this.slackListener) {
+        await this.slackListener.restart();
+      }
+    });
+
+    this.slackReconcileQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  initCoreServices(initialPrefs: DeskPreferences): void {
+    this.configuredSlackEnvPath = initialPrefs.slackEnvPath;
+    this.configuredSlackSyncHours = initialPrefs.slackSyncHours;
+    this.configuredSlackAgyModel = initialPrefs.slackAgyModel;
+    this.configuredSlackAgyEffort = initialPrefs.slackAgyEffort;
+    this.applySlackSettings(initialPrefs);
+
+    this.tailscaleService = new TailscaleService({
+      resourcesBinDir: this.getResourcesBinDir(),
+    });
+
+    this.rustDeskService = new RustDeskService({
+      resourcesRuntimeDir: this.getResourcesRuntimeDir(),
+      openExternal: (url) => shell.openExternal(url),
+      showItemInFolder: (fullPath) => shell.showItemInFolder(fullPath),
+      getLocalTailscaleIp: () => this.tailscaleService?.getLocalIp() ?? Promise.resolve(null),
+      // Remote screen capture & input control execute inside SpacefoldHost.app (com.carriez.rustdesk),
+      // NOT inside Electron's Spacefold Desk shell (com.spacefold.desk). Electron's systemPreferences
+      // APIs only inspect this Electron shell and would misreport SpacefoldHost.app's real TCC status,
+      // while macOS SIP protects cross-app TCC reads; therefore return null so the UI guides users
+      // directly to authorize RustDesk / SpacefoldHost.app in System Settings.
+      checkMacPermissions: async () => ({
+        screenRecordingGranted: null,
+        accessibilityGranted: null,
+      }),
+    });
+
+    this.sshPtyManager = new SshPtyManager({
+      ptyHelperPath: resolvePtyHelperPath(this.appRoot, this.resourcesPath),
+      onEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.SSH_EVENT, event);
+      },
+    });
+
+    this.tunnelManager = new TunnelManager({
+      openExternal: (url) => shell.openExternal(url),
+      onTunnelsChanged: () => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.MOBILE_BRIDGE_EVENT, {
+          type: 'tunnels_updated',
+        });
+      },
+    });
+
+    this.agyAssistService = new AgyAssistService();
+    this.agyDesktopHistory = new AgyDesktopHistoryService();
+    this.agyAcpBridge = new AgyAcpBridgeService({
+      listDesktopWorkspaces: () =>
+        this.agyDesktopHistory?.listRecentWorkspaces() ?? Promise.resolve([]),
+      onEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.AGY_EVENT, event);
+        this.mobileCompanionServer?.broadcastAgyEvent(event);
+      },
+    });
+
+    const dropStore = new MobileDropStore({
+      storageDir: defaultMobileDropStorageDir(this.userDataPath),
+    });
+
+    const macWindowControl = new MacWindowControl({
+      checkAccessibility: () =>
+        process.platform === 'darwin' && systemPreferences.isTrustedAccessibilityClient(false),
+    });
+
+    this.macPowerControl = new MacPowerControl({
+      powerSaveBlocker,
+      getMacName: () => this.mobileCompanionServer?.getStatus().macName ?? '',
+    });
+
+    this.mobileCompanionServer = new MobileCompanionServer({
+      userDataPath: this.userDataPath,
+      dropStore,
+      macWindowControl,
+      macPowerControl: this.macPowerControl,
+      agyAcpBridge: this.agyAcpBridge,
+      agyDesktopHistory: this.agyDesktopHistory,
+      clipboardAdapter: createElectronClipboardAdapter(),
+      openExternalUrl: (url) => shell.openExternal(url),
+      onBridgeEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.MOBILE_BRIDGE_EVENT, event);
+      },
+      onMobileDropReceived: (item, action) => {
+        this.windowTray.showMobileDropNotification(item, action);
+      },
+      port: initialPrefs.mobileCompanionPort,
+      enabled: initialPrefs.mobileCompanionEnabled,
+      resolveBindHost: async () => {
+        const state = await this.tailscaleService?.getStatus();
+        if (!state || state.status !== 'ready' || !state.self) {
+          return null;
+        }
+        if (isTailnetIpv4(state.self.ip)) {
+          return state.self.ip;
+        }
+        const ipv4 = state.self.allIps.find((candidate) => isTailnetIpv4(candidate));
+        return ipv4 ?? null;
+      },
+      slackInboxService: this.slackInboxService,
+      runTrackedSlackOp: (operation) => this.runTrackedSlackOp(operation),
+      getAgyConfig: () => ({
+        model: this.configuredSlackAgyModel,
+        effort: this.configuredSlackAgyEffort,
+      }),
+      updateAgyConfig: (input) => this.updateSlackAgyConfig(input),
+      getSlackPrefs: () => this.getSlackPrefsSnapshot(),
+      updateSlackPrefs: async (patch) => {
+        await this.updateSlackSettings(patch);
+        return this.getSlackPrefsSnapshot();
+      },
+      getSyncHours: () => this.configuredSlackSyncHours,
+      getCounts: () => this.getSlackCounts(),
+    });
+
+    this.desktopUpdateService = new DesktopUpdateService({
+      currentVersion: app.getVersion(),
+      appRoot: this.appRoot,
+      userDataPath: this.userDataPath,
+      initialCustomFeedUrl: initialPrefs.desktopUpdateFeedUrl,
+      requestQuitFn: () => {
+        app.quit();
+      },
+      onEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.DESKTOP_UPDATE_EVENT, event);
+      },
+    });
+
+    this.windowTray.setBridgeTrayHandlers({
+      onSendClipboardToMobile: () => {
+        void this.triggerSendClipboardToMobile();
+      },
+      onPickAndSendFileToMobile: () => {
+        void this.pickAndSendMobileDropFiles()
+          .then((result) => {
+            if (result.ok) {
+              const summary =
+                result.items.length === 1
+                  ? (result.items[0]?.title ?? '1 个文件')
+                  : `${result.items.length} 个文件`;
+              this.windowTray.showBridgeNotice('已发送到手机', summary);
+            } else if (!result.canceled) {
+              this.windowTray.showBridgeNotice('发送文件失败', result.message);
+            }
+          })
+          .catch(() => undefined);
+      },
+      onRevealDropFile: async (dropId: string) => {
+        const resolved = await this.mobileCompanionServer?.resolveDropFileForReveal(dropId);
+        if (resolved?.ok) {
+          shell.showItemInFolder(resolved.filePath);
+          return true;
+        }
+        return false;
+      },
+    });
+  }
+
+  async initServices(initialPrefs: DeskPreferences): Promise<void> {
+    this.initCoreServices(initialPrefs);
+    await this.initSlackRuntime(false);
+  }
+
+  async cleanupResourcesAsync(timeoutMs: number = 2000): Promise<void> {
+    globalShortcut.unregisterAll();
+
+    const drainTasks: Array<Promise<unknown>> = [
+      this.preferencesStore.drainWrites(),
+    ];
+    if (this.mobileCompanionServer) {
+      drainTasks.push(this.mobileCompanionServer.dispose());
+    }
+    if (this.slackListener) {
+      drainTasks.push(this.slackListener.stopAndDrain(Math.max(200, timeoutMs - 200)));
+    }
+    if (this.activeSlackOps.size > 0) {
+      drainTasks.push(Promise.allSettled(Array.from(this.activeSlackOps)));
+    }
+
+    this.agyAcpBridge?.dispose();
+    this.macPowerControl?.dispose();
+    this.agyAssistService?.dispose();
+    this.desktopUpdateService?.dispose();
+    this.sshPtyManager?.disposeAll();
+    this.tunnelManager?.disposeAll();
+
+    let timerHandle: NodeJS.Timeout | null = null;
+    const deadline = new Promise<void>((resolve) => {
+      timerHandle = setTimeout(resolve, Math.max(0, timeoutMs));
+      timerHandle.unref();
+    });
+    try {
+      await Promise.race([Promise.allSettled(drainTasks), deadline]);
+    } finally {
+      if (timerHandle !== null) {
+        clearTimeout(timerHandle);
+      }
+    }
+
+    this.slackStore?.close();
+    this.slackStore = null;
+    this.windowTray.destroyTray();
+  }
+
+  cleanupResources(): void {
+    globalShortcut.unregisterAll();
+    void this.mobileCompanionServer?.dispose();
+    this.agyAcpBridge?.dispose();
+    this.macPowerControl?.dispose();
+    this.agyAssistService?.dispose();
+    this.desktopUpdateService?.dispose();
+    this.slackListener?.stop();
+    this.slackStore?.close();
+    this.slackStore = null;
+    this.sshPtyManager?.disposeAll();
+    this.tunnelManager?.disposeAll();
+    this.windowTray.destroyTray();
+  }
+}

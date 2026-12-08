@@ -1,0 +1,374 @@
+/* Spacefold Desk V2 — Liquid Obsidian & Porcelain Monochrome Design Tokens
+ * 100% aligned with remotedesk/flutter/lib/all_in_one/abyss_theme.dart
+ * Dark (深空暗夜) & Light (星昼浅色), zero purple, semantic emerald/amber/crimson only.
+ */
+
+:root {
+  color-scheme: light;
+  --sf-bg-rgb: 247 247 250;
+  --sf-bg: #F7F7FA;
+  --sf-surface: rgba(255, 255, 255, 0.72);
+  --sf-elevated: rgba(255, 255, 255, 0.86);
+  --sf-recessed: rgba(20, 20, 27, 0.036);
+  --sf-sidebar: rgba(255, 255, 255, 0.36);
+  --sf-topbar: rgba(255, 255, 255, 0.34);
+  --sf-hud-glass: rgba(255, 255, 255, 0.84);
+  --sf-hud-sheet: rgba(255, 255, 255, 0.94);
+  --sf-popover: rgba(255, 255, 255, 0.98);
+  --sf-border: rgba(20, 20, 27, 0.075);
+  --sf-border-subtle: rgba(20, 20, 27, 0.045);
+  --sf-border-strong: rgba(20, 20, 27, 0.14);
+  --sf-accent-rgb: 20 20 27;
+  --sf-accent: #14141B;
+  --sf-on-accent-rgb: 255 255 255;
+  --sf-on-accent: #FFFFFF;
+  --sf-accent-soft: rgba(20, 20, 27, 0.06);
+  --sf-text-rgb: 17 17 22;
+  --sf-text: #111116;
+  --sf-muted-rgb: 104 104 118;
+  --sf-muted: #686876;
+  --sf-emerald-rgb: 5 150 105;
+  --sf-emerald: #059669;
+  --sf-emerald-soft: rgba(5, 150, 105, 0.10);
+  --sf-amber-rgb: 217 119 6;
+  --sf-amber: #D97706;
+  --sf-amber-soft: rgba(217, 119, 6, 0.10);
+  --sf-crimson-rgb: 220 38 38;
+  --sf-crimson: #DC2626;
+  --sf-crimson-soft: rgba(220, 38, 38, 0.10);
+  --sf-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 8px 28px rgba(17, 17, 22, 0.05);
+  --sf-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 18px 44px rgba(17, 17, 22, 0.12);
+  --sf-btn-primary-bg: linear-gradient(180deg, #1E1E27 0%, #0C0C10 100%);
+  --sf-btn-primary-text: #FFFFFF;
+  --sf-btn-primary-shadow: 0 4px 16px rgba(17, 17, 22, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --sf-btn-primary-disabled-bg: rgba(20, 20, 27, 0.08);
+  --sf-btn-primary-disabled-text: rgba(20, 20, 27, 0.36);
+  --sf-btn-primary-disabled-border: rgba(20, 20, 27, 0.06);
+  --sf-progress-track: rgba(20, 20, 27, 0.06);
+  --sf-progress-fill: linear-gradient(90deg, #14141B 0%, #2C2D38 72%, #3E404F 100%);
+  --sf-progress-spark: rgba(255, 255, 255, 0.72);
+  --sf-progress-beam: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(20, 20, 27, 0.42) 24%,
+    rgba(44, 45, 56, 0.92) 58%,
+    rgba(255, 255, 255, 0.78) 74%,
+    rgba(62, 64, 79, 0.70) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-amber: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(217, 119, 6, 0.40) 24%,
+    rgba(217, 119, 6, 0.90) 58%,
+    rgba(255, 255, 255, 0.75) 74%,
+    rgba(217, 119, 6, 0.65) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-emerald: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(5, 150, 105, 0.40) 24%,
+    rgba(5, 150, 105, 0.90) 58%,
+    rgba(255, 255, 255, 0.75) 74%,
+    rgba(5, 150, 105, 0.65) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-crimson: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(220, 38, 38, 0.40) 24%,
+    rgba(220, 38, 38, 0.90) 58%,
+    rgba(255, 255, 255, 0.75) 74%,
+    rgba(220, 38, 38, 0.65) 88%,
+    transparent 100%
+  );
+}
+
+.dark {
+  color-scheme: dark;
+  --sf-bg-rgb: 6 6 9;
+  --sf-bg: #060609;
+  --sf-surface: rgba(16, 16, 22, 0.56);
+  --sf-elevated: rgba(26, 26, 35, 0.66);
+  --sf-recessed: rgba(255, 255, 255, 0.028);
+  --sf-sidebar: rgba(10, 10, 16, 0.22);
+  --sf-topbar: rgba(10, 10, 16, 0.18);
+  --sf-hud-glass: rgba(15, 15, 21, 0.78);
+  --sf-hud-sheet: rgba(16, 16, 23, 0.90);
+  --sf-popover: rgba(18, 18, 25, 0.97);
+  --sf-border: rgba(255, 255, 255, 0.062);
+  --sf-border-subtle: rgba(255, 255, 255, 0.036);
+  --sf-border-strong: rgba(255, 255, 255, 0.12);
+  --sf-accent-rgb: 244 244 247;
+  --sf-accent: #F4F4F7;
+  --sf-on-accent-rgb: 11 11 15;
+  --sf-on-accent: #0B0B0F;
+  --sf-accent-soft: rgba(255, 255, 255, 0.072);
+  --sf-text-rgb: 245 245 247;
+  --sf-text: #F5F5F7;
+  --sf-muted-rgb: 142 142 158;
+  --sf-muted: #8E8E9E;
+  --sf-emerald-rgb: 52 211 153;
+  --sf-emerald: #34D399;
+  --sf-emerald-soft: rgba(52, 211, 153, 0.12);
+  --sf-amber-rgb: 245 158 11;
+  --sf-amber: #F59E0B;
+  --sf-amber-soft: rgba(245, 158, 11, 0.12);
+  --sf-crimson-rgb: 244 63 94;
+  --sf-crimson: #F43F5E;
+  --sf-crimson-soft: rgba(244, 63, 94, 0.12);
+  --sf-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 12px 36px rgba(0, 0, 0, 0.44);
+  --sf-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 20px 52px rgba(0, 0, 0, 0.60);
+  --sf-btn-primary-bg: linear-gradient(180deg, #FFFFFF 0%, #E6E6EE 100%);
+  --sf-btn-primary-text: #0B0B0F;
+  --sf-btn-primary-shadow: 0 2px 16px rgba(255, 255, 255, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --sf-btn-primary-disabled-bg: rgba(255, 255, 255, 0.055);
+  --sf-btn-primary-disabled-text: rgba(245, 245, 247, 0.34);
+  --sf-btn-primary-disabled-border: rgba(255, 255, 255, 0.06);
+  --sf-progress-track: rgba(255, 255, 255, 0.055);
+  --sf-progress-fill: linear-gradient(90deg, #D6DCE8 0%, #F4F4F7 72%, #FFFFFF 100%);
+  --sf-progress-spark: rgba(255, 255, 255, 0.90);
+  --sf-progress-beam: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(196, 200, 214, 0.48) 24%,
+    rgba(244, 244, 247, 0.94) 58%,
+    rgba(255, 255, 255, 0.96) 74%,
+    rgba(214, 220, 232, 0.75) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-amber: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.48) 24%,
+    rgba(251, 191, 36, 0.92) 58%,
+    rgba(255, 255, 255, 0.92) 74%,
+    rgba(245, 158, 11, 0.72) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-emerald: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(52, 211, 153, 0.48) 24%,
+    rgba(110, 231, 183, 0.92) 58%,
+    rgba(255, 255, 255, 0.92) 74%,
+    rgba(52, 211, 153, 0.72) 88%,
+    transparent 100%
+  );
+  --sf-progress-beam-crimson: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(244, 63, 94, 0.48) 24%,
+    rgba(251, 113, 133, 0.92) 58%,
+    rgba(255, 255, 255, 0.92) 74%,
+    rgba(244, 63, 94, 0.72) 88%,
+    transparent 100%
+  );
+}
+
+/* macOS hiddenInset window drag regions */
+.sf-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.sf-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Crisp tabular numerals for latency, badges, ports, timestamps */
+.sf-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Frosted obsidian / porcelain HUD surfaces */
+.sf-glass {
+  background-color: var(--sf-hud-glass);
+  backdrop-filter: blur(22px) saturate(125%);
+  -webkit-backdrop-filter: blur(22px) saturate(125%);
+}
+
+.sf-sheet {
+  background-color: var(--sf-hud-sheet);
+  backdrop-filter: blur(28px) saturate(130%);
+  -webkit-backdrop-filter: blur(28px) saturate(130%);
+}
+
+.sf-popover {
+  background-color: var(--sf-popover);
+}
+
+/* Monochrome text/search input aligned with Obsidian Dark & Porcelain Light tokens */
+.sf-input {
+  background-color: var(--sf-recessed);
+  border: 1px solid var(--sf-border);
+  color: var(--sf-text);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.sf-input::placeholder {
+  color: rgb(var(--sf-muted-rgb) / 0.72);
+}
+
+.sf-input:hover:not(:disabled) {
+  border-color: var(--sf-border-strong);
+}
+
+.sf-input:focus,
+.sf-input:focus-visible {
+  outline: none;
+  border-color: var(--sf-border-strong);
+  background-color: var(--sf-surface);
+  box-shadow: 0 0 0 2px var(--sf-accent-soft);
+}
+
+.sf-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Mobile-aligned flagship moonlight / obsidian primary button */
+.sf-btn-primary {
+  background: var(--sf-btn-primary-bg);
+  color: var(--sf-btn-primary-text);
+  box-shadow: var(--sf-btn-primary-shadow);
+  border: 1px solid transparent;
+}
+
+.sf-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.sf-btn-primary:disabled:not([aria-busy='true']) {
+  background: var(--sf-btn-primary-disabled-bg);
+  color: var(--sf-btn-primary-disabled-text);
+  border-color: var(--sf-btn-primary-disabled-border);
+  box-shadow: none;
+}
+
+.sf-btn-primary[aria-busy='true'] {
+  opacity: 0.92;
+}
+
+/* Minimalist scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--sf-border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--sf-border-strong);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--sf-muted);
+}
+
+/* Spacefold micro-vector wormhole & progress warp-beam motion */
+@keyframes sf-orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sf-orbit-counter {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes sf-star-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes sf-warp-beam {
+  0% {
+    transform: translateX(-115%);
+  }
+  100% {
+    transform: translateX(265%);
+  }
+}
+
+.sf-orb-spin-loading {
+  animation: sf-orbit-spin 2.2s linear infinite;
+  transform-origin: center;
+}
+
+.sf-orb-counter-loading {
+  animation: sf-orbit-counter 1.5s linear infinite;
+  transform-origin: center;
+}
+
+.sf-orb-spin-ambient {
+  animation: sf-orbit-spin 9s linear infinite;
+  transform-origin: center;
+}
+
+.sf-orb-counter-ambient {
+  animation: sf-orbit-counter 14s linear infinite;
+  transform-origin: center;
+}
+
+.sf-orb-pulse {
+  animation: sf-star-pulse 3.6s ease-in-out infinite;
+}
+
+.sf-progress-beam {
+  background: var(--sf-progress-beam);
+  animation: sf-warp-beam 1.45s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform;
+}
+
+.sf-progress-beam-amber {
+  background: var(--sf-progress-beam-amber);
+}
+
+.sf-progress-beam-emerald {
+  background: var(--sf-progress-beam-emerald);
+}
+
+.sf-progress-beam-crimson {
+  background: var(--sf-progress-beam-crimson);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-orb-spin-loading,
+  .sf-orb-counter-loading,
+  .sf-orb-spin-ambient,
+  .sf-orb-counter-ambient,
+  .sf-orb-pulse {
+    animation: none;
+  }
+
+  .sf-progress-beam {
+    animation: none;
+    transform: translateX(69%);
+  }
+}

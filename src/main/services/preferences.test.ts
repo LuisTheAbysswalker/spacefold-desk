@@ -1,0 +1,285 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PreferencesStore } from './preferences';
+
+describe('PreferencesStore', () => {
+  const dirs: string[] = [];
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), 'spacefold-prefs-'));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    while (dirs.length > 0) {
+      const dir = dirs.pop();
+      if (dir) {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('returns validated defaults when file does not exist or is corrupted', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    const defaults = await store.load();
+    expect(defaults).toEqual({
+      theme: 'dark',
+      sshFontSize: 13,
+      peerConfigs: {},
+      portPresets: [],
+      trayShortcut: 'CommandOrControl+Shift+S',
+      sendClipboardShortcut: 'CommandOrControl+Shift+D',
+      desktopUpdateFeedUrl: '',
+      slackEnvPath: '',
+      slackSyncHours: 24,
+      slackAgyModel: 'gemini-4-hydrogen',
+      slackAgyEffort: 'low',
+      slackAgyStylePrompt: '',
+      slackMutedChannelIds: [],
+      slackMutedChannelNames: {},
+      slackMutedBotIds: [],
+      slackAllowedBotIds: [],
+      slackNotifyDmOnly: false,
+      slackDndStart: '',
+      slackDndEnd: '',
+      mobileCompanionEnabled: false,
+      mobileCompanionPort: 19488,
+    });
+
+    await writeFile(store.path, '{corrupted json', 'utf8');
+    const recovered = await store.load();
+    expect(recovered.theme).toBe('dark');
+  });
+
+  it('atomically persists theme, sshFontSize, peerConfigs, and portPresets without losing concurrent writes', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    await Promise.all([
+      store.setTheme('light'),
+      store.setSshFontSize(16),
+      store.savePeerConfig({ peerIp: '100.64.0.10', alias: 'Studio Mac', sshUser: 'dev' }),
+      store.upsertPortPreset({
+        id: 'p1',
+        peerIp: '100.64.0.10',
+        title: 'Dev Server',
+        port: 5173,
+        path: '/',
+        https: false,
+        viaSsh: true,
+      }),
+    ]);
+
+    const loaded = await store.load();
+    expect(loaded.theme).toBe('light');
+    expect(loaded.sshFontSize).toBe(16);
+    expect(loaded.peerConfigs['100.64.0.10']).toEqual({
+      alias: 'Studio Mac',
+      sshUser: 'dev',
+    });
+    expect(loaded.portPresets).toHaveLength(1);
+    expect(loaded.portPresets[0]?.title).toBe('Dev Server');
+
+    const afterDelete = await store.deletePortPreset('p1');
+    expect(afterDelete.portPresets).toHaveLength(0);
+
+    // Clearing alias and sshUser removes the peer config entry
+    const afterClear = await store.savePeerConfig({
+      peerIp: '100.64.0.10',
+      alias: '',
+      sshUser: '',
+    });
+    expect(afterClear.peerConfigs['100.64.0.10']).toBeUndefined();
+  });
+
+  it('rejects invalid peer IPs and SSH usernames', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    await expect(
+      store.savePeerConfig({ peerIp: 'bad-host', alias: 'X', sshUser: 'dev' }),
+    ).rejects.toThrow();
+    await expect(
+      store.savePeerConfig({ peerIp: '100.64.0.1', alias: 'X', sshUser: '-bad' }),
+    ).rejects.toThrow();
+  });
+
+  it('persists custom slackEnvPath, normalizes default path to empty, and rejects control characters', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    const saved = await store.setSlackEnvPath('  ~/work/custom-slack.env  ');
+    expect(saved.slackEnvPath).toBe('~/work/custom-slack.env');
+    expect((await store.load()).slackEnvPath).toBe('~/work/custom-slack.env');
+
+    // Setting back to the default display path normalizes to empty string
+    const normalized = await store.setSlackEnvPath('~/.config/slack-mcp/.env');
+    expect(normalized.slackEnvPath).toBe('');
+
+    await expect(store.setSlackEnvPath('~/bad\npath/.env')).rejects.toThrow();
+    await expect(store.setSlackEnvPath('~/bad\0path/.env')).rejects.toThrow();
+  });
+
+  it('persists slackSyncHours presets (6 / 24 / 72 / 168) and rejects invalid values', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    expect((await store.setSlackSyncHours(72)).slackSyncHours).toBe(72);
+    expect((await store.load()).slackSyncHours).toBe(72);
+    expect((await store.setSlackSyncHours(168)).slackSyncHours).toBe(168);
+
+    await expect(store.setSlackSyncHours(12 as unknown as 24)).rejects.toThrow();
+  });
+
+  it('persists slackAgyModel and slackAgyEffort, strips suffixes, clamps unsupported efforts, and rejects invalid input', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    const neon = await store.setSlackAgyConfig({ model: 'gemini-4-neon', effort: 'xhigh' });
+    expect(neon.slackAgyModel).toBe('gemini-4-neon');
+    expect(neon.slackAgyEffort).toBe('xhigh');
+
+    const loaded = await store.load();
+    expect(loaded.slackAgyModel).toBe('gemini-4-neon');
+    expect(loaded.slackAgyEffort).toBe('xhigh');
+
+    // Strips conflicting suffix and clamps unsupported xhigh -> high for Claude Sonnet 5.5
+    const clamped = await store.setSlackAgyConfig({
+      model: 'claude-sonnet-5-5-low',
+      effort: 'xhigh',
+    });
+    expect(clamped.slackAgyModel).toBe('claude-sonnet-5-5');
+    expect(clamped.slackAgyEffort).toBe('high');
+
+    await expect(
+      store.setSlackAgyConfig({ model: 'bad; rm -rf /', effort: 'low' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setSlackAgyConfig({
+        model: 'gemini-4-hydrogen',
+        effort: 'ultra' as unknown as 'low',
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('atomically persists mobileCompanionEnabled toggle and rejects non-boolean input', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    expect((await store.load()).mobileCompanionEnabled).toBe(false);
+
+    const enabledPrefs = await store.setMobileCompanionEnabled(true);
+    expect(enabledPrefs.mobileCompanionEnabled).toBe(true);
+    expect((await store.load()).mobileCompanionEnabled).toBe(true);
+
+    const disabledPrefs = await store.setMobileCompanionEnabled(false);
+    expect(disabledPrefs.mobileCompanionEnabled).toBe(false);
+    expect((await store.load()).mobileCompanionEnabled).toBe(false);
+
+    await expect(
+      Reflect.apply(store.setMobileCompanionEnabled, store, ['yes']),
+    ).rejects.toThrow();
+  });
+
+  it('merges and deduplicates updateSlackSettings patches and rejects invalid HH:MM or oversized prompts', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    const updated = await store.updateSlackSettings({
+      slackAgyStylePrompt: '回复简洁直接，优先中文',
+      slackMutedChannelIds: ['C001', ' C002 ', 'C001'],
+      slackMutedChannelNames: { C001: '#noise', C002: '#alerts' },
+      slackMutedBotIds: ['B100', 'B100', 'B200'],
+      slackAllowedBotIds: ['B300', 'B300'],
+      slackNotifyDmOnly: true,
+      slackDndStart: '22:00',
+      slackDndEnd: '08:30',
+    });
+
+    expect(updated.slackAgyStylePrompt).toBe('回复简洁直接，优先中文');
+    expect(updated.slackMutedChannelIds).toEqual(['C001', 'C002']);
+    expect(updated.slackMutedChannelNames).toEqual({ C001: '#noise', C002: '#alerts' });
+    expect(updated.slackMutedBotIds).toEqual(['B100', 'B200']);
+    expect(updated.slackAllowedBotIds).toEqual(['B300']);
+    expect(updated.slackNotifyDmOnly).toBe(true);
+    expect(updated.slackDndStart).toBe('22:00');
+    expect(updated.slackDndEnd).toBe('08:30');
+
+    // Partial update preserves untouched Slack settings and allows clearing DND times
+    const partial = await store.updateSlackSettings({
+      slackDndStart: '',
+      slackDndEnd: '',
+    });
+    expect(partial.slackAgyStylePrompt).toBe('回复简洁直接，优先中文');
+    expect(partial.slackMutedChannelIds).toEqual(['C001', 'C002']);
+    expect(partial.slackNotifyDmOnly).toBe(true);
+    expect(partial.slackDndStart).toBe('');
+    expect(partial.slackDndEnd).toBe('');
+
+    const reloaded = await store.load();
+    expect(reloaded.slackMutedChannelIds).toEqual(['C001', 'C002']);
+    expect(reloaded.slackDndStart).toBe('');
+
+    // Rejects invalid HH:MM formats
+    await expect(store.updateSlackSettings({ slackDndStart: '24:00' })).rejects.toThrow();
+    await expect(store.updateSlackSettings({ slackDndStart: '22:60' })).rejects.toThrow();
+    await expect(store.updateSlackSettings({ slackDndEnd: '8:30' })).rejects.toThrow();
+    await expect(store.updateSlackSettings({ slackDndEnd: 'invalid' })).rejects.toThrow();
+
+    // Rejects overly long style prompt (> 1000 chars)
+    await expect(
+      store.updateSlackSettings({ slackAgyStylePrompt: 'a'.repeat(1001) }),
+    ).rejects.toThrow();
+  });
+
+  it('persists sendClipboardShortcut preference, allows clearing to disable, and rejects control characters', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    expect((await store.load()).sendClipboardShortcut).toBe('CommandOrControl+Shift+D');
+
+    const updated = await store.setSendClipboardShortcut('  CommandOrControl+Alt+D  ');
+    expect(updated.sendClipboardShortcut).toBe('CommandOrControl+Alt+D');
+    expect((await store.load()).sendClipboardShortcut).toBe('CommandOrControl+Alt+D');
+
+    const cleared = await store.setSendClipboardShortcut('   ');
+    expect(cleared.sendClipboardShortcut).toBe('');
+
+    await expect(store.setSendClipboardShortcut('CommandOrControl+\nD')).rejects.toThrow();
+    await expect(store.setSendClipboardShortcut('A'.repeat(129))).rejects.toThrow();
+  });
+
+  it('recovers valid fields individually when one field is invalid and creates a .corrupt backup', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    await writeFile(
+      store.path,
+      JSON.stringify({
+        theme: 'light',
+        sshFontSize: 'not-a-number',
+        slackSyncHours: 999,
+        peerConfigs: { '100.64.0.9': { alias: 'Mini', sshUser: 'dev' } },
+        slackMutedChannelIds: ['C123'],
+        mobileCompanionEnabled: true,
+      }),
+      'utf8',
+    );
+
+    const recovered = await store.load();
+    expect(recovered.theme).toBe('light');
+    expect(recovered.sshFontSize).toBe(13); // fallback to default
+    expect(recovered.slackSyncHours).toBe(24); // fallback to default
+    expect(recovered.peerConfigs['100.64.0.9']).toEqual({ alias: 'Mini', sshUser: 'dev' });
+    expect(recovered.slackMutedChannelIds).toEqual(['C123']);
+    expect(recovered.mobileCompanionEnabled).toBe(true);
+
+    const files = await readdir(dir);
+    expect(files.some((name) => name.startsWith('spacefold-desk.json.corrupt.'))).toBe(true);
+  });
+});

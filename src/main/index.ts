@@ -1,0 +1,157 @@
+import { app, globalShortcut, powerMonitor, session } from 'electron';
+import { join, resolve } from 'node:path';
+import { DEFAULT_SEND_CLIPBOARD_SHORTCUT } from '../shared/types';
+import { MainServiceContainer } from './bootstrap';
+import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
+import { registerMobileCompanionIpc } from './ipc/mobile-companion';
+import { configureTrustedIpcOrigin } from './ipc/origin-guard';
+import { registerPreferencesIpc } from './ipc/preferences';
+import { registerRustDeskIpc } from './ipc/rustdesk';
+import { registerSlackIpc } from './ipc/slack';
+import { registerSshAndTunnelIpc } from './ipc/ssh';
+import { registerTailscaleIpc } from './ipc/tailscale';
+import { WindowTrayController } from './window-tray';
+
+function registerAllIpcHandlers(container: MainServiceContainer): void {
+  registerTailscaleIpc(container);
+  registerRustDeskIpc(container);
+  registerSshAndTunnelIpc(container);
+  registerSlackIpc(container);
+  registerMobileCompanionIpc(container);
+  registerDesktopUpdaterIpc(container);
+  registerPreferencesIpc(container);
+}
+
+function bootstrapMainProcess(): void {
+  const gotSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!gotSingleInstanceLock) {
+    app.quit();
+    return;
+  }
+
+  // Compiled main bundle sits at <projectRoot>/dist-electron/main.cjs
+  // (or <App>/Contents/Resources/app/dist-electron/main.cjs when packaged)
+  const appRoot = resolve(__dirname, '..');
+  const preloadPath = join(__dirname, 'preload.cjs');
+  configureTrustedIpcOrigin({ appRoot });
+
+  let container: MainServiceContainer | null = null;
+  const windowTray = new WindowTrayController({
+    appRoot,
+    preloadPath,
+    resourcesPath: process.resourcesPath,
+    getSlackCounts: () => container?.getSlackCounts() ?? null,
+    onSyncSlackNow: () => {
+      container?.syncSlackNow();
+    },
+  });
+
+  app.on('second-instance', () => {
+    windowTray.showAndFocusWindow();
+  });
+
+  app.whenReady().then(async () => {
+    // Deny all web permission requests (camera/mic/geolocation/notifications/etc.) by default
+    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+      callback(false);
+    });
+
+    const activeContainer = new MainServiceContainer({
+      appRoot,
+      resourcesPath: process.resourcesPath,
+      userDataPath: app.getPath('userData'),
+      windowTray,
+    });
+    container = activeContainer;
+
+    const prefs = await activeContainer.preferencesStore.load();
+    activeContainer.initCoreServices(prefs);
+    registerAllIpcHandlers(activeContainer);
+
+    // Launch main window as early as possible with the resolved theme background
+    windowTray.setTheme(prefs.theme);
+    windowTray.createMainWindow(prefs.theme);
+
+    // Defer non-critical startup work until after the window begins loading
+    windowTray.applyMacDockIcon();
+    const shortcut = (prefs.trayShortcut ?? 'CommandOrControl+Shift+S').trim();
+    const sendClipboardShortcut = (
+      prefs.sendClipboardShortcut ?? DEFAULT_SEND_CLIPBOARD_SHORTCUT
+    ).trim();
+    windowTray.createTray({
+      trayShortcut: shortcut,
+      sendClipboardShortcut,
+    });
+
+    if (shortcut.length > 0) {
+      try {
+        globalShortcut.register(shortcut, () => {
+          windowTray.toggleMainWindow();
+        });
+      } catch {
+        // Fallback gracefully if another app owns the global shortcut
+      }
+    }
+
+    if (sendClipboardShortcut.length > 0 && sendClipboardShortcut !== shortcut) {
+      try {
+        globalShortcut.register(sendClipboardShortcut, () => {
+          void activeContainer.triggerSendClipboardToMobile();
+        });
+      } catch {
+        // Fallback gracefully if another app owns the send-clipboard shortcut
+      }
+    }
+
+    powerMonitor.on('resume', () => {
+      activeContainer.handleSystemResume();
+    });
+
+    activeContainer.startMobileCompanionIfEnabled();
+
+    void activeContainer
+      .initSlackRuntime(false)
+      .then(() => {
+        activeContainer.startSlackListener();
+      })
+      .catch(() => undefined);
+  });
+
+  app.on('activate', () => {
+    windowTray.showAndFocusWindow();
+  });
+
+  let quitCleanupStarted = false;
+  let quitCleanupDone = false;
+  app.on('before-quit', (event) => {
+    windowTray.setQuitting(true);
+    if (quitCleanupDone) {
+      return;
+    }
+    const active = container;
+    if (!active) {
+      quitCleanupDone = true;
+      return;
+    }
+    event.preventDefault();
+    if (quitCleanupStarted) {
+      return;
+    }
+    quitCleanupStarted = true;
+    void active
+      .cleanupResourcesAsync(2000)
+      .catch(() => undefined)
+      .finally(() => {
+        quitCleanupDone = true;
+        app.quit();
+      });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}
+
+bootstrapMainProcess();

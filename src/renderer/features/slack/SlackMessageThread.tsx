@@ -1,0 +1,769 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { canonicalReactionKey } from '../../../shared/slack-emoji';
+import type {
+  SlackMessageReaction,
+  SlackTodoItem,
+  SpacefoldDeskApi,
+} from '../../../shared/types';
+import {
+  CosmicIcon,
+  SpacefoldButton,
+  SpacefoldModal,
+  SpacefoldOrb,
+  SpacefoldProgressBar,
+  StatusPill,
+} from '../../components/ui';
+import { formatRelativeTime, formatSnoozeUntil } from '../../lib/bridge';
+import {
+  SlackAttachments,
+  type CachedFilePreview,
+  type LightboxImageItem,
+} from './SlackAttachments';
+import { SlackAvatar } from './SlackAvatar';
+import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
+import type { ToggleReactionOptions } from './hooks/useSlackInboxActions';
+import { SlackMessageContent } from './slack-mrkdwn';
+import {
+  formatChannelDisplayName,
+  formatFileSize,
+  isDirectMessage,
+  todoStatusLabel,
+  type CachedSlackTodoContext,
+  type ContextSliceState,
+} from './slack-ui-utils';
+
+export interface SlackThreadSummaryState {
+  readonly status: 'streaming' | 'ready' | 'error';
+  readonly text: string;
+  readonly errorMessage?: string;
+  readonly collapsed: boolean;
+  readonly requestId?: string;
+}
+
+export interface SlackMessageThreadProps {
+  readonly api: SpacefoldDeskApi;
+  readonly todo: SlackTodoItem;
+  readonly contextExpanded: boolean;
+  readonly contextState: ContextSliceState;
+  readonly cachedContext: CachedSlackTodoContext | undefined;
+  readonly sessionReactions: readonly string[];
+  readonly removedReactions?: readonly string[];
+  readonly submittingReaction?: string | null;
+  readonly customEmojiMap: Readonly<Record<string, string>>;
+  readonly mutedChannelIds?: readonly string[];
+  readonly mutedBotIds?: readonly string[];
+  readonly summaryState?: SlackThreadSummaryState;
+  readonly agyBusy?: boolean;
+  readonly onOpenUrl: (url: string) => void;
+  readonly onToggleContext: (todo: SlackTodoItem) => void;
+  readonly onCollapseContext: () => void;
+  readonly onRefreshContext: (todoId: number) => void;
+  readonly onToggleReaction?: (
+    todo: SlackTodoItem,
+    emoji: string,
+    options: ToggleReactionOptions,
+  ) => void;
+  readonly onMuteChannel?: (channelId: string, channelName: string) => void;
+  readonly onMuteBot?: (botId: string, botLabel: string) => void;
+  readonly onTriggerSummary?: (todo: SlackTodoItem) => void;
+  readonly onCancelSummary?: (todoId: number) => void;
+  readonly onToggleSummaryCollapse?: (todoId: number) => void;
+}
+
+function mergeTargetReactions(
+  baseReactions: readonly SlackMessageReaction[] | undefined,
+  sessionReactions: readonly string[],
+  removedReactions: readonly string[],
+): readonly SlackMessageReaction[] {
+  const removedKeys = new Set(removedReactions.map((e) => canonicalReactionKey(e)));
+  const byKey = new Map<string, SlackMessageReaction>();
+  const order: string[] = [];
+
+  for (const item of baseReactions ?? []) {
+    const key = canonicalReactionKey(item.emoji);
+    if (removedKeys.has(key)) {
+      if (item.reactedByMe && item.count <= 1) {
+        continue;
+      }
+      byKey.set(key, {
+        ...item,
+        count: item.reactedByMe ? Math.max(1, item.count - 1) : item.count,
+        reactedByMe: false,
+      });
+    } else {
+      byKey.set(key, item);
+    }
+    order.push(key);
+  }
+
+  for (const emoji of sessionReactions) {
+    const key = canonicalReactionKey(emoji);
+    if (removedKeys.has(key)) {
+      continue;
+    }
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.reactedByMe) {
+        byKey.set(key, {
+          ...existing,
+          count: existing.count + 1,
+          reactedByMe: true,
+        });
+      }
+    } else {
+      byKey.set(key, {
+        emoji,
+        count: 1,
+        reactedByMe: true,
+      });
+      order.push(key);
+    }
+  }
+
+  return order
+    .map((key) => byKey.get(key))
+    .filter((item): item is SlackMessageReaction => item !== undefined);
+}
+
+export const SlackMessageThread = memo(function SlackMessageThread({
+  api,
+  todo,
+  contextExpanded,
+  contextState,
+  cachedContext,
+  sessionReactions,
+  removedReactions = [],
+  submittingReaction = null,
+  customEmojiMap,
+  mutedChannelIds = [],
+  mutedBotIds = [],
+  summaryState,
+  agyBusy = false,
+  onOpenUrl,
+  onToggleContext,
+  onCollapseContext,
+  onRefreshContext,
+  onToggleReaction,
+  onMuteChannel,
+  onMuteBot,
+  onTriggerSummary,
+  onCancelSummary,
+  onToggleSummaryCollapse,
+}: SlackMessageThreadProps): ReactElement {
+  const messageBodyRef = useRef<HTMLDivElement | null>(null);
+  const previewCacheRef = useRef<Map<string, CachedFilePreview>>(new Map());
+  const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
+
+  const selectedIsDm = isDirectMessage(todo);
+  const statusMeta = todoStatusLabel(todo.status);
+  const isChannelMuted = !selectedIsDm && mutedChannelIds.includes(todo.channelId);
+  const isBotMuted = Boolean(todo.botId && mutedBotIds.includes(todo.botId));
+
+  const mergedTargetReactions = useMemo(
+    () => mergeTargetReactions(todo.reactions, sessionReactions, removedReactions),
+    [removedReactions, sessionReactions, todo.reactions],
+  );
+
+  // Close lightbox when switching todos
+  useEffect(() => {
+    setLightboxImage(null);
+  }, [todo.id]);
+
+  // When expanding thread/channel context, scroll the target message smoothly into view
+  useEffect(() => {
+    if (!contextExpanded || contextState.status !== 'ready') {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const targetEl = messageBodyRef.current?.querySelector<HTMLElement>(
+        '[data-slack-target-message="true"]',
+      );
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [contextExpanded, contextState]);
+
+  const handleOpenLightbox = useCallback((image: LightboxImageItem): void => {
+    setLightboxImage(image);
+  }, []);
+
+  const renderReactionPills = (
+    reactions: readonly SlackMessageReaction[],
+    targetTs?: string,
+    ariaLabel = '已添加的表情回应',
+  ): ReactElement | null => {
+    if (reactions.length === 0) {
+      return null;
+    }
+    return (
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label={ariaLabel}>
+        {reactions.map((reaction) => {
+          const isBusyThis =
+            submittingReaction !== null &&
+            canonicalReactionKey(submittingReaction) === canonicalReactionKey(reaction.emoji);
+          const interactive = Boolean(onToggleReaction) && !todo.isDeleted;
+          return (
+            <button
+              key={reaction.emoji}
+              type="button"
+              aria-pressed={reaction.reactedByMe}
+              aria-label={
+                reaction.reactedByMe
+                  ? `取消回应 :${reaction.emoji}: (${reaction.count})`
+                  : `添加回应 :${reaction.emoji}: (${reaction.count})`
+              }
+              title={
+                reaction.reactedByMe
+                  ? `你已回应 :${reaction.emoji}:，点击取消回应`
+                  : `点击添加 :${reaction.emoji}: 回应`
+              }
+              disabled={!interactive || submittingReaction !== null}
+              onClick={() =>
+                onToggleReaction?.(todo, reaction.emoji, {
+                  remove: reaction.reactedByMe,
+                  targetTs,
+                })
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition disabled:cursor-default disabled:opacity-60 ${
+                reaction.reactedByMe
+                  ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text hover:bg-sf-elevated'
+                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+              }`}
+            >
+              {isBusyThis ? (
+                <SpacefoldOrb size={11} />
+              ) : (
+                <SlackEmojiVisual
+                  emoji={reaction.emoji}
+                  imageUrl={reaction.imageUrl}
+                  customEmojiMap={customEmojiMap}
+                  size="sm"
+                />
+              )}
+              <span className="sf-tabular text-[10.5px]">{reaction.count}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderSummaryCard = (): ReactElement | null => {
+    if (!summaryState) {
+      return null;
+    }
+
+    if (summaryState.collapsed) {
+      return (
+        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-1.5 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 text-sf-muted">
+            <CosmicIcon glyph="sparkle" size={12} className="text-sf-text/80" />
+            <span>AGY 线程摘要（已收起 · 本地只读）</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => onToggleSummaryCollapse?.(todo.id)}
+            className="rounded-md px-1.5 py-0.5 font-medium text-sf-text transition hover:bg-sf-accent-soft"
+          >
+            展开摘要
+          </button>
+        </div>
+      );
+    }
+
+    const isStreaming = summaryState.status === 'streaming';
+
+    return (
+      <section
+        aria-label="AGY 线程摘要"
+        className="relative mt-2.5 overflow-hidden rounded-xl border border-[var(--sf-border-strong)] bg-sf-recessed px-3.5 py-2.5"
+      >
+        <SpacefoldProgressBar active={isStreaming} className="absolute inset-x-0 top-0 rounded-none" />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-sf-text">
+            {isStreaming ? (
+              <SpacefoldOrb size={12} />
+            ) : (
+              <CosmicIcon glyph="sparkle" size={12} className="text-sf-text/85" />
+            )}
+            <span>AGY 线程摘要</span>
+            <span className="rounded bg-sf-elevated px-1.5 py-0.5 text-[10px] font-normal text-sf-muted">
+              {isStreaming ? '生成中…' : '本地只读'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            {isStreaming ? (
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                icon="closeX"
+                onClick={() => onCancelSummary?.(todo.id)}
+              >
+                停止
+              </SpacefoldButton>
+            ) : (
+              <>
+                {onTriggerSummary ? (
+                  <SpacefoldButton
+                    variant="ghost"
+                    size="xs"
+                    icon="orbitalSync"
+                    disabled={agyBusy}
+                    onClick={() => onTriggerSummary(todo)}
+                  >
+                    重新生成
+                  </SpacefoldButton>
+                ) : null}
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => onToggleSummaryCollapse?.(todo.id)}
+                >
+                  收起
+                </SpacefoldButton>
+              </>
+            )}
+          </div>
+        </div>
+
+        {summaryState.status === 'error' ? (
+          <p className="mt-2 text-xs text-sf-crimson">
+            {summaryState.errorMessage || '摘要生成失败，请重试'}
+          </p>
+        ) : summaryState.text ? (
+          <div className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-sf-text/95">
+            {summaryState.text}
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-sf-muted">正在提炼争论点、现状与需拍板项…</p>
+        )}
+      </section>
+    );
+  };
+
+  const renderInlineMessageAndContext = (): ReactElement => {
+    const defaultContextLabel = todo.threadTs
+      ? '线程上下文'
+      : selectedIsDm
+        ? '私信上下文'
+        : '频道上下文';
+    const resolvedContextLabel =
+      contextState.status === 'ready'
+        ? contextState.mode === 'thread'
+          ? '线程上下文'
+          : selectedIsDm
+            ? '私信上下文'
+            : '频道上下文'
+        : cachedContext
+          ? cachedContext.mode === 'thread'
+            ? '线程上下文'
+            : selectedIsDm
+              ? '私信上下文'
+              : '频道上下文'
+          : defaultContextLabel;
+
+    const targetFiles = todo.files ?? [];
+    const targetMessageNode = (
+      <div>
+        <SlackMessageContent
+          text={todo.displayText}
+          onOpenUrl={onOpenUrl}
+          className="text-[13px] text-sf-text"
+        />
+        <SlackAttachments
+          api={api}
+          todoId={todo.id}
+          files={targetFiles}
+          previewCacheRef={previewCacheRef}
+          permalink={todo.permalink}
+          onOpenUrl={onOpenUrl}
+          onOpenLightbox={handleOpenLightbox}
+        />
+      </div>
+    );
+
+    const summaryBusy = summaryState?.status === 'streaming';
+    const summaryTriggerDisabled = summaryBusy || agyBusy;
+
+    if (!contextExpanded) {
+      return (
+        <div className="space-y-3 pt-4">
+          {targetMessageNode}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={false}
+                onClick={() => onToggleContext(todo)}
+                className="group inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1 text-[11px] font-medium text-sf-text/75 transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft hover:text-sf-text"
+              >
+                <span
+                  aria-hidden="true"
+                  className="text-[11px] leading-none text-sf-muted group-hover:text-sf-text"
+                >
+                  ▸
+                </span>
+                <span>
+                  {cachedContext
+                    ? `展开${resolvedContextLabel} · ${cachedContext.messages.length} 条`
+                    : `查看${defaultContextLabel}`}
+                </span>
+                {!cachedContext ? (
+                  <span className="text-[10px] text-sf-muted">· 按需拉取</span>
+                ) : null}
+              </button>
+
+              {onTriggerSummary ? (
+                <button
+                  type="button"
+                  disabled={summaryTriggerDisabled}
+                  onClick={() => onTriggerSummary(todo)}
+                  title="仅在本地生成 3 点线程摘要（争论点 / 现状 / 需拍板项），不覆盖回复草稿"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1 text-[11px] font-medium text-sf-text/80 transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft hover:text-sf-text disabled:opacity-50"
+                >
+                  {summaryBusy ? (
+                    <SpacefoldOrb size={11} />
+                  ) : (
+                    <CosmicIcon glyph="sparkle" size={11} className="text-sf-text/80" />
+                  )}
+                  <span>AGY 摘要</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+          {renderSummaryCard()}
+        </div>
+      );
+    }
+
+    const headerBar = (
+      <div className="sf-popover sticky top-0 z-10 -mx-5 flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-5 py-2">
+        <button
+          type="button"
+          aria-expanded={true}
+          onClick={onCollapseContext}
+          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-sf-text transition hover:opacity-85"
+        >
+          <span aria-hidden="true" className="text-[11px] leading-none text-sf-muted">
+            ▾
+          </span>
+          <span>{resolvedContextLabel}</span>
+          {contextState.status === 'ready' ? (
+            <span className="rounded-full bg-sf-elevated px-1.5 py-0.5 text-[10px] leading-none text-sf-muted sf-tabular">
+              {contextState.messages.length} 条
+            </span>
+          ) : null}
+        </button>
+        <div className="flex items-center gap-1">
+          {onTriggerSummary ? (
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              icon="sparkle"
+              loading={summaryBusy}
+              disabled={summaryTriggerDisabled}
+              title="仅在本地生成 3 点线程摘要，不覆盖草稿框"
+              onClick={() => onTriggerSummary(todo)}
+            >
+              AGY 摘要
+            </SpacefoldButton>
+          ) : null}
+          <SpacefoldButton
+            variant="ghost"
+            size="xs"
+            icon="orbitalSync"
+            loading={contextState.status === 'loading'}
+            aria-label="刷新上下文"
+            title="从 Slack 重新拉取最新上下文"
+            onClick={() => onRefreshContext(todo.id)}
+          />
+          <SpacefoldButton variant="ghost" size="xs" onClick={onCollapseContext}>
+            收起
+          </SpacefoldButton>
+        </div>
+      </div>
+    );
+
+    if (contextState.status === 'idle' || contextState.status === 'loading') {
+      return (
+        <div className="space-y-3">
+          {headerBar}
+          {renderSummaryCard()}
+          <div className="relative overflow-hidden rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2.5 flex items-center gap-2.5 text-xs text-sf-muted">
+            <SpacefoldProgressBar active className="absolute inset-x-0 top-0 rounded-none" />
+            <SpacefoldOrb size={20} armed />
+            <span>正在按需拉取{defaultContextLabel}…</span>
+          </div>
+          {targetMessageNode}
+        </div>
+      );
+    }
+
+    if (contextState.status === 'error') {
+      return (
+        <div className="space-y-3">
+          {headerBar}
+          {renderSummaryCard()}
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs">
+            <span className="text-sf-crimson">{contextState.message}</span>
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="orbitalSync"
+              onClick={() => onRefreshContext(todo.id)}
+            >
+              重试加载
+            </SpacefoldButton>
+          </div>
+          {targetMessageNode}
+        </div>
+      );
+    }
+
+    const hasTargetInTimeline = contextState.messages.some((msg) => msg.isTarget);
+
+    return (
+      <div className="space-y-2.5">
+        {headerBar}
+        {renderSummaryCard()}
+        {contextState.messages.length === 0 ? (
+          <div className="space-y-2.5">
+            {targetMessageNode}
+            <p className="text-[11px] text-sf-muted">暂无更多上下文消息。</p>
+          </div>
+        ) : (
+          <>
+            {!hasTargetInTimeline ? (
+              <div className="rounded-xl border border-[var(--sf-border-strong)] bg-sf-accent-soft px-3 py-2.5">
+                {targetMessageNode}
+              </div>
+            ) : null}
+            <div className="space-y-1.5 border-l-2 border-[var(--sf-border)] pl-3">
+              {contextState.messages.map((msg) => {
+                const msgFiles =
+                  msg.files && msg.files.length > 0
+                    ? msg.files
+                    : msg.isTarget
+                      ? targetFiles
+                      : [];
+                const msgReactions = msg.isTarget
+                  ? mergeTargetReactions(
+                      msg.reactions && msg.reactions.length > 0 ? msg.reactions : todo.reactions,
+                      sessionReactions,
+                      removedReactions,
+                    )
+                  : (msg.reactions ?? []);
+                return (
+                  <div
+                    key={msg.ts}
+                    data-slack-target-message={msg.isTarget ? 'true' : undefined}
+                    className={`rounded-xl border px-3 py-2 transition-colors ${
+                      msg.isTarget
+                        ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                        : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text/90'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-sf-text">
+                        <SlackAvatar
+                          name={msg.senderName}
+                          avatarUrl={msg.senderAvatarUrl}
+                          sizeClass="h-5 w-5 text-[9.5px]"
+                          radiusClass="rounded-md"
+                        />
+                        <span>{msg.senderName}</span>
+                        {msg.isTarget ? (
+                          <StatusPill tone="amber" size="sm" indicator="none">
+                            目标消息
+                          </StatusPill>
+                        ) : null}
+                      </span>
+                      <span className="font-mono text-sf-muted sf-tabular">{msg.time}</span>
+                    </div>
+                    <SlackMessageContent
+                      text={msg.text}
+                      onOpenUrl={onOpenUrl}
+                      className={msg.isTarget ? 'mt-1.5 text-[13px] text-sf-text' : 'mt-1 text-xs'}
+                    />
+                    <SlackAttachments
+                      api={api}
+                      todoId={todo.id}
+                      files={msgFiles}
+                      previewCacheRef={previewCacheRef}
+                      permalink={todo.permalink}
+                      onOpenUrl={onOpenUrl}
+                      onOpenLightbox={handleOpenLightbox}
+                    />
+                    {renderReactionPills(
+                      msgReactions,
+                      msg.ts,
+                      msg.isTarget ? '已添加的表情回应' : `消息 ${msg.senderName} 的表情回应`,
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const permalink = todo.permalink;
+  const showBottomTargetReactions =
+    !contextExpanded ||
+    contextState.status !== 'ready' ||
+    !contextState.messages.some((msg) => msg.isTarget);
+
+  return (
+    <>
+      {/* Flush Top Message Header */}
+      <div className="shrink-0 border-b border-[var(--sf-border-subtle)] px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <SlackAvatar
+              name={todo.senderName}
+              avatarUrl={todo.senderAvatarUrl}
+              sizeClass="h-7 w-7 text-[11px]"
+              radiusClass="rounded-lg"
+            />
+            <span className="text-sm font-semibold text-sf-text truncate">{todo.senderName}</span>
+            <StatusPill tone={selectedIsDm ? 'emerald' : 'amber'} indicator="none">
+              {selectedIsDm ? '私信' : '@你'}
+            </StatusPill>
+            <span className="text-xs text-sf-muted truncate">
+              {selectedIsDm ? '私信会话' : formatChannelDisplayName(todo.channelName)}
+            </span>
+            <span className="shrink-0 text-[11px] text-sf-muted sf-tabular">
+              · {formatRelativeTime(todo.messageCreatedAt)}
+            </span>
+            {todo.editedAt ? (
+              <span
+                title={`已编辑 · ${formatRelativeTime(todo.editedAt)}`}
+                className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted"
+              >
+                已编辑
+              </span>
+            ) : null}
+            {todo.hasFiles ? (
+              <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+                含附件
+              </span>
+            ) : null}
+            {todo.status === 'snoozed' ? (
+              <span className="shrink-0 text-[11px] text-sf-amber sf-tabular">
+                · {formatSnoozeUntil(todo.snoozedUntil)}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <StatusPill tone={statusMeta.tone} indicator="dot">
+              {statusMeta.label}
+            </StatusPill>
+            {!selectedIsDm && onMuteChannel ? (
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                disabled={isChannelMuted}
+                title={
+                  isChannelMuted
+                    ? `${formatChannelDisplayName(todo.channelName)} 已静音（可在设置解除）`
+                    : `静音 ${formatChannelDisplayName(todo.channelName)}，不再接收该频道提醒`
+                }
+                onClick={() => onMuteChannel(todo.channelId, todo.channelName)}
+              >
+                {isChannelMuted ? '已静音' : '静音此频道'}
+              </SpacefoldButton>
+            ) : null}
+            {todo.botId && onMuteBot ? (
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                disabled={isBotMuted}
+                title={
+                  isBotMuted
+                    ? `Bot ${todo.botId} 已屏蔽（可在设置解除）`
+                    : `屏蔽 Bot ${todo.senderName} (${todo.botId})`
+                }
+                onClick={() => onMuteBot(todo.botId!, todo.senderName)}
+              >
+                {isBotMuted ? '已屏蔽 Bot' : '屏蔽此 Bot'}
+              </SpacefoldButton>
+            ) : null}
+            {permalink ? (
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="externalLink"
+                onClick={() => onOpenUrl(permalink)}
+              >
+                在 Slack 打开
+              </SpacefoldButton>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {/* Full-Width Scrollable Message & On-Demand Context Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-5 pb-4">
+        <div ref={messageBodyRef}>
+          {todo.isDeleted ? (
+            <div
+              role="alert"
+              className="mt-3 flex items-center gap-2 rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-amber"
+            >
+              <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+              <span className="font-medium">原消息已在 Slack 中撤回，无法继续回复</span>
+              <span className="text-[11px] text-sf-muted">（仍可标记完成或忽略）</span>
+            </div>
+          ) : null}
+
+          {renderInlineMessageAndContext()}
+
+          {todo.replyText ? (
+            <div className="mt-3 rounded-xl border border-sf-emerald/20 bg-[var(--sf-emerald-soft)] px-3 py-2 text-xs text-sf-text">
+              <span className="font-medium text-sf-emerald">已发送回复：</span>
+              <SlackMessageContent
+                text={todo.replyText}
+                onOpenUrl={onOpenUrl}
+                className="mt-1 text-xs text-sf-text"
+              />
+            </div>
+          ) : null}
+
+          {/* Target message emoji reaction pills (merged from Slack reactions + local session actions) */}
+          {showBottomTargetReactions ? renderReactionPills(mergedTargetReactions) : null}
+        </div>
+      </div>
+
+      {/* Fullscreen Image Attachment Lightbox */}
+      {lightboxImage ? (
+        <SpacefoldModal
+          title={lightboxImage.name}
+          subtitle={formatFileSize(lightboxImage.size)}
+          onClose={() => setLightboxImage(null)}
+          maxWidthClass="max-w-4xl"
+          footer={
+            <SpacefoldButton
+              variant="secondary"
+              size="sm"
+              onClick={() => setLightboxImage(null)}
+            >
+              关闭
+            </SpacefoldButton>
+          }
+        >
+          <div className="flex items-center justify-center rounded-xl bg-sf-recessed p-2">
+            <img
+              src={lightboxImage.dataUrl}
+              alt={lightboxImage.name}
+              className="max-h-[68vh] max-w-full rounded-lg object-contain"
+            />
+          </div>
+        </SpacefoldModal>
+      ) : null}
+    </>
+  );
+});

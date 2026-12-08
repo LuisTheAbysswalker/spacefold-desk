@@ -1,0 +1,329 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { IPC_CHANNELS } from '../shared/ipc-channels';
+import type { SlackPushEvent, SpacefoldDeskApi, SshSessionEvent } from '../shared/types';
+
+type RegisteredListener = (_event: unknown, payload: unknown) => void;
+
+const listenersByChannel = new Map<string, Set<RegisteredListener>>();
+let exposedName: string | null = null;
+let exposedApi: SpacefoldDeskApi | null = null;
+
+const invokeMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const onMock = vi.fn((channel: string, listener: RegisteredListener) => {
+  let set = listenersByChannel.get(channel);
+  if (!set) {
+    set = new Set();
+    listenersByChannel.set(channel, set);
+  }
+  set.add(listener);
+});
+const removeListenerMock = vi.fn((channel: string, listener: RegisteredListener) => {
+  listenersByChannel.get(channel)?.delete(listener);
+});
+const exposeInMainWorldMock = vi.fn((name: string, api: SpacefoldDeskApi) => {
+  exposedName = name;
+  exposedApi = api;
+});
+
+vi.mock('electron', () => ({
+  contextBridge: {
+    exposeInMainWorld: exposeInMainWorldMock,
+  },
+  ipcRenderer: {
+    invoke: invokeMock,
+    on: onMock,
+    removeListener: removeListenerMock,
+  },
+}));
+
+function emitChannel(channel: string, payload: unknown): void {
+  const listeners = listenersByChannel.get(channel);
+  if (!listeners) return;
+  for (const listener of Array.from(listeners)) {
+    listener({}, payload);
+  }
+}
+
+describe('preload bridge (window.spacefoldDesk)', () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    listenersByChannel.clear();
+    exposedName = null;
+    exposedApi = null;
+    invokeMock.mockReset();
+    onMock.mockClear();
+    removeListenerMock.mockClear();
+    exposeInMainWorldMock.mockClear();
+    await import('./index');
+  });
+
+  it('exposes spacefoldDesk API and routes invoke calls to shared IPC_CHANNELS', async () => {
+    expect(exposedName).toBe('spacefoldDesk');
+    expect(exposedApi).not.toBeNull();
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    invokeMock.mockResolvedValue({ ok: true });
+    await exposedApi.getTailscaleStatus();
+    await exposedApi.listSlackTodos('pending');
+    await exposedApi.replySlackTodo({
+      todoId: 7,
+      text: 'ack',
+      sendToMainChannel: false,
+      confirmed: true,
+    });
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.TAILSCALE_GET_STATUS);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.SLACK_LIST_TODOS, 'pending');
+    expect(invokeMock).toHaveBeenNthCalledWith(3, IPC_CHANNELS.SLACK_REPLY, {
+      todoId: 7,
+      text: 'ack',
+      sendToMainChannel: false,
+      confirmed: true,
+    });
+  });
+
+  it('routes new Slack power-upgrade and preference bridge methods to exact IPC channels', async () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    invokeMock.mockResolvedValue({ ok: true });
+    await exposedApi.fetchSlackFilePreview({ todoId: 5, fileId: 'F123' });
+    await exposedApi.batchUpdateSlackTodoStatus({ todoIds: [1, 2], status: 'done' });
+    await exposedApi.listSlackDrafts();
+    await exposedApi.saveSlackDraft({
+      todoId: 5,
+      draftText: 'Working on it',
+      pickedMentions: [{ displayName: 'Alice', token: '<@U_ALICE>' }],
+    });
+    await exposedApi.updateSlackSettings({
+      slackAgyStylePrompt: '简短直接',
+      slackNotifyDmOnly: true,
+      slackDndStart: '22:00',
+      slackDndEnd: '08:30',
+    });
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.SLACK_FETCH_FILE_PREVIEW, {
+      todoId: 5,
+      fileId: 'F123',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.SLACK_BATCH_UPDATE_STATUS, {
+      todoIds: [1, 2],
+      status: 'done',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, IPC_CHANNELS.SLACK_LIST_DRAFTS);
+    expect(invokeMock).toHaveBeenNthCalledWith(4, IPC_CHANNELS.SLACK_SAVE_DRAFT, {
+      todoId: 5,
+      draftText: 'Working on it',
+      pickedMentions: [{ displayName: 'Alice', token: '<@U_ALICE>' }],
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(5, IPC_CHANNELS.PREFS_UPDATE_SLACK_SETTINGS, {
+      slackAgyStylePrompt: '简短直接',
+      slackNotifyDmOnly: true,
+      slackDndStart: '22:00',
+      slackDndEnd: '08:30',
+    });
+  });
+
+  it('routes mobile companion bridge methods to MOBILE_COMPANION_* IPC channels', async () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    invokeMock.mockResolvedValue({ ok: true });
+    await exposedApi.getMobileCompanionStatus();
+    await exposedApi.setMobileCompanionEnabled(true);
+    await exposedApi.createMobilePairingSession();
+    await exposedApi.revokeMobileDevice('dev-123');
+    await exposedApi.revokeAllMobileDevices();
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.MOBILE_COMPANION_GET_STATUS);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.MOBILE_COMPANION_SET_ENABLED, true);
+    expect(invokeMock).toHaveBeenNthCalledWith(3, IPC_CHANNELS.MOBILE_COMPANION_CREATE_PAIRING);
+    expect(invokeMock).toHaveBeenNthCalledWith(
+      4,
+      IPC_CHANNELS.MOBILE_COMPANION_REVOKE_DEVICE,
+      'dev-123',
+    );
+    expect(invokeMock).toHaveBeenNthCalledWith(5, IPC_CHANNELS.MOBILE_COMPANION_REVOKE_ALL);
+  });
+
+  it('filters malformed payloads on onSshEvent via Zod and cleans up listener on unsubscribe', () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    const received: SshSessionEvent[] = [];
+    const unsubscribe = exposedApi.onSshEvent((event) => {
+      received.push(event);
+    });
+
+    expect(onMock).toHaveBeenCalledWith(IPC_CHANNELS.SSH_EVENT, expect.any(Function));
+
+    // Malformed / unexpected payloads must be silently dropped
+    emitChannel(IPC_CHANNELS.SSH_EVENT, null);
+    emitChannel(IPC_CHANNELS.SSH_EVENT, { type: 'unknown', sessionId: 's1' });
+    emitChannel(IPC_CHANNELS.SSH_EVENT, { type: 'data', sessionId: 123, data: 'hi' });
+    expect(received).toHaveLength(0);
+
+    // Valid events pass through intact
+    const validData: SshSessionEvent = { type: 'data', sessionId: 's1', data: 'hello\r\n' };
+    const validExit: SshSessionEvent = { type: 'exit', sessionId: 's1', code: 0 };
+    emitChannel(IPC_CHANNELS.SSH_EVENT, validData);
+    emitChannel(IPC_CHANNELS.SSH_EVENT, validExit);
+    expect(received).toEqual([validData, validExit]);
+
+    // Unsubscribe removes the exact handler so subsequent events are not delivered
+    unsubscribe();
+    expect(removeListenerMock).toHaveBeenCalledWith(IPC_CHANNELS.SSH_EVENT, expect.any(Function));
+    expect(listenersByChannel.get(IPC_CHANNELS.SSH_EVENT)?.size ?? 0).toBe(0);
+
+    emitChannel(IPC_CHANNELS.SSH_EVENT, { type: 'error', sessionId: 's1', message: 'after off' });
+    expect(received).toHaveLength(2);
+  });
+
+  it('filters malformed payloads on onSlackEvent via Zod and cleans up listener on unsubscribe', () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    const received: SlackPushEvent[] = [];
+    const unsubscribe = exposedApi.onSlackEvent((event) => {
+      received.push(event);
+    });
+
+    expect(onMock).toHaveBeenCalledWith(IPC_CHANNELS.SLACK_EVENT, expect.any(Function));
+
+    // Malformed payloads are ignored
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, 'not-an-object');
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, { type: 'todos_updated', counts: { pending: -1 } });
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, { type: 'listener_state', state: { status: 'bogus' } });
+    expect(received).toHaveLength(0);
+
+    // Valid events pass through intact
+    const validCountsEvent: SlackPushEvent = {
+      type: 'todos_updated',
+      counts: { pending: 2, snoozed: 1, replied: 0, done: 3, ignored: 0, total: 6 },
+      focusTodoId: 42,
+    };
+    const validListenerEvent: SlackPushEvent = {
+      type: 'listener_state',
+      state: { status: 'connecting', attempt: 1 },
+    };
+    const validAssistStreamEvent: SlackPushEvent = {
+      type: 'assist_stream',
+      todoId: 42,
+      action: 'summarize',
+      requestId: 'req-1',
+      delta: '• 争论点',
+      fullText: '• 争论点',
+      done: false,
+    };
+    const validDraftEvent: SlackPushEvent = {
+      type: 'draft_updated',
+      todoId: 42,
+      draft: {
+        todoId: 42,
+        draftText: 'hello',
+        pickedMentions: [],
+        updatedAt: 1700000100000,
+      },
+    };
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, validCountsEvent);
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, validListenerEvent);
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, validAssistStreamEvent);
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, validDraftEvent);
+    expect(received).toEqual([
+      validCountsEvent,
+      validListenerEvent,
+      validAssistStreamEvent,
+      validDraftEvent,
+    ]);
+
+    // Unsubscribe detaches listener cleanly
+    unsubscribe();
+    expect(removeListenerMock).toHaveBeenCalledWith(IPC_CHANNELS.SLACK_EVENT, expect.any(Function));
+    expect(listenersByChannel.get(IPC_CHANNELS.SLACK_EVENT)?.size ?? 0).toBe(0);
+
+    emitChannel(IPC_CHANNELS.SLACK_EVENT, validCountsEvent);
+    expect(received).toHaveLength(4);
+  });
+
+  it('uses a singleton ipcRenderer listener for onSshEvent across K subscribers and parses each event once', async () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    const typesMod = await import('../shared/types');
+    const safeParseSpy = vi.spyOn(typesMod.SshSessionEventSchema, 'safeParse');
+
+    const tab1: SshSessionEvent[] = [];
+    const tab2: SshSessionEvent[] = [];
+    const tab3: SshSessionEvent[] = [];
+
+    const off1 = exposedApi.onSshEvent((ev) => tab1.push(ev));
+    const off2 = exposedApi.onSshEvent((ev) => tab2.push(ev));
+    const off3 = exposedApi.onSshEvent((ev) => tab3.push(ev));
+
+    // Only 1 ipcRenderer.on registration regardless of subscriber count
+    expect(onMock).toHaveBeenCalledTimes(1);
+    expect(listenersByChannel.get(IPC_CHANNELS.SSH_EVENT)?.size).toBe(1);
+
+    const payload: SshSessionEvent = { type: 'data', sessionId: 'tab-2', data: 'ping' };
+    emitChannel(IPC_CHANNELS.SSH_EVENT, payload);
+
+    // Zod schema safeParse executes only once for all 3 subscribers
+    expect(safeParseSpy).toHaveBeenCalledTimes(1);
+    expect(tab1).toEqual([payload]);
+    expect(tab2).toEqual([payload]);
+    expect(tab3).toEqual([payload]);
+
+    // Removing 2 of 3 subscribers keeps the singleton listener attached
+    off1();
+    off1(); // Idempotent double-unsubscribe
+    off2();
+    expect(removeListenerMock).not.toHaveBeenCalled();
+    expect(listenersByChannel.get(IPC_CHANNELS.SSH_EVENT)?.size).toBe(1);
+
+    const payload2: SshSessionEvent = { type: 'exit', sessionId: 'tab-2', code: 0 };
+    emitChannel(IPC_CHANNELS.SSH_EVENT, payload2);
+    expect(tab1).toHaveLength(1);
+    expect(tab2).toHaveLength(1);
+    expect(tab3).toEqual([payload, payload2]);
+
+    // Removing the last subscriber detaches the singleton ipcRenderer listener cleanly
+    off3();
+    expect(removeListenerMock).toHaveBeenCalledTimes(1);
+    expect(listenersByChannel.get(IPC_CHANNELS.SSH_EVENT)?.size ?? 0).toBe(0);
+
+    // Re-subscribing re-attaches cleanly
+    const tab4: SshSessionEvent[] = [];
+    const off4 = exposedApi.onSshEvent((ev) => tab4.push(ev));
+    expect(onMock).toHaveBeenCalledTimes(2);
+    emitChannel(IPC_CHANNELS.SSH_EVENT, payload);
+    expect(tab4).toEqual([payload]);
+    off4();
+    expect(removeListenerMock).toHaveBeenCalledTimes(2);
+    safeParseSpy.mockRestore();
+  });
+
+  it('registers global dragover and drop preventDefault guards when window is present', async () => {
+    const windowListeners = new Map<string, (ev: Event) => void>();
+    const fakeWindow = {
+      addEventListener: vi.fn((type: string, fn: (ev: Event) => void) => {
+        windowListeners.set(type, fn);
+      }),
+    };
+    const originalWindow = globalThis.window;
+    vi.stubGlobal('window', fakeWindow);
+    try {
+      vi.resetModules();
+      await import('./index');
+      expect(windowListeners.has('dragover')).toBe(true);
+      expect(windowListeners.has('drop')).toBe(true);
+
+      const dragEvent = { preventDefault: vi.fn() } as unknown as Event;
+      const dropEvent = { preventDefault: vi.fn() } as unknown as Event;
+      windowListeners.get('dragover')?.(dragEvent);
+      windowListeners.get('drop')?.(dropEvent);
+      expect(dragEvent.preventDefault).toHaveBeenCalledTimes(1);
+      expect(dropEvent.preventDefault).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalWindow === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal('window', originalWindow);
+      }
+    }
+  });
+});
