@@ -3,7 +3,6 @@ export interface ImSlashCommandSpec {
   readonly usage: string;
   readonly description: string;
   readonly insertText: string;
-  readonly immediate?: boolean;
 }
 
 export const IM_SLASH_COMMANDS: readonly ImSlashCommandSpec[] = [
@@ -36,21 +35,18 @@ export const IM_SLASH_COMMANDS: readonly ImSlashCommandSpec[] = [
     usage: '/compact',
     description: '压缩历史上下文并释放上下文窗口',
     insertText: '/compact',
-    immediate: true,
   },
   {
     command: '/new',
     usage: '/new',
     description: '重置上下文并开启全新 Agent 会话',
     insertText: '/new',
-    immediate: true,
   },
   {
     command: '/stop',
     usage: '/stop',
     description: '立即中止当前正在执行的任务',
     insertText: '/stop',
-    immediate: true,
   },
   {
     command: '/remember',
@@ -63,7 +59,6 @@ export const IM_SLASH_COMMANDS: readonly ImSlashCommandSpec[] = [
     usage: '/notes',
     description: '查看或管理长期记忆与工作笔记',
     insertText: '/notes',
-    immediate: true,
   },
   {
     command: '/persona',
@@ -76,7 +71,6 @@ export const IM_SLASH_COMMANDS: readonly ImSlashCommandSpec[] = [
     usage: '/status',
     description: '查看当前会话、模型、工作区与运行状态',
     insertText: '/status',
-    immediate: true,
   },
 ];
 

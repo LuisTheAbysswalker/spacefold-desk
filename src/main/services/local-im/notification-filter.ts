@@ -1,0 +1,213 @@
+import {
+  LocalImChatSchema,
+  LocalImMessageSchema,
+  type LocalImChat,
+  type LocalImMessage,
+  type LocalImPtsEvent,
+} from '../../../shared/local-im-types';
+
+const MAX_NOTIFIED_IDS = 200;
+
+export interface LocalImNotificationPayload {
+  readonly title: string;
+  readonly body: string;
+  readonly chatId: string;
+  readonly topicId?: string | null;
+  readonly messageId?: string | null;
+}
+
+interface ChatMetaEntry {
+  title: string;
+  mutedUntil: number | null;
+  kind?: string;
+}
+
+function compactPreview(text: string, maxLen = 140): string {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Evaluates incoming `im_pts` events against cached chat mute states and deduplication history
+ * to emit desktop notification payloads for assistant replies, pending approvals, and alerts.
+ */
+export class LocalImNotificationFilter {
+  private readonly now: () => number;
+  private readonly chatMetaCache = new Map<string, ChatMetaEntry>();
+  private readonly notifiedMessageIds = new Set<string>();
+
+  constructor(now: () => number = () => Date.now()) {
+    this.now = now;
+  }
+
+  hasCachedChats(): boolean {
+    return this.chatMetaCache.size > 0;
+  }
+
+  clearChatMeta(): void {
+    this.chatMetaCache.clear();
+  }
+
+  clearAll(): void {
+    this.chatMetaCache.clear();
+    this.notifiedMessageIds.clear();
+  }
+
+  ingestChatList(chats: readonly LocalImChat[]): void {
+    for (const chat of chats) {
+      this.ingestChat(chat);
+    }
+  }
+
+  ingestChat(chat: LocalImChat): void {
+    this.chatMetaCache.set(chat.id, {
+      title: chat.title,
+      mutedUntil: chat.mutedUntil ?? null,
+      kind: chat.kind,
+    });
+  }
+
+  deleteChat(chatId: string): void {
+    this.chatMetaCache.delete(chatId);
+  }
+
+  updateFromPtsEvent(event: LocalImPtsEvent): void {
+    if (event.eventType === 'chat_deleted') {
+      this.chatMetaCache.delete(event.chatId);
+      return;
+    }
+    if (typeof event.payload !== 'object' || event.payload === null) {
+      return;
+    }
+    const rec = event.payload as Record<string, unknown>;
+    const chatCandidate = rec.chat ?? (event.eventType === 'chat_upserted' ? rec : null);
+    if (chatCandidate) {
+      const parsedChat = LocalImChatSchema.safeParse(chatCandidate);
+      if (parsedChat.success) {
+        this.ingestChat(parsedChat.data);
+      }
+    }
+  }
+
+  isChatMuted(chatId: string, payload?: unknown): boolean {
+    if (typeof payload === 'object' && payload !== null) {
+      const rec = payload as Record<string, unknown>;
+      if (typeof rec.mutedUntil === 'number' && rec.mutedUntil > this.now()) {
+        return true;
+      }
+      if (typeof rec.chat === 'object' && rec.chat !== null) {
+        const chatRec = rec.chat as Record<string, unknown>;
+        if (typeof chatRec.mutedUntil === 'number' && chatRec.mutedUntil > this.now()) {
+          return true;
+        }
+      }
+    }
+    const cached = this.chatMetaCache.get(chatId);
+    if (cached && cached.mutedUntil !== null && cached.mutedUntil > this.now()) {
+      return true;
+    }
+    return false;
+  }
+
+  evaluatePtsEvent(event: LocalImPtsEvent): LocalImNotificationPayload | null {
+    // Engine emits canonical LocalImPtsEventType values; only message creation/updates can notify.
+    if (event.eventType !== 'message_created' && event.eventType !== 'message_updated') {
+      return null;
+    }
+    if (this.isChatMuted(event.chatId, event.payload)) {
+      return null;
+    }
+
+    const payloadRec =
+      typeof event.payload === 'object' && event.payload !== null
+        ? (event.payload as Record<string, unknown>)
+        : null;
+    const rawMsg = payloadRec?.message ?? payloadRec;
+    const parsedMsg = LocalImMessageSchema.safeParse(rawMsg);
+    if (!parsedMsg.success) {
+      return null;
+    }
+    const message: LocalImMessage = parsedMsg.data;
+
+    const isApprovalEvent =
+      message.msgKind === 'approval' || message.card?.approval?.status === 'pending';
+    const isAlertEvent =
+      message.msgKind === 'alert' ||
+      (event.chatId === 'channel:alerts' && message.senderRole !== 'user');
+
+    if (message.senderRole === 'user') {
+      return null;
+    }
+    if (
+      !isApprovalEvent &&
+      !isAlertEvent &&
+      (message.status === 'streaming' || message.status === 'sending')
+    ) {
+      return null;
+    }
+    // Don't re-notify an already resolved approval
+    if (
+      message.msgKind === 'approval' &&
+      message.card?.approval &&
+      message.card.approval.status !== 'pending'
+    ) {
+      return null;
+    }
+    if (this.notifiedMessageIds.has(message.id)) {
+      return null;
+    }
+    this.rememberNotifiedId(message.id);
+
+    const cachedMeta = this.chatMetaCache.get(event.chatId);
+    const payloadChatTitle =
+      payloadRec &&
+      typeof payloadRec.chat === 'object' &&
+      payloadRec.chat !== null &&
+      typeof (payloadRec.chat as Record<string, unknown>).title === 'string'
+        ? ((payloadRec.chat as Record<string, unknown>).title as string)
+        : undefined;
+    const chatTitle = payloadChatTitle || cachedMeta?.title || message.senderName || 'Agent IM';
+
+    let title: string;
+    let body: string;
+    const rawPreview =
+      (message.textMd ? compactPreview(message.textMd) : '') ||
+      (typeof payloadRec?.preview === 'string' ? compactPreview(payloadRec.preview) : '');
+
+    if (isApprovalEvent) {
+      title = `需要审批 · ${chatTitle}`;
+      body = rawPreview || 'Agent 请求执行需要审批的操作，点击查看并处理';
+    } else if (isAlertEvent) {
+      title = `系统告警 · ${chatTitle}`;
+      body = rawPreview || '收到新的系统告警消息';
+    } else {
+      title = chatTitle;
+      body = rawPreview || '收到新的助手回复';
+    }
+
+    return {
+      title,
+      body,
+      chatId: event.chatId,
+      topicId: event.topicId ?? message.topicId ?? null,
+      messageId: message.id ?? null,
+    };
+  }
+
+  private rememberNotifiedId(messageId: string): void {
+    this.notifiedMessageIds.add(messageId);
+    if (this.notifiedMessageIds.size > MAX_NOTIFIED_IDS) {
+      const oldest = this.notifiedMessageIds.values().next().value;
+      if (oldest !== undefined) {
+        this.notifiedMessageIds.delete(oldest);
+      }
+    }
+  }
+}

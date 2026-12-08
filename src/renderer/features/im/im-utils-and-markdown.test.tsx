@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { LocalImMessage, SpacefoldDeskImApi } from '../../../shared/local-im-types';
+import type { LocalImMessage, LocalImReactionState, SpacefoldDeskImApi } from '../../../shared/local-im-types';
 import { ImMarkdownContent, formatImPlainPreview } from './im-markdown';
+import {
+  bufferPendingReaction,
+  hydratePendingReaction,
+} from './im-pts-reducer';
 import { stabilizeStreamingMarkdown } from './useSmoothStreamText';
 import {
   applySlashCommandSelection,
@@ -13,12 +17,13 @@ import {
   applyRemoteImDraftUpdate,
   applyStreamFrameToMessages,
   chatScopeKey,
+  clampMenuPosition,
   createImComposerCache,
+  flushAllPendingImDrafts,
   flushPendingImDraft,
   getDraftEntry,
   insertOptimisticUserMessage,
   reconcileCanonicalMessage,
-  resolveDeliveryTick,
   schedulePersistImDraft,
   type ImDisplayMessage,
 } from './im-ui-utils';
@@ -427,14 +432,48 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
     expect(getDraftEntry(cache, scope).text).toBe('synced from mobile');
   });
 
-  it('resolves all five delivery & agent reaction tick states accurately', () => {
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'sending' }))?.symbol).toBe('⏱');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'sent' }))?.symbol).toBe('✓');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'sent', reactionState: 'queued' }))?.symbol).toBe('🫡');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'sent', reactionState: 'working' }))?.symbol).toBe('👀');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'final', reactionState: 'done' }))?.symbol).toBe('✓✓');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'user', status: 'failed' }))?.symbol).toBe('!');
-    expect(resolveDeliveryTick(makeMessage({ senderRole: 'assistant' }))).toBeNull();
+  it('clamps context menu coordinates inside viewport bounds and flushes structured draft timers safely', () => {
+    vi.useFakeTimers();
+    const pos = clampMenuPosition(5000, 4000, 176, 124);
+    expect(pos.x).toBeLessThanOrEqual(window.innerWidth - 176 - 8);
+    expect(pos.y).toBeLessThanOrEqual(window.innerHeight - 124 - 8);
+    expect(clampMenuPosition(-20, -10, 176, 124)).toEqual({ x: 8, y: 8 });
+
+    const saveDraft = vi.fn(async () => ({ ok: true as const, pts: 2 }));
+    const mockImApi = { saveDraft } as unknown as SpacefoldDeskImApi;
+    const cache = createImComposerCache();
+    // Chat ID containing "::" must survive flushAllPendingImDrafts cleanly via structured timer entries
+    const scopedChatId = 'forum::nested';
+    const scope = chatScopeKey(scopedChatId, 'topic-1');
+    cache.draftsByScope[scope] = { text: 'structured draft', replyTo: null, attachments: [] };
+    schedulePersistImDraft(mockImApi, cache, scopedChatId, 'topic-1');
+    flushAllPendingImDrafts(mockImApi, cache);
+    expect(saveDraft).toHaveBeenCalledWith({
+      chatId: 'forum::nested',
+      topicId: 'topic-1',
+      text: 'structured draft',
+      replyToId: null,
+    });
+  });
+
+  it('hydrates and consumes early-arriving buffered reactions cleanly without overwriting canonical state', () => {
+    const pending = new Map<string, LocalImReactionState>();
+    bufferPendingReaction(pending, 'm-early', 'working');
+
+    const hydrated = hydratePendingReaction(
+      makeMessage({ id: 'm-early', senderRole: 'user', reactionState: null }),
+      pending,
+    );
+    expect(hydrated.reactionState).toBe('working');
+    expect(pending.has('m-early')).toBe(false);
+
+    bufferPendingReaction(pending, 'm-canonical', 'queued');
+    const keptCanonical = hydratePendingReaction(
+      makeMessage({ id: 'm-canonical', senderRole: 'user', reactionState: 'done' }),
+      pending,
+    );
+    expect(keptCanonical.reactionState).toBe('done');
+    expect(pending.has('m-canonical')).toBe(false);
   });
 });
 

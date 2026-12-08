@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useState, type ReactElement } from 'react';
-import type { LocalImFilePreviewResult, SpacefoldDeskApi } from '../../../shared/types';
+import type { LocalImFilePreviewResult } from '../../../shared/local-im-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
 import { EmptyErrorState, SpacefoldButton, SpacefoldModal } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
+import type { ImAttachmentImage } from './ImAttachmentGallery';
 import { ImMarkdownContent } from './im-markdown';
 import { formatFileSize } from './im-ui-utils';
 
@@ -195,14 +197,8 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
   );
 });
 
-export interface ImLightboxImage {
-  readonly dataUrl: string;
-  readonly name: string;
-  readonly sizeBytes: number;
-}
-
 export interface ImImageLightboxModalProps {
-  readonly image: ImLightboxImage;
+  readonly image: ImAttachmentImage;
   readonly onClose: () => void;
 }
 

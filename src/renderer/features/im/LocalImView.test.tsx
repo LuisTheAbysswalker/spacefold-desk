@@ -8,19 +8,19 @@ import type {
   LocalImSessionRuntime,
   LocalImStatus,
   LocalImTopic,
-  SpacefoldDeskApi,
   SpacefoldDeskImApi,
-} from '../../../shared/types';
+} from '../../../shared/local-im-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
 import { LocalImView } from './LocalImView';
 import {
   buildImMediaProtocolUrl,
   fetchAttachmentImageDeduped,
   getBoundedImageCache,
   putBoundedImageCache,
-  type CachedImImage,
-} from './ImMessageBubble';
+  type ImAttachmentImage,
+} from './ImAttachmentGallery';
+import { MAX_INACTIVE_MESSAGE_SCOPES, pruneInactiveMessageScopes } from './im-pts-reducer';
 import { applyStreamFrameToMessages, type ImDisplayMessage } from './im-ui-utils';
-import { MAX_INACTIVE_MESSAGE_SCOPES, pruneInactiveMessageScopes } from './useLocalImStore';
 
 afterEach(() => {
   cleanup();
@@ -1634,7 +1634,7 @@ describe('LocalImView', () => {
 
   it('Batch 2: enforces byte-bounded true LRU image cache, in-flight dedup, protocol URL validation, disconnect isRunning clearing, and inactive scope cap', async () => {
     // 1. True LRU recency refresh + entry count & byte budget enforcement
-    const cache = new Map<string, CachedImImage>();
+    const cache = new Map<string, ImAttachmentImage>();
     putBoundedImageCache(cache, 'a', { dataUrl: 'x'.repeat(10), name: 'a.png', sizeBytes: 10 }, 3, 25);
     putBoundedImageCache(cache, 'b', { dataUrl: 'y'.repeat(10), name: 'b.png', sizeBytes: 10 }, 3, 25);
     // Access 'a' -> promotes 'a' above 'b' so 'b' becomes LRU

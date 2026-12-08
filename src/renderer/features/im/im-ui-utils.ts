@@ -167,41 +167,19 @@ export function sortTopicsTelegramStyle(topics: readonly LocalImTopic[]): LocalI
   });
 }
 
-export interface DeliveryTickSpec {
-  readonly symbol: string;
-  readonly label: string;
-  readonly toneClass: string;
-}
-
-/**
- * Five-state delivery & agent reaction ticks for outgoing user messages:
- * sending -> ⏱
- * failed/error -> !
- * queued -> 🫡
- * working -> 👀
- * done -> ✓✓
- * sent/final -> ✓
- */
-export function resolveDeliveryTick(message: LocalImMessage): DeliveryTickSpec | null {
-  if (message.senderRole !== 'user') {
-    return null;
-  }
-  if (message.status === 'sending') {
-    return { symbol: '⏱', label: '发送中', toneClass: 'text-sf-muted' };
-  }
-  if (message.status === 'failed' || message.reactionState === 'error') {
-    return { symbol: '!', label: '发送或执行失败', toneClass: 'text-sf-crimson font-bold' };
-  }
-  if (message.reactionState === 'queued') {
-    return { symbol: '🫡', label: '已入队等待执行', toneClass: 'text-sf-amber' };
-  }
-  if (message.reactionState === 'working') {
-    return { symbol: '👀', label: 'Agent 正在处理', toneClass: 'text-sf-amber' };
-  }
-  if (message.reactionState === 'done') {
-    return { symbol: '✓✓', label: 'Agent 已处理完成', toneClass: 'text-sf-emerald' };
-  }
-  return { symbol: '✓', label: '已送达', toneClass: 'text-sf-muted' };
+export function clampMenuPosition(
+  clientX: number,
+  clientY: number,
+  menuWidth: number,
+  menuHeight: number,
+  padding: number = 8,
+): { readonly x: number; readonly y: number } {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  return {
+    x: Math.max(padding, Math.min(clientX, vw - menuWidth - padding)),
+    y: Math.max(padding, Math.min(clientY, vh - menuHeight - padding)),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -607,10 +585,15 @@ export interface ImDraftEntry {
   readonly attachments: readonly LocalImAttachment[];
 }
 
+export interface ImPendingDraftTimer {
+  readonly chatId: string;
+  readonly topicId: string | null;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
 export interface ImComposerCache {
   draftsByScope: Record<string, ImDraftEntry>;
-  readonly lastLocalEditAtByScope: Record<string, number>;
-  readonly pendingSaveTimers: Map<string, ReturnType<typeof setTimeout>>;
+  readonly pendingSaveTimers: Map<string, ImPendingDraftTimer>;
   readonly sendingScopes: Set<string>;
   readonly uploadingScopes: Set<string>;
   readonly listeners: Set<() => void>;
@@ -619,7 +602,6 @@ export interface ImComposerCache {
 export function createImComposerCache(): ImComposerCache {
   return {
     draftsByScope: {},
-    lastLocalEditAtByScope: {},
     pendingSaveTimers: new Map(),
     sendingScopes: new Set(),
     uploadingScopes: new Set(),
@@ -643,6 +625,14 @@ export function getDraftEntry(cache: ImComposerCache, scopeKey: string): ImDraft
   );
 }
 
+export function cancelPendingImDraft(cache: ImComposerCache, scopeKey: string): void {
+  const pending = cache.pendingSaveTimers.get(scopeKey);
+  if (pending !== undefined) {
+    clearTimeout(pending.timer);
+    cache.pendingSaveTimers.delete(scopeKey);
+  }
+}
+
 export function flushPendingImDraft(
   imApi: SpacefoldDeskImApi,
   cache: ImComposerCache,
@@ -650,17 +640,17 @@ export function flushPendingImDraft(
   topicId?: string | null,
 ): void {
   const scopeKey = chatScopeKey(chatId, topicId);
-  const timer = cache.pendingSaveTimers.get(scopeKey);
-  if (timer === undefined) {
+  const pending = cache.pendingSaveTimers.get(scopeKey);
+  if (pending === undefined) {
     return;
   }
-  clearTimeout(timer);
+  clearTimeout(pending.timer);
   cache.pendingSaveTimers.delete(scopeKey);
   const entry = getDraftEntry(cache, scopeKey);
   void imApi
     .saveDraft({
-      chatId,
-      topicId: topicId ?? undefined,
+      chatId: pending.chatId,
+      topicId: pending.topicId ?? undefined,
       text: entry.text,
       replyToId: entry.replyTo?.id ?? null,
     })
@@ -671,17 +661,14 @@ export function flushAllPendingImDrafts(
   imApi: SpacefoldDeskImApi,
   cache: ImComposerCache,
 ): void {
-  for (const [scopeKey, timer] of Array.from(cache.pendingSaveTimers.entries())) {
-    clearTimeout(timer);
+  for (const [scopeKey, pending] of Array.from(cache.pendingSaveTimers.entries())) {
+    clearTimeout(pending.timer);
     cache.pendingSaveTimers.delete(scopeKey);
-    const [chatId, rawTopicId] = scopeKey.split('::');
-    if (!chatId) continue;
-    const topicId = rawTopicId && rawTopicId.length > 0 ? rawTopicId : undefined;
     const entry = getDraftEntry(cache, scopeKey);
     void imApi
       .saveDraft({
-        chatId,
-        topicId,
+        chatId: pending.chatId,
+        topicId: pending.topicId ?? undefined,
         text: entry.text,
         replyToId: entry.replyTo?.id ?? null,
       })
@@ -698,21 +685,22 @@ export function schedulePersistImDraft(
   const scopeKey = chatScopeKey(chatId, topicId);
   const existing = cache.pendingSaveTimers.get(scopeKey);
   if (existing !== undefined) {
-    clearTimeout(existing);
+    clearTimeout(existing.timer);
   }
+  const normalizedTopicId = topicId ?? null;
   const timer = setTimeout(() => {
     cache.pendingSaveTimers.delete(scopeKey);
     const entry = getDraftEntry(cache, scopeKey);
     void imApi
       .saveDraft({
         chatId,
-        topicId: topicId ?? undefined,
+        topicId: normalizedTopicId ?? undefined,
         text: entry.text,
         replyToId: entry.replyTo?.id ?? null,
       })
       .catch(() => undefined);
   }, IM_DRAFT_DEBOUNCE_MS);
-  cache.pendingSaveTimers.set(scopeKey, timer);
+  cache.pendingSaveTimers.set(scopeKey, { chatId, topicId: normalizedTopicId, timer });
 }
 
 /**

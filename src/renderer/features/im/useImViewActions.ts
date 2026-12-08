@@ -1,0 +1,314 @@
+import { useCallback, useRef, type RefObject } from 'react';
+import type {
+  LocalImActionPayload,
+  LocalImAttachment,
+  LocalImBackend,
+  LocalImChat,
+  LocalImEffort,
+  LocalImFolder,
+  LocalImMessage,
+  LocalImPatchTopicInput,
+  LocalImTopic,
+} from '../../../shared/local-im-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
+import type { StatusTone } from '../../components/ui';
+import { getErrorMessage } from '../../lib/bridge';
+import { chatScopeKey, getDraftEntry, notifyImComposerCache, type ImComposerCache } from './im-ui-utils';
+
+export interface UseImViewActionsOptions {
+  readonly api: SpacefoldDeskApi;
+  readonly activeFolder: LocalImFolder;
+  readonly selectedChat: LocalImChat | null;
+  readonly selectedChatId: string | null;
+  readonly selectedTopic: LocalImTopic | null;
+  readonly selectedTopicId: string | null;
+  readonly isDisconnected: boolean;
+  readonly composerCacheRef: RefObject<ImComposerCache>;
+  readonly setActiveFolder: (folder: LocalImFolder) => void;
+  readonly handleSelectChat: (chatId: string) => Promise<void>;
+  readonly handleSendAction: (
+    chatId: string,
+    action: LocalImActionPayload,
+    successToast?: string,
+  ) => Promise<void>;
+  readonly handleSendMessage: (input: {
+    readonly chatId: string;
+    readonly topicId: string | null;
+    readonly text: string;
+    readonly replyToId: string | null;
+    readonly attachments: readonly LocalImAttachment[];
+  }) => Promise<boolean>;
+  readonly handleTogglePinChat: (chat: LocalImChat) => Promise<void>;
+  readonly handleToggleMuteChat: (chat: LocalImChat) => Promise<void>;
+  readonly handlePatchTopic: (input: LocalImPatchTopicInput) => Promise<boolean>;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onNotify: (message: string, tone: StatusTone) => void;
+}
+
+export function useImViewActions({
+  api,
+  activeFolder,
+  selectedChat,
+  selectedChatId,
+  selectedTopic,
+  selectedTopicId,
+  isDisconnected,
+  composerCacheRef,
+  setActiveFolder,
+  handleSelectChat,
+  handleSendAction,
+  handleSendMessage,
+  handleTogglePinChat,
+  handleToggleMuteChat,
+  handlePatchTopic,
+  onOpenExternalUrl,
+  onNotify,
+}: UseImViewActionsOptions) {
+  const activeFolderRef = useRef(activeFolder);
+  activeFolderRef.current = activeFolder;
+  const selectedChatRef = useRef(selectedChat);
+  selectedChatRef.current = selectedChat;
+  const selectedChatIdRef = useRef(selectedChatId);
+  selectedChatIdRef.current = selectedChatId;
+  const selectedTopicRef = useRef(selectedTopic);
+  selectedTopicRef.current = selectedTopic;
+  const selectedTopicIdRef = useRef(selectedTopicId);
+  selectedTopicIdRef.current = selectedTopicId;
+  const isDisconnectedRef = useRef(isDisconnected);
+  isDisconnectedRef.current = isDisconnected;
+
+  const handleCopyText = useCallback(
+    (text: string, toastLabel = '已复制到剪贴板'): void => {
+      const normalizedLabel = toastLabel.startsWith('已复制') ? toastLabel : `已复制${toastLabel}`;
+      void api
+        .copyToClipboard(text)
+        .then((res) => {
+          if (res.ok) {
+            onNotify(normalizedLabel, 'emerald');
+          } else {
+            onNotify(res.message, 'crimson');
+          }
+        })
+        .catch((error: unknown) => {
+          onNotify(getErrorMessage(error, '复制失败'), 'crimson');
+        });
+    },
+    [api, onNotify],
+  );
+
+  const handleOpenUrl = useCallback(
+    (url: string): void => {
+      if (onOpenExternalUrl) {
+        onOpenExternalUrl(url);
+        return;
+      }
+      void api.openExternalUrl(url).catch(() => undefined);
+    },
+    [api, onOpenExternalUrl],
+  );
+
+  const handleSelectModel = useCallback(
+    (backend: LocalImBackend, model?: string, switchBackend?: boolean): void => {
+      const chatId = selectedChatIdRef.current;
+      if (!chatId) return;
+      void handleSendAction(
+        chatId,
+        {
+          type: 'model_select',
+          backend,
+          model,
+          switchBackend,
+          topicId: selectedTopicIdRef.current ?? undefined,
+        },
+        model ? `已切换模型为 ${model}` : `已切换后端为 ${backend}`,
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handleSelectEffort = useCallback(
+    (backend: LocalImBackend, effort: LocalImEffort): void => {
+      const chatId = selectedChatIdRef.current;
+      if (!chatId) return;
+      void handleSendAction(
+        chatId,
+        {
+          type: 'effort_select',
+          backend,
+          effort,
+          topicId: selectedTopicIdRef.current ?? undefined,
+        },
+        `思考深度已设为 ${effort}`,
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handleSetWorkspace = useCallback(
+    (workspacePath: string): void => {
+      const chatId = selectedChatIdRef.current;
+      if (!chatId) return;
+      void handleSendAction(
+        chatId,
+        {
+          type: 'workspace_set',
+          workspacePath,
+          topicId: selectedTopicIdRef.current ?? undefined,
+        },
+        `工作区已切换至 ${workspacePath}`,
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handleStopRun = useCallback((): void => {
+    const chatId = selectedChatIdRef.current;
+    if (!chatId) return;
+    void handleSendAction(
+      chatId,
+      { type: 'stop', topicId: selectedTopicIdRef.current ?? undefined },
+      '已发送停止指令',
+    );
+  }, [handleSendAction]);
+
+  const handleApprovalDecision = useCallback(
+    (message: LocalImMessage, approved: boolean): void => {
+      void handleSendAction(
+        message.chatId,
+        {
+          type: 'approval',
+          approved,
+          messageId: message.id,
+          topicId: message.topicId ?? undefined,
+        },
+        approved ? '已批准写入执行' : '已拒绝该写入操作',
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handlePickerSelectModel = useCallback(
+    (message: LocalImMessage, backend: LocalImBackend, model: string): void => {
+      void handleSendAction(
+        message.chatId,
+        {
+          type: 'model_select',
+          backend,
+          model,
+          messageId: message.id,
+          topicId: message.topicId ?? undefined,
+        },
+        `已切换模型为 ${model}`,
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handlePickerSelectEffort = useCallback(
+    (message: LocalImMessage, backend: LocalImBackend, effort: LocalImEffort): void => {
+      void handleSendAction(
+        message.chatId,
+        {
+          type: 'effort_select',
+          backend,
+          effort,
+          messageId: message.id,
+          fromModelPanel: true,
+          topicId: message.topicId ?? undefined,
+        },
+        `已调整思考深度为 ${effort}`,
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handleRetryAction = useCallback(
+    (message: LocalImMessage, retryKey: string): void => {
+      void handleSendAction(
+        message.chatId,
+        { type: 'retry', retryKey, topicId: message.topicId ?? undefined },
+        '已触发重新执行',
+      );
+    },
+    [handleSendAction],
+  );
+
+  const handleQuickPrompt = useCallback(
+    (prompt: string): void => {
+      const chatId = selectedChatIdRef.current;
+      if (!chatId || isDisconnectedRef.current || selectedTopicRef.current?.status === 'closed') {
+        return;
+      }
+      void handleSendMessage({
+        chatId,
+        topicId: selectedTopicIdRef.current ?? null,
+        text: prompt,
+        replyToId: null,
+        attachments: [],
+      });
+    },
+    [handleSendMessage],
+  );
+
+  const handleHeaderTogglePin = useCallback((): void => {
+    const chat = selectedChatRef.current;
+    if (chat) void handleTogglePinChat(chat);
+  }, [handleTogglePinChat]);
+
+  const handleHeaderToggleMute = useCallback((): void => {
+    const chat = selectedChatRef.current;
+    if (chat) void handleToggleMuteChat(chat);
+  }, [handleToggleMuteChat]);
+
+  const handleReopenSelectedTopic = useCallback((): void => {
+    const topic = selectedTopicRef.current;
+    if (!topic || topic.status !== 'closed') return;
+    void handlePatchTopic({
+      chatId: topic.chatId,
+      topicId: topic.id,
+      status: 'open',
+    }).then((ok) => {
+      if (ok) {
+        onNotify(`已重新打开专题「${topic.title}」`, 'emerald');
+      }
+    });
+  }, [handlePatchTopic, onNotify]);
+
+  const handleAskAssistant = useCallback(
+    (prompt: string): void => {
+      const targetChatId = 'assistant:main';
+      const targetScope = chatScopeKey(targetChatId, null);
+      const cache = composerCacheRef.current;
+      const cur = getDraftEntry(cache, targetScope);
+      cache.draftsByScope = {
+        ...cache.draftsByScope,
+        [targetScope]: { ...cur, text: prompt, replyTo: null },
+      };
+      notifyImComposerCache(cache);
+      if (activeFolderRef.current === 'channels') {
+        setActiveFolder('all');
+      }
+      void handleSelectChat(targetChatId);
+      onNotify('已带入上下文切换至「主助手」，可直接编辑或回车发送', 'emerald');
+    },
+    [composerCacheRef, handleSelectChat, onNotify, setActiveFolder],
+  );
+
+  return {
+    handleCopyText,
+    handleOpenUrl,
+    handleSelectModel,
+    handleSelectEffort,
+    handleSetWorkspace,
+    handleStopRun,
+    handleApprovalDecision,
+    handlePickerSelectModel,
+    handlePickerSelectEffort,
+    handleRetryAction,
+    handleQuickPrompt,
+    handleHeaderTogglePin,
+    handleHeaderToggleMute,
+    handleReopenSelectedTopic,
+    handleAskAssistant,
+  };
+}

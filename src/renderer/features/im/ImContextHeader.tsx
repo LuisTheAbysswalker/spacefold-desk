@@ -19,7 +19,8 @@ import type {
 import { CosmicIcon, SpacefoldButton, StatusPill } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { ImAvatar } from './ImAvatar';
-import { IM_BACKEND_LABELS, IM_EFFORT_LABELS, isChatMuted } from './im-ui-utils';
+import { ImChatHeaderActions } from './ImChatHeaderActions';
+import { IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
 
 export interface ImContextHeaderProps {
   readonly chat: LocalImChat;
@@ -182,7 +183,6 @@ export const ImContextHeader = memo(function ImContextHeader({
     session?.approvalState === 'awaiting_approval' ||
     session?.status === 'awaiting_approval' ||
     (topic ? topic.hasPendingApproval : chat.hasPendingApproval);
-  const muted = isChatMuted(chat);
 
   const availableBackends: readonly LocalImBackend[] =
     session?.availableBackends && session.availableBackends.length > 0
@@ -561,28 +561,12 @@ export const ImContextHeader = memo(function ImContextHeader({
           title="搜索消息 (⌘F)"
           onClick={onOpenSearch}
         />
-        <SpacefoldButton
-          variant="ghost"
-          size="xs"
-          icon="snoozeClock"
-          aria-label={muted ? '取消静音' : '静音会话'}
-          title={muted ? '取消静音' : '静音 24 小时'}
-          onClick={onToggleMute}
-          className={muted ? 'text-sf-amber' : ''}
+        <ImChatHeaderActions
+          chat={chat}
+          entityLabel="会话"
+          onToggleMute={onToggleMute}
+          onTogglePin={onTogglePin}
         />
-        <button
-          type="button"
-          onClick={onTogglePin}
-          title={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
-          aria-label={chat.pinnedRank > 0 ? '取消置顶' : '置顶会话'}
-          className={`h-7 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
-            chat.pinnedRank > 0
-              ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-              : 'border-transparent text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text'
-          }`}
-        >
-          {chat.pinnedRank > 0 ? '已置顶' : '置顶'}
-        </button>
       </div>
     </header>
   );

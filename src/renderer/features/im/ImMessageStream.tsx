@@ -17,34 +17,20 @@ import type {
   LocalImEffort,
   LocalImMessage,
   LocalImTopic,
-  SpacefoldDeskApi,
-} from '../../../shared/types';
+} from '../../../shared/local-im-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
+import type { ImAttachmentImage } from './ImAttachmentGallery';
 import { ImAvatar } from './ImAvatar';
-import type { ImLightboxImage } from './ImFilePreviewModal';
-import { ImMessageBubble, type CachedImImage } from './ImMessageBubble';
-import { formatImDayLabel, type ImDisplayMessage } from './im-ui-utils';
+import { ImMessageBubble } from './ImMessageBubble';
+import { clampMenuPosition, formatImDayLabel, type ImDisplayMessage } from './im-ui-utils';
 
 interface MessageContextMenuState {
   readonly message: LocalImMessage;
   readonly x: number;
   readonly y: number;
   readonly selectedText: string;
-}
-
-function clampContextMenuPos(
-  clientX: number,
-  clientY: number,
-  menuWidth: number,
-  menuHeight: number,
-): { readonly x: number; readonly y: number } {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-  return {
-    x: Math.max(8, Math.min(clientX, vw - menuWidth - 8)),
-    y: Math.max(8, Math.min(clientY, vh - menuHeight - 8)),
-  };
 }
 
 export interface ImMessageStreamProps {
@@ -60,14 +46,14 @@ export interface ImMessageStreamProps {
   readonly composerDisabled: boolean;
   readonly highlightedMessageId: string | null;
   readonly highlightNonce: number;
-  readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
+  readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onLoadEarlier: () => void | Promise<void>;
   readonly onReply: (message: LocalImMessage) => void;
   readonly onJumpToMessage: (messageId: string) => void;
   readonly onCopyText: (text: string, toastLabel?: string) => void;
   readonly onOpenUrl: (url: string) => void;
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
-  readonly onOpenLightbox: (image: ImLightboxImage) => void;
+  readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
   readonly onPickerSelectModel: (
     message: LocalImMessage,
@@ -151,7 +137,7 @@ export const ImMessageStream = memo(function ImMessageStream({
         }
       }
       const hasSelection = selectedText.length > 0;
-      const pos = clampContextMenuPos(event.clientX, event.clientY, 176, hasSelection ? 124 : 88);
+      const pos = clampMenuPosition(event.clientX, event.clientY, 176, hasSelection ? 124 : 88);
       setContextMenu({
         message,
         x: pos.x,

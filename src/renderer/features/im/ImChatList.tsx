@@ -22,6 +22,7 @@ import { formatImPlainPreview } from './im-markdown';
 import {
   IM_FOLDERS,
   chatScopeKey,
+  clampMenuPosition,
   formatImListTime,
   isChatMuted,
   isChatProtected,
@@ -172,25 +173,23 @@ export const ImChatList = memo(function ImChatList({
 
   const openChatRowMenu = useCallback((chat: LocalImChat, event: ReactMouseEvent<HTMLElement>): void => {
     event.preventDefault();
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const pos = clampMenuPosition(event.clientX, event.clientY, 168, 132);
     setRowMenu({
       kind: 'chat',
       chat,
-      x: Math.max(8, Math.min(event.clientX, vw - 176)),
-      y: Math.max(8, Math.min(event.clientY, vh - 140)),
+      x: pos.x,
+      y: pos.y,
     });
   }, []);
 
   const openTopicRowMenu = useCallback((topic: LocalImTopic, event: ReactMouseEvent<HTMLElement>): void => {
     event.preventDefault();
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const pos = clampMenuPosition(event.clientX, event.clientY, 168, 102);
     setRowMenu({
       kind: 'topic',
       topic,
-      x: Math.max(8, Math.min(event.clientX, vw - 176)),
-      y: Math.max(8, Math.min(event.clientY, vh - 110)),
+      x: pos.x,
+      y: pos.y,
     });
   }, []);
 

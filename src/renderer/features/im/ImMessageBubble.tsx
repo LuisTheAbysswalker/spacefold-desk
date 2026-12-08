@@ -1,7 +1,6 @@
 import {
   memo,
   useCallback,
-  useEffect,
   useMemo,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -9,356 +8,24 @@ import {
   type RefObject,
 } from 'react';
 import type {
-  LocalImAttachment,
-  LocalImAttachmentDataResult,
   LocalImBackend,
   LocalImEffort,
   LocalImMessage,
   LocalImReactionState,
-  SpacefoldDeskApi,
-} from '../../../shared/types';
+  LocalImTraceStep,
+} from '../../../shared/local-im-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
 import agentMascotUrl from '../../assets/agent-mascot.jpg';
-import { CosmicIcon, SpacefoldButton, SpacefoldOrb, StatusPill } from '../../components/ui';
-import { getErrorMessage } from '../../lib/bridge';
+import { SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { ImAttachmentGallery, type ImAttachmentImage } from './ImAttachmentGallery';
 import { ImAvatar } from './ImAvatar';
-import type { ImLightboxImage } from './ImFilePreviewModal';
+import { ImApprovalCardView, ImPickerCardView } from './ImInteractiveCards';
+import { ImTraceAccordion } from './ImTraceAccordion';
 import { ImMarkdownContent } from './im-markdown';
-import {
-  formatFileSize,
-  formatImClock,
-  IM_BACKEND_LABELS,
-  IM_EFFORT_LABELS,
-  type ImDisplayMessage,
-} from './im-ui-utils';
+import { formatImClock, type ImDisplayMessage } from './im-ui-utils';
 import { stabilizeStreamingMarkdown, useSmoothStreamText } from './useSmoothStreamText';
 
-export interface CachedImImage {
-  readonly dataUrl: string;
-  readonly name: string;
-  readonly sizeBytes: number;
-}
-
-export const MAX_IM_IMAGE_CACHE_ENTRIES = 48;
-export const MAX_IM_IMAGE_CACHE_BYTES = 48 * 1024 * 1024; // 48 MiB total dataUrl string length
-
-const SAFE_MEDIA_ATTACHMENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
-
-/**
- * Returns true when running inside Electron's Chromium runtime where our custom
- * `spacefold-im-media://` protocol handler is registered.
- */
-export function canUseImMediaProtocol(): boolean {
-  return (
-    typeof navigator !== 'undefined' &&
-    typeof navigator.userAgent === 'string' &&
-    navigator.userAgent.includes('Electron')
-  );
-}
-
-export function buildImMediaProtocolUrl(
-  attachmentId: string,
-  options?: { readonly thumb?: boolean },
-): string | null {
-  if (
-    attachmentId.length === 0 ||
-    attachmentId.length > 128 ||
-    attachmentId === '.' ||
-    attachmentId === '..' ||
-    attachmentId.includes('..') ||
-    !SAFE_MEDIA_ATTACHMENT_ID_RE.test(attachmentId)
-  ) {
-    return null;
-  }
-  const base = `spacefold-im-media://attachment/${encodeURIComponent(attachmentId)}`;
-  return options?.thumb ? `${base}?thumb=1` : base;
-}
-
-/** True LRU read: promotes accessed key to most-recently-used position. */
-export function getBoundedImageCache(
-  cache: Map<string, CachedImImage>,
-  key: string,
-): CachedImImage | undefined {
-  const existing = cache.get(key);
-  if (!existing) {
-    return undefined;
-  }
-  cache.delete(key);
-  cache.set(key, existing);
-  return existing;
-}
-
-/**
- * Byte-bounded true LRU write: enforces BOTH max entry count (48) AND max total
- * `dataUrl` string length (48 MiB), evicting least-recently-used entries first.
- */
-export function putBoundedImageCache(
-  cache: Map<string, CachedImImage>,
-  key: string,
-  val: CachedImImage,
-  maxEntries: number = MAX_IM_IMAGE_CACHE_ENTRIES,
-  maxBytes: number = MAX_IM_IMAGE_CACHE_BYTES,
-): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  }
-  if (val.dataUrl.length > maxBytes) {
-    return;
-  }
-  cache.set(key, val);
-
-  let totalBytes = 0;
-  for (const entry of cache.values()) {
-    totalBytes += entry.dataUrl.length;
-  }
-
-  while (cache.size > maxEntries || totalBytes > maxBytes) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldestVal = cache.get(oldestKey);
-    cache.delete(oldestKey);
-    if (oldestVal) {
-      totalBytes -= oldestVal.dataUrl.length;
-    }
-  }
-}
-
-const inFlightImageFetchesByCache = new WeakMap<
-  Map<string, CachedImImage>,
-  Map<string, Promise<LocalImAttachmentDataResult>>
->();
-const fallbackInFlightImageFetches = new Map<string, Promise<LocalImAttachmentDataResult>>();
-
-function getInFlightMap(
-  cache: Map<string, CachedImImage> | null | undefined,
-): Map<string, Promise<LocalImAttachmentDataResult>> {
-  if (!cache) {
-    return fallbackInFlightImageFetches;
-  }
-  let map = inFlightImageFetchesByCache.get(cache);
-  if (!map) {
-    map = new Map();
-    inFlightImageFetchesByCache.set(cache, map);
-  }
-  return map;
-}
-
-export function fetchAttachmentImageDeduped(
-  api: SpacefoldDeskApi,
-  cache: Map<string, CachedImImage> | null | undefined,
-  attachmentId: string,
-): Promise<LocalImAttachmentDataResult> {
-  const inFlightMap = getInFlightMap(cache);
-  const existing = inFlightMap.get(attachmentId);
-  if (existing) {
-    return existing;
-  }
-  let rawPromise: Promise<LocalImAttachmentDataResult>;
-  try {
-    rawPromise = api.im.getAttachmentData(attachmentId);
-  } catch (err: unknown) {
-    return Promise.reject(err);
-  }
-  const tracked = rawPromise.finally(() => {
-    if (inFlightMap.get(attachmentId) === tracked) {
-      inFlightMap.delete(attachmentId);
-    }
-  });
-  inFlightMap.set(attachmentId, tracked);
-  return tracked;
-}
-
-interface AttachmentImageThumbProps {
-  readonly api: SpacefoldDeskApi;
-  readonly attachment: LocalImAttachment;
-  readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
-  readonly onOpenLightbox: (image: ImLightboxImage) => void;
-}
-
-type ThumbState =
-  | { readonly status: 'loading' }
-  | { readonly status: 'ready'; readonly image: CachedImImage }
-  | { readonly status: 'error'; readonly message: string };
-
-const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
-  api,
-  attachment,
-  imageCacheRef,
-  onOpenLightbox,
-}: AttachmentImageThumbProps): ReactElement {
-  const [retrySeq, setRetrySeq] = useState(0);
-  const [protocolError, setProtocolError] = useState(false);
-
-  const protocolThumbUrl = useMemo(
-    () => (canUseImMediaProtocol() ? buildImMediaProtocolUrl(attachment.id, { thumb: true }) : null),
-    [attachment.id],
-  );
-  const protocolFullUrl = useMemo(
-    () => (protocolThumbUrl ? buildImMediaProtocolUrl(attachment.id) : null),
-    [attachment.id, protocolThumbUrl],
-  );
-
-  const [state, setState] = useState<ThumbState>(() => {
-    if (protocolThumbUrl) {
-      return { status: 'loading' };
-    }
-    const cache = imageCacheRef.current;
-    const cached = cache ? getBoundedImageCache(cache, attachment.id) : undefined;
-    return cached ? { status: 'ready', image: cached } : { status: 'loading' };
-  });
-
-  useEffect(() => {
-    setProtocolError(false);
-  }, [attachment.id, retrySeq]);
-
-  useEffect(() => {
-    if (protocolThumbUrl) {
-      return undefined;
-    }
-    const cache = imageCacheRef.current;
-    const cached = cache && retrySeq === 0 ? getBoundedImageCache(cache, attachment.id) : undefined;
-    if (cached) {
-      setState({ status: 'ready', image: cached });
-      return undefined;
-    }
-    let active = true;
-    setState({ status: 'loading' });
-    void fetchAttachmentImageDeduped(api, cache, attachment.id)
-      .then((res) => {
-        if (!active) return;
-        if (res.ok && res.dataUrl.startsWith('data:image/')) {
-          const entry: CachedImImage = {
-            dataUrl: res.dataUrl,
-            name: res.name || attachment.name,
-            sizeBytes: res.sizeBytes || attachment.sizeBytes,
-          };
-          if (imageCacheRef.current) {
-            putBoundedImageCache(imageCacheRef.current, attachment.id, entry);
-          }
-          setState({ status: 'ready', image: entry });
-        } else {
-          setState({
-            status: 'error',
-            message: res.ok ? '无效图片格式' : res.message,
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setState({ status: 'error', message: getErrorMessage(error, '图片加载失败') });
-      });
-    return () => {
-      active = false;
-    };
-  }, [api, attachment.id, attachment.name, attachment.sizeBytes, imageCacheRef, protocolThumbUrl, retrySeq]);
-
-  if (protocolThumbUrl && protocolFullUrl) {
-    if (protocolError) {
-      return (
-        <div
-          title="图片加载失败"
-          className="inline-flex max-w-[240px] items-center gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 text-[11px]"
-        >
-          <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-amber" />
-          <div className="min-w-0 flex-1">
-            <p className="truncate font-medium text-sf-text">{attachment.name}</p>
-            <p className="text-[10px] text-sf-muted">{formatFileSize(attachment.sizeBytes)} · 加载失败</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setProtocolError(false);
-              setRetrySeq((n) => n + 1);
-            }}
-            className="rounded-md border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-text hover:border-[var(--sf-border-strong)]"
-          >
-            重试
-          </button>
-        </div>
-      );
-    }
-
-    return (
-      <button
-        type="button"
-        onClick={() =>
-          onOpenLightbox({
-            dataUrl: protocolFullUrl,
-            name: attachment.name,
-            sizeBytes: attachment.sizeBytes,
-          })
-        }
-        title={`预览图片：${attachment.name}`}
-        className="group relative overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed transition hover:border-[var(--sf-border-strong)]"
-      >
-        <img
-          key={retrySeq}
-          src={protocolThumbUrl}
-          alt={attachment.name}
-          loading="lazy"
-          decoding="async"
-          onError={() => setProtocolError(true)}
-          className="max-h-52 max-w-[280px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
-        />
-        <span className="absolute bottom-1.5 left-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90 truncate max-w-[200px]">
-          {attachment.name}
-        </span>
-      </button>
-    );
-  }
-
-  if (state.status === 'loading') {
-    return (
-      <div className="flex h-24 w-36 flex-col items-center justify-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2 text-center">
-        <SpacefoldOrb size={16} />
-        <span className="max-w-full truncate text-[10px] text-sf-muted">{attachment.name}</span>
-      </div>
-    );
-  }
-
-  if (state.status === 'error') {
-    return (
-      <div
-        title={state.message}
-        className="inline-flex max-w-[240px] items-center gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 text-[11px]"
-      >
-        <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-amber" />
-        <div className="min-w-0 flex-1">
-          <p className="truncate font-medium text-sf-text">{attachment.name}</p>
-          <p className="text-[10px] text-sf-muted">{formatFileSize(attachment.sizeBytes)} · 加载失败</p>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            imageCacheRef.current?.delete(attachment.id);
-            setRetrySeq((n) => n + 1);
-          }}
-          className="rounded-md border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-text hover:border-[var(--sf-border-strong)]"
-        >
-          重试
-        </button>
-      </div>
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={() => onOpenLightbox(state.image)}
-      title={`预览图片：${state.image.name}`}
-      className="group relative overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed transition hover:border-[var(--sf-border-strong)]"
-    >
-      <img
-        src={state.image.dataUrl}
-        alt={state.image.name}
-        className="max-h-52 max-w-[280px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
-      />
-      <span className="absolute bottom-1.5 left-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90 truncate max-w-[200px]">
-        {state.image.name}
-      </span>
-    </button>
-  );
-});
-
+const EMPTY_TRACE_STEPS: readonly LocalImTraceStep[] = [];
 const PROGRESS_HEADER_RE = /^(?:✨|🤖)\s*\*\*([^*]+)\*\*(.*)$/;
 const PROGRESS_STATUS_LINE_RE =
   /^(?:(?:🧠|📝|🚀|🔧|⚙️|⏳|💭|✅|🔍|⚡)\s*|思考中|正在思考|正在拟定|已批准|运行中|准备中|处理中|Thinking|Working)/i;
@@ -411,9 +78,7 @@ function parseStreamingContent(
   if (isStatusOnly) {
     const rawLast = nonEmptyBodyLines[nonEmptyBodyLines.length - 1] ?? '';
     const cleanedLast = rawLast.replace(LEADING_STATUS_EMOJI_RE, '').trim();
-    const phaseLabel = activeTool
-      ? `执行 ${activeTool}…`
-      : cleanedLast || '思考中…';
+    const phaseLabel = activeTool ? `执行 ${activeTool}…` : cleanedLast || '思考中…';
     return {
       isThinkingPlaceholder: true,
       phaseLabel,
@@ -451,19 +116,6 @@ function resolveReactionBadge(state: LocalImReactionState): ReactionBadgeSpec | 
   }
 }
 
-const VALID_IM_EFFORTS: ReadonlySet<string> = new Set<LocalImEffort>([
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-]);
-
-function isLocalImEffort(value: string): value is LocalImEffort {
-  return VALID_IM_EFFORTS.has(value);
-}
-
 interface CompactCheckTick {
   readonly kind: 'sending' | 'failed' | 'done' | 'sent';
   readonly symbol: string;
@@ -492,7 +144,7 @@ export interface ImMessageBubbleProps {
   readonly isActive?: boolean;
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
-  readonly imageCacheRef: RefObject<Map<string, CachedImImage>>;
+  readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onOpenContextMenu?: (
     message: LocalImMessage,
     event: ReactMouseEvent<HTMLDivElement>,
@@ -501,7 +153,7 @@ export interface ImMessageBubbleProps {
   readonly onCopyText: (text: string, toastLabel?: string) => void;
   readonly onOpenUrl: (url: string) => void;
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
-  readonly onOpenLightbox: (image: ImLightboxImage) => void;
+  readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
   readonly onPickerSelectModel: (
     message: LocalImMessage,
@@ -539,13 +191,17 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 }: ImMessageBubbleProps): ReactElement {
   const [traceExpanded, setTraceExpanded] = useState(false);
 
+  const handleToggleTrace = useCallback((): void => {
+    setTraceExpanded((prev) => !prev);
+  }, []);
+
   const isUser = message.senderRole === 'user';
   const isSystem = message.senderRole === 'system' || message.msgKind === 'system';
   const isAlert = message.msgKind === 'alert';
   const isStreaming = message.status === 'streaming';
   const tick = resolveCompactUserCheck(message);
   const reactionBadge = isUser ? resolveReactionBadge(message.reactionState) : null;
-  const traceSteps = message.card?.traceSteps ?? [];
+  const traceSteps = message.card?.traceSteps ?? EMPTY_TRACE_STEPS;
   const approval = message.card?.approval ?? null;
   const picker = message.card?.picker ?? null;
   const retryKey = message.card?.retryKey ?? null;
@@ -584,12 +240,18 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     [message, onOpenContextMenu],
   );
 
+  const imageAttachments = useMemo(
+    () => message.attachments.filter((att) => att.kind === 'image'),
+    [message.attachments],
+  );
+  const fileAttachments = useMemo(
+    () => message.attachments.filter((att) => att.kind !== 'image'),
+    [message.attachments],
+  );
+
   if (isSystem && !approval && !picker && !isAlert) {
     return (
-      <div
-        data-im-msg-id={message.id}
-        className="flex justify-center py-1"
-      >
+      <div data-im-msg-id={message.id} className="flex justify-center py-1">
         <div
           className={`max-w-[85%] rounded-full border px-3 py-1 text-[11px] text-sf-muted transition-colors ${
             highlighted
@@ -602,9 +264,6 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       </div>
     );
   }
-
-  const imageAttachments = message.attachments.filter((att) => att.kind === 'image');
-  const fileAttachments = message.attachments.filter((att) => att.kind !== 'image');
 
   const showCompactThinkingCapsule = Boolean(
     isStreaming &&
@@ -664,53 +323,19 @@ export const ImMessageBubble = memo(function ImMessageBubble({
                 title="停止生成"
                 className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
               >
-                <span
-                  aria-hidden="true"
-                  className="h-2 w-2 rounded-[2px] bg-current"
-                />
+                <span aria-hidden="true" className="h-2 w-2 rounded-[2px] bg-current" />
               </button>
             ) : null}
           </div>
 
-          {/* Inline tool trace steps while still thinking */}
           {traceSteps.length > 0 ? (
-            <div className="mt-2 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)]">
-              <button
-                type="button"
-                aria-expanded={traceExpanded}
-                onClick={() => setTraceExpanded((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-sf-muted transition hover:text-sf-text"
-              >
-                <span className="flex items-center gap-1.5">
-                  <CosmicIcon glyph="sparkle" size={11} />
-                  <span>思考中 · 工具 {traceSteps.length} 步</span>
-                </span>
-                <span className="font-mono text-[10px]">{traceExpanded ? '收起 ▴' : '展开 ▾'}</span>
-              </button>
-              {traceExpanded ? (
-                <ul className="space-y-1 border-t border-[var(--sf-border-subtle)] px-2.5 py-2">
-                  {traceSteps.map((step) => (
-                    <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="flex min-w-0 items-center gap-1.5 text-sf-text/85">
-                        {step.status === 'in_progress' ? (
-                          <SpacefoldOrb size={12} />
-                        ) : step.status === 'error' ? (
-                          <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-crimson" />
-                        ) : (
-                          <CosmicIcon glyph="checkMark" size={12} className="shrink-0 text-sf-emerald" />
-                        )}
-                        <span className="truncate font-mono text-[10.5px]">{step.title}</span>
-                      </span>
-                      {step.durationSeconds !== undefined ? (
-                        <span className="shrink-0 font-mono text-[10px] text-sf-muted sf-tabular">
-                          {step.durationSeconds.toFixed(1)}s
-                        </span>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
+            <ImTraceAccordion
+              steps={traceSteps}
+              isStreaming={isStreaming}
+              variant="compact"
+              expanded={traceExpanded}
+              onToggle={handleToggleTrace}
+            />
           ) : null}
         </div>
       </article>
@@ -740,365 +365,204 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           isStreaming && !isUser ? 'min-w-[180px]' : ''
         }`}
       >
-      <div
-        onContextMenu={handleBubbleContextMenu}
-        className={`relative w-full rounded-[18px] border px-4 py-2.5 transition-colors duration-150 ${
-          groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
-        } ${
-          isAlert
-            ? 'border-sf-amber/35 bg-[var(--sf-amber-soft)]'
-            : isUser
-              ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-user)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-              : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
-        } ${highlighted ? 'ring-2 ring-sf-accent/45 border-[var(--sf-accent)]' : ''}`}
-      >
-        {/* Sender header for Assistant / Alert messages (hidden on grouped continuation bubbles) */}
-        {!isUser && !groupedWithPrev ? (
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold tracking-tight text-sf-text/90">
-                {message.senderName || (isAlert ? '系统告警' : 'Agent')}
-              </span>
-              {streamingView?.metaLabel ? (
-                <span className="font-mono text-[10px] text-sf-muted sf-tabular">
-                  {streamingView.metaLabel}
+        <div
+          onContextMenu={handleBubbleContextMenu}
+          className={`relative w-full rounded-[18px] border px-4 py-2.5 transition-colors duration-150 ${
+            groupedWithPrev ? '' : isUser ? 'rounded-br-[5px]' : 'rounded-bl-[5px]'
+          } ${
+            isAlert
+              ? 'border-sf-amber/35 bg-[var(--sf-amber-soft)]'
+              : isUser
+                ? 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-user)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
+          } ${highlighted ? 'ring-2 ring-sf-accent/45 border-[var(--sf-accent)]' : ''}`}
+        >
+          {/* Sender header for Assistant / Alert messages */}
+          {!isUser && !groupedWithPrev ? (
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold tracking-tight text-sf-text/90">
+                  {message.senderName || (isAlert ? '系统告警' : 'Agent')}
                 </span>
-              ) : null}
+                {streamingView?.metaLabel ? (
+                  <span className="font-mono text-[10px] text-sf-muted sf-tabular">
+                    {streamingView.metaLabel}
+                  </span>
+                ) : null}
+              </div>
             </div>
-          </div>
-        ) : null}
+          ) : null}
 
-        {/* Quote-reply bar (clickable jump-to-message) */}
-        {message.replyTo ? (
-          <button
-            type="button"
-            onClick={() => onJumpToMessage(message.replyTo!.id)}
-            className="mb-2 flex w-full flex-col items-start rounded-lg border border-[var(--sf-border)] border-l-2 border-l-[var(--sf-border-strong)] bg-[var(--sf-im-inset)] px-2.5 py-1.5 text-left transition hover:bg-sf-accent-soft"
-          >
-            <span className="text-[10.5px] font-semibold text-sf-text">
-              {message.replyTo.senderName || (message.replyTo.senderRole === 'user' ? '我' : 'Agent')}
-            </span>
-            <span className="line-clamp-1 text-[11px] text-sf-muted">{message.replyTo.preview}</span>
-          </button>
-        ) : null}
-
-        {/* Collapsible Thinking & Tool Trace Accordion */}
-        {traceSteps.length > 0 ? (
-          <div className="mb-2.5 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)]">
+          {/* Quote-reply bar */}
+          {message.replyTo ? (
             <button
               type="button"
-              aria-expanded={traceExpanded}
-              onClick={() => setTraceExpanded((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] font-medium text-sf-muted transition hover:text-sf-text"
+              onClick={() => onJumpToMessage(message.replyTo!.id)}
+              className="mb-2 flex w-full flex-col items-start rounded-lg border border-[var(--sf-border)] border-l-2 border-l-[var(--sf-border-strong)] bg-[var(--sf-im-inset)] px-2.5 py-1.5 text-left transition hover:bg-sf-accent-soft"
             >
-              <span className="flex items-center gap-1.5">
-                {traceSteps.some((s) => s.status === 'in_progress') ? (
-                  <SpacefoldOrb size={13} />
-                ) : (
-                  <CosmicIcon glyph="sparkle" size={12} />
-                )}
-                <span>
-                  {isStreaming ? '思考中' : '已思考'} · 工具 {traceSteps.length} 步
-                </span>
+              <span className="text-[10.5px] font-semibold text-sf-text">
+                {message.replyTo.senderName || (message.replyTo.senderRole === 'user' ? '我' : 'Agent')}
               </span>
-              <span className="text-[10px] font-mono">{traceExpanded ? '收起 ▴' : '展开 ▾'}</span>
+              <span className="line-clamp-1 text-[11px] text-sf-muted">{message.replyTo.preview}</span>
             </button>
+          ) : null}
 
-            {traceExpanded ? (
-              <ul className="space-y-1 border-t border-[var(--sf-border-subtle)] px-2.5 py-2">
-                {traceSteps.map((step) => (
-                  <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="flex min-w-0 items-center gap-1.5 text-sf-text/85">
-                      {step.status === 'in_progress' ? (
-                        <SpacefoldOrb size={12} />
-                      ) : step.status === 'error' ? (
-                        <CosmicIcon glyph="warning" size={12} className="shrink-0 text-sf-crimson" />
-                      ) : (
-                        <CosmicIcon glyph="checkMark" size={12} className="shrink-0 text-sf-emerald" />
-                      )}
-                      <span className="truncate font-mono text-[10.5px]">{step.title}</span>
-                    </span>
-                    {step.durationSeconds !== undefined ? (
-                      <span className="shrink-0 font-mono text-[10px] text-sf-muted sf-tabular">
-                        {step.durationSeconds.toFixed(1)}s
-                      </span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-        ) : null}
+          {/* Collapsible Thinking & Tool Trace Accordion */}
+          {traceSteps.length > 0 ? (
+            <ImTraceAccordion
+              steps={traceSteps}
+              isStreaming={isStreaming}
+              expanded={traceExpanded}
+              onToggle={handleToggleTrace}
+            />
+          ) : null}
 
-        {/* Main Markdown Text */}
-        {displayBodyMd.trim().length > 0 ? (
-          <ImMarkdownContent
-            text={displayBodyMd}
-            onOpenUrl={onOpenUrl}
-            onOpenFileChip={onOpenFileChip}
-            onCopyCode={handleCopyCode}
-          />
-        ) : isStreaming ? (
-          <span className="sf-thinking-shimmer text-xs font-medium">正在组织回复…</span>
-        ) : null}
+          {/* Main Markdown Text */}
+          {displayBodyMd.trim().length > 0 ? (
+            <ImMarkdownContent
+              text={displayBodyMd}
+              onOpenUrl={onOpenUrl}
+              onOpenFileChip={onOpenFileChip}
+              onCopyCode={handleCopyCode}
+            />
+          ) : isStreaming ? (
+            <span className="sf-thinking-shimmer text-xs font-medium">正在组织回复…</span>
+          ) : null}
 
-        {/* Image Attachments */}
-        {imageAttachments.length > 0 ? (
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {imageAttachments.map((att) => (
-              <ImAttachmentImageThumb
-                key={att.id}
-                api={api}
-                attachment={att}
-                imageCacheRef={imageCacheRef}
-                onOpenLightbox={onOpenLightbox}
-              />
-            ))}
-          </div>
-        ) : null}
+          {/* Image & File Attachments */}
+          {imageAttachments.length > 0 || fileAttachments.length > 0 ? (
+            <ImAttachmentGallery
+              api={api}
+              imageAttachments={imageAttachments}
+              fileAttachments={fileAttachments}
+              imageCacheRef={imageCacheRef}
+              onOpenLightbox={onOpenLightbox}
+            />
+          ) : null}
 
-        {/* File / Audio / Video Attachments */}
-        {fileAttachments.length > 0 ? (
-          <div className="mt-2 flex flex-col gap-1.5">
-            {fileAttachments.map((att) => (
-              <div
-                key={att.id}
-                className="flex items-center justify-between gap-2.5 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2.5 py-2"
+          {/* Interactive Write-Approval & Picker Cards */}
+          {approval ? (
+            <ImApprovalCardView
+              message={message}
+              approval={approval}
+              actionBusy={actionBusy}
+              onApprovalDecision={onApprovalDecision}
+            />
+          ) : null}
+
+          {picker ? (
+            <ImPickerCardView
+              message={message}
+              picker={picker}
+              actionBusy={actionBusy}
+              onPickerSelectModel={onPickerSelectModel}
+              onPickerSelectEffort={onPickerSelectEffort}
+            />
+          ) : null}
+
+          {/* Inline Retry Control */}
+          {retryKey ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="orbitalSync"
+                disabled={actionBusy}
+                onClick={() => onRetryAction(message, retryKey)}
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <CosmicIcon glyph="stellarVault" size={14} className="shrink-0 text-sf-muted" />
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-medium text-sf-text">{att.name}</p>
-                    <p className="text-[10px] text-sf-muted sf-tabular">
-                      {formatFileSize(att.sizeBytes)} · {att.mimeType}
-                    </p>
-                  </div>
-                </div>
-                <span className="shrink-0 rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[10px] uppercase text-sf-muted">
-                  {att.kind}
+                重试
+              </SpacefoldButton>
+            </div>
+          ) : null}
+
+          {/* Footer: Live streaming status/stop OR telemetry + Timestamp + Delivery Ticks */}
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3 pt-0.5">
+            {isStreaming ? (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-sf-muted">
+                  <SpacefoldOrb size={12} />
+                  <span className="sf-thinking-shimmer font-medium">
+                    {streamingView?.phaseLabel ?? '生成中…'}
+                  </span>
                 </span>
-              </div>
-            ))}
-          </div>
-        ) : null}
-
-        {/* High-Contrast Write-Approval Card */}
-        {approval ? (
-          <div className="mt-3 rounded-xl border border-sf-amber/35 bg-[var(--sf-im-inset)] p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-sf-text">
-                <CosmicIcon glyph="daemonShield" size={14} className="text-sf-amber" />
-                <span>需要写入 / 执行审批</span>
-              </div>
-              {approval.status === 'pending' ? (
-                <StatusPill tone="amber" indicator="pulse" size="sm">
-                  待确认
-                </StatusPill>
-              ) : approval.status === 'approved' ? (
-                <StatusPill tone="emerald" indicator="dot" size="sm">
-                  已批准
-                </StatusPill>
-              ) : (
-                <StatusPill tone="crimson" indicator="dot" size="sm">
-                  已拒绝
-                </StatusPill>
-              )}
-            </div>
-
-            {approval.status === 'pending' ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <SpacefoldButton
-                  variant="primary"
-                  size="xs"
-                  icon="checkMark"
-                  disabled={actionBusy}
-                  onClick={() => onApprovalDecision(message, true)}
-                >
-                  批准执行
-                </SpacefoldButton>
-                <SpacefoldButton
-                  variant="danger"
-                  size="xs"
-                  icon="closeX"
-                  disabled={actionBusy}
-                  onClick={() => onApprovalDecision(message, false)}
-                >
-                  拒绝
-                </SpacefoldButton>
-              </div>
-            ) : approval.decidedAt ? (
-              <p className="text-[10.5px] text-sf-muted sf-tabular">
-                处理时间：{formatImClock(approval.decidedAt)}
-                {approval.decidedBy ? ` · ${approval.decidedBy}` : ''}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-
-        {/* Native Inline Keyboard Picker Card */}
-        {picker ? (
-          <div className="mt-3 rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-inset)] p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-sf-text">
-                {picker.kind === 'model' ? '快速切换模型' : '快速调整思考深度'}
-              </span>
-              <span className="font-mono text-[10px] text-sf-muted">
-                {IM_BACKEND_LABELS[picker.activeBackend]}
-              </span>
-            </div>
-
-            {picker.choices && picker.choices.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {picker.choices.map((choice) => (
+                {showStop ? (
                   <button
-                    key={`${choice.backend}-${choice.slug}`}
                     type="button"
                     disabled={actionBusy}
-                    onClick={() => onPickerSelectModel(message, choice.backend, choice.slug)}
-                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                      choice.active
-                        ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
-                        : 'border-[var(--sf-border)] bg-sf-recessed text-sf-text hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft'
-                    }`}
+                    onClick={onStopRun}
+                    aria-label="停止生成"
+                    title="停止生成"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
                   >
-                    {choice.label}
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-[1.5px] bg-current" />
+                    <span>停止</span>
                   </button>
-                ))}
+                ) : null}
               </div>
-            ) : null}
-
-            {picker.efforts.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[10px] text-sf-muted">深度：</span>
-                {picker.efforts.map((eff) => {
-                  if (!isLocalImEffort(eff)) {
-                    return null;
-                  }
-                  const active = picker.activeEffort === eff;
-                  return (
-                    <button
-                      key={eff}
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() => onPickerSelectEffort(message, picker.activeBackend, eff)}
-                      className={`rounded-lg border px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
-                        active
-                          ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
-                          : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
-                      }`}
-                    >
-                      {IM_EFFORT_LABELS[eff] ?? eff}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        {/* Inline Retry Control (Stop is integrated cleanly into the compact streaming footer below) */}
-        {retryKey ? (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            <SpacefoldButton
-              variant="secondary"
-              size="xs"
-              icon="orbitalSync"
-              disabled={actionBusy}
-              onClick={() => onRetryAction(message, retryKey)}
-            >
-              重试
-            </SpacefoldButton>
-          </div>
-        ) : null}
-
-        {/* Footer: Compact live streaming status/stop OR model/duration/token telemetry + Timestamp + Delivery Ticks */}
-        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3 pt-0.5">
-          {isStreaming ? (
-            <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-sf-muted">
-                <SpacefoldOrb size={12} />
-                <span className="sf-thinking-shimmer font-medium">
-                  {streamingView?.phaseLabel ?? '生成中…'}
-                </span>
+            ) : footerText ? (
+              <span className="font-mono text-[10px] text-sf-muted sf-tabular">
+                {footerText.replace(/^(?:✨|🤖)\s*/u, '')}
               </span>
-              {showStop ? (
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={onStopRun}
-                  aria-label="停止生成"
-                  title="停止生成"
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-1.5 text-[10px] text-sf-muted/90 sf-tabular">
+              {message.editedAt ? <span>已编辑</span> : null}
+              <span>{formatImClock(message.createdAt)}</span>
+              {tick ? (
+                <span
+                  title={tick.label}
+                  aria-label={tick.label}
+                  className={`inline-flex items-center leading-none ${tick.toneClass}`}
                 >
-                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-[1.5px] bg-current" />
-                  <span>停止</span>
-                </button>
+                  {tick.kind === 'sending' ? (
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="8" cy="8" r="6" />
+                      <path d="M8 4.8V8l2.2 1.4" />
+                    </svg>
+                  ) : (
+                    tick.symbol
+                  )}
+                </span>
               ) : null}
             </div>
-          ) : footerText ? (
-            <span className="font-mono text-[10px] text-sf-muted sf-tabular">
-              {footerText.replace(/^(?:✨|🤖)\s*/u, '')}
-            </span>
-          ) : (
-            <span />
-          )}
-          <div className="flex items-center gap-1.5 text-[10px] text-sf-muted/90 sf-tabular">
-            {message.editedAt ? <span>已编辑</span> : null}
-            <span>{formatImClock(message.createdAt)}</span>
-            {tick ? (
-              <span
-                title={tick.label}
-                aria-label={tick.label}
-                className={`inline-flex items-center leading-none ${tick.toneClass}`}
-              >
-                {tick.kind === 'sending' ? (
-                  <svg
-                    width="11"
-                    height="11"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <circle cx="8" cy="8" r="6" />
-                    <path d="M8 4.8V8l2.2 1.4" />
-                  </svg>
-                ) : (
-                  tick.symbol
-                )}
-              </span>
-            ) : null}
           </div>
         </div>
-      </div>
 
-      {/* Telegram-Style Reaction Capsule Pill below user message ([🫡 / 👀 / 👌 + Cat Mascot]) */}
-      {reactionBadge ? (
-        <div
-          key={message.reactionState ?? 'none'}
-          role="status"
-          title={reactionBadge.label}
-          aria-label={reactionBadge.label}
-          className={`sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-2 pr-1 shadow-sm select-none ${
-            message.reactionState === 'error'
-              ? 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)]'
-              : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)]'
-          }`}
-        >
-          <span className="text-[13px] leading-none" aria-hidden="true">
-            {reactionBadge.emoji}
-          </span>
-          <img
-            src={agentMascotUrl}
-            alt=""
-            aria-hidden="true"
-            className="h-[18px] w-[18px] rounded-full object-cover ring-1 ring-[var(--sf-border-strong)]"
-          />
-        </div>
-      ) : null}
+        {/* Telegram-Style Reaction Capsule Pill below user message */}
+        {reactionBadge ? (
+          <div
+            key={message.reactionState ?? 'none'}
+            role="status"
+            title={reactionBadge.label}
+            aria-label={reactionBadge.label}
+            className={`sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-2 pr-1 shadow-sm select-none ${
+              message.reactionState === 'error'
+                ? 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)]'
+                : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)]'
+            }`}
+          >
+            <span className="text-[13px] leading-none" aria-hidden="true">
+              {reactionBadge.emoji}
+            </span>
+            <img
+              src={agentMascotUrl}
+              alt=""
+              aria-hidden="true"
+              className="h-[18px] w-[18px] rounded-full object-cover ring-1 ring-[var(--sf-border-strong)]"
+            />
+          </div>
+        ) : null}
       </div>
     </article>
   );

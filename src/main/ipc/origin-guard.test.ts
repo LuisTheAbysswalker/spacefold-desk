@@ -29,6 +29,7 @@ vi.mock('electron', () => ({
   },
   shell: {
     openExternal: vi.fn(),
+    showItemInFolder: vi.fn(),
   },
 }));
 
@@ -186,15 +187,22 @@ describe('IPC origin guard (isTrustedIpcUrl & handleTrustedIpc)', () => {
     ).toThrow(/Rejected untrusted IPC/);
   });
 
-  it('guards every channel registered by all 5 IPC modules against untrusted origins', async () => {
-    const [{ registerTailscaleIpc }, { registerRustDeskIpc }, { registerSshAndTunnelIpc }, { registerSlackIpc }, { registerPreferencesIpc }] =
-      await Promise.all([
-        import('./tailscale'),
-        import('./rustdesk'),
-        import('./ssh'),
-        import('./slack'),
-        import('./preferences'),
-      ]);
+  it('guards every channel registered by all 6 IPC modules against untrusted origins', async () => {
+    const [
+      { registerTailscaleIpc },
+      { registerRustDeskIpc },
+      { registerSshAndTunnelIpc },
+      { registerSlackIpc },
+      { registerPreferencesIpc },
+      { registerLocalImIpc },
+    ] = await Promise.all([
+      import('./tailscale'),
+      import('./rustdesk'),
+      import('./ssh'),
+      import('./slack'),
+      import('./preferences'),
+      import('./local-im'),
+    ]);
 
     const fakeContainer = {
       preferencesStore: { load: vi.fn() },
@@ -206,6 +214,8 @@ describe('IPC origin guard (isTrustedIpcUrl & handleTrustedIpc)', () => {
       tunnelManager: null,
       slackStore: null,
       slackListener: null,
+      localImBridge: null,
+      localImLauncher: null,
       waitForSlackReady: vi.fn(async () => undefined),
       runTrackedSlackOp: vi.fn(async <T>(fn: () => Promise<T>) => fn()),
       loadActiveSlackEnv: vi.fn(),
@@ -217,8 +227,9 @@ describe('IPC origin guard (isTrustedIpcUrl & handleTrustedIpc)', () => {
     registerSshAndTunnelIpc(fakeContainer as never);
     registerSlackIpc(fakeContainer as never);
     registerPreferencesIpc(fakeContainer as never);
+    registerLocalImIpc(fakeContainer as never);
 
-    expect(registeredHandlers.size).toBeGreaterThanOrEqual(40);
+    expect(registeredHandlers.size).toBeGreaterThanOrEqual(70);
     for (const [channel, handler] of registeredHandlers.entries()) {
       await expect(
         handler({ senderFrame: { url: 'https://evil.example.com/phish' } }),
