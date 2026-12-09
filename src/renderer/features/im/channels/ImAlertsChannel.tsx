@@ -166,7 +166,25 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                       #{alert.id} · 作用域 {alert.scopeKey}
                       {alert.deliveryError ? ` · 投递异常：${alert.deliveryError}` : ''}
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {alert.ruleKey === 'context_bloat' && alert.scopeKey ? (
+                        <SpacefoldButton
+                          variant={acked ? 'secondary' : 'primary'}
+                          size="xs"
+                          icon="orbitalSync"
+                          loading={busyAction === `compact:${alert.id}`}
+                          disabled={busyAction !== null || disconnected}
+                          onClick={() =>
+                            void onRunAction(`compact:${alert.id}`, {
+                              type: 'compact_session',
+                              sessionKey: alert.scopeKey,
+                              alertId: alert.id,
+                            })
+                          }
+                        >
+                          压缩上下文
+                        </SpacefoldButton>
+                      ) : null}
                       {!acked ? (
                         <SpacefoldButton
                           variant="secondary"
@@ -218,7 +236,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                   <p className="text-xs text-sf-muted">{rule.description}</p>
                   <p className="text-[10.5px] text-sf-muted sf-tabular">
                     {rule.threshold !== null
-                      ? `阈值：${rule.threshold}${rule.thresholdUnit ? ` ${rule.thresholdUnit}` : ''} · `
+                      ? `阈值：${rule.threshold.toLocaleString('en-US')}${rule.thresholdUnit ? ` ${rule.thresholdUnit}` : ''} · `
                       : ''}
                     冷却时间：{formatCooldownLabel(rule.cooldownSec)}
                   </p>

@@ -232,6 +232,11 @@ export const LocalImChannelActionPayloadSchema = z.discriminatedUnion('type', [
     alertId: z.number().int().positive(),
   }),
   z.object({
+    type: z.literal('compact_session'),
+    sessionKey: z.string().trim().min(1).max(200),
+    alertId: z.number().int().positive().optional(),
+  }),
+  z.object({
     type: z.literal('ack_all_alerts'),
   }),
   z.object({

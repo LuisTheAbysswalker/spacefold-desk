@@ -1773,4 +1773,92 @@ describe('LocalImView', () => {
       expect(screen.queryByText('运行中')).toBeNull();
     });
   });
+
+  it('renders quick compact button on context_bloat alerts and invokes compact_session action', async () => {
+    const harness = createImTestHarness();
+    vi.mocked(harness.imApi.getChannelFeed).mockResolvedValue({
+      ok: true as const,
+      feed: {
+        kind: 'alerts' as const,
+        channelId: 'channel:alerts' as const,
+        available: true,
+        unackedCount: 2,
+        alerts: [
+          {
+            id: 202,
+            ruleKey: 'context_bloat',
+            scopeKey: 'localim:dm:assistant:main',
+            severity: 'warn' as const,
+            title: '主助手 上下文偏长',
+            message: '会话「主助手」（localim）本轮输入已达 320,000 tokens，建议执行 /compact 压缩上下文。',
+            metricValue: 320_000,
+            threshold: 300_000,
+            delivered: true,
+            deliveryTarget: 'localim:channel:alerts',
+            createdAt: '2026-12-09T03:00:00.000Z',
+            createdAtMs: Date.parse('2026-12-09T03:00:00.000Z'),
+          },
+          {
+            id: 203,
+            ruleKey: 'channel_disconnected',
+            scopeKey: 'telegram',
+            severity: 'error' as const,
+            title: '通道连接中断',
+            message: 'Telegram Bot 断开',
+            delivered: true,
+            createdAt: '2026-12-09T02:50:00.000Z',
+            createdAtMs: Date.parse('2026-12-09T02:50:00.000Z'),
+          },
+        ],
+        rules: [
+          {
+            ruleKey: 'context_bloat',
+            title: '会话上下文膨胀',
+            description: '单次运行的输入 Token 达到阈值，建议对会话执行 /compact 压缩上下文。',
+            severity: 'warn' as const,
+            enabled: true,
+            threshold: 300_000,
+            thresholdUnit: 'tokens',
+            cooldownSec: 3600,
+            updatedAt: '2026-12-09T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('系统告警')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('系统告警'));
+
+    await waitFor(() => {
+      expect(screen.getByText('主助手 上下文偏长')).toBeInTheDocument();
+    });
+
+    // Only the context_bloat card gets the quick compact button (1 button total, not 2)
+    const compactButtons = screen.getAllByRole('button', { name: '压缩上下文' });
+    expect(compactButtons).toHaveLength(1);
+    expect(screen.queryByText(/投递异常/)).toBeNull();
+
+    fireEvent.click(compactButtons[0]!);
+    await waitFor(() => {
+      expect(harness.imApi.runChannelAction).toHaveBeenCalledWith({
+        channelId: 'channel:alerts',
+        action: {
+          type: 'compact_session',
+          sessionKey: 'localim:dm:assistant:main',
+          alertId: 202,
+        },
+      });
+    });
+  });
 });
