@@ -4,6 +4,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
+  ABYSS_FULLSCREEN_VERTEX_SHADER,
+  ABYSS_VOID_FRAG_SHADER,
+} from '../../../shared/abyss-void-shader';
+import {
   DEFAULT_DISCONNECTED_LINEAR_AUTH_STATUS,
   type MaintenanceLinearAuthStatus,
   type MaintenanceLinearTeam,
@@ -206,10 +210,15 @@ function safeEqualStrings(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function serializeScriptString(value: string): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
 export function renderOAuthCallbackHtml(options: {
   readonly ok: boolean;
   readonly heading: string;
   readonly detail: string;
+  readonly cspNonce?: string;
 }): string {
   const statusClass = options.ok ? 'is-ok' : 'is-err';
   const badgeText = options.ok ? '授权成功' : '授权未完成';
@@ -217,6 +226,9 @@ export function renderOAuthCallbackHtml(options: {
     ? 'OAuth 2.1 · PKCE S256 · 仅只读权限'
     : '请返回 Spacefold Desk 重新发起授权';
   const shortcutHint = options.ok ? '关闭此标签页' : '返回桌面端';
+  const safeNonce = escapeHtml(options.cspNonce ?? randomBytes(16).toString('base64'));
+  const vertSrcJson = serializeScriptString(ABYSS_FULLSCREEN_VERTEX_SHADER);
+  const fragSrcJson = serializeScriptString(ABYSS_VOID_FRAG_SHADER);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -227,11 +239,11 @@ export function renderOAuthCallbackHtml(options: {
     :root {
       color-scheme: dark light;
       --sf-bg: #060609;
-      --sf-surface: rgba(16, 16, 23, 0.78);
-      --sf-recessed: rgba(255, 255, 255, 0.032);
-      --sf-border: rgba(255, 255, 255, 0.085);
-      --sf-border-subtle: rgba(255, 255, 255, 0.055);
-      --sf-border-strong: rgba(255, 255, 255, 0.14);
+      --sf-surface: rgba(14, 14, 21, 0.72);
+      --sf-recessed: rgba(255, 255, 255, 0.036);
+      --sf-border: rgba(255, 255, 255, 0.095);
+      --sf-border-subtle: rgba(255, 255, 255, 0.058);
+      --sf-border-strong: rgba(255, 255, 255, 0.15);
       --sf-text: #f5f5f7;
       --sf-muted: #8e8e9e;
       --sf-emerald: #34d399;
@@ -244,7 +256,7 @@ export function renderOAuthCallbackHtml(options: {
       --sf-halo-ring: rgba(214, 220, 232, 0.055);
       --sf-star: rgba(255, 255, 255, 0.34);
       --sf-star-dim: rgba(255, 255, 255, 0.14);
-      --sf-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 28px 72px rgba(0, 0, 0, 0.68);
+      --sf-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 28px 72px rgba(0, 0, 0, 0.68);
       --sf-kbd-bg: rgba(255, 255, 255, 0.06);
       --sf-kbd-border: rgba(255, 255, 255, 0.12);
     }
@@ -252,9 +264,9 @@ export function renderOAuthCallbackHtml(options: {
     @media (prefers-color-scheme: light) {
       :root {
         --sf-bg: #f7f7fa;
-        --sf-surface: rgba(255, 255, 255, 0.88);
+        --sf-surface: rgba(255, 255, 255, 0.80);
         --sf-recessed: rgba(20, 20, 27, 0.036);
-        --sf-border: rgba(20, 20, 27, 0.085);
+        --sf-border: rgba(20, 20, 27, 0.09);
         --sf-border-subtle: rgba(20, 20, 27, 0.055);
         --sf-border-strong: rgba(20, 20, 27, 0.15);
         --sf-text: #111116;
@@ -565,9 +577,24 @@ export function renderOAuthCallbackHtml(options: {
       .card-body { padding: 22px 20px 18px; }
       .card-footer { padding: 12px 20px; flex-wrap: wrap; }
     }
+
+    .ambient-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    body.has-gl .ambient-ring {
+      display: none;
+    }
   </style>
 </head>
 <body>
+  <canvas id="sf-ambient" class="ambient-canvas" aria-hidden="true"></canvas>
+  <canvas id="sf-particles" class="ambient-canvas" aria-hidden="true"></canvas>
   <div class="ambient-ring" aria-hidden="true"></div>
   <main class="card ${statusClass}" role="main">
     <div class="card-body">
@@ -627,6 +654,322 @@ export function renderOAuthCallbackHtml(options: {
       <span class="shortcut"><kbd>⌘W</kbd><span>${shortcutHint}</span></span>
     </footer>
   </main>
+  <script nonce="${safeNonce}">
+  (function () {
+    var glCanvas = document.getElementById('sf-ambient');
+    var pCanvas = document.getElementById('sf-particles');
+    if (!glCanvas || !pCanvas) return;
+
+    var gl = null;
+    try {
+      gl = glCanvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        powerPreference: 'low-power',
+        preserveDrawingBuffer: false
+      });
+    } catch (_) {
+      gl = null;
+    }
+    if (!gl) {
+      glCanvas.style.display = 'none';
+      pCanvas.style.display = 'none';
+      return;
+    }
+
+    var vertSrc = ${vertSrcJson};
+    var fragSrc = ${fragSrcJson};
+
+    function compile(type, src) {
+      var s = gl.createShader(type);
+      if (!s) return null;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        gl.deleteShader(s);
+        return null;
+      }
+      return s;
+    }
+
+    var vs = compile(gl.VERTEX_SHADER, vertSrc);
+    var fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+    if (!vs || !fs) {
+      glCanvas.style.display = 'none';
+      pCanvas.style.display = 'none';
+      return;
+    }
+    var prog = gl.createProgram();
+    if (!prog) return;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      glCanvas.style.display = 'none';
+      pCanvas.style.display = 'none';
+      return;
+    }
+
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    var posLoc = gl.getAttribLocation(prog, 'aPosition');
+    if (posLoc >= 0) {
+      gl.enableVertexAttribArray(posLoc);
+      gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    var uSize = gl.getUniformLocation(prog, 'uSize');
+    var uTime = gl.getUniformLocation(prog, 'uTime');
+    var uIsDark = gl.getUniformLocation(prog, 'uIsDark');
+    document.body.classList.add('has-gl');
+
+    var pCtx = null;
+    try { pCtx = pCanvas.getContext('2d'); } catch (_) { pCtx = null; }
+
+    function halton(idx, base) {
+      var f = 1, r = 0, i = idx;
+      while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
+      return r;
+    }
+
+    var sparks = [];
+    for (var i = 1; i <= 48; i++) {
+      sparks.push({
+        fx: halton(i, 2),
+        fy: halton(i, 3),
+        vx: (halton(i, 5) - 0.5) * 0.008,
+        vy: (halton(i, 7) - 0.5) * 0.006,
+        size: 0.7 + halton(i, 11) * 1.35,
+        freq: 0.8 + halton(i, 13) * 2.1,
+        phase: halton(i, 17) * 6.283
+      });
+    }
+
+    var embers = [];
+    for (var j = 1; j <= 36; j++) {
+      embers.push({
+        angle: halton(j, 2) * 6.283,
+        offset: halton(j, 3),
+        speed: 0.042 + halton(j, 5) * 0.048,
+        maxR: 0.34 + halton(j, 7) * 0.38,
+        twist: 1.55 + halton(j, 11) * 1.45,
+        size: 0.9 + halton(j, 13) * 1.05,
+        ecc: 0.56 + halton(j, 17) * 0.30,
+        tilt: -0.26 + (halton(j, 19) - 0.5) * 0.32
+      });
+    }
+
+    var lightMql = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+    var motionMql = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    var targetDark = lightMql && lightMql.matches ? 0 : 1;
+    var currentDark = targetDark;
+    var reduced = motionMql ? motionMql.matches : false;
+
+    var width = 1, height = 1, cssW = 1, cssH = 1, dpr = 1;
+    var elapsed = 12.0, lastMs = 0, rafId = null, timerId = null;
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+      cssW = Math.max(1, window.innerWidth || 1);
+      cssH = Math.max(1, window.innerHeight || 1);
+      var nw = Math.max(1, Math.round(cssW * dpr));
+      var nh = Math.max(1, Math.round(cssH * dpr));
+      if (nw !== width || nh !== height) {
+        width = nw; height = nh;
+        glCanvas.width = nw; glCanvas.height = nh;
+        gl.viewport(0, 0, nw, nh);
+        pCanvas.width = nw; pCanvas.height = nh;
+      }
+    }
+
+    function spiralPt(cx, cy, reach, horizonR, em, ph) {
+      var u = Math.min(1, Math.max(0, ph));
+      var r = horizonR * 1.04 + (1 - Math.pow(u, 1.65)) * reach * em.maxR;
+      var ang = em.angle + u * em.twist * 6.283;
+      var lx = Math.cos(ang) * r;
+      var ly = Math.sin(ang) * r * em.ecc;
+      var ct = Math.cos(em.tilt), st = Math.sin(em.tilt);
+      return [cx + lx * ct - ly * st, cy + lx * st + ly * ct];
+    }
+
+    function paintParticles(t, dark) {
+      if (!pCtx) return;
+      pCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      pCtx.clearRect(0, 0, cssW, cssH);
+      var minDim = Math.min(cssW, cssH);
+      var cx = cssW * (0.80 + 0.006 * Math.sin(t * 0.21));
+      var cy = cssH * (0.79 + 0.007 * Math.cos(t * 0.17));
+      var horizonR = (minDim / 1.38) * 0.132;
+      var reach = minDim * 0.88;
+      var rgb = dark ? '232,236,246' : '24,25,34';
+      var coreRgb = dark ? '255,255,255' : '15,15,21';
+
+      pCtx.save();
+      pCtx.globalCompositeOperation = dark ? 'lighter' : 'source-over';
+
+      for (var s = 0; s < sparks.length; s++) {
+        var sp = sparks[s];
+        var x = (((sp.fx + sp.vx * t) % 1) + 1) % 1 * cssW;
+        var y = (((sp.fy + sp.vy * t) % 1) + 1) % 1 * cssH;
+        var dx = x - cx, dy = y - cy;
+        var dist = Math.hypot(dx, dy);
+        if (dist < horizonR * 1.05) continue;
+        var vMask = dark ? 1 : Math.min(1, Math.max(0, (y / cssH - 0.34) / 0.42));
+        if (vMask <= 0.01) continue;
+        var tw = 0.34 + 0.66 * (0.5 + 0.5 * Math.sin(t * sp.freq + sp.phase));
+        var a = (dark ? 0.50 : 0.24) * tw * vMask;
+        pCtx.fillStyle = 'rgba(' + rgb + ',' + (a * 0.28).toFixed(3) + ')';
+        pCtx.beginPath();
+        pCtx.arc(x, y, sp.size * 2.4, 0, 6.283);
+        pCtx.fill();
+        pCtx.fillStyle = 'rgba(' + coreRgb + ',' + a.toFixed(3) + ')';
+        pCtx.beginPath();
+        pCtx.arc(x, y, sp.size, 0, 6.283);
+        pCtx.fill();
+      }
+
+      pCtx.lineCap = 'round';
+      pCtx.lineJoin = 'round';
+      for (var e = 0; e < embers.length; e++) {
+        var em = embers[e];
+        var ph = (((t * em.speed + em.offset) % 1) + 1) % 1;
+        var fade = Math.min(1, ph / 0.16) * Math.min(1, (1 - ph) / 0.14);
+        if (fade <= 0.02) continue;
+        var span = 0.048 + 0.036 * ph;
+        var pts = [];
+        for (var k = 0; k <= 5; k++) {
+          pts.push(spiralPt(cx, cy, reach, horizonR, em, Math.max(0, ph - span * (1 - k / 5))));
+        }
+        var head = pts[5];
+        var headR = em.size * (0.72 + 0.34 * (1 - ph * 0.4));
+        var baseA = (dark ? 0.68 : 0.36) * fade;
+
+        pCtx.beginPath();
+        pCtx.moveTo(pts[0][0], pts[0][1]);
+        for (var k1 = 1; k1 <= 2; k1++) {
+          pCtx.quadraticCurveTo(pts[k1 - 1][0], pts[k1 - 1][1], (pts[k1 - 1][0] + pts[k1][0]) * 0.5, (pts[k1 - 1][1] + pts[k1][1]) * 0.5);
+        }
+        pCtx.lineTo(pts[2][0], pts[2][1]);
+        pCtx.strokeStyle = 'rgba(' + rgb + ',' + (baseA * 0.20).toFixed(3) + ')';
+        pCtx.lineWidth = Math.max(0.55, headR * 0.55);
+        pCtx.stroke();
+
+        pCtx.beginPath();
+        pCtx.moveTo(pts[2][0], pts[2][1]);
+        for (var k2 = 3; k2 <= 5; k2++) {
+          pCtx.quadraticCurveTo(pts[k2 - 1][0], pts[k2 - 1][1], (pts[k2 - 1][0] + pts[k2][0]) * 0.5, (pts[k2 - 1][1] + pts[k2][1]) * 0.5);
+        }
+        pCtx.lineTo(head[0], head[1]);
+        pCtx.strokeStyle = 'rgba(' + rgb + ',' + (baseA * 0.58).toFixed(3) + ')';
+        pCtx.lineWidth = Math.max(0.8, headR * 0.92);
+        pCtx.stroke();
+
+        pCtx.fillStyle = 'rgba(' + rgb + ',' + (baseA * 0.32).toFixed(3) + ')';
+        pCtx.beginPath();
+        pCtx.arc(head[0], head[1], headR * 2.2, 0, 6.283);
+        pCtx.fill();
+
+        pCtx.fillStyle = 'rgba(' + coreRgb + ',' + Math.min(1, baseA * 1.05).toFixed(3) + ')';
+        pCtx.beginPath();
+        pCtx.arc(head[0], head[1], headR * 0.9, 0, 6.283);
+        pCtx.fill();
+      }
+      pCtx.restore();
+    }
+
+    function draw() {
+      if (gl.isContextLost()) return;
+      gl.useProgram(prog);
+      if (uSize) gl.uniform2f(uSize, width, height);
+      if (uTime) gl.uniform1f(uTime, elapsed);
+      if (uIsDark) gl.uniform1f(uIsDark, currentDark);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      paintParticles(elapsed, currentDark >= 0.5);
+    }
+
+    function stop() {
+      if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+      if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+      lastMs = 0;
+    }
+
+    function tick(now) {
+      rafId = null;
+      if (document.hidden || reduced) return;
+      if (lastMs > 0) {
+        var dt = Math.min(0.1, Math.max(0, (now - lastMs) / 1000));
+        elapsed = (elapsed + dt) % 3600;
+        var diff = targetDark - currentDark;
+        if (Math.abs(diff) > 0.002) currentDark += diff * Math.min(1, dt * 7.5);
+        else currentDark = targetDark;
+      }
+      lastMs = now;
+      draw();
+      var transitioning = Math.abs(targetDark - currentDark) > 0.002;
+      if (transitioning) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        timerId = setTimeout(function () {
+          timerId = null;
+          if (!document.hidden && !reduced && rafId === null) {
+            rafId = requestAnimationFrame(tick);
+          }
+        }, 33);
+      }
+    }
+
+    function start() {
+      resize();
+      if (reduced) {
+        stop();
+        currentDark = targetDark;
+        draw();
+        return;
+      }
+      if (document.hidden) { stop(); return; }
+      draw();
+      if (rafId === null && timerId === null) {
+        lastMs = 0;
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    if (lightMql && lightMql.addEventListener) {
+      lightMql.addEventListener('change', function (ev) {
+        targetDark = ev.matches ? 0 : 1;
+        if (reduced) { currentDark = targetDark; draw(); }
+        else start();
+      });
+    }
+    if (motionMql && motionMql.addEventListener) {
+      motionMql.addEventListener('change', function (ev) {
+        reduced = ev.matches;
+        start();
+      });
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) stop();
+      else start();
+    });
+    window.addEventListener('resize', function () {
+      resize();
+      if (reduced) draw();
+    });
+    glCanvas.addEventListener('webglcontextlost', function (ev) {
+      ev.preventDefault();
+      stop();
+      document.body.classList.remove('has-gl');
+      glCanvas.style.display = 'none';
+      pCanvas.style.display = 'none';
+    });
+
+    start();
+  })();
+  </script>
 </body>
 </html>`;
 }
@@ -1325,12 +1668,17 @@ export class LinearOAuthService {
           return;
         }
 
-        const sendHtml = (statusCode: number, html: string): void => {
+        const sendCallbackHtml = (
+          statusCode: number,
+          options: { readonly ok: boolean; readonly heading: string; readonly detail: string },
+        ): void => {
+          const cspNonce = randomBytes(16).toString('base64');
+          const html = renderOAuthCallbackHtml({ ...options, cspNonce });
           res.writeHead(statusCode, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
             Connection: 'close',
-            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+            'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'`,
           });
           res.end(html);
         };
@@ -1338,14 +1686,11 @@ export class LinearOAuthService {
         // Verify CSRF state BEFORE inspecting ?error= or ?code=
         const returnedState = reqUrl.searchParams.get('state') ?? '';
         if (!returnedState || !safeEqualStrings(returnedState, state)) {
-          sendHtml(
-            400,
-            renderOAuthCallbackHtml({
-              ok: false,
-              heading: '安全校验未通过',
-              detail: 'OAuth state 参数不匹配，请回到 Spacefold Desk 重新发起登录。',
-            }),
-          );
+          sendCallbackHtml(400, {
+            ok: false,
+            heading: '安全校验未通过',
+            detail: 'OAuth state 参数不匹配，请回到 Spacefold Desk 重新发起登录。',
+          });
           finalizeCallback({ ok: false, message: 'Linear OAuth state 校验失败' });
           return;
         }
@@ -1357,40 +1702,31 @@ export class LinearOAuthService {
           const message = isDenied
             ? '你在浏览器中拒绝了 Linear 授权请求'
             : `Linear 授权失败：${errDesc || errParam}`;
-          sendHtml(
-            400,
-            renderOAuthCallbackHtml({
-              ok: false,
-              heading: isDenied ? '已取消授权' : '授权失败',
-              detail: message,
-            }),
-          );
+          sendCallbackHtml(400, {
+            ok: false,
+            heading: isDenied ? '已取消授权' : '授权失败',
+            detail: message,
+          });
           finalizeCallback({ ok: false, canceled: isDenied, message });
           return;
         }
 
         const code = reqUrl.searchParams.get('code') ?? '';
         if (!code) {
-          sendHtml(
-            400,
-            renderOAuthCallbackHtml({
-              ok: false,
-              heading: '缺少授权码',
-              detail: 'Linear 回调未返回有效 code，请重试。',
-            }),
-          );
+          sendCallbackHtml(400, {
+            ok: false,
+            heading: '缺少授权码',
+            detail: 'Linear 回调未返回有效 code，请重试。',
+          });
           finalizeCallback({ ok: false, message: 'Linear 回调未返回授权码' });
           return;
         }
 
-        sendHtml(
-          200,
-          renderOAuthCallbackHtml({
-            ok: true,
-            heading: 'Linear 账号已授权',
-            detail: '你可以关闭此标签页并返回 Spacefold Desk 选择要同步的团队。',
-          }),
-        );
+        sendCallbackHtml(200, {
+          ok: true,
+          heading: 'Linear 账号已授权',
+          detail: '你可以关闭此标签页并返回 Spacefold Desk 选择要同步的团队。',
+        });
         finalizeCallback({ ok: true, code });
       };
 

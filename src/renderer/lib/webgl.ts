@@ -4,13 +4,9 @@
  * degrade gracefully to Canvas2D/SVG fallbacks without throwing.
  */
 
-const FULLSCREEN_VERTEX_SHADER = `#version 300 es
-precision highp float;
-in vec2 aPosition;
-void main() {
-  gl_Position = vec4(aPosition, 0.0, 1.0);
-}
-`;
+import { ABYSS_FULLSCREEN_VERTEX_SHADER } from '../../shared/abyss-void-shader';
+
+const FULLSCREEN_VERTEX_SHADER = ABYSS_FULLSCREEN_VERTEX_SHADER;
 
 const FULLSCREEN_QUAD_VERTS = new Float32Array([
   -1.0, -1.0,

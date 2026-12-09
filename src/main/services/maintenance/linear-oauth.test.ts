@@ -125,7 +125,12 @@ describe('LinearOAuthService (OAuth 2.1 DCR + PKCE & Dual-Transport GraphQL/MCP)
     const result = await service.startOAuthLogin();
     const callbackRes = await callbackFetches[0];
     expect(callbackRes?.status).toBe(200);
-    await callbackRes?.text();
+    const cspHeader = callbackRes?.headers.get('content-security-policy') ?? '';
+    const callbackHtml = (await callbackRes?.text()) ?? '';
+    const nonceMatch = /script-src 'nonce-([^']+)'/.exec(cspHeader);
+    expect(cspHeader).toContain("default-src 'none'");
+    expect(nonceMatch?.[1]).toBeTruthy();
+    expect(callbackHtml).toContain(`<script nonce="${nonceMatch![1]}">`);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
@@ -692,29 +697,35 @@ describe('LinearOAuthService (OAuth 2.1 DCR + PKCE & Dual-Transport GraphQL/MCP)
     expect((await raceService.getAuthStatus()).connected).toBe(false);
   });
 
-  it('renders Spacefold-styled OAuth callback HTML with XSS escaping and no external scripts', () => {
+  it('renders Spacefold-styled OAuth callback HTML with ambient wormhole canvas, CSP nonce, and XSS escaping', () => {
     const okHtml = renderOAuthCallbackHtml({
       ok: true,
       heading: 'Linear 账号已授权',
       detail: '你可以关闭此标签页并返回 Spacefold Desk。',
+      cspNonce: 'test-nonce-123',
     });
     expect(okHtml).toContain('Spacefold Desk');
     expect(okHtml).toContain('Linear');
     expect(okHtml).toContain('card is-ok');
     expect(okHtml).toContain('授权成功');
     expect(okHtml).toContain('OAuth 2.1 · PKCE S256');
-    expect(okHtml).not.toContain('<script');
+    expect(okHtml).toContain('id="sf-ambient"');
+    expect(okHtml).toContain('id="sf-particles"');
+    expect(okHtml).toContain('<script nonce="test-nonce-123">');
+    expect(okHtml.match(/<script\b/g)?.length).toBe(1);
 
     const errHtml = renderOAuthCallbackHtml({
       ok: false,
       heading: '授权失败 <script>alert(1)</script>',
       detail: 'error="denied" & retry',
+      cspNonce: 'err-nonce-456',
     });
     expect(errHtml).toContain('card is-err');
     expect(errHtml).toContain('授权未完成');
     expect(errHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
     expect(errHtml).toContain('error=&quot;denied&quot; &amp; retry');
     expect(errHtml).not.toContain('<script>');
+    expect(errHtml.match(/<script\b/g)?.length).toBe(1);
   });
 
   it('memoizes decrypt failures and cache hits so repeated status polls do not spam safeStorage/Keychain', async () => {
