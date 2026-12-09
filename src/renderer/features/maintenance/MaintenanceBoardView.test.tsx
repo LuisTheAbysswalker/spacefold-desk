@@ -864,4 +864,63 @@ describe('MaintenanceBoardView', () => {
       );
     });
   });
+
+  it('triggers deep audit directly from the top bar when AI runner is configured, and opens Sync Settings when aiRunner is none', async () => {
+    const harness = createMockDeskApi();
+    const onNotify = vi.fn();
+    const twoProjects = [SAMPLE_PROJECT_ALPHA, SAMPLE_PROJECT_BETA];
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({ projects: twoProjects }),
+    });
+    vi.mocked(harness.api.maintenance.triggerSync).mockResolvedValue({
+      ok: true,
+      started: true,
+      message: '已启动深度代码审阅同步',
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await screen.findByText('acme-api');
+
+    // SAMPLE_PROJECT_ALPHA has aiRunner: 'agy' -> clicking top-bar 全仓深挖 invokes mode: 'deep'
+    fireEvent.click(screen.getByRole('button', { name: '全仓深挖' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.triggerSync).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        mode: 'deep',
+      });
+    });
+
+    // Switch to SAMPLE_PROJECT_BETA (aiRunner: 'none') -> clicking 全仓深挖 opens Settings modal + warns
+    vi.mocked(harness.api.maintenance.triggerSync).mockClear();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({
+        projects: twoProjects,
+        selectedProjectId: 'proj-beta',
+      }),
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /acme-web/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /acme-web/ }).getAttribute('aria-selected')).toBe(
+        'true',
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '全仓深挖' }));
+    expect(harness.api.maintenance.triggerSync).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith(
+      expect.stringContaining('AI 审阅工具'),
+      'amber',
+    );
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+  });
 });

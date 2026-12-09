@@ -295,6 +295,23 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
     }
   }, [triggerSync]);
 
+  const handleTriggerDeepSync = useCallback((): void => {
+    const currentProject = selectedProjectRef.current;
+    if (!currentProject) {
+      return;
+    }
+    if (currentProject.aiRunner === 'none') {
+      setOpenImportAfterCreate(false);
+      setProjectModalMode('edit');
+      onNotify(
+        '请先在「同步设置」中选择 AI 审阅工具（agy / codex / claude）后再启动全仓深挖',
+        'amber',
+      );
+      return;
+    }
+    void triggerSync(currentProject.id, 'deep');
+  }, [onNotify, triggerSync]);
+
   const handleCancelSync = useCallback((): void => {
     const currentProject = selectedProjectRef.current;
     if (currentProject) {
@@ -360,6 +377,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         onSelectCategoryFilter={setCategoryFilter}
         onChangeSearchQuery={setSearchQuery}
         onTriggerSync={handleTriggerSync}
+        onTriggerDeepSync={handleTriggerDeepSync}
         onCancelSync={handleCancelSync}
         onOpenImportModal={handleOpenImportModal}
         onOpenAddProjectModal={handleOpenAddProjectModal}

@@ -617,6 +617,11 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     if (!isEdit) {
       return;
     }
+    if (project.aiRunner === 'none') {
+      setActiveTab('settings');
+      setValidationError('请先选择 AI 审阅工具（agy / codex / claude）并保存，再启动全仓深挖');
+      return;
+    }
     const ok = await onTriggerSync(project.id, 'deep');
     if (ok && modalMountedRef.current) {
       const nextRuns = await onLoadSyncRuns(project.id);
@@ -705,7 +710,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                 loading={syncBusy}
                 onClick={() => void handleTriggerDeepAudit()}
               >
-                深挖全仓
+                全仓深挖
               </SpacefoldButton>
             ) : (
               <span />
@@ -1287,7 +1292,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
               size="sm"
               glyph="orbitalSync"
               title="暂无同步运行记录"
-              description="点击顶部「立即同步」或下方「深挖全仓」执行首次同步扫描。"
+              description="点击顶部「立即同步」或「全仓深挖」执行首次同步扫描。"
             />
           ) : (
             <div className="space-y-2">

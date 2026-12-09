@@ -33,6 +33,7 @@ export interface MaintenanceTopBarProps {
   readonly onSelectCategoryFilter: (category: MaintenanceCategory | null) => void;
   readonly onChangeSearchQuery: (query: string) => void;
   readonly onTriggerSync: () => void;
+  readonly onTriggerDeepSync: () => void;
   readonly onCancelSync: () => void;
   readonly onOpenImportModal: () => void;
   readonly onOpenAddProjectModal: () => void;
@@ -53,6 +54,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
   onSelectCategoryFilter,
   onChangeSearchQuery,
   onTriggerSync,
+  onTriggerDeepSync,
   onCancelSync,
   onOpenImportModal,
   onOpenAddProjectModal,
@@ -149,15 +151,32 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
                 取消同步
               </SpacefoldButton>
             ) : (
-              <SpacefoldButton
-                variant="secondary"
-                size="xs"
-                icon="orbitalSync"
-                loading={syncBusy}
-                onClick={onTriggerSync}
-              >
-                立即同步
-              </SpacefoldButton>
+              <>
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="orbitalSync"
+                  loading={syncBusy}
+                  title="拉取远端增量提交、核销疑似已解决条目并扫描外部工单冲突"
+                  onClick={onTriggerSync}
+                >
+                  立即同步
+                </SpacefoldButton>
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="sparkle"
+                  disabled={syncBusy}
+                  title={
+                    selectedProject.aiRunner === 'none'
+                      ? '需先在「同步设置」选择 AI 审阅工具（agy / codex / claude）'
+                      : `使用 ${selectedProject.aiRunner} 扫描全仓目录树与变更，深度挖掘维护任务`
+                  }
+                  onClick={onTriggerDeepSync}
+                >
+                  全仓深挖
+                </SpacefoldButton>
+              </>
             )
           ) : null}
           {selectedProject ? (
