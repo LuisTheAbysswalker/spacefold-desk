@@ -14,6 +14,7 @@ import {
 } from '../../../shared/local-im-types';
 import { formatImPlainPreview } from './im-markdown';
 import {
+  reactionProgressionRank,
   sortChatsTelegramStyle,
   sortTopicsTelegramStyle,
   type ImDisplayMessage,
@@ -131,6 +132,14 @@ export function bufferPendingReaction(
   messageId: string,
   reactionState: LocalImReactionState,
 ): void {
+  const existing = pendingMap.get(messageId);
+  if (
+    existing !== undefined &&
+    reactionState !== null &&
+    reactionProgressionRank(reactionState) < reactionProgressionRank(existing)
+  ) {
+    return;
+  }
   pendingMap.set(messageId, reactionState);
   if (pendingMap.size > MAX_PENDING_REACTIONS) {
     const oldest = pendingMap.keys().next().value;
@@ -142,7 +151,8 @@ export function bufferPendingReaction(
 
 /**
  * Hydrates a message with any early-arriving buffered `message_reaction` and
- * consumes the pending entry so out-of-order reaction events are never lost.
+ * consumes the pending entry, honoring reaction progression monotonicity
+ * (`queued < working < done/error`) so out-of-order reactions never regress state.
  */
 export function hydratePendingReaction(
   msg: LocalImMessage,
@@ -153,7 +163,12 @@ export function hydratePendingReaction(
     return msg;
   }
   pendingMap.delete(msg.id);
-  return msg.reactionState === null ? { ...msg, reactionState: bufferedReaction } : msg;
+  if (bufferedReaction === null) {
+    return msg;
+  }
+  return reactionProgressionRank(bufferedReaction) > reactionProgressionRank(msg.reactionState)
+    ? { ...msg, reactionState: bufferedReaction }
+    : msg;
 }
 
 export function removePrefixFromRecord<T>(
@@ -439,8 +454,11 @@ export function reduceChatsForMessage(
   msg: LocalImMessage,
   shouldIncrementUnread: boolean,
   nextChatRunning: boolean | undefined,
+  options?: { readonly isCreated?: boolean },
 ): LocalImChat[] {
   const preview = formatImPlainPreview(msg.textMd);
+  const isUserCreated = options?.isCreated === true && msg.senderRole === 'user';
+  const clearChatScopeDraft = isUserCreated && !msg.topicId;
   return patchChatInList(
     prev,
     msg.chatId,
@@ -449,7 +467,14 @@ export function reduceChatsForMessage(
       lastSeq: Math.max(c.lastSeq, msg.seq),
       lastMessagePreview: preview || c.lastMessagePreview,
       lastMessageAt: msg.createdAt,
-      unreadCount: shouldIncrementUnread ? c.unreadCount + 1 : c.unreadCount,
+      readSeq: clearChatScopeDraft ? Math.max(c.readSeq, msg.seq) : c.readSeq,
+      unreadCount: clearChatScopeDraft
+        ? 0
+        : shouldIncrementUnread
+          ? c.unreadCount + 1
+          : c.unreadCount,
+      draftText: clearChatScopeDraft ? null : c.draftText,
+      draftReplyToId: clearChatScopeDraft ? null : c.draftReplyToId,
       isRunning: nextChatRunning !== undefined ? nextChatRunning : c.isRunning,
       hasPendingApproval:
         msg.card?.approval?.status === 'pending'
@@ -467,9 +492,11 @@ export function reduceTopicsForMessage(
   msg: LocalImMessage,
   shouldIncrementUnread: boolean,
   isTerminalAssistant: boolean,
+  options?: { readonly isCreated?: boolean },
 ): Record<string, LocalImTopic[]> {
   if (!msg.topicId) return prev;
   const preview = formatImPlainPreview(msg.textMd);
+  const isUserCreated = options?.isCreated === true && msg.senderRole === 'user';
   return patchTopicInMap(
     prev,
     msg.chatId,
@@ -479,7 +506,10 @@ export function reduceTopicsForMessage(
       lastSeq: Math.max(t.lastSeq, msg.seq),
       lastMessagePreview: preview || t.lastMessagePreview,
       lastMessageAt: msg.createdAt,
-      unreadCount: shouldIncrementUnread ? t.unreadCount + 1 : t.unreadCount,
+      readSeq: isUserCreated ? Math.max(t.readSeq, msg.seq) : t.readSeq,
+      unreadCount: isUserCreated ? 0 : shouldIncrementUnread ? t.unreadCount + 1 : t.unreadCount,
+      draftText: isUserCreated ? null : t.draftText,
+      draftReplyToId: isUserCreated ? null : t.draftReplyToId,
       isRunning: isTerminalAssistant ? false : t.isRunning,
       hasPendingApproval:
         msg.card?.approval?.status === 'pending'

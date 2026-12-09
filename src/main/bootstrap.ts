@@ -225,12 +225,36 @@ export class MainServiceContainer {
   configuredSlackDndEnd = '';
 
   private localImMediaProtocolRegistered = false;
+  private disposed = false;
   private currentSlackDbPath: string | null = null;
   private slackReconcileQueue: Promise<void> = Promise.resolve();
   private readonly activeSlackOps = new Set<Promise<unknown>>();
+  private readonly cleanupHooks = new Set<() => void>();
   private readonly appRoot: string;
   private readonly resourcesPath: string | undefined;
   private readonly userDataPath: string;
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  registerCleanupHook(hook: () => void): () => void {
+    this.cleanupHooks.add(hook);
+    return () => {
+      this.cleanupHooks.delete(hook);
+    };
+  }
+
+  private runCleanupHooks(): void {
+    for (const hook of Array.from(this.cleanupHooks)) {
+      this.cleanupHooks.delete(hook);
+      try {
+        hook();
+      } catch {
+        // Ignore cleanup hook errors on teardown
+      }
+    }
+  }
 
   constructor(options: MainServiceContainerOptions) {
     this.appRoot = options.appRoot;
@@ -324,9 +348,11 @@ export class MainServiceContainer {
   }
 
   handleSystemResume(): void {
+    if (this.disposed) return;
     this.tailscaleService?.invalidateStatusCache();
     this.slackListener?.handleSystemResume();
     this.localImBridge?.handleSystemResume();
+    this.maintenanceSyncService?.checkScheduledSyncs();
     if (this.mobileCompanionServer?.getStatus().enabled) {
       void this.mobileCompanionServer.handleSystemResume().catch(() => undefined);
     }
@@ -385,20 +411,24 @@ export class MainServiceContainer {
   }
 
   startSlackListener(): void {
+    if (this.disposed) return;
     void this.slackListener?.start().catch(() => undefined);
   }
 
   startMobileCompanionIfEnabled(): void {
+    if (this.disposed) return;
     if (this.mobileCompanionServer?.getStatus().enabled) {
       void this.mobileCompanionServer.reconcile().catch(() => undefined);
     }
   }
 
   startLocalImBridge(): void {
+    if (this.disposed) return;
     void this.localImBridge?.start().catch(() => undefined);
   }
 
   startMaintenanceScheduler(): void {
+    if (this.disposed) return;
     this.maintenanceSyncService?.startScheduler();
   }
 
@@ -460,7 +490,13 @@ export class MainServiceContainer {
   }
 
   initSlackRuntime(autoStart: boolean): Promise<void> {
+    if (this.disposed) {
+      return Promise.resolve();
+    }
     const run = this.slackReconcileQueue.then(async () => {
+      if (this.disposed) {
+        return;
+      }
       const env = this.loadActiveSlackEnv();
       const needsStoreRebuild =
         !this.slackStore || !this.slackListener || this.currentSlackDbPath !== env.dbPath;
@@ -480,6 +516,10 @@ export class MainServiceContainer {
           await Promise.allSettled(Array.from(this.activeSlackOps));
         }
         previousStore?.close();
+
+        if (this.disposed) {
+          return;
+        }
 
         try {
           this.slackStore = new SlackInboxStore(env.dbPath);
@@ -561,6 +601,10 @@ export class MainServiceContainer {
         if (this.activeSlackOps.size > 0) {
           await Promise.allSettled(Array.from(this.activeSlackOps));
         }
+      }
+
+      if (this.disposed) {
+        return;
       }
 
       if (autoStart && this.slackListener) {
@@ -743,26 +787,45 @@ export class MainServiceContainer {
       this.maintenanceSyncService = null;
     }
 
-    const activeMaintStore = this.maintenanceStore;
-    const activeMaintSync = this.maintenanceSyncService;
+    const requireMaintStore = (): MaintenanceStore => {
+      const store = this.maintenanceStore;
+      if (!store) {
+        throw new Error('维护看板存储服务已关闭或尚未初始化');
+      }
+      return store;
+    };
+    const requireMaintSync = (): MaintenanceSyncService => {
+      const sync = this.maintenanceSyncService;
+      if (!sync) {
+        throw new Error('维护看板同步服务已关闭或尚未初始化');
+      }
+      return sync;
+    };
     const maintenanceCompanionAdapter =
-      activeMaintStore && activeMaintSync
+      this.maintenanceStore && this.maintenanceSyncService
         ? {
             getSnapshot: (projectId?: string | null) =>
-              activeMaintStore.getBoardSnapshot({
+              requireMaintStore().getMobileBoardSnapshot({
                 projectId: projectId ?? null,
-                syncActiveProjectIds: activeMaintSync.getActiveSyncProjectIds(),
+                syncActiveProjectIds: this.maintenanceSyncService?.getActiveSyncProjectIds() ?? [],
+              }),
+            getMobileSnapshot: (projectId?: string | null) =>
+              requireMaintStore().getMobileBoardSnapshot({
+                projectId: projectId ?? null,
+                syncActiveProjectIds: this.maintenanceSyncService?.getActiveSyncProjectIds() ?? [],
               }),
             createItem: (input: Parameters<MaintenanceStore['createItem']>[0]) =>
-              activeMaintStore.createItem(input),
+              requireMaintStore().createItem(input),
             patchItem: (input: Parameters<MaintenanceStore['patchItem']>[0]) =>
-              activeMaintStore.patchItem(input),
+              requireMaintStore().patchItem(input),
+            reorderTodayItems: (input: Parameters<MaintenanceStore['reorderTodayItems']>[0]) =>
+              requireMaintStore().reorderTodayItems(input),
             formatStandupText: (input: Parameters<MaintenanceStore['formatStandupText']>[0]) =>
-              activeMaintStore.formatStandupText(input),
+              requireMaintStore().formatStandupText(input),
             triggerSync: (
               projectId: string,
               mode: Parameters<MaintenanceSyncService['triggerSync']>[1],
-            ) => activeMaintSync.triggerSync(projectId, mode),
+            ) => requireMaintSync().triggerSync(projectId, mode),
             onMutation: (event: MaintenancePushEvent) => {
               this.emitMaintenanceEvent(event);
             },
@@ -863,12 +926,18 @@ export class MainServiceContainer {
     await this.initSlackRuntime(false);
   }
 
-  async cleanupResourcesAsync(timeoutMs: number = 2000): Promise<void> {
+  async cleanupResourcesAsync(timeoutMs: number = 3_000): Promise<void> {
+    this.disposed = true;
+    this.runCleanupHooks();
     globalShortcut.unregisterAll();
 
     const drainTasks: Array<Promise<unknown>> = [
       this.preferencesStore.drainWrites(),
+      this.slackReconcileQueue.catch(() => undefined),
     ];
+    if (this.maintenanceSyncService) {
+      drainTasks.push(this.maintenanceSyncService.disposeAndDrain(3_000));
+    }
     if (this.maintenanceSecretStore) {
       drainTasks.push(this.maintenanceSecretStore.drainWrites());
     }
@@ -897,7 +966,6 @@ export class MainServiceContainer {
     this.agyAcpBridge?.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
-    this.maintenanceSyncService?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
@@ -925,6 +993,8 @@ export class MainServiceContainer {
   }
 
   cleanupResources(): void {
+    this.disposed = true;
+    this.runCleanupHooks();
     globalShortcut.unregisterAll();
     void this.mobileCompanionServer?.dispose();
     if (this.localImMediaProtocolRegistered && typeof protocol?.unhandle === 'function') {

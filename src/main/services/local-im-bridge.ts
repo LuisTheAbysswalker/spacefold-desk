@@ -394,7 +394,7 @@ export class LocalImBridgeService {
         url: this.url,
         hasToken: this.cachedToken !== null,
         version: raw.version !== undefined ? raw.version : this.status.version,
-        latestPts: Math.max(this.status.latestPts, raw.latestPts ?? this.status.latestPts),
+        latestPts: raw.latestPts ?? this.status.latestPts,
         unreadTotal: raw.unreadTotal ?? this.status.unreadTotal,
         activeRunsCount: raw.activeRunsCount ?? this.status.activeRunsCount,
         error: null,
@@ -433,7 +433,7 @@ export class LocalImBridgeService {
       LocalImSyncResponseSchema,
     );
     if (!res.ok) return res;
-    if (res.data.latestPts > this.status.latestPts) {
+    if (res.data.latestPts !== this.status.latestPts) {
       this.status = { ...this.status, latestPts: res.data.latestPts };
     }
     if (res.data.snapshot?.chats) {
@@ -780,7 +780,7 @@ export class LocalImBridgeService {
       this.updateStatus({
         connected: true,
         enabled: true,
-        latestPts: Math.max(this.status.latestPts, latestPts),
+        latestPts,
         error: null,
         errorCode: null,
       });

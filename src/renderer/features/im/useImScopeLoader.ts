@@ -221,9 +221,7 @@ export function useImScopeLoader({
           topicsByChatIdRef.current = { ...topicsByChatIdRef.current, [chatId]: sorted };
           setTopicsByChatId((prev) => ({ ...prev, [chatId]: sorted }));
           for (const topic of sorted) {
-            if (topic.draftText) {
-              applyRemoteImDraftUpdate(composerCacheRef.current, chatId, topic.id, topic.draftText);
-            }
+            applyRemoteImDraftUpdate(composerCacheRef.current, chatId, topic.id, topic.draftText ?? '');
           }
           return sorted;
         }
@@ -347,7 +345,7 @@ export function useImScopeLoader({
           const res = await api.im.listChats('all');
           if (!mountedRef.current) return;
           if (res.ok) {
-            latestPtsRef.current = Math.max(latestPtsRef.current, res.latestPts);
+            latestPtsRef.current = res.latestPts;
             hasInitializedPtsRef.current = true;
             streamingScopesRef.current.clear();
             appliedTopicReadRef.current.clear();
@@ -355,9 +353,7 @@ export function useImScopeLoader({
             setChats(sorted);
             setHasHydratedChats(true);
             for (const chat of sorted) {
-              if (chat.draftText) {
-                applyRemoteImDraftUpdate(composerCacheRef.current, chat.id, null, chat.draftText);
-              }
+              applyRemoteImDraftUpdate(composerCacheRef.current, chat.id, null, chat.draftText ?? '');
             }
             setErrorBanner(null);
 

@@ -199,6 +199,7 @@ const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CLIPBOARD_POLL_MS = 1_000;
 const ALLOWED_CLIPBOARD_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_SSE_CLIENTS = 16;
+const MAX_SSE_CLIENTS_PER_DEVICE_CHANNEL = 2;
 const MAX_SSE_WRITE_BUFFER_BYTES = 2 * 1024 * 1024;
 const SSE_KEEPALIVE_INITIAL_DELAY_MS = 15_000;
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
@@ -755,6 +756,8 @@ interface SseClientEntry {
   readonly deviceId: string;
   readonly channel: SseChannelKind;
   readonly res: ServerResponse;
+  readonly connectedAt: number;
+  consecutiveDrainTicks: number;
 }
 
 class PayloadTooLargeError extends Error {
@@ -1263,6 +1266,41 @@ export class MobileCompanionServer {
     }
   }
 
+  private sendSseHeartbeatTick(): void {
+    for (const entry of Array.from(this.sseClients.values())) {
+      if (
+        entry.res.writableEnded ||
+        entry.res.destroyed ||
+        !entry.res.writable ||
+        entry.res.writableLength > MAX_SSE_WRITE_BUFFER_BYTES
+      ) {
+        this.removeSseClient(entry.id, true);
+        continue;
+      }
+      if (entry.res.writableNeedDrain) {
+        entry.consecutiveDrainTicks += 1;
+        if (entry.consecutiveDrainTicks >= 2) {
+          this.removeSseClient(entry.id, true);
+          continue;
+        }
+      } else {
+        entry.consecutiveDrainTicks = 0;
+      }
+      try {
+        const ok = entry.res.write(': ping\n\n');
+        if (entry.res.writableLength > MAX_SSE_WRITE_BUFFER_BYTES) {
+          this.removeSseClient(entry.id, true);
+          continue;
+        }
+        if ((!ok || entry.res.writableNeedDrain) && entry.consecutiveDrainTicks === 0) {
+          entry.consecutiveDrainTicks = 1;
+        }
+      } catch {
+        this.removeSseClient(entry.id, true);
+      }
+    }
+  }
+
   private syncSseHeartbeatTimer(): void {
     if (this.disposed || this.sseClients.size === 0 || this.sseHeartbeatMs <= 0) {
       this.clearSseHeartbeatTimer();
@@ -1276,7 +1314,7 @@ export class MobileCompanionServer {
         this.clearSseHeartbeatTimer();
         return;
       }
-      this.writeSsePayload(': ping\n\n');
+      this.sendSseHeartbeatTick();
     }, this.sseHeartbeatMs);
     this.sseHeartbeatTimer.unref();
   }
@@ -1293,6 +1331,11 @@ export class MobileCompanionServer {
     }
     this.activePairing = null;
     this.disconnectAllSseClients();
+
+    // Wait for any in-flight start/stop lifecycle operation before finalizing server teardown
+    await this.lifecycleQueue.catch(() => undefined);
+    this.disconnectAllSseClients();
+
     const existingServer = this.server;
     this.server = null;
     this.bindHost = null;
@@ -1308,7 +1351,10 @@ export class MobileCompanionServer {
         }
       });
     }
-    await this.persistQueue.catch(() => undefined);
+    await Promise.allSettled([
+      this.dropStore.drainWrites(),
+      this.persistQueue.catch(() => undefined),
+    ]);
   }
 
   private clearRetryTimer(): void {
@@ -3849,6 +3895,17 @@ export class MobileCompanionServer {
     deviceId: string,
     channel: SseChannelKind,
   ): void {
+    // Evict oldest stale/half-open connection(s) for the same (deviceId, channel) before enforcing global cap
+    const sameDeviceChannel = Array.from(this.sseClients.values())
+      .filter((entry) => entry.deviceId === deviceId && entry.channel === channel)
+      .sort((a, b) => a.connectedAt - b.connectedAt);
+    while (sameDeviceChannel.length >= MAX_SSE_CLIENTS_PER_DEVICE_CHANNEL) {
+      const oldest = sameDeviceChannel.shift();
+      if (oldest) {
+        this.removeSseClient(oldest.id, true);
+      }
+    }
+
     if (this.sseClients.size >= MAX_SSE_CLIENTS) {
       this.sendJson(res, 503, {
         ok: false,
@@ -3901,6 +3958,8 @@ export class MobileCompanionServer {
       deviceId,
       channel,
       res,
+      connectedAt: this.now(),
+      consecutiveDrainTicks: 0,
     };
     this.sseClients.set(clientId, entry);
     this.syncSseHeartbeatTimer();
@@ -3923,9 +3982,9 @@ export class MobileCompanionServer {
         entry.res.on('error', () => undefined);
       }
       try {
-        if (!entry.res.writableEnded) {
-          entry.res.end();
-        }
+        // Destroy directly instead of sending a clean 0\r\n\r\n chunk via end(), so HTTP/1.1
+        // keep-alive client pools never recycle a forcibly evicted/revoked SSE socket into a
+        // subsequent request that immediately trips ECONNRESET.
         entry.res.destroy();
       } catch {
         // Ignore teardown errors

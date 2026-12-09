@@ -467,6 +467,7 @@ interface PendingOAuthLogin {
 interface ResolvedLinearCredential {
   readonly mode: 'oauth' | 'api_key';
   readonly token: string;
+  readonly authEpoch: number;
   readonly oauthRecord?: StoredOAuthCredential;
 }
 
@@ -491,8 +492,12 @@ export class LinearOAuthService {
   private readonly nowFn: () => number;
 
   private writeQueue: Promise<void> = Promise.resolve();
+  private authEpoch = 0;
   private pendingLogin: PendingOAuthLogin | null = null;
-  private refreshInFlight: Promise<StoredOAuthCredential | null> | null = null;
+  private refreshInFlight: {
+    readonly epoch: number;
+    readonly promise: Promise<StoredOAuthCredential | null>;
+  } | null = null;
 
   constructor(deps: LinearOAuthServiceDeps) {
     this.oauthFilePath = join(deps.baseDir, LINEAR_OAUTH_FILE);
@@ -578,59 +583,75 @@ export class LinearOAuthService {
     return check.success ? check.data : null;
   }
 
-  private async writeStoredOAuth(record: StoredOAuthCredential | null): Promise<void> {
-    const run = this.writeQueue.then(async () => {
-      if (record === null) {
-        await unlink(this.oauthFilePath).catch((err: unknown) => {
-          if (!isNodeErrno(err) || err.code !== 'ENOENT') {
-            throw err;
-          }
-        });
-        return;
-      }
+  private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
-      const plaintext = JSON.stringify(record);
-      let encoded:
-        | { version: 1; mode: 'safeStorage'; data: string }
-        | { version: 1; mode: 'plain-fallback'; data: string };
-
-      if (this.safeStorage !== undefined) {
-        if (!this.safeStorage.isEncryptionAvailable()) {
-          throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝以明文保存 Linear 授权凭证');
+  private async writeStoredOAuthLocked(record: StoredOAuthCredential | null): Promise<void> {
+    if (record === null) {
+      await unlink(this.oauthFilePath).catch((err: unknown) => {
+        if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+          throw err;
         }
-        encoded = {
-          version: 1,
-          mode: 'safeStorage',
-          data: this.safeStorage.encryptString(plaintext).toString('base64'),
-        };
-      } else {
-        encoded = {
-          version: 1,
-          mode: 'plain-fallback',
-          data: Buffer.from(plaintext, 'utf8').toString('base64'),
-        };
-      }
+      });
+      return;
+    }
 
-      await mkdir(dirname(this.oauthFilePath), { recursive: true });
-      const tmpPath = `${this.oauthFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-      try {
-        await writeFile(tmpPath, `${JSON.stringify(encoded)}\n`, { encoding: 'utf8', mode: 0o600 });
-        await chmod(tmpPath, 0o600);
-        await rename(tmpPath, this.oauthFilePath);
-      } catch (err: unknown) {
-        await unlink(tmpPath).catch(() => undefined);
-        throw err;
-      }
-    });
+    const plaintext = JSON.stringify(record);
+    let encoded:
+      | { version: 1; mode: 'safeStorage'; data: string }
+      | { version: 1; mode: 'plain-fallback'; data: string };
 
-    this.writeQueue = run.catch(() => undefined);
-    await run;
+    if (this.safeStorage !== undefined) {
+      if (!this.safeStorage.isEncryptionAvailable()) {
+        throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝以明文保存 Linear 授权凭证');
+      }
+      encoded = {
+        version: 1,
+        mode: 'safeStorage',
+        data: this.safeStorage.encryptString(plaintext).toString('base64'),
+      };
+    } else {
+      encoded = {
+        version: 1,
+        mode: 'plain-fallback',
+        data: Buffer.from(plaintext, 'utf8').toString('base64'),
+      };
+    }
+
+    await mkdir(dirname(this.oauthFilePath), { recursive: true });
+    const tmpPath = `${this.oauthFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(encoded)}\n`, { encoding: 'utf8', mode: 0o600 });
+      await chmod(tmpPath, 0o600);
+      await rename(tmpPath, this.oauthFilePath);
+    } catch (err: unknown) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async writeStoredOAuth(record: StoredOAuthCredential | null): Promise<void> {
+    await this.enqueueWrite(() => this.writeStoredOAuthLocked(record));
+  }
+
+  private isOAuthExpiredWithoutRefresh(record: StoredOAuthCredential): boolean {
+    return (
+      record.expiresAtMs !== null &&
+      record.refreshToken === null &&
+      this.nowFn() >= record.expiresAtMs
+    );
   }
 
   async getAuthStatus(): Promise<MaintenanceLinearAuthStatus> {
     const pendingOAuth = this.pendingLogin !== null;
     const oauth = await this.readStoredOAuth();
-    if (oauth) {
+    if (oauth && !this.isOAuthExpiredWithoutRefresh(oauth)) {
       return {
         connected: true,
         mode: 'oauth',
@@ -665,11 +686,15 @@ export class LinearOAuthService {
   }
 
   async clearOAuthTokenOnly(): Promise<void> {
+    this.authEpoch += 1;
+    this.refreshInFlight = null;
     this.cancelPendingOAuth('已切换 Linear 认证方式');
     await this.writeStoredOAuth(null);
   }
 
   async disconnect(): Promise<MaintenanceLinearAuthStatus> {
+    this.authEpoch += 1;
+    this.refreshInFlight = null;
     this.cancelPendingOAuth('已断开 Linear 连接');
     await this.writeStoredOAuth(null);
     await this.secretStore.setLinearApiKey(null);
@@ -692,7 +717,11 @@ export class LinearOAuthService {
       parentSignal.addEventListener('abort', onAbort, { once: true });
     }
     try {
-      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      return await this.fetchImpl(url, {
+        ...init,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
     } finally {
       clearTimeout(timer);
       parentSignal?.removeEventListener('abort', onAbort);
@@ -783,6 +812,7 @@ export class LinearOAuthService {
     const loginAbortController = new AbortController();
     let cancelReason = '已取消 Linear 浏览器登录';
     let server: Server | null = null;
+    let boundHostHeader = '';
     let settled = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -802,25 +832,36 @@ export class LinearOAuthService {
       settleCallback = resolve;
     });
 
-    const finalizeServer = (
-      result:
-        | { readonly ok: true; readonly code: string }
-        | { readonly ok: false; readonly canceled?: boolean; readonly message: string },
-    ): void => {
-      if (settled) return;
-      settled = true;
+    const closeCallbackServer = (forceImmediateClose = false): void => {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;
-      }
-      if (this.pendingLogin?.id === flowId) {
-        this.pendingLogin = null;
       }
       if (server) {
         const s = server;
         server = null;
         s.close();
+        if (forceImmediateClose) {
+          s.closeAllConnections?.();
+        } else {
+          s.closeIdleConnections?.();
+          const closeAllTimer = setTimeout(() => {
+            s.closeAllConnections?.();
+          }, 150);
+          closeAllTimer.unref();
+        }
       }
+    };
+
+    const finalizeCallback = (
+      result:
+        | { readonly ok: true; readonly code: string }
+        | { readonly ok: false; readonly canceled?: boolean; readonly message: string },
+      forceImmediateClose = false,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      closeCallbackServer(forceImmediateClose);
       settleCallback(result);
     };
 
@@ -829,298 +870,376 @@ export class LinearOAuthService {
       cancel: (reason) => {
         cancelReason = reason ?? '已取消 Linear 浏览器登录';
         loginAbortController.abort();
-        finalizeServer({
-          ok: false,
-          canceled: true,
-          message: cancelReason,
-        });
+        finalizeCallback(
+          {
+            ok: false,
+            canceled: true,
+            message: cancelReason,
+          },
+          true,
+        );
       },
     };
 
-    const endpoints = await this.discoverEndpoints(loginAbortController.signal);
-    if (settled || loginAbortController.signal.aborted) {
-      finalizeServer({ ok: false, canceled: true, message: cancelReason });
-      return { ok: false, canceled: true, message: cancelReason };
-    }
-    const { verifier, challenge } = generatePkcePair();
-    const state = randomBytes(24).toString('base64url');
-    let redirectUri: string;
-
-    const handleHttpRequest = (req: IncomingMessage, res: ServerResponse): void => {
-      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (reqUrl.pathname !== '/callback') {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Not Found');
-        return;
+    try {
+      const endpoints = await this.discoverEndpoints(loginAbortController.signal);
+      if (settled || loginAbortController.signal.aborted) {
+        finalizeCallback({ ok: false, canceled: true, message: cancelReason }, true);
+        return { ok: false, canceled: true, message: cancelReason };
       }
+      const { verifier, challenge } = generatePkcePair();
+      const state = randomBytes(24).toString('base64url');
+      let redirectUri: string;
 
-      const sendHtml = (statusCode: number, html: string): void => {
-        res.writeHead(statusCode, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
-        });
-        res.end(html);
+      const handleHttpRequest = (req: IncomingMessage, res: ServerResponse): void => {
+        const sendPlain = (statusCode: number, body: string): void => {
+          res.writeHead(statusCode, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+          });
+          res.end(body);
+        };
+
+        if (req.method !== 'GET') {
+          sendPlain(405, 'Method Not Allowed');
+          return;
+        }
+
+        const hostHeader = (req.headers.host ?? '').trim().toLowerCase();
+        if (!boundHostHeader || hostHeader !== boundHostHeader) {
+          sendPlain(403, 'Forbidden');
+          return;
+        }
+
+        let reqUrl: URL;
+        try {
+          reqUrl = new URL(req.url ?? '/', `http://${boundHostHeader}`);
+        } catch {
+          sendPlain(400, 'Bad Request');
+          return;
+        }
+
+        if (reqUrl.pathname !== '/callback') {
+          sendPlain(404, 'Not Found');
+          return;
+        }
+
+        const sendHtml = (statusCode: number, html: string): void => {
+          res.writeHead(statusCode, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+          });
+          res.end(html);
+        };
+
+        // Verify CSRF state BEFORE inspecting ?error= or ?code=
+        const returnedState = reqUrl.searchParams.get('state') ?? '';
+        if (!returnedState || !safeEqualStrings(returnedState, state)) {
+          sendHtml(
+            400,
+            renderOAuthCallbackHtml({
+              ok: false,
+              heading: '安全校验未通过',
+              detail: 'OAuth state 参数不匹配，请回到 Spacefold Desk 重新发起登录。',
+            }),
+          );
+          finalizeCallback({ ok: false, message: 'Linear OAuth state 校验失败' });
+          return;
+        }
+
+        const errParam = reqUrl.searchParams.get('error');
+        const errDesc = reqUrl.searchParams.get('error_description');
+        if (errParam) {
+          const isDenied = errParam === 'access_denied';
+          const message = isDenied
+            ? '你在浏览器中拒绝了 Linear 授权请求'
+            : `Linear 授权失败：${errDesc || errParam}`;
+          sendHtml(
+            400,
+            renderOAuthCallbackHtml({
+              ok: false,
+              heading: isDenied ? '已取消授权' : '授权失败',
+              detail: message,
+            }),
+          );
+          finalizeCallback({ ok: false, canceled: isDenied, message });
+          return;
+        }
+
+        const code = reqUrl.searchParams.get('code') ?? '';
+        if (!code) {
+          sendHtml(
+            400,
+            renderOAuthCallbackHtml({
+              ok: false,
+              heading: '缺少授权码',
+              detail: 'Linear 回调未返回有效 code，请重试。',
+            }),
+          );
+          finalizeCallback({ ok: false, message: 'Linear 回调未返回授权码' });
+          return;
+        }
+
+        sendHtml(
+          200,
+          renderOAuthCallbackHtml({
+            ok: true,
+            heading: 'Linear 账号已授权',
+            detail: '你可以关闭此标签页并返回 Spacefold Desk 选择要同步的团队。',
+          }),
+        );
+        finalizeCallback({ ok: true, code });
       };
 
-      const errParam = reqUrl.searchParams.get('error');
-      const errDesc = reqUrl.searchParams.get('error_description');
-      if (errParam) {
-        const isDenied = errParam === 'access_denied';
-        const message = isDenied
-          ? '你在浏览器中拒绝了 Linear 授权请求'
-          : `Linear 授权失败：${errDesc || errParam}`;
-        sendHtml(
-          400,
-          renderOAuthCallbackHtml({
-            ok: false,
-            heading: isDenied ? '已取消授权' : '授权失败',
-            detail: message,
-          }),
-        );
-        finalizeServer({ ok: false, canceled: isDenied, message });
-        return;
-      }
-
-      const returnedState = reqUrl.searchParams.get('state') ?? '';
-      const code = reqUrl.searchParams.get('code') ?? '';
-      if (!returnedState || !safeEqualStrings(returnedState, state)) {
-        sendHtml(
-          400,
-          renderOAuthCallbackHtml({
-            ok: false,
-            heading: '安全校验未通过',
-            detail: 'OAuth state 参数不匹配，请回到 Spacefold Desk 重新发起登录。',
-          }),
-        );
-        finalizeServer({ ok: false, message: 'Linear OAuth state 校验失败' });
-        return;
-      }
-
-      if (!code) {
-        sendHtml(
-          400,
-          renderOAuthCallbackHtml({
-            ok: false,
-            heading: '缺少授权码',
-            detail: 'Linear 回调未返回有效 code，请重试。',
-          }),
-        );
-        finalizeServer({ ok: false, message: 'Linear 回调未返回授权码' });
-        return;
-      }
-
-      sendHtml(
-        200,
-        renderOAuthCallbackHtml({
-          ok: true,
-          heading: 'Linear 账号已授权',
-          detail: '你可以关闭此标签页并返回 Spacefold Desk 选择要同步的团队。',
-        }),
-      );
-      finalizeServer({ ok: true, code });
-    };
-
-    try {
-      const boundServer = createServer(handleHttpRequest);
-      server = boundServer;
-      await new Promise<void>((resolve, reject) => {
-        boundServer.once('error', reject);
-        boundServer.listen(0, '127.0.0.1', () => {
-          boundServer.removeListener('error', reject);
-          resolve();
+      try {
+        const boundServer = createServer(handleHttpRequest);
+        server = boundServer;
+        await new Promise<void>((resolve, reject) => {
+          boundServer.once('error', reject);
+          boundServer.listen(0, '127.0.0.1', () => {
+            boundServer.removeListener('error', reject);
+            resolve();
+          });
         });
-      });
-      if (settled || loginAbortController.signal.aborted) {
-        finalizeServer({ ok: false, canceled: true, message: cancelReason });
-        return { ok: false, canceled: true, message: cancelReason };
+        if (settled || loginAbortController.signal.aborted) {
+          finalizeCallback({ ok: false, canceled: true, message: cancelReason }, true);
+          return { ok: false, canceled: true, message: cancelReason };
+        }
+        const addr = boundServer.address();
+        if (!addr || typeof addr === 'string') {
+          finalizeCallback(
+            { ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' },
+            true,
+          );
+          return { ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' };
+        }
+        boundHostHeader = `127.0.0.1:${addr.port}`;
+        redirectUri = `http://${boundHostHeader}/callback`;
+      } catch (err: unknown) {
+        const msg = `启动本地 OAuth 回调监听失败：${err instanceof Error ? err.message : String(err)}`;
+        finalizeCallback({ ok: false, message: msg }, true);
+        return { ok: false, message: msg };
       }
-      const addr = boundServer.address();
-      if (!addr || typeof addr === 'string') {
-        finalizeServer({ ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' });
-        return { ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' };
-      }
-      redirectUri = `http://127.0.0.1:${addr.port}/callback`;
-    } catch (err: unknown) {
-      const msg = `启动本地 OAuth 回调监听失败：${err instanceof Error ? err.message : String(err)}`;
-      finalizeServer({ ok: false, message: msg });
-      return { ok: false, message: msg };
-    }
 
-    timeoutHandle = setTimeout(() => {
-      loginAbortController.abort();
-      finalizeServer({
-        ok: false,
-        canceled: true,
-        message: '等待浏览器完成 Linear 授权超时（3 分钟），请重试',
-      });
-    }, this.oauthTimeoutMs);
-    timeoutHandle.unref();
-
-    // Dynamic Client Registration (RFC 7591, public client without client_secret)
-    let clientId: string;
-    try {
-      const regRes = await this.fetchWithTimeout(
-        endpoints.registrationEndpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
+      timeoutHandle = setTimeout(() => {
+        loginAbortController.abort();
+        finalizeCallback(
+          {
+            ok: false,
+            canceled: true,
+            message: '等待浏览器完成 Linear 授权超时（3 分钟），请重试',
           },
-          body: JSON.stringify({
-            client_name: 'Spacefold Desk',
-            redirect_uris: [redirectUri],
-            grant_types: ['authorization_code', 'refresh_token'],
-            response_types: ['code'],
-            token_endpoint_auth_method: 'none',
-            scope: 'read',
-          }),
-        },
-        loginAbortController.signal,
-      );
-      if (settled || loginAbortController.signal.aborted) {
-        finalizeServer({ ok: false, canceled: true, message: cancelReason });
-        return { ok: false, canceled: true, message: cancelReason };
-      }
-      if (!regRes.ok) {
-        finalizeServer({
-          ok: false,
-          message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})`,
-        });
-        return { ok: false, message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})` };
-      }
-      const regJson: unknown = await regRes.json();
-      const parsedReg = DynamicClientRegistrationResponseSchema.safeParse(regJson);
-      if (!parsedReg.success) {
-        finalizeServer({ ok: false, message: 'Linear 动态注册响应缺少 client_id' });
-        return { ok: false, message: 'Linear 动态注册响应缺少 client_id' };
-      }
-      clientId = parsedReg.data.client_id;
-    } catch (err: unknown) {
-      if (settled || loginAbortController.signal.aborted) {
-        finalizeServer({ ok: false, canceled: true, message: cancelReason });
-        return { ok: false, canceled: true, message: cancelReason };
-      }
-      const msg = `Linear 动态注册请求异常：${err instanceof Error ? err.message : String(err)}`;
-      finalizeServer({ ok: false, message: msg });
-      return { ok: false, message: msg };
-    }
+          true,
+        );
+      }, this.oauthTimeoutMs);
+      timeoutHandle.unref();
 
-    if (settled || loginAbortController.signal.aborted) {
-      finalizeServer({ ok: false, canceled: true, message: cancelReason });
-      return { ok: false, canceled: true, message: cancelReason };
-    }
-
-    // Build authorization URL and open system browser
-    const authUrl = new URL(endpoints.authorizationEndpoint);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('client_id', clientId);
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set('scope', 'read');
-    authUrl.searchParams.set('state', state);
-    authUrl.searchParams.set('code_challenge', challenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('resource', endpoints.resource);
-
-    try {
-      await this.openExternalUrl(authUrl.toString());
-    } catch (err: unknown) {
-      const msg = `无法拉起系统浏览器进行 Linear 登录：${err instanceof Error ? err.message : String(err)}`;
-      finalizeServer({ ok: false, message: msg });
-      return { ok: false, message: msg };
-    }
-
-    const cbResult = await callbackPromise;
-    if (!cbResult.ok) {
-      return cbResult;
-    }
-
-    // Exchange authorization code + PKCE verifier (no client_secret)
-    let tokenPayload: z.infer<typeof TokenResponseSchema>;
-    try {
-      const form = new URLSearchParams();
-      form.set('grant_type', 'authorization_code');
-      form.set('client_id', clientId);
-      form.set('code', cbResult.code);
-      form.set('redirect_uri', redirectUri);
-      form.set('code_verifier', verifier);
-      form.set('resource', endpoints.resource);
-
-      const tokenRes = await this.fetchWithTimeout(
-        endpoints.tokenEndpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            Accept: 'application/json',
+      // Dynamic Client Registration (RFC 7591, public client without client_secret)
+      let clientId: string;
+      try {
+        const regRes = await this.fetchWithTimeout(
+          endpoints.registrationEndpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              client_name: 'Spacefold Desk',
+              redirect_uris: [redirectUri],
+              grant_types: ['authorization_code', 'refresh_token'],
+              response_types: ['code'],
+              token_endpoint_auth_method: 'none',
+              scope: 'read',
+            }),
           },
-          body: form.toString(),
-        },
-        loginAbortController.signal,
-      );
-      if (!tokenRes.ok) {
+          loginAbortController.signal,
+        );
+        if (settled || loginAbortController.signal.aborted) {
+          finalizeCallback({ ok: false, canceled: true, message: cancelReason }, true);
+          return { ok: false, canceled: true, message: cancelReason };
+        }
+        if (!regRes.ok) {
+          finalizeCallback(
+            {
+              ok: false,
+              message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})`,
+            },
+            true,
+          );
+          return { ok: false, message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})` };
+        }
+        const regJson: unknown = await regRes.json();
+        const parsedReg = DynamicClientRegistrationResponseSchema.safeParse(regJson);
+        if (!parsedReg.success) {
+          finalizeCallback({ ok: false, message: 'Linear 动态注册响应缺少 client_id' }, true);
+          return { ok: false, message: 'Linear 动态注册响应缺少 client_id' };
+        }
+        clientId = parsedReg.data.client_id;
+      } catch (err: unknown) {
+        if (settled || loginAbortController.signal.aborted) {
+          finalizeCallback({ ok: false, canceled: true, message: cancelReason }, true);
+          return { ok: false, canceled: true, message: cancelReason };
+        }
+        const msg = `Linear 动态注册请求异常：${err instanceof Error ? err.message : String(err)}`;
+        finalizeCallback({ ok: false, message: msg }, true);
+        return { ok: false, message: msg };
+      }
+
+      if (settled || loginAbortController.signal.aborted) {
+        finalizeCallback({ ok: false, canceled: true, message: cancelReason }, true);
+        return { ok: false, canceled: true, message: cancelReason };
+      }
+
+      // Build authorization URL and open system browser
+      const authUrl = new URL(endpoints.authorizationEndpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('scope', 'read');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('code_challenge', challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('resource', endpoints.resource);
+
+      try {
+        await this.openExternalUrl(authUrl.toString());
+      } catch (err: unknown) {
+        const msg = `无法拉起系统浏览器进行 Linear 登录：${err instanceof Error ? err.message : String(err)}`;
+        finalizeCallback({ ok: false, message: msg }, true);
+        return { ok: false, message: msg };
+      }
+
+      const cbResult = await callbackPromise;
+      if (!cbResult.ok) {
+        return cbResult;
+      }
+      if (loginAbortController.signal.aborted || this.pendingLogin?.id !== flowId) {
+        return { ok: false, canceled: true, message: cancelReason };
+      }
+
+      // Exchange authorization code + PKCE verifier (no client_secret)
+      let tokenPayload: z.infer<typeof TokenResponseSchema>;
+      try {
+        const form = new URLSearchParams();
+        form.set('grant_type', 'authorization_code');
+        form.set('client_id', clientId);
+        form.set('code', cbResult.code);
+        form.set('redirect_uri', redirectUri);
+        form.set('code_verifier', verifier);
+        form.set('resource', endpoints.resource);
+
+        const tokenRes = await this.fetchWithTimeout(
+          endpoints.tokenEndpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+            },
+            body: form.toString(),
+          },
+          loginAbortController.signal,
+        );
+        if (loginAbortController.signal.aborted || this.pendingLogin?.id !== flowId) {
+          return { ok: false, canceled: true, message: cancelReason };
+        }
+        if (!tokenRes.ok) {
+          return {
+            ok: false,
+            message: `Linear 换取访问令牌失败 (HTTP ${tokenRes.status})`,
+          };
+        }
+        const tokenJson: unknown = await tokenRes.json();
+        const parsedToken = TokenResponseSchema.safeParse(tokenJson);
+        if (!parsedToken.success) {
+          return { ok: false, message: 'Linear 令牌响应格式异常' };
+        }
+        tokenPayload = parsedToken.data;
+      } catch (err: unknown) {
+        if (loginAbortController.signal.aborted || this.pendingLogin?.id !== flowId) {
+          return { ok: false, canceled: true, message: cancelReason };
+        }
         return {
           ok: false,
-          message: `Linear 换取访问令牌失败 (HTTP ${tokenRes.status})`,
+          message: `Linear 换取令牌网络异常：${err instanceof Error ? err.message : String(err)}`,
         };
       }
-      const tokenJson: unknown = await tokenRes.json();
-      const parsedToken = TokenResponseSchema.safeParse(tokenJson);
-      if (!parsedToken.success) {
-        return { ok: false, message: 'Linear 令牌响应格式异常' };
+
+      if (loginAbortController.signal.aborted || this.pendingLogin?.id !== flowId) {
+        return { ok: false, canceled: true, message: cancelReason };
       }
-      tokenPayload = parsedToken.data;
-    } catch (err: unknown) {
-      return {
-        ok: false,
-        message: `Linear 换取令牌网络异常：${err instanceof Error ? err.message : String(err)}`,
+
+      const nowMs = this.nowFn();
+      const record: StoredOAuthCredential = {
+        version: 1,
+        accessToken: tokenPayload.access_token,
+        refreshToken: tokenPayload.refresh_token ?? null,
+        expiresAtMs:
+          typeof tokenPayload.expires_in === 'number'
+            ? nowMs + Math.round(tokenPayload.expires_in * 1000)
+            : null,
+        clientId,
+        tokenEndpoint: endpoints.tokenEndpoint,
+        revocationEndpoint: endpoints.revocationEndpoint,
+        scope: tokenPayload.scope ?? 'read',
+        transportHint: null,
+        accountLabel: null,
+        workspaceName: null,
+        updatedAtMs: nowMs,
       };
-    }
 
-    const nowMs = this.nowFn();
-    const record: StoredOAuthCredential = {
-      version: 1,
-      accessToken: tokenPayload.access_token,
-      refreshToken: tokenPayload.refresh_token ?? null,
-      expiresAtMs:
-        typeof tokenPayload.expires_in === 'number'
-          ? nowMs + Math.round(tokenPayload.expires_in * 1000)
-          : null,
-      clientId,
-      tokenEndpoint: endpoints.tokenEndpoint,
-      revocationEndpoint: endpoints.revocationEndpoint,
-      scope: tokenPayload.scope ?? 'read',
-      transportHint: null,
-      accountLabel: null,
-      workspaceName: null,
-      updatedAtMs: nowMs,
-    };
+      try {
+        const persisted = await this.enqueueWrite(async () => {
+          if (loginAbortController.signal.aborted || this.pendingLogin?.id !== flowId) {
+            return false;
+          }
+          this.authEpoch += 1;
+          this.refreshInFlight = null;
+          await this.writeStoredOAuthLocked(record);
+          return true;
+        });
+        if (!persisted) {
+          return { ok: false, canceled: true, message: cancelReason };
+        }
+        // Clear any stale legacy API key so OAuth is the single active auth source
+        await this.secretStore.setLinearApiKey(null).catch(() => undefined);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '加密保存 Linear 授权凭证失败',
+        };
+      }
 
-    try {
-      await this.writeStoredOAuth(record);
-      // Clear any stale legacy API key so OAuth is the single active auth source
-      await this.secretStore.setLinearApiKey(null).catch(() => undefined);
-    } catch (err: unknown) {
+      // Login token exchange + persistence finished; clear pendingLogin before returning status
+      if (this.pendingLogin?.id === flowId) {
+        this.pendingLogin = null;
+      }
+
+      // Best-effort profile + teams hydration immediately after login
+      const hydration = await this.hydrateProfileAndTeams();
+      const status = await this.getAuthStatus();
       return {
-        ok: false,
-        message: err instanceof Error ? err.message : '加密保存 Linear 授权凭证失败',
+        ok: true,
+        status,
+        teams: hydration.teams,
+        ...(hydration.warning ? { warning: hydration.warning } : {}),
       };
+    } finally {
+      closeCallbackServer();
+      if (this.pendingLogin?.id === flowId) {
+        this.pendingLogin = null;
+      }
     }
-
-    // Best-effort profile + teams hydration immediately after login
-    const hydration = await this.hydrateProfileAndTeams();
-    const status = await this.getAuthStatus();
-    return {
-      ok: true,
-      status,
-      teams: hydration.teams,
-      ...(hydration.warning ? { warning: hydration.warning } : {}),
-    };
   }
 
   private async refreshOAuthIfNeeded(
     record: StoredOAuthCredential,
+    expectedEpoch: number,
   ): Promise<StoredOAuthCredential | null> {
     if (record.expiresAtMs === null) {
       return record;
@@ -1129,14 +1248,22 @@ export class LinearOAuthService {
       return record;
     }
     if (!record.refreshToken) {
-      return record;
+      return this.nowFn() >= record.expiresAtMs ? null : record;
     }
-    if (this.refreshInFlight) {
-      return this.refreshInFlight;
+    if (this.refreshInFlight && this.refreshInFlight.epoch === expectedEpoch) {
+      return this.refreshInFlight.promise;
     }
 
     const isStillUsable =
       record.expiresAtMs !== null && this.nowFn() < record.expiresAtMs - 5_000;
+
+    const entry: {
+      readonly epoch: number;
+      promise: Promise<StoredOAuthCredential | null>;
+    } = {
+      epoch: expectedEpoch,
+      promise: Promise.resolve(null),
+    };
 
     const run = (async (): Promise<StoredOAuthCredential | null> => {
       try {
@@ -1154,8 +1281,20 @@ export class LinearOAuthService {
           },
           body: form.toString(),
         });
+        if (this.authEpoch !== expectedEpoch) {
+          return null;
+        }
         if (!res.ok) {
-          // Permanent auth revocation (400/401) fails closed; transient 5xx falls back if token is still unexpired
+          // Permanent auth revocation (400/401): clear dead OAuth credential so user re-logs cleanly
+          if (res.status === 400 || res.status === 401) {
+            await this.enqueueWrite(async () => {
+              if (this.authEpoch !== expectedEpoch) return;
+              this.authEpoch += 1;
+              await this.writeStoredOAuthLocked(null);
+            }).catch(() => undefined);
+            return null;
+          }
+          // Transient 5xx falls back if token is still unexpired
           if (res.status >= 500 && isStillUsable) {
             return record;
           }
@@ -1167,41 +1306,56 @@ export class LinearOAuthService {
           return isStillUsable ? record : null;
         }
         const nowMs = this.nowFn();
-        const rotated: StoredOAuthCredential = {
-          ...record,
-          accessToken: parsed.data.access_token,
-          refreshToken: parsed.data.refresh_token ?? record.refreshToken,
-          expiresAtMs:
-            typeof parsed.data.expires_in === 'number'
-              ? nowMs + Math.round(parsed.data.expires_in * 1000)
-              : record.expiresAtMs,
-          updatedAtMs: nowMs,
-        };
-        await this.writeStoredOAuth(rotated);
-        return rotated;
+        const nextExpiresAtMs =
+          typeof parsed.data.expires_in === 'number'
+            ? nowMs + Math.round(parsed.data.expires_in * 1000)
+            : null;
+        const persisted = await this.enqueueWrite(async (): Promise<StoredOAuthCredential | null> => {
+          if (this.authEpoch !== expectedEpoch) {
+            return null;
+          }
+          const latestOnDisk = await this.readStoredOAuth();
+          if (!latestOnDisk || latestOnDisk.clientId !== record.clientId) {
+            return null;
+          }
+          const rotated: StoredOAuthCredential = {
+            ...latestOnDisk,
+            accessToken: parsed.data.access_token,
+            refreshToken: parsed.data.refresh_token ?? latestOnDisk.refreshToken,
+            expiresAtMs: nextExpiresAtMs,
+            updatedAtMs: nowMs,
+          };
+          await this.writeStoredOAuthLocked(rotated);
+          return rotated;
+        });
+        return persisted;
       } catch {
-        return isStillUsable ? record : null;
+        return this.authEpoch === expectedEpoch && isStillUsable ? record : null;
       } finally {
-        this.refreshInFlight = null;
+        if (this.refreshInFlight === entry) {
+          this.refreshInFlight = null;
+        }
       }
     })();
 
-    this.refreshInFlight = run;
+    entry.promise = run;
+    this.refreshInFlight = entry;
     return run;
   }
 
   private async resolveActiveCredential(): Promise<ResolvedLinearCredential | null> {
+    const epoch = this.authEpoch;
     const oauth = await this.readStoredOAuth();
     if (oauth) {
-      const fresh = await this.refreshOAuthIfNeeded(oauth);
-      if (!fresh) {
+      const fresh = await this.refreshOAuthIfNeeded(oauth, epoch);
+      if (!fresh || this.authEpoch !== epoch) {
         return null;
       }
-      return { mode: 'oauth', token: fresh.accessToken, oauthRecord: fresh };
+      return { mode: 'oauth', token: fresh.accessToken, authEpoch: epoch, oauthRecord: fresh };
     }
     const apiKey = await this.secretStore.getLinearApiKey();
-    if (apiKey) {
-      return { mode: 'api_key', token: apiKey };
+    if (apiKey && this.authEpoch === epoch) {
+      return { mode: 'api_key', token: apiKey, authEpoch: epoch };
     }
     return null;
   }
@@ -1211,18 +1365,26 @@ export class LinearOAuthService {
   }
 
   private async updateStoredOAuthMeta(
-    record: StoredOAuthCredential,
+    expectedEpoch: number,
+    expectedClientId: string,
     patch: Partial<Pick<StoredOAuthCredential, 'transportHint' | 'accountLabel' | 'workspaceName'>>,
   ): Promise<void> {
-    const changed =
-      (patch.transportHint !== undefined && patch.transportHint !== record.transportHint) ||
-      (patch.accountLabel !== undefined && patch.accountLabel !== record.accountLabel) ||
-      (patch.workspaceName !== undefined && patch.workspaceName !== record.workspaceName);
-    if (!changed) return;
-    await this.writeStoredOAuth({
-      ...record,
-      ...patch,
-      updatedAtMs: this.nowFn(),
+    await this.enqueueWrite(async () => {
+      if (this.authEpoch !== expectedEpoch) return;
+      const current = await this.readStoredOAuth();
+      if (!current || current.clientId !== expectedClientId) return;
+      const changed =
+        (patch.transportHint !== undefined && patch.transportHint !== current.transportHint) ||
+        (patch.accountLabel !== undefined && patch.accountLabel !== current.accountLabel) ||
+        (patch.workspaceName !== undefined && patch.workspaceName !== current.workspaceName);
+      if (!changed) return;
+      await this.writeStoredOAuthLocked({
+        ...current,
+        ...(patch.transportHint !== undefined ? { transportHint: patch.transportHint } : {}),
+        ...(patch.accountLabel !== undefined ? { accountLabel: patch.accountLabel } : {}),
+        ...(patch.workspaceName !== undefined ? { workspaceName: patch.workspaceName } : {}),
+        updatedAtMs: this.nowFn(),
+      });
     }).catch(() => undefined);
   }
 
@@ -1341,7 +1503,7 @@ export class LinearOAuthService {
             if (cred.oauthRecord) {
               const label = viewer?.name?.trim() || viewer?.email?.trim() || null;
               const wsName = org?.name?.trim() || null;
-              await this.updateStoredOAuthMeta(cred.oauthRecord, {
+              await this.updateStoredOAuthMeta(cred.authEpoch, cred.oauthRecord.clientId, {
                 transportHint: 'graphql',
                 accountLabel: label,
                 workspaceName: wsName,
@@ -1373,7 +1535,7 @@ export class LinearOAuthService {
         if (mcpRes.ok) {
           const teams = parseTeamsFromUnknown(mcpRes.payloads);
           if (cred.oauthRecord) {
-            await this.updateStoredOAuthMeta(cred.oauthRecord, {
+            await this.updateStoredOAuthMeta(cred.authEpoch, cred.oauthRecord.clientId, {
               transportHint: 'mcp',
               accountLabel: cred.oauthRecord.accountLabel ?? 'Linear OAuth',
             });
@@ -1426,7 +1588,7 @@ export class LinearOAuthService {
     const cleanTeam = teamKey.trim();
     if (!cleanTeam) {
       return {
-        ok: true,
+        ok: false,
         activeEntries: [],
         warning: '项目未设置 Linear Team Key，已跳过 Linear 工单冲突检测',
       };
@@ -1435,7 +1597,7 @@ export class LinearOAuthService {
     const cred = await this.resolveActiveCredential();
     if (!cred) {
       return {
-        ok: true,
+        ok: false,
         activeEntries: [],
         warning: '尚未授权登录 Linear（或令牌已过期），已跳过 Linear 工单冲突检测',
       };
@@ -1470,7 +1632,9 @@ export class LinearOAuthService {
           const parsed = LinearIssuesGraphqlSchema.safeParse(rawJson);
           if (parsed.success && (!parsed.data.errors || parsed.data.errors.length === 0)) {
             if (cred.oauthRecord && cred.oauthRecord.transportHint !== 'graphql') {
-              await this.updateStoredOAuthMeta(cred.oauthRecord, { transportHint: 'graphql' });
+              await this.updateStoredOAuthMeta(cred.authEpoch, cred.oauthRecord.clientId, {
+                transportHint: 'graphql',
+              });
             }
             const nodes = parsed.data.data?.issues?.nodes ?? [];
             const activeEntries: TrackerConflictEntry[] = nodes.map((node) => ({
@@ -1536,7 +1700,9 @@ export class LinearOAuthService {
         );
         if (mcpRes.ok) {
           if (cred.oauthRecord && cred.oauthRecord.transportHint !== 'mcp') {
-            await this.updateStoredOAuthMeta(cred.oauthRecord, { transportHint: 'mcp' });
+            await this.updateStoredOAuthMeta(cred.authEpoch, cred.oauthRecord.clientId, {
+              transportHint: 'mcp',
+            });
           }
           const activeEntries = parseIssuesFromUnknown(mcpRes.payloads, cleanTeam);
           return { ok: true, activeEntries };

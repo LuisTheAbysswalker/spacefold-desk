@@ -1861,4 +1861,231 @@ describe('LocalImView', () => {
       });
     });
   });
+
+  it('allows stop while another action is in-flight, immediately clears isRunning on stop, and clears draft/unread on user message_created', async () => {
+    const harness = createImTestHarness();
+    const runningChat: LocalImChat = {
+      ...SAMPLE_CHATS[0]!,
+      isRunning: true,
+      hasPendingApproval: false,
+      draftText: 'stale draft from before',
+    };
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true as const,
+      latestPts: 10,
+      chats: [runningChat, ...SAMPLE_CHATS.slice(1)],
+    });
+    vi.mocked(harness.imApi.getMessages).mockResolvedValue({
+      ok: true as const,
+      messages: [
+        {
+          id: 'm-user-1',
+          chatId: 'assistant:main',
+          topicId: null,
+          seq: 1,
+          senderRole: 'user',
+          senderName: '我',
+          msgKind: 'text',
+          textMd: '执行长任务',
+          status: 'sent',
+          reactionState: 'working',
+          attachments: [],
+          createdAt: '2026-12-08T10:00:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestPts: 10,
+      session: { ...SAMPLE_SESSION, status: 'running' },
+    });
+
+    let resolveModelSwitch!: () => void;
+    vi.mocked(harness.imApi.sendAction).mockImplementation(async (input) => {
+      if (input.action.type === 'model_select') {
+        await new Promise<void>((resolve) => {
+          resolveModelSwitch = resolve;
+        });
+        return { ok: true as const, session: { ...SAMPLE_SESSION, status: 'running' } };
+      }
+      if (input.action.type === 'stop') {
+        return { ok: true as const, session: { ...SAMPLE_SESSION, status: 'idle' } };
+      }
+      return { ok: true as const };
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('运行中')).toBeInTheDocument();
+    });
+    const composer = screen.getByPlaceholderText(/输入消息/) as HTMLTextAreaElement;
+    expect(composer.value).toBe('stale draft from before');
+
+    // Trigger a slow model_select action first
+    fireEvent.click(screen.getByTitle('点击切换执行后端、模型与思考深度'));
+    fireEvent.click(await screen.findByText('Claude Sonnet 5.5'));
+
+    // Even while model_select is in-flight, the Stop button MUST remain enabled and work immediately!
+    const stopBtn = screen.getByTitle('停止当前执行');
+    expect(stopBtn).not.toBeDisabled();
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => {
+      expect(harness.imApi.sendAction).toHaveBeenCalledWith({
+        chatId: 'assistant:main',
+        action: { type: 'stop', topicId: undefined },
+      });
+    });
+
+    // Resolving stop with status: 'idle' MUST clear header '运行中' immediately (patching chat.isRunning)
+    await waitFor(() => {
+      expect(screen.queryByText('运行中')).toBeNull();
+    });
+    resolveModelSwitch();
+
+    // User message_created from another device clears local draft cleanly
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 11,
+          eventType: 'message_created',
+          chatId: 'assistant:main',
+          payload: {
+            message: {
+              id: 'm-user-mobile',
+              chatId: 'assistant:main',
+              topicId: null,
+              seq: 4,
+              senderRole: 'user',
+              senderName: '我',
+              msgKind: 'text',
+              textMd: '从手机发送',
+              status: 'sent',
+              reactionState: null,
+              attachments: [],
+              createdAt: '2026-12-08T10:10:00.000Z',
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(composer.value).toBe('');
+    });
+  });
+
+  it('decouples compact_session from intermediate refreshSignal, shows fallback toast + inline error, and disables alert assistant button when disconnected', async () => {
+    const harness = createImTestHarness();
+    const onNotify = vi.fn();
+
+    const baseAlertsFeed = {
+      kind: 'alerts' as const,
+      channelId: 'channel:alerts' as const,
+      available: true,
+      unackedCount: 1,
+      alerts: [
+        {
+          id: 301,
+          ruleKey: 'context_bloat',
+          scopeKey: 'localim:dm:assistant:main',
+          severity: 'warn' as const,
+          title: '主助手 上下文偏长',
+          message: '上下文超过阈值',
+          delivered: true,
+          createdAt: '2026-12-09T03:00:00.000Z',
+          createdAtMs: Date.parse('2026-12-09T03:00:00.000Z'),
+        },
+      ],
+      rules: [],
+    };
+    const compactedAlertsFeed = {
+      ...baseAlertsFeed,
+      unackedCount: 0,
+      alerts: [{ ...baseAlertsFeed.alerts[0]!, acknowledgedAt: '2026-12-09T03:05:00.000Z' }],
+    };
+
+    vi.mocked(harness.imApi.getChannelFeed).mockResolvedValue({
+      ok: true as const,
+      feed: baseAlertsFeed,
+    });
+
+    let resolveCompact!: () => void;
+    vi.mocked(harness.imApi.runChannelAction).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCompact = () =>
+            resolve({
+              ok: true as const,
+              feed: compactedAlertsFeed,
+              message: '',
+            });
+        }),
+    );
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('系统告警')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('系统告警'));
+    const compactBtn = await screen.findByRole('button', { name: '压缩上下文' });
+    fireEvent.click(compactBtn);
+
+    // Emit an intermediate chat update (refreshSignal bump) while compact_session is in-flight!
+    act(() => {
+      harness.emit({
+        type: 'im_pts',
+        event: {
+          pts: 20,
+          eventType: 'read_updated',
+          chatId: 'channel:alerts',
+          payload: { unreadCount: 0, readSeq: 5 },
+        },
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Now resolve compact_session -> its fresh compacted feed MUST apply despite intermediate refreshSignal!
+    resolveCompact();
+    await waitFor(() => {
+      expect(screen.getByText('已确认')).toBeInTheDocument();
+    });
+    expect(onNotify).toHaveBeenCalledWith('上下文已压缩', 'emerald');
+
+    // Disconnecting disables the "让主助手排查 →" button
+    act(() => {
+      harness.emit({
+        type: 'im_status',
+        status: {
+          connected: false,
+          enabled: true,
+          url: 'http://127.0.0.1:3890',
+          hasToken: true,
+          version: '1.0.0',
+          latestPts: 20,
+          unreadTotal: 0,
+          activeRunsCount: 0,
+          error: 'disconnected',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '让主助手排查 →' })).toBeDisabled();
+    });
+  });
 });

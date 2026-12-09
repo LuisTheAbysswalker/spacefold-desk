@@ -15,6 +15,7 @@ import {
 } from '../../shared/types';
 import { redactSlackTokens } from '../slack/env';
 import { spawnCliWithStdinAndTimeout } from './cli-process';
+import { buildEnrichedEnv } from './env-utils';
 
 export const DEFAULT_AGY_ASSIST_MODEL = DEFAULT_SLACK_AGY_MODEL;
 export const DEFAULT_AGY_ASSIST_EFFORT: AgyEffortLevel = DEFAULT_SLACK_AGY_EFFORT;
@@ -128,20 +129,6 @@ export function resolveAgyBinaryPath(
     }
   }
   return 'agy';
-}
-
-function buildEnrichedEnv(homeDir: string): NodeJS.ProcessEnv {
-  const extraDirs = [
-    join(homeDir, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-  ];
-  const currentPath = process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin';
-  const merged = [...extraDirs, ...currentPath.split(':').filter((p) => p.length > 0)];
-  return {
-    ...process.env,
-    PATH: Array.from(new Set(merged)).join(':'),
-  };
 }
 
 function sanitizeUntrustedBlock(input: string, maxLen: number): string {
@@ -550,7 +537,10 @@ export class AgyAssistService {
         args,
         stdinText,
         cwd: this.workingDir,
-        env: buildEnrichedEnv(this.homeDir),
+        env: buildEnrichedEnv(this.homeDir, {
+          stripSecrets: true,
+          extra: { GIT_TERMINAL_PROMPT: '0' },
+        }),
         timeoutMs: this.timeoutMs + 2_000,
         signal: controller.signal,
         onStdoutLine: (line) => {

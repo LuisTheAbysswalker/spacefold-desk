@@ -36,6 +36,11 @@ import {
 } from '../../shared/types';
 import { resolveAgyBinaryPath } from './agy-assist';
 import {
+  AI_CLI_AUTH_ENV_KEYS,
+  GH_CLI_AUTH_ENV_KEYS,
+  buildEnrichedEnv,
+} from './env-utils';
+import {
   isBrainArtifactPath,
   isPathInsideRoot,
   isSensitiveLocalPath,
@@ -380,18 +385,12 @@ interface InternalSessionState {
   activeAssistantMessageId: string | null;
 }
 
-function buildEnrichedEnv(homeDir: string): NodeJS.ProcessEnv {
-  const extraDirs = [
-    join(homeDir, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-  ];
-  const currentPath = process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin';
-  const merged = [...extraDirs, ...currentPath.split(':').filter((p) => p.length > 0)];
-  return {
-    ...process.env,
-    PATH: Array.from(new Set(merged)).join(':'),
-  };
+function buildAcpEnv(homeDir: string): NodeJS.ProcessEnv {
+  return buildEnrichedEnv(homeDir, {
+    stripSecrets: true,
+    preserveKeys: [...AI_CLI_AUTH_ENV_KEYS, ...GH_CLI_AUTH_ENV_KEYS],
+    extra: { GIT_TERMINAL_PROMPT: '0' },
+  });
 }
 
 function defaultSpawnProcess(
@@ -977,7 +976,7 @@ export class AgyAcpBridgeService {
 
   private async startProcessInternal(): Promise<void> {
     const binPath = resolveAgyBinaryPath(this.homeDir, this.fileExists);
-    const env = buildEnrichedEnv(this.homeDir);
+    const env = buildAcpEnv(this.homeDir);
 
     // Strictly invoke unmodified official `agy acp --stdio` — NEVER pass --dangerously-skip-permissions.
     // Isolate mobile sessions into `--app-data-dir antigravity-mobile` so Slack helper / CLI one-shots
@@ -2236,7 +2235,7 @@ export class AgyAcpBridgeService {
         version = this.cachedVersionProbe.version;
       } else {
         const binPath = resolveAgyBinaryPath(this.homeDir, this.fileExists);
-        const probed = await this.probeVersionFn(binPath, buildEnrichedEnv(this.homeDir));
+        const probed = await this.probeVersionFn(binPath, buildAcpEnv(this.homeDir));
         available = probed !== null;
         version = probed;
         this.cachedVersionProbe = {

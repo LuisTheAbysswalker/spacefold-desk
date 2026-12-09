@@ -39,6 +39,7 @@ export const LocalImAlertEventSchema = z.object({
   deliveryTarget: z.string().nullish(),
   deliveryError: z.string().nullish(),
   acknowledgedAt: z.string().nullish(),
+  details: z.record(z.string(), z.unknown()).optional(),
   createdAt: z.string(),
   createdAtMs: z.number(),
 });
@@ -222,7 +223,7 @@ export type LocalImChannelFeed = z.infer<typeof LocalImChannelFeedSchema>;
 
 export const LocalImGetChannelFeedInputSchema = z.object({
   channelId: LocalImManagedChannelIdSchema,
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
 });
 export type LocalImGetChannelFeedInput = z.infer<typeof LocalImGetChannelFeedInputSchema>;
 
@@ -293,6 +294,7 @@ export const LocalImChannelActionPayloadSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('refresh_all_intel'),
+    filterTopicId: z.string().trim().max(120).optional(),
   }),
   z.object({
     type: z.literal('toggle_intel_topic'),

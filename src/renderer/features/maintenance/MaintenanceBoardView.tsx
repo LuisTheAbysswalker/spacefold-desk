@@ -342,7 +342,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       />
 
       {/* Non-destructive Dismissible Sync / Load Error Banner */}
-      {visibleSyncError ? (
+      {visibleSyncError && store.snapshot ? (
         <div
           role="alert"
           className="flex shrink-0 items-center justify-between gap-3 border-b border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-5 py-2 text-xs text-sf-crimson"
@@ -352,7 +352,15 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
             <span className="truncate">{visibleSyncError}</span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {selectedProject ? (
+            {store.errorBanner ? (
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                onClick={handleRetryLoad}
+              >
+                重新加载
+              </SpacefoldButton>
+            ) : selectedProject ? (
               <SpacefoldButton
                 variant="secondary"
                 size="xs"
@@ -380,9 +388,29 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         </div>
       ) : null}
 
-      {/* Main Content Area: Full 4 States (Loading skeleton / 0-project bare empty / Normal 2-column) */}
+      {/* Main Content Area: Full 4 States (Loading skeleton / Load error / 0-project bare empty / Normal 2-column) */}
       {store.loading && !store.snapshot ? (
         <DualColumnSkeleton />
+      ) : !store.snapshot && store.errorBanner ? (
+        <div className="flex flex-1 min-h-0 flex-col items-center justify-center bg-[var(--sf-im-backdrop)] px-6">
+          <EmptyErrorState
+            kind="error"
+            variant="bare"
+            glyph="warning"
+            title="加载维护看板失败"
+            description={store.errorBanner}
+            actions={
+              <SpacefoldButton
+                variant="primary"
+                size="sm"
+                icon="orbitalSync"
+                onClick={handleRetryLoad}
+              >
+                重新加载
+              </SpacefoldButton>
+            }
+          />
+        </div>
       ) : projects.length === 0 ? (
         <div className="flex flex-1 min-h-0 flex-col items-center justify-center bg-[var(--sf-im-backdrop)] px-6">
           <EmptyErrorState
@@ -460,7 +488,10 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           project={projectModalMode === 'edit' ? selectedProject : null}
           hasLinearApiKey={store.snapshot?.hasLinearApiKey ?? false}
           linearAuthStatus={store.linearAuthStatus}
-          busy={store.busyKeys.has('project:save')}
+          busy={
+            store.busyKeys.has('project:save') ||
+            (selectedProject ? store.busyKeys.has(`project:delete:${selectedProject.id}`) : false)
+          }
           linearKeyBusy={store.busyKeys.has('linear:key')}
           linearOAuthBusy={store.busyKeys.has('linear:oauth')}
           syncBusy={syncBusy}

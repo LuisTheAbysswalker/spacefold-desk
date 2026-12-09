@@ -199,6 +199,9 @@ export function useLocalImStore({
           cache.pendingSaveTimers.delete(scope);
         }
       }
+      for (const scope of Array.from(cache.inFlightDraftSaves.keys())) {
+        if (scope.startsWith(prefix)) cache.inFlightDraftSaves.delete(scope);
+      }
       const nextDrafts = removePrefixFromRecord<ImDraftEntry>(cache.draftsByScope, prefix);
       const draftsChanged = nextDrafts !== cache.draftsByScope;
       if (draftsChanged) cache.draftsByScope = nextDrafts;
@@ -464,6 +467,18 @@ export function useLocalImStore({
   const activeHasMore = activeScope ? Boolean(hasMoreByScope[activeScope]) : false;
   const activeSession = activeScope ? (sessionByScope[activeScope] ?? null) : null;
   const loadingEarlier = activeScope ? mutations.loadingEarlierScopes.has(activeScope) : false;
+  const stopBusy = activeScope ? mutations.inFlightActionKeys.has(`${activeScope}:stop`) : false;
+  const actionBusy = useMemo(() => {
+    if (!activeScope) return false;
+    const prefix = `${activeScope}:`;
+    const stopKey = `${activeScope}:stop`;
+    for (const key of mutations.inFlightActionKeys) {
+      if (key.startsWith(prefix) && key !== stopKey) {
+        return true;
+      }
+    }
+    return false;
+  }, [activeScope, mutations.inFlightActionKeys]);
 
   return {
     status: lifecycle.status,
@@ -490,7 +505,8 @@ export function useLocalImStore({
     activeSession,
     loadingMessages: loader.loadingMessages,
     loadingEarlier,
-    actionBusy: mutations.actionBusy,
+    actionBusy,
+    stopBusy,
     createBusy: mutations.createBusy,
     searchQuery: search.searchQuery,
     setSearchQuery: search.setSearchQuery,

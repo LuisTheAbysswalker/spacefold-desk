@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,16 @@ import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { MaintenancePushEvent } from '../../../shared/maintenance-types';
-import { detectGitRepoMetadata, resolveRepoFileForOpen } from '../../ipc/maintenance';
+import {
+  detectGitRepoMetadata,
+  isPotentiallyExecutableRepoFile,
+  resolveRepoFileForOpen,
+} from '../../ipc/maintenance';
+import {
+  AI_CLI_AUTH_ENV_KEYS,
+  GH_CLI_AUTH_ENV_KEYS,
+  buildEnrichedEnv,
+} from '../env-utils';
 import {
   formatMaintenanceSseEventPayload,
   handleMobileCompanionMaintenanceRequest,
@@ -25,6 +34,7 @@ import {
   buildAiRunnerArgs,
   defaultMaintenanceDbPath,
 } from './index';
+import { parseAiFindingsFromStdout } from './sync-service';
 
 const execFileAsync = promisify(execFile);
 
@@ -515,7 +525,7 @@ describe('Maintenance Board Backend Core', () => {
       teamKey: 'TEAM',
       signal: new AbortController().signal,
     });
-    expect(skipRes.ok).toBe(true);
+    expect(skipRes.ok).toBe(false);
     expect(skipRes.warning).toContain('Linear API Key');
 
     const linearAuthFail = new LinearGraphqlTrackerAdapter({
@@ -790,6 +800,330 @@ describe('Maintenance Board Backend Core', () => {
     fakeNow = new Date(2026, 11, 10, 8, 30, 0); // Thu 2026-12-10 08:30 local
     expect(syncSvc.checkScheduledSyncs()).toEqual([project.id]);
     await new Promise((r) => setTimeout(r, 20));
-    syncSvc.dispose();
+    await syncSvc.disposeAndDrain(1_000);
+  });
+
+  it('builds enriched PATH and strips non-CLI secrets safely via buildEnrichedEnv', () => {
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin:/bin',
+      ANTHROPIC_API_KEY: 'sk-ant-keep',
+      OPENAI_API_KEY: 'sk-openai-keep',
+      GEMINI_API_KEY: 'gm-keep',
+      GH_TOKEN: 'gho-keep-for-gh',
+      SLACK_BOT_TOKEN: 'xoxb-strip',
+      LINEAR_API_KEY: 'lin_api_strip',
+      TELEGRAM_BOT_TOKEN: 'tg-strip',
+      DATABASE_URL: 'postgres://user:pass@localhost/db',
+      CUSTOM_SECRET: 'top-secret',
+      APP_PASSWORD: 'pw',
+      NODE_ENV: 'production',
+    };
+
+    const aiEnv = buildEnrichedEnv('/Users/tester', {
+      baseEnv,
+      stripSecrets: true,
+      extra: { GIT_TERMINAL_PROMPT: '0' },
+    });
+    expect(aiEnv.PATH).toContain('/opt/homebrew/bin');
+    expect(aiEnv.PATH).toContain('/usr/local/bin');
+    expect(aiEnv.PATH).toContain('/Users/tester/.local/bin');
+    expect(aiEnv.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(aiEnv.NODE_ENV).toBe('production');
+    // Preserves AI CLI auth keys by default
+    expect(AI_CLI_AUTH_ENV_KEYS).toContain('ANTHROPIC_API_KEY');
+    expect(aiEnv.ANTHROPIC_API_KEY).toBe('sk-ant-keep');
+    expect(aiEnv.OPENAI_API_KEY).toBe('sk-openai-keep');
+    expect(aiEnv.GEMINI_API_KEY).toBe('gm-keep');
+    // Strips unrelated app secrets
+    expect(aiEnv.SLACK_BOT_TOKEN).toBeUndefined();
+    expect(aiEnv.LINEAR_API_KEY).toBeUndefined();
+    expect(aiEnv.TELEGRAM_BOT_TOKEN).toBeUndefined();
+    expect(aiEnv.DATABASE_URL).toBeUndefined();
+    expect(aiEnv.CUSTOM_SECRET).toBeUndefined();
+    expect(aiEnv.APP_PASSWORD).toBeUndefined();
+    expect(aiEnv.GH_TOKEN).toBeUndefined();
+
+    // Preserving GH CLI auth keys explicitly keeps GH_TOKEN while stripping AI/app secrets
+    const ghEnv = buildEnrichedEnv('/Users/tester', {
+      baseEnv,
+      stripSecrets: true,
+      preserveKeys: GH_CLI_AUTH_ENV_KEYS,
+    });
+    expect(ghEnv.GH_TOKEN).toBe('gho-keep-for-gh');
+    expect(ghEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(ghEnv.SLACK_BOT_TOKEN).toBeUndefined();
+
+    // Empty preserveKeys strips all secret keys for git subprocesses
+    const gitEnv = buildEnrichedEnv('/Users/tester', {
+      baseEnv,
+      stripSecrets: true,
+      preserveKeys: [],
+    });
+    expect(gitEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(gitEnv.GH_TOKEN).toBeUndefined();
+  });
+
+  it('never advances lastSyncedCommit when aborted in git or right before Stage 4, and drains cleanly', async () => {
+    const { workDir, peerDir, initialSha } = await createTempBareAndWorkingRepo(tempRoot);
+    const project = store.createProject({
+      name: 'abort-guard-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      trackerType: 'github',
+      aiRunner: 'none',
+    });
+    store.setProjectSyncState(project.id, {
+      status: 'ok',
+      lastSyncedCommit: initialSha,
+      error: null,
+    });
+
+    // Push a new remote commit from peer
+    await writeFile(join(peerDir, 'src', 'auth.ts'), 'export const authVersion = 2;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', '.']);
+    await runGitInDir(peerDir, ['commit', '-m', 'feat: bump auth version']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+
+    let releaseTracker!: () => void;
+    const trackerEntered = new Promise<void>((resolve) => {
+      releaseTracker = resolve;
+    });
+    let allowTrackerFinish!: () => void;
+    const waitTrackerFinish = new Promise<void>((resolve) => {
+      allowTrackerFinish = resolve;
+    });
+
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      createTracker: () => ({
+        type: 'github',
+        scanActiveWork: async () => {
+          releaseTracker();
+          await waitTrackerFinish;
+          return { ok: true, activeEntries: [] };
+        },
+      }),
+    });
+
+    const triggerRes = syncSvc.triggerSync(project.id, 'incremental');
+    expect(triggerRes.ok).toBe(true);
+    const runPromise = syncSvc.waitForSync(project.id);
+    await trackerEntered;
+    expect(syncSvc.isSyncing(project.id)).toBe(true);
+
+    // Cancel while tracker is in-flight; even when tracker returns ok: true, Stage 4 must abort!
+    const drainPromise = syncSvc.disposeAndDrain(2_000);
+    allowTrackerFinish();
+
+    const [runResult] = await Promise.all([runPromise, drainPromise]);
+    expect(runResult?.status).toBe('canceled');
+    const afterProject = store.getProjectById(project.id);
+    expect(afterProject?.lastSyncedCommit).toBe(initialSha);
+    expect(afterProject?.lastSyncStatus).not.toBe('ok');
+    expect(syncSvc.isSyncing(project.id)).toBe(false);
+  });
+
+  it('streams bounded git diff excluding lockfiles, handles force-push fallback, and warns on malformed AI JSON', async () => {
+    const { workDir, peerDir, initialSha } = await createTempBareAndWorkingRepo(tempRoot);
+    const project = store.createProject({
+      name: 'stream-diff-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      trackerType: 'none',
+      aiRunner: 'codex',
+    });
+    store.setProjectSyncState(project.id, {
+      status: 'ok',
+      lastSyncedCommit: initialSha,
+      error: null,
+    });
+
+    // Push a commit with a huge >60KB code diff + a lockfile that must be excluded
+    const largeBody = Array.from({ length: 1200 }, (_, i) => `export const line_${i} = "${'x'.repeat(50)}";`).join('\n');
+    await writeFile(join(peerDir, 'src', 'big-file.ts'), `${largeBody}\n`, 'utf8');
+    await writeFile(join(peerDir, 'pnpm-lock.yaml'), `LOCKFILE_SENTINEL_DO_NOT_INCLUDE\n${'y'.repeat(10_000)}\n`, 'utf8');
+    await runGitInDir(peerDir, ['add', '.']);
+    await runGitInDir(peerDir, ['commit', '-m', 'feat: add large module and lockfile']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+
+    let capturedPrompt = '';
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      runAiCli: async (req) => {
+        capturedPrompt = req.prompt;
+        return { stdout: 'not valid json output at all', stderr: '' };
+      },
+    });
+
+    expect(syncSvc.triggerSync(project.id, 'incremental').ok).toBe(true);
+    const res = await syncSvc.waitForSync(project.id);
+    expect(res?.status).toBe('ok');
+    expect(capturedPrompt).not.toContain('LOCKFILE_SENTINEL_DO_NOT_INCLUDE');
+    expect(res?.warnings.some((w: string) => w.includes('48 KB') || w.includes('截断'))).toBe(true);
+    expect(res?.warnings.some((w: string) => w.includes('解析') || w.includes('JSON'))).toBe(true);
+
+    // Direct parser test
+    expect(parseAiFindingsFromStdout('plain prose without json', 'incremental_sync')).toEqual({
+      findings: [],
+      parseFailed: true,
+    });
+
+    // Force-push history rewrite: amend remote commit so lastSyncedCommit is no longer an ancestor
+    await writeFile(join(peerDir, 'src', 'auth.ts'), 'export const authVersion = 99;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/auth.ts']);
+    await runGitInDir(peerDir, ['commit', '--amend', '-m', 'feat: rewritten history']);
+    await runGitInDir(peerDir, ['push', '--force', 'origin', 'main']);
+
+    let rewrittenPrompt = '';
+    const syncSvc2 = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      runAiCli: async (req) => {
+        rewrittenPrompt = req.prompt;
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+    expect(syncSvc2.triggerSync(project.id, 'incremental').ok).toBe(true);
+    const res2 = await syncSvc2.waitForSync(project.id);
+    expect(res2?.status).toBe('ok');
+    expect(res2?.warnings.some((w: string) => w.includes('变基') || w.includes('回退'))).toBe(true);
+    expect(rewrittenPrompt).toContain('authVersion = 99');
+
+    await syncSvc.disposeAndDrain(1_000);
+    await syncSvc2.disposeAndDrain(1_000);
+  });
+
+  it('catches midnight-rollover cron slots and deduplicates across app restarts via SQLite sync runs', async () => {
+    const project = store.createProject({
+      name: 'midnight-cron-repo',
+      repoPath: join(tempRoot, 'midnight-cron-repo'),
+      syncEnabled: true,
+      syncCronTimes: ['23:50'],
+      syncWeekdaysOnly: true,
+    });
+
+    // Thu 2026-12-10 00:02 local -> 12 minutes after Wed 2026-12-09 23:50!
+    const afterMidnight = new Date(2026, 11, 10, 0, 2, 0);
+    const makeSvc = (): MaintenanceSyncService =>
+      new MaintenanceSyncService({
+        store,
+        loadLinearApiKey: async () => null,
+        now: () => afterMidnight,
+        runGit: async (args) => {
+          if (args.includes('rev-parse')) return { stdout: 'abc1234567890\n', stderr: '' };
+          return { stdout: '', stderr: '' };
+        },
+      });
+
+    const svc1 = makeSvc();
+    expect(svc1.checkScheduledSyncs()).toEqual([project.id]);
+    await svc1.waitForSync(project.id);
+    await svc1.disposeAndDrain(1_000);
+
+    // Simulate app restart 3 minutes later (still within 15-min catchup window) -> SQLite hasSyncRunSince deduplicates!
+    const svc2 = makeSvc();
+    expect(svc2.checkScheduledSyncs()).toEqual([]);
+    await svc2.disposeAndDrain(1_000);
+  });
+
+  it('enforces store closed guard, computes p0OpenCount across repos, serves mobile snapshot & reorder route, and flags executable repo files', async () => {
+    const repoA = join(tempRoot, 'repo-a');
+    const repoB = join(tempRoot, 'repo-b');
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+
+    const scriptFile = join(repoA, 'deploy.command');
+    const execBin = join(repoA, 'tool.txt');
+    const safeFile = join(repoA, 'readme.md');
+    await writeFile(scriptFile, '#!/bin/sh\necho hi\n', 'utf8');
+    await writeFile(execBin, 'hello\n', 'utf8');
+    await chmod(execBin, 0o755);
+    await writeFile(safeFile, '# Docs\n', 'utf8');
+
+    expect(isPotentiallyExecutableRepoFile(scriptFile, 0o644)).toBe(true);
+    expect(isPotentiallyExecutableRepoFile(execBin, 0o755)).toBe(true);
+    expect(isPotentiallyExecutableRepoFile(safeFile, 0o644)).toBe(false);
+
+    const resolvedCmd = await resolveRepoFileForOpen(repoA, 'deploy.command');
+    expect(resolvedCmd.ok).toBe(true);
+    if (resolvedCmd.ok) expect(resolvedCmd.isPotentiallyExecutable).toBe(true);
+    const resolvedExec = await resolveRepoFileForOpen(repoA, 'tool.txt');
+    expect(resolvedExec.ok).toBe(true);
+    if (resolvedExec.ok) expect(resolvedExec.isPotentiallyExecutable).toBe(true);
+    const resolvedSafe = await resolveRepoFileForOpen(repoA, 'readme.md');
+    expect(resolvedSafe.ok).toBe(true);
+    if (resolvedSafe.ok) expect(resolvedSafe.isPotentiallyExecutable).toBe(false);
+
+    const pA = store.createProject({ name: 'repo-a', repoPath: repoA });
+    const pB = store.createProject({ name: 'repo-b', repoPath: repoB });
+
+    const a1 = store.createItem({ projectId: pA.id, title: 'A P0', status: 'today', priority: 'P0' });
+    const a2 = store.createItem({ projectId: pA.id, title: 'A P1', status: 'today', priority: 'P1' });
+    store.createItem({ projectId: pB.id, title: 'B P0', status: 'backlog', priority: 'P0' });
+
+    const mobileSnap = store.getMobileBoardSnapshot({ projectId: pA.id });
+    expect(mobileSnap.projects.find((p) => p.id === pA.id)?.p0OpenCount).toBe(1);
+    expect(mobileSnap.projects.find((p) => p.id === pB.id)?.p0OpenCount).toBe(1);
+
+    // Proxy POST /api/v1/maintenance/reorder + PATCH error handling
+    const RecordSchema = z.record(z.string(), z.unknown());
+    let patchThrows = false;
+    const proxyService: MobileCompanionMaintenanceServiceLike = {
+      getSnapshot: (projectId) => store.getBoardSnapshot({ projectId: projectId ?? null }),
+      getMobileSnapshot: (projectId) => store.getMobileBoardSnapshot({ projectId: projectId ?? null }),
+      createItem: (input) => store.createItem(input),
+      patchItem: (input) => {
+        if (patchThrows) throw new Error('Simulated DB lock');
+        return store.patchItem(input);
+      },
+      reorderTodayItems: (input) => store.reorderTodayItems(input),
+      formatStandupText: (input) => store.formatStandupText(input),
+      triggerSync: () => ({ ok: true, started: true, message: 'ok' }),
+    };
+
+    const callProxy = async (method: string, path: string, body?: unknown) => {
+      let statusCode = 0;
+      let payload: unknown = null;
+      const url = new URL(`http://100.64.0.1:19488${path}`);
+      const fakeReq = new IncomingMessage(new Socket());
+      const fakeRes = new ServerResponse(fakeReq);
+      await handleMobileCompanionMaintenanceRequest(
+        {
+          getService: () => proxyService,
+          sendJson: (_r, s, p) => {
+            statusCode = s;
+            payload = p;
+          },
+          decodeRouteSegment: (raw) => decodeURIComponent(raw).trim() || null,
+          readJsonBodyOrRespond: async () => body,
+        },
+        fakeReq,
+        fakeRes,
+        method,
+        url.pathname,
+        url,
+      );
+      return { statusCode, body: RecordSchema.parse(payload) };
+    };
+
+    const reorderRes = await callProxy('POST', '/api/v1/maintenance/reorder', {
+      projectId: pA.id,
+      orderedIds: [a2.id, a1.id],
+    });
+    expect(reorderRes.statusCode).toBe(200);
+    expect(reorderRes.body.ok).toBe(true);
+    const reorderedSnap = store.getMobileBoardSnapshot({ projectId: pA.id });
+    expect(reorderedSnap.todayItems.map((i) => i.id)).toEqual([a2.id, a1.id]);
+
+    patchThrows = true;
+    const patchErr = await callProxy('PATCH', `/api/v1/maintenance/items/${a1.id}`, { status: 'done' });
+    expect(patchErr.statusCode).toBe(500);
+    expect(patchErr.body.ok).toBe(false);
+
+    // Closed store throws explicit error instead of crashing sqlite handle
+    store.close();
+    expect(() => store.listProjects()).toThrow('MaintenanceStore is closed');
   });
 });

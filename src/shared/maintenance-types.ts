@@ -174,6 +174,7 @@ export const ProjectSummarySchema = z.object({
   todayCount: z.number().int().nonnegative(),
   todayDoneCount: z.number().int().nonnegative(),
   suspectedFixedCount: z.number().int().nonnegative(),
+  p0OpenCount: z.number().int().nonnegative().default(0),
 });
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 export type MaintenanceProjectSummary = ProjectSummary;

@@ -933,4 +933,93 @@ describe('LocalImBridgeService', () => {
       (await handler(new Request('spacefold-im-media://attachment/att-img?foo=bar'))).status,
     ).toBe(400);
   });
+
+  it('propagates authoritative downward latestPts on DB reset and forwards baseSeq & nullable optional IDs', async () => {
+    let serverPts = 120;
+    let lastDraftBody: Record<string, unknown> | null = null;
+    const activeSse: ServerResponse[] = [];
+
+    const { url } = await startMockAgentServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      if (reqUrl === '/api/im/v1/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ latestPts: serverPts, unreadTotal: 0, activeRunsCount: 0 }));
+        return;
+      }
+      if (reqUrl.startsWith('/api/im/v1/sync')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            latestPts: serverPts,
+            fullResyncRequired: true,
+            events: [],
+            snapshot: { chats: [], topics: [] },
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/chats/assistant%3Amain/draft' && req.method === 'PUT') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          lastDraftBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ pts: serverPts }));
+        });
+        return;
+      }
+      if (reqUrl === '/api/im/v1/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        activeSse.push(res);
+        res.write(`event: im_ready\ndata: ${JSON.stringify({ latestPts: serverPts })}\n\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+    });
+    bridges.push(bridge);
+
+    await bridge.start();
+    await waitForCondition(() => bridge.getStatus().latestPts === 120);
+
+    // Simulate agent DB reset: authoritative latestPts drops from 120 -> 3 across /status, /sync, and im_ready
+    serverPts = 3;
+    const statusAfterReset = await bridge.refreshStatus();
+    expect(statusAfterReset.latestPts).toBe(3);
+
+    serverPts = 1;
+    const syncAfterReset = await bridge.sync(120);
+    expect(syncAfterReset.ok).toBe(true);
+    expect(bridge.getStatus().latestPts).toBe(1);
+
+    // Forward baseSeq + accept null topicId/replyToId
+    const draftRes = await bridge.saveDraft({
+      chatId: 'assistant:main',
+      topicId: null,
+      text: 'draft with baseSeq',
+      replyToId: null,
+      baseSeq: 7,
+    });
+    expect(draftRes.ok).toBe(true);
+    expect(lastDraftBody).toEqual({
+      topicId: null,
+      text: 'draft with baseSeq',
+      replyToId: null,
+      baseSeq: 7,
+    });
+
+    for (const s of activeSse) {
+      s.destroy();
+    }
+  });
 });

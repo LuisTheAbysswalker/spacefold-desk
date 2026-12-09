@@ -38,6 +38,7 @@ const SAMPLE_PROJECT_ALPHA: ProjectSummary = {
   todayCount: 1,
   todayDoneCount: 0,
   suspectedFixedCount: 1,
+  p0OpenCount: 1,
 };
 
 const SAMPLE_PROJECT_BETA: ProjectSummary = {
@@ -63,6 +64,7 @@ const SAMPLE_PROJECT_BETA: ProjectSummary = {
   todayCount: 0,
   todayDoneCount: 0,
   suspectedFixedCount: 0,
+  p0OpenCount: 0,
 };
 
 function makeItem(overrides: Partial<MaintenanceItem>): MaintenanceItem {
@@ -666,6 +668,188 @@ describe('MaintenanceBoardView', () => {
           projectId: 'proj-alpha',
           syncCronTime: '08:30',
           syncCronTimes: ['08:30', '18:00', '21:15'],
+        }),
+      );
+    });
+  });
+
+  it('renders error EmptyErrorState instead of 0-repo empty state on initial load failure and retries cleanly', async () => {
+    const harness = createMockDeskApi();
+    vi.mocked(harness.api.maintenance.getSnapshot)
+      .mockResolvedValueOnce({
+        ok: false,
+        message: '维护数据库连接超时',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        ...makeSnapshot(),
+      });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('加载维护看板失败')).toBeTruthy();
+    expect(screen.getAllByText('维护数据库连接超时').length).toBeGreaterThan(0);
+    expect(screen.queryByText('还没有接入维护仓库')).toBeNull();
+
+    fireEvent.click(screen.getAllByRole('button', { name: '重新加载' })[0]!);
+    expect(await screen.findByText('加固 Webhook 签名校验')).toBeTruthy();
+  });
+
+  it('skips duplicate IPC refresh while inactive, preserves current project when deleting non-selected repo, and keeps global P0 badge across repo switches', async () => {
+    const harness = createMockDeskApi();
+    const onAttentionCountChange = vi.fn();
+    const alphaSnap = makeSnapshot({
+      projects: [
+        { ...SAMPLE_PROJECT_ALPHA, p0OpenCount: 2, suspectedFixedCount: 1 },
+        { ...SAMPLE_PROJECT_BETA, p0OpenCount: 3, suspectedFixedCount: 0 },
+      ],
+      selectedProjectId: 'proj-alpha',
+    });
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...alphaSnap,
+    });
+
+    const { rerender } = render(
+      <MaintenanceBoardView
+        api={harness.api}
+        isActive={false}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onBadgeCountChange={onAttentionCountChange}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.getSnapshot).toHaveBeenCalledTimes(1);
+    });
+    // Global badge includes alpha(2+1) + beta(3+0) + carryover(0) = 6 even while viewing alpha only!
+    expect(onAttentionCountChange).toHaveBeenLastCalledWith(6);
+
+    // Emit maintenance event while tab is inactive -> must NOT call getSnapshot yet
+    harness.emitMaintenanceEvent({
+      kind: 'items_changed',
+      projectId: 'proj-alpha',
+      updatedAt: Date.now(),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.api.maintenance.getSnapshot).toHaveBeenCalledTimes(1);
+
+    // Activating the tab flushes the deferred refresh exactly once
+    rerender(
+      <MaintenanceBoardView
+        api={harness.api}
+        isActive={true}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onBadgeCountChange={onAttentionCountChange}
+        onNotify={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(harness.api.maintenance.getSnapshot).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('auto-includes valid dirty draftCronTime on Save, warns on duplicate cron slot, sanitizes dotfile slug, and cancels pending Linear OAuth on modal close', async () => {
+    const harness = createMockDeskApi();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({
+        linearAuthStatus: {
+          connected: false,
+          mode: 'none',
+          pendingOAuth: true,
+          accountLabel: null,
+          workspaceName: null,
+          expiresAt: null,
+        },
+      }),
+    });
+    vi.mocked(harness.api.maintenance.updateProject).mockResolvedValue({
+      ok: true,
+      project: {
+        ...SAMPLE_PROJECT_ALPHA,
+        syncCronTime: '08:30',
+        syncCronTimes: ['08:30', '16:45'],
+      },
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await screen.findByText('加固 Webhook 签名校验');
+    fireEvent.click(screen.getByRole('button', { name: '同步设置' }));
+    const dialog = await screen.findByRole('dialog');
+
+    // Clicking 添加 on an existing slot shows inline duplicate hint
+    const timeInput = within(dialog).getByLabelText('添加触发时间');
+    fireEvent.change(timeInput, { target: { value: '08:30' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '添加' }));
+    expect(within(dialog).getByText('时间点 08:30 已在同步列表中，无需重复添加')).toBeTruthy();
+
+    // Editing draftCronTime to a new valid time and clicking Save directly auto-includes it!
+    fireEvent.change(timeInput, { target: { value: '16:45' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.updateProject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          syncCronTimes: ['08:30', '16:45'],
+        }),
+      );
+    });
+
+    // Reopen Sync Settings with pendingOAuth: true -> closing modal cancels pending OAuth
+    vi.mocked(harness.api.maintenance.cancelLinearOAuth).mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '同步设置' }));
+    const dialog2 = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog2).getByRole('button', { name: '取消' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.cancelLinearOAuth).toHaveBeenCalledTimes(1);
+    });
+
+    // Opening Add Project modal and picking a dotfile repo name produces valid slug 'dotfiles'
+    vi.mocked(harness.api.maintenance.pickRepoDir).mockResolvedValue({
+      canceled: false,
+      repoPath: '/Users/dev/.dotfiles',
+      name: '.dotfiles',
+      defaultBranch: 'main',
+      remoteUrl: null,
+      suggestedTrackerType: 'none',
+      isGitRepo: true,
+    });
+    vi.mocked(harness.api.maintenance.createProject).mockResolvedValue({
+      ok: true,
+      project: { ...SAMPLE_PROJECT_BETA, id: 'proj-dot', slug: 'dotfiles', name: '.dotfiles' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '添加仓库' }));
+    const addDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(addDialog).getByRole('button', { name: '选择目录' }));
+    await waitFor(() => {
+      expect((within(addDialog).getByLabelText('仓库名称') as HTMLInputElement).value).toBe(
+        '.dotfiles',
+      );
+    });
+    fireEvent.click(within(addDialog).getByRole('button', { name: '添加仓库' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.createProject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: '.dotfiles',
+          slug: 'dotfiles',
         }),
       );
     });

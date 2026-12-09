@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
@@ -23,7 +22,11 @@ import {
   type MaintenanceTriggerSyncResult,
 } from '../../../shared/maintenance-types';
 import { resolveAgyBinaryPath } from '../agy-assist';
-import { spawnCliWithStdinAndTimeout } from '../cli-process';
+import { CliProcessError, spawnCliWithStdinAndTimeout } from '../cli-process';
+import {
+  buildEnrichedEnv,
+  resolveCliBinaryPath as resolveSystemCliBinaryPath,
+} from '../env-utils';
 import {
   getLocalTodayDate,
   type MaintenanceStore,
@@ -46,7 +49,10 @@ const AI_INCREMENTAL_TIMEOUT_MS = 90_000;
 const AI_DEEP_TIMEOUT_MS = 180_000;
 const MAX_CLI_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_CHARS_FOR_AI = 48_000;
+const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const GIT_DIFF_LOCKFILE_EXCLUDES = ['--', '.', ':(exclude)*lock*', ':(exclude)*.lock'] as const;
 const SCHEDULER_POLL_MS = 60_000;
+const SCHEDULER_INITIAL_CHECK_DELAY_MS = 2_000;
 const SCHEDULER_CATCHUP_WINDOW_MINUTES = 15;
 
 export interface ParsedGitCommit {
@@ -111,16 +117,6 @@ const AiResponseEnvelopeSchema = z.object({
   items: z.array(z.unknown()).optional(),
 });
 
-function buildEnrichedEnv(homeDir: string): NodeJS.ProcessEnv {
-  const extraDirs = [join(homeDir, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
-  const currentPath = process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin';
-  const merged = [...extraDirs, ...currentPath.split(':').filter((p) => p.length > 0)];
-  return {
-    ...process.env,
-    PATH: Array.from(new Set(merged)).join(':'),
-  };
-}
-
 function resolveCliBinaryPath(
   runner: Exclude<MaintenanceAiRunner, 'none'>,
   homeDir: string,
@@ -128,33 +124,224 @@ function resolveCliBinaryPath(
   if (runner === 'agy') {
     return resolveAgyBinaryPath(homeDir);
   }
-  const candidates = [
-    join(homeDir, '.local', 'bin', runner),
-    `/opt/homebrew/bin/${runner}`,
-    `/usr/local/bin/${runner}`,
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return runner;
+  return resolveSystemCliBinaryPath(runner, homeDir);
 }
 
-async function defaultRunGit(
-  args: readonly string[],
-  options: { readonly timeoutMs: number; readonly signal: AbortSignal },
-): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  const res = await execFileAsync('git', [...args], {
-    timeout: options.timeoutMs,
-    maxBuffer: MAX_CLI_BUFFER_BYTES,
-    signal: options.signal,
-    encoding: 'utf8',
+function buildGitEnv(homeDir: string): NodeJS.ProcessEnv {
+  return buildEnrichedEnv(homeDir, {
+    stripSecrets: true,
+    preserveKeys: [],
+    extra: { GIT_TERMINAL_PROMPT: '0' },
   });
-  return {
-    stdout: res.stdout ?? '',
-    stderr: res.stderr ?? '',
+}
+
+function createDefaultRunGit(homeDir: string): RunGitCommandFn {
+  return async (args, options) => {
+    const res = await execFileAsync('git', [...args], {
+      env: buildGitEnv(homeDir),
+      timeout: options.timeoutMs,
+      maxBuffer: MAX_CLI_BUFFER_BYTES,
+      signal: options.signal,
+      encoding: 'utf8',
+    });
+    return {
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    };
   };
+}
+
+function readErrnoCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code: unknown = err.code;
+    if (typeof code === 'string') return code;
+  }
+  return undefined;
+}
+
+/**
+ * Streams `git diff` via `spawn` and cleanly terminates the child process once
+ * `maxChars` is reached so huge diffs never fail with `maxBuffer` errors.
+ */
+function streamGitDiffBounded(options: {
+  readonly repoPath: string;
+  readonly diffRange: string;
+  readonly homeDir: string;
+  readonly maxChars: number;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+}): Promise<{ readonly stdout: string; readonly truncated: boolean }> {
+  const isPosix = process.platform !== 'win32';
+  const args = [
+    '-C',
+    options.repoPath,
+    'diff',
+    '--unified=2',
+    options.diffRange,
+    ...GIT_DIFF_LOCKFILE_EXCLUDES,
+  ];
+
+  return new Promise((resolve, reject) => {
+    if (options.signal.aborted) {
+      reject(new Error('Aborted'));
+      return;
+    }
+
+    const child = spawn('git', args, {
+      env: buildGitEnv(options.homeDir),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: isPosix,
+    });
+
+    const decoder = new StringDecoder('utf8');
+    let collected = '';
+    let stderrSnippet = '';
+    let truncated = false;
+    let settled = false;
+    let timedOut = false;
+    let exited = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearForceKillTimer = (): void => {
+      if (forceKillTimer !== null) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+    };
+
+    const sendSignal = (sig: NodeJS.Signals): void => {
+      if (isPosix && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch (err: unknown) {
+          if (readErrnoCode(err) === 'ESRCH') return;
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore if already exited
+      }
+    };
+
+    const killChild = (): void => {
+      if (exited) return;
+      sendSignal('SIGTERM');
+      if (forceKillTimer === null) {
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null;
+          if (!exited) {
+            sendSignal('SIGKILL');
+          }
+        }, 500);
+        forceKillTimer.unref();
+      }
+    };
+
+    child.once('exit', () => {
+      exited = true;
+      clearForceKillTimer();
+    });
+    child.once('close', () => {
+      exited = true;
+      clearForceKillTimer();
+    });
+
+    const cleanup = (): void => {
+      clearTimeout(timeoutTimer);
+      options.signal.removeEventListener('abort', onAbort);
+    };
+
+    const finishResolve = (stdout: string, wasTruncated: boolean): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ stdout, truncated: wasTruncated });
+    };
+
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = (): void => {
+      killChild();
+      finishReject(new Error('Aborted'));
+    };
+    options.signal.addEventListener('abort', onAbort, { once: true });
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+      finishReject(new Error(`git diff 超时 (${Math.round(options.timeoutMs / 1000)}s)`));
+    }, options.timeoutMs);
+    timeoutTimer.unref();
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled || truncated) return;
+      collected += decoder.write(chunk);
+      if (collected.length >= options.maxChars) {
+        truncated = true;
+        collected = collected.slice(0, options.maxChars);
+        killChild();
+        finishResolve(collected, true);
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrSnippet.length < 4096) {
+        stderrSnippet += chunk.toString('utf8').slice(0, 4096 - stderrSnippet.length);
+      }
+    });
+
+    child.on('error', (err: Error) => {
+      exited = true;
+      clearForceKillTimer();
+      finishReject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      collected += decoder.end();
+      if (truncated || collected.length > options.maxChars) {
+        finishResolve(collected.slice(0, options.maxChars), true);
+        return;
+      }
+      if (options.signal.aborted) {
+        finishReject(new Error('Aborted'));
+        return;
+      }
+      if (timedOut) {
+        finishReject(new Error(`git diff 超时 (${Math.round(options.timeoutMs / 1000)}s)`));
+        return;
+      }
+      if (code !== 0) {
+        finishReject(new Error(stderrSnippet.trim() || `git diff 退出码异常 (${code ?? 'unknown'})`));
+        return;
+      }
+      finishResolve(collected, false);
+    });
+  });
+}
+
+function sanitizeCliStderrTail(rawStderr: string, maxChars = 220): string {
+  const cleaned = rawStderr
+    // Strip ANSI escape sequences
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+    // Strip remaining control characters
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    // Redact common bearer tokens / API keys
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:xox[a-z]-[A-Za-z0-9-]+|lin_api_[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,})\b/g, '[REDACTED]')
+    .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi, '$1=[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length === 0) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return `…${cleaned.slice(-maxChars)}`;
 }
 
 function spawnWithStdinAndTimeout(options: {
@@ -511,12 +698,14 @@ function tryParseJsonArrayText(raw: string): unknown[] | null {
   return null;
 }
 
-export function extractAiFindingsFromStdout(
+export function parseAiFindingsFromStdout(
   stdout: string,
   sourceKind: 'incremental_sync' | 'deep_audit',
-): SyncedFindingCandidate[] {
+): { readonly findings: SyncedFindingCandidate[]; readonly parseFailed: boolean } {
   const rawArr = tryParseJsonArrayText(stdout);
-  if (!rawArr) return [];
+  if (!rawArr) {
+    return { findings: [], parseFailed: true };
+  }
 
   const results: SyncedFindingCandidate[] = [];
   for (const entry of rawArr.slice(0, 20)) {
@@ -538,13 +727,20 @@ export function extractAiFindingsFromStdout(
       sourceKind,
     });
   }
-  return results;
+  return { findings: results, parseFailed: false };
 }
 
-function parseHhMmToMinutes(hhmm: string): number | null {
+export function extractAiFindingsFromStdout(
+  stdout: string,
+  sourceKind: 'incremental_sync' | 'deep_audit',
+): SyncedFindingCandidate[] {
+  return parseAiFindingsFromStdout(stdout, sourceKind).findings;
+}
+
+function parseHhMm(hhmm: string): { readonly hours: number; readonly minutes: number } | null {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
   if (!match || !match[1] || !match[2]) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
+  return { hours: Number(match[1]), minutes: Number(match[2]) };
 }
 
 interface ActiveSyncEntry {
@@ -562,6 +758,7 @@ export class MaintenanceSyncService {
     p0Items: readonly MaintenanceItem[],
   ) => void;
   private readonly runGit: RunGitCommandFn;
+  private readonly hasCustomRunGit: boolean;
   private readonly runGh?: RunGhCommandFn;
   private readonly runAiCli: RunAiCliFn;
   private readonly fetchImpl?: FetchLike;
@@ -572,6 +769,7 @@ export class MaintenanceSyncService {
   private readonly activeSyncs = new Map<string, ActiveSyncEntry>();
   private readonly triggeredScheduleSlots = new Set<string>();
   private lastScheduledCleanupDate: string | null = null;
+  private initialCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
@@ -581,12 +779,13 @@ export class MaintenanceSyncService {
     this.linearOAuthService = deps.linearOAuthService;
     this.onEvent = deps.onEvent;
     this.onP0Discovered = deps.onP0Discovered;
-    this.runGit = deps.runGit ?? defaultRunGit;
+    this.homeDir = deps.homeDir ?? homedir();
+    this.hasCustomRunGit = deps.runGit !== undefined;
+    this.runGit = deps.runGit ?? createDefaultRunGit(this.homeDir);
     this.runGh = deps.runGh;
     this.fetchImpl = deps.fetchImpl;
     this.createTrackerFn = deps.createTracker;
     this.nowFn = deps.now ?? (() => new Date());
-    this.homeDir = deps.homeDir ?? homedir();
 
     this.runAiCli =
       deps.runAiCli ??
@@ -597,7 +796,10 @@ export class MaintenanceSyncService {
           binPath,
           args,
           cwd: req.repoPath,
-          env: buildEnrichedEnv(this.homeDir),
+          env: buildEnrichedEnv(this.homeDir, {
+            stripSecrets: true,
+            extra: { GIT_TERMINAL_PROMPT: '0' },
+          }),
           stdinText: req.prompt,
           timeoutMs: req.timeoutMs,
           signal: req.signal,
@@ -613,9 +815,18 @@ export class MaintenanceSyncService {
     return this.activeSyncs.has(projectId);
   }
 
-  startScheduler(): void {
+  startScheduler(initialDelayMs: number = SCHEDULER_INITIAL_CHECK_DELAY_MS): void {
     if (this.disposed || this.schedulerTimer !== null) {
       return;
+    }
+    if (initialDelayMs <= 0) {
+      this.checkScheduledSyncs();
+    } else {
+      this.initialCheckTimer = setTimeout(() => {
+        this.initialCheckTimer = null;
+        this.checkScheduledSyncs();
+      }, initialDelayMs);
+      this.initialCheckTimer.unref();
     }
     this.schedulerTimer = setInterval(() => {
       this.checkScheduledSyncs();
@@ -626,34 +837,74 @@ export class MaintenanceSyncService {
   checkScheduledSyncs(): string[] {
     if (this.disposed) return [];
     const now = this.nowFn();
-    const dayOfWeek = now.getDay(); // 0=Sun..6=Sat
-    const isWeekday = dayOfWeek >= 1 && dayOfWeek <= 5;
-    const todayDate = getLocalTodayDate(now);
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const nowMs = now.getTime();
+    const todayAnchor = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterdayAnchor = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const todayDate = getLocalTodayDate(todayAnchor);
+    const yesterdayDate = getLocalTodayDate(yesterdayAnchor);
 
     if (this.lastScheduledCleanupDate !== todayDate) {
-      this.triggeredScheduleSlots.clear();
+      for (const key of Array.from(this.triggeredScheduleSlots)) {
+        const parts = key.split('|');
+        const slotDay = parts[1] ?? '';
+        if (slotDay !== todayDate && slotDay !== yesterdayDate) {
+          this.triggeredScheduleSlots.delete(key);
+        }
+      }
       this.lastScheduledCleanupDate = todayDate;
     }
+
+    const candidateDays = [
+      {
+        anchor: yesterdayAnchor,
+        dateStr: yesterdayDate,
+        isWeekday: yesterdayAnchor.getDay() >= 1 && yesterdayAnchor.getDay() <= 5,
+      },
+      {
+        anchor: todayAnchor,
+        dateStr: todayDate,
+        isWeekday: todayAnchor.getDay() >= 1 && todayAnchor.getDay() <= 5,
+      },
+    ] as const;
 
     const triggeredProjectIds: string[] = [];
     const projects = this.store.listProjects(todayDate);
 
     for (const summary of projects) {
       if (!summary.syncEnabled) continue;
-      if (summary.syncWeekdaysOnly && !isWeekday) continue;
       if (this.activeSyncs.has(summary.id)) continue;
 
       const slots =
         summary.syncCronTimes.length > 0 ? summary.syncCronTimes : [summary.syncCronTime];
       const dueSlotKeys: string[] = [];
-      for (const slot of slots) {
-        const slotKey = `${summary.id}|${todayDate}|${slot}`;
-        if (this.triggeredScheduleSlots.has(slotKey)) continue;
-        const targetMinutes = parseHhMmToMinutes(slot);
-        if (targetMinutes === null) continue;
-        const diff = currentMinutes - targetMinutes;
-        if (diff >= 0 && diff <= SCHEDULER_CATCHUP_WINDOW_MINUTES) {
+
+      for (const day of candidateDays) {
+        if (summary.syncWeekdaysOnly && !day.isWeekday) continue;
+        for (const slot of slots) {
+          const parsedTime = parseHhMm(slot);
+          if (!parsedTime) continue;
+          const slotDate = new Date(
+            day.anchor.getFullYear(),
+            day.anchor.getMonth(),
+            day.anchor.getDate(),
+            parsedTime.hours,
+            parsedTime.minutes,
+            0,
+            0,
+          );
+          const deltaMinutes = (nowMs - slotDate.getTime()) / 60_000;
+          if (deltaMinutes < 0 || deltaMinutes > SCHEDULER_CATCHUP_WINDOW_MINUTES) {
+            continue;
+          }
+          const slotKey = `${summary.id}|${day.dateStr}|${slot}`;
+          if (this.triggeredScheduleSlots.has(slotKey)) {
+            continue;
+          }
+          // Restart-safe deduplication against SQLite sync run history
+          if (this.store.hasSyncRunSince(summary.id, slotDate.toISOString())) {
+            this.triggeredScheduleSlots.add(slotKey);
+            continue;
+          }
           dueSlotKeys.push(slotKey);
         }
       }
@@ -733,6 +984,10 @@ export class MaintenanceSyncService {
 
   dispose(): void {
     this.disposed = true;
+    if (this.initialCheckTimer !== null) {
+      clearTimeout(this.initialCheckTimer);
+      this.initialCheckTimer = null;
+    }
     if (this.schedulerTimer !== null) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
@@ -741,6 +996,69 @@ export class MaintenanceSyncService {
       entry.controller.abort();
     }
     this.activeSyncs.clear();
+  }
+
+  async disposeAndDrain(timeoutMs: number = 3_000): Promise<void> {
+    this.disposed = true;
+    if (this.initialCheckTimer !== null) {
+      clearTimeout(this.initialCheckTimer);
+      this.initialCheckTimer = null;
+    }
+    if (this.schedulerTimer !== null) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+    const entries = Array.from(this.activeSyncs.values());
+    for (const entry of entries) {
+      entry.controller.abort();
+    }
+    if (entries.length === 0) {
+      return;
+    }
+    let timerHandle: ReturnType<typeof setTimeout> | null = null;
+    const deadline = new Promise<void>((resolve) => {
+      timerHandle = setTimeout(resolve, Math.max(0, timeoutMs));
+      timerHandle.unref();
+    });
+    try {
+      await Promise.race([
+        Promise.allSettled(entries.map((entry) => entry.promise)),
+        deadline,
+      ]);
+    } finally {
+      if (timerHandle !== null) {
+        clearTimeout(timerHandle);
+      }
+      this.activeSyncs.clear();
+    }
+  }
+
+  private async readBoundedGitDiff(
+    repoPath: string,
+    diffRange: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly stdout: string; readonly truncated: boolean }> {
+    if (this.hasCustomRunGit) {
+      const res = await this.runGit(
+        ['-C', repoPath, 'diff', '--unified=2', diffRange, ...GIT_DIFF_LOCKFILE_EXCLUDES],
+        { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
+      );
+      if (res.stdout.length > MAX_DIFF_CHARS_FOR_AI) {
+        return {
+          stdout: res.stdout.slice(0, MAX_DIFF_CHARS_FOR_AI),
+          truncated: true,
+        };
+      }
+      return { stdout: res.stdout, truncated: false };
+    }
+    return streamGitDiffBounded({
+      repoPath,
+      diffRange,
+      homeDir: this.homeDir,
+      maxChars: MAX_DIFF_CHARS_FOR_AI,
+      timeoutMs: GIT_QUERY_TIMEOUT_MS,
+      signal,
+    });
   }
 
   private emitEvent(event: MaintenancePushEvent): void {
@@ -760,6 +1078,7 @@ export class MaintenanceSyncService {
       projectId: project.id,
       mode,
       fromCommit: project.lastSyncedCommit,
+      startedAt: this.nowFn().toISOString(),
     });
 
     const warnings: string[] = [];
@@ -770,27 +1089,32 @@ export class MaintenanceSyncService {
     let conflictsFound = 0;
     let itemsMutated = false;
 
+    const assertNotAborted = (): void => {
+      if (signal.aborted || this.disposed) {
+        throw new Error('Aborted');
+      }
+    };
+
     try {
       // Stage 1: Validate repo directory & strictly read-only git fetch + rev-parse
       const dirInfo = await stat(project.repoPath).catch(() => null);
+      assertNotAborted();
       if (!dirInfo || !dirInfo.isDirectory()) {
         throw new Error('仓库路径不存在或不是有效目录');
-      }
-
-      if (signal.aborted) {
-        throw new Error('Aborted');
       }
 
       await this.runGit(['-C', project.repoPath, 'fetch', 'origin', project.defaultBranch], {
         timeoutMs: GIT_FETCH_TIMEOUT_MS,
         signal,
       });
+      assertNotAborted();
 
       const remoteRef = `origin/${project.defaultBranch}`;
       const revParse = await this.runGit(['-C', project.repoPath, 'rev-parse', remoteRef], {
         timeoutMs: GIT_QUERY_TIMEOUT_MS,
         signal,
       });
+      assertNotAborted();
       toCommit = revParse.stdout.trim();
       if (!/^[0-9a-f]{7,40}$/i.test(toCommit)) {
         throw new Error(`无法解析远端分支 ${remoteRef} 的最新提交`);
@@ -802,19 +1126,34 @@ export class MaintenanceSyncService {
 
       if (project.lastSyncedCommit && project.lastSyncedCommit !== toCommit) {
         const range = `${project.lastSyncedCommit}..${toCommit}`;
-        const logRes = await this.runGit(
-          [
-            '-C',
-            project.repoPath,
-            'log',
-            '--no-merges',
-            '--max-count=100',
-            '--name-only',
-            '--format=COMMIT:%H%x1f%s',
-            range,
-          ],
+        let diffRange: string = range;
+        const isAncestor = await this.runGit(
+          ['-C', project.repoPath, 'merge-base', '--is-ancestor', project.lastSyncedCommit, toCommit],
           { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
-        ).catch(() => null);
+        )
+          .then(() => true)
+          .catch((err: unknown) => {
+            if (signal.aborted || this.disposed) throw err;
+            return false;
+          });
+        const logRes = isAncestor
+          ? await this.runGit(
+              [
+                '-C',
+                project.repoPath,
+                'log',
+                '--no-merges',
+                '--max-count=100',
+                '--name-only',
+                '--format=COMMIT:%H%x1f%s',
+                range,
+              ],
+              { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
+            ).catch((err: unknown) => {
+              if (signal.aborted || this.disposed) throw err;
+              return null;
+            })
+          : null;
 
         if (logRes) {
           commits = parseGitLogWithFiles(logRes.stdout);
@@ -834,16 +1173,38 @@ export class MaintenanceSyncService {
             ],
             { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
           );
+          assertNotAborted();
           commits = parseGitLogWithFiles(fallbackLog.stdout);
+          if (commits.length > 0) {
+            const parentSpec = `${remoteRef}~${commits.length}`;
+            const hasParent = await this.runGit(
+              ['-C', project.repoPath, 'rev-parse', '--verify', '--quiet', parentSpec],
+              { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
+            )
+              .then((res) => res.stdout.trim().length > 0)
+              .catch((err: unknown) => {
+                if (signal.aborted || this.disposed) throw err;
+                return false;
+              });
+            diffRange = hasParent
+              ? `${parentSpec}..${remoteRef}`
+              : `${GIT_EMPTY_TREE_SHA}..${remoteRef}`;
+          }
         }
 
         if (mode !== 'verify_only' && project.aiRunner !== 'none' && commits.length > 0) {
-          const diffRes = await this.runGit(
-            ['-C', project.repoPath, 'diff', '--unified=2', range],
-            { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
-          ).catch(() => null);
+          const diffRes = await this.readBoundedGitDiff(project.repoPath, diffRange, signal).catch(
+            (err: unknown) => {
+              if (signal.aborted || this.disposed) throw err;
+              warnings.push('获取变更 Diff 失败，AI 审阅将仅基于提交摘要分析');
+              return null;
+            },
+          );
           if (diffRes) {
-            diffText = diffRes.stdout.slice(0, MAX_DIFF_CHARS_FOR_AI);
+            diffText = diffRes.stdout;
+            if (diffRes.truncated) {
+              warnings.push('变更 Diff 超过 48 KB 上限，已排除锁文件并截断后交由 AI 审阅');
+            }
           }
         }
       } else if (!project.lastSyncedCommit) {
@@ -859,7 +1220,10 @@ export class MaintenanceSyncService {
             remoteRef,
           ],
           { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
-        ).catch(() => ({ stdout: '', stderr: '' }));
+        ).catch((err: unknown) => {
+          if (signal.aborted || this.disposed) throw err;
+          return { stdout: '', stderr: '' };
+        });
         commits = parseGitLogWithFiles(recentLog.stdout);
       }
 
@@ -867,10 +1231,14 @@ export class MaintenanceSyncService {
         const treeRes = await this.runGit(
           ['-C', project.repoPath, 'ls-tree', '-r', '--name-only', remoteRef],
           { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
-        ).catch(() => ({ stdout: '', stderr: '' }));
+        ).catch((err: unknown) => {
+          if (signal.aborted || this.disposed) throw err;
+          return { stdout: '', stderr: '' };
+        });
         fileTreeSummary = treeRes.stdout.split(/\r?\n/).slice(0, 400).join('\n');
       }
 
+      assertNotAborted();
       commitsScanned = commits.length;
 
       // Stage 2: Check active items for suspected fixes (never delete or auto-close) + Tracker conflict scan
@@ -893,9 +1261,7 @@ export class MaintenanceSyncService {
         }
       }
 
-      if (signal.aborted) {
-        throw new Error('Aborted');
-      }
+      assertNotAborted();
 
       const tracker = this.createTrackerFn
         ? this.createTrackerFn(project)
@@ -910,6 +1276,7 @@ export class MaintenanceSyncService {
         teamKey: project.trackerTeamKey,
         signal,
       });
+      assertNotAborted();
       if (trackerResult.warning) {
         warnings.push(trackerResult.warning);
       }
@@ -941,9 +1308,7 @@ export class MaintenanceSyncService {
 
       let newlyAddedItems: MaintenanceItem[] = [];
       if (shouldRunAi && project.aiRunner !== 'none') {
-        if (signal.aborted) {
-          throw new Error('Aborted');
-        }
+        assertNotAborted();
         const prompt = buildMaintenanceReviewPrompt({
           project,
           mode,
@@ -961,12 +1326,15 @@ export class MaintenanceSyncService {
             timeoutMs: mode === 'deep' ? AI_DEEP_TIMEOUT_MS : AI_INCREMENTAL_TIMEOUT_MS,
             signal,
           });
-          const findings = extractAiFindingsFromStdout(
+          assertNotAborted();
+          const parsedFindings = parseAiFindingsFromStdout(
             aiOutput.stdout,
             mode === 'deep' ? 'deep_audit' : 'incremental_sync',
           );
-          if (findings.length > 0) {
-            const upserted = this.store.upsertSyncedFindings(project.id, findings);
+          if (parsedFindings.parseFailed) {
+            warnings.push('AI 审阅返回内容未能解析为有效 JSON 数组，本次未新增维护项');
+          } else if (parsedFindings.findings.length > 0) {
+            const upserted = this.store.upsertSyncedFindings(project.id, parsedFindings.findings);
             newlyAddedItems = upserted.addedItems;
             itemsAdded = upserted.addedItems.length;
             if (itemsAdded > 0 || upserted.updatedCount > 0) {
@@ -974,15 +1342,27 @@ export class MaintenanceSyncService {
             }
           }
         } catch (aiErr: unknown) {
-          if (signal.aborted) {
+          if (signal.aborted || this.disposed) {
             throw aiErr;
           }
-          const msg = aiErr instanceof Error ? aiErr.message : 'AI 审阅执行失败';
+          const baseMsg = aiErr instanceof Error ? aiErr.message : 'AI 审阅执行失败';
+          const rawStderr =
+            aiErr instanceof CliProcessError
+              ? aiErr.stderr
+              : typeof aiErr === 'object' &&
+                  aiErr !== null &&
+                  'stderr' in aiErr &&
+                  typeof aiErr.stderr === 'string'
+                ? aiErr.stderr
+                : '';
+          const stderrTail = sanitizeCliStderrTail(rawStderr);
+          const msg = stderrTail ? `${baseMsg}（${stderrTail}）` : baseMsg;
           warnings.push(`AI 审阅阶段跳过：${msg}`);
         }
       }
 
       // Stage 4: Persist sync run, update project status, emit events & DND-aware P0 notification
+      assertNotAborted();
       const nowIso = this.nowFn().toISOString();
       this.store.setProjectSyncState(project.id, {
         status: 'ok',
@@ -1030,7 +1410,7 @@ export class MaintenanceSyncService {
 
       return finished;
     } catch (err: unknown) {
-      const wasCanceled = signal.aborted;
+      const wasCanceled = signal.aborted || this.disposed;
       const errMessage = wasCanceled
         ? '同步已取消'
         : err instanceof Error

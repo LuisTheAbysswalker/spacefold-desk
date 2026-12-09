@@ -403,21 +403,27 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
     expect(recoveredCold[1]?._streamSeq).toBe(25);
   });
 
-  it('skips stale remote draft_updated while local debounce timer is active and flushes on switch', () => {
+  it('skips stale remote draft_updated while local debounce timer, in-flight save, or send is active and forwards baseSeq', async () => {
     vi.useFakeTimers();
-    const saveDraft = vi.fn(async () => ({ ok: true as const, pts: 1 }));
+    let resolveSave!: () => void;
+    const saveDraft = vi.fn(
+      () =>
+        new Promise<{ ok: true; pts: number }>((resolve) => {
+          resolveSave = () => resolve({ ok: true, pts: 1 });
+        }),
+    );
     const mockImApi = { saveDraft } as unknown as SpacefoldDeskImApi;
     const cache = createImComposerCache();
     const scope = chatScopeKey('assistant:main', null);
 
     cache.draftsByScope[scope] = { text: 'local typing', replyTo: null, attachments: [] };
-    schedulePersistImDraft(mockImApi, cache, 'assistant:main', null);
+    schedulePersistImDraft(mockImApi, cache, 'assistant:main', null, 5);
 
     // Remote draft arrives while local debounce is still pending -> MUST NOT overwrite
     applyRemoteImDraftUpdate(cache, 'assistant:main', null, 'stale remote draft');
     expect(getDraftEntry(cache, scope).text).toBe('local typing');
 
-    // Flushing immediately persists local text and clears timer
+    // Flushing immediately persists local text with baseSeq and clears timer
     flushPendingImDraft(mockImApi, cache, 'assistant:main', null);
     expect(saveDraft).toHaveBeenCalledTimes(1);
     expect(saveDraft).toHaveBeenCalledWith({
@@ -425,9 +431,25 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
       topicId: undefined,
       text: 'local typing',
       replyToId: null,
+      baseSeq: 5,
     });
 
-    // Now that debounce timer is cleared, remote updates apply cleanly
+    // While saveDraft is still in-flight (inFlightDraftSaves > 0), remote echo MUST NOT clobber
+    applyRemoteImDraftUpdate(cache, 'assistant:main', null, 'in-flight remote race');
+    expect(getDraftEntry(cache, scope).text).toBe('local typing');
+
+    // Settle in-flight save -> now remote updates apply cleanly
+    resolveSave();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While sendingScopes has the scope, remote updates MUST NOT clobber
+    cache.sendingScopes.add(scope);
+    applyRemoteImDraftUpdate(cache, 'assistant:main', null, 'sending race');
+    expect(getDraftEntry(cache, scope).text).toBe('local typing');
+    cache.sendingScopes.delete(scope);
+
+    // Now that debounce timer, in-flight save, and send lock are all clear, remote updates apply
     applyRemoteImDraftUpdate(cache, 'assistant:main', null, 'synced from mobile');
     expect(getDraftEntry(cache, scope).text).toBe('synced from mobile');
   });
@@ -456,17 +478,28 @@ describe('im-ui-utils: SSE/HTTP ordering race & draft sync invariants', () => {
     });
   });
 
-  it('hydrates and consumes early-arriving buffered reactions cleanly without overwriting canonical state', () => {
+  it('hydrates and consumes early-arriving buffered reactions cleanly honoring queued < working < done/error monotonicity', () => {
     const pending = new Map<string, LocalImReactionState>();
     bufferPendingReaction(pending, 'm-early', 'working');
+    // Lower-rank queued reaction must NOT regress buffered working state
+    bufferPendingReaction(pending, 'm-early', 'queued');
 
     const hydrated = hydratePendingReaction(
-      makeMessage({ id: 'm-early', senderRole: 'user', reactionState: null }),
+      makeMessage({ id: 'm-early', senderRole: 'user', reactionState: 'queued' }),
       pending,
     );
     expect(hydrated.reactionState).toBe('working');
     expect(pending.has('m-early')).toBe(false);
 
+    // Higher-rank buffered 'done' upgrades canonical 'working'
+    bufferPendingReaction(pending, 'm-upgrade', 'done');
+    const upgraded = hydratePendingReaction(
+      makeMessage({ id: 'm-upgrade', senderRole: 'user', reactionState: 'working' }),
+      pending,
+    );
+    expect(upgraded.reactionState).toBe('done');
+
+    // Lower-rank buffered 'queued' never downgrades canonical 'done'
     bufferPendingReaction(pending, 'm-canonical', 'queued');
     const keptCanonical = hydratePendingReaction(
       makeMessage({ id: 'm-canonical', senderRole: 'user', reactionState: 'done' }),
@@ -536,16 +569,24 @@ describe('ImMarkdownContent', () => {
     expect(formatImPlainPreview('**标题** `code` [link](https://a.com)')).toBe('标题 code link');
   });
 
-  it('preserves live reactionState during HTTP 200 reconciliation and stabilizes partial streaming markdown', () => {
+  it('preserves live reactionState during HTTP 200 reconciliation, allows canonical null clear on updates, and stabilizes partial streaming markdown', () => {
     const withLiveReaction: ImDisplayMessage[] = [
       makeMessage({ id: 'm-1', seq: 1, senderRole: 'user', reactionState: 'working' }),
     ];
-    // Stale HTTP 200 returns reactionState: null -> must NOT clobber live 'working' reaction
-    const reconciled = reconcileCanonicalMessage(
+    // Stale HTTP 200 / message_created returns reactionState: null -> preserveLiveReaction keeps live 'working'
+    const reconciledHttp200 = reconcileCanonicalMessage(
+      withLiveReaction,
+      makeMessage({ id: 'm-1', seq: 1, senderRole: 'user', reactionState: null }),
+      { preserveLiveReaction: true },
+    );
+    expect(reconciledHttp200[0]?.reactionState).toBe('working');
+
+    // Canonical getMessages / message_updated with explicit reactionState: null clears stale reaction
+    const clearedCanonical = reconcileCanonicalMessage(
       withLiveReaction,
       makeMessage({ id: 'm-1', seq: 1, senderRole: 'user', reactionState: null }),
     );
-    expect(reconciled[0]?.reactionState).toBe('working');
+    expect(clearedCanonical[0]?.reactionState).toBeNull();
 
     expect(stabilizeStreamingMarkdown('正在分析 **核心架构')).toBe('正在分析 **核心架构**');
     expect(stabilizeStreamingMarkdown('执行 `pnpm build')).toBe('执行 `pnpm build`');

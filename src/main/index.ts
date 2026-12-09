@@ -68,7 +68,13 @@ function bootstrapMainProcess(): void {
     windowTray.showAndFocusWindow();
   });
 
+  let quitCleanupStarted = false;
+  let quitCleanupDone = false;
+
   app.whenReady().then(async () => {
+    if (quitCleanupStarted || quitCleanupDone) {
+      return;
+    }
     // Deny all web permission requests (camera/mic/geolocation/notifications/etc.) by default
     session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false);
@@ -83,6 +89,9 @@ function bootstrapMainProcess(): void {
     container = activeContainer;
 
     const prefs = await activeContainer.preferencesStore.load();
+    if (activeContainer.isDisposed || quitCleanupStarted || quitCleanupDone) {
+      return;
+    }
     activeContainer.initCoreServices(prefs);
     activeContainer.registerLocalImMediaProtocol();
     registerAllIpcHandlers(activeContainer);
@@ -122,8 +131,12 @@ function bootstrapMainProcess(): void {
       }
     }
 
-    powerMonitor.on('resume', () => {
+    const onSystemResume = (): void => {
       activeContainer.handleSystemResume();
+    };
+    powerMonitor.on('resume', onSystemResume);
+    activeContainer.registerCleanupHook(() => {
+      powerMonitor.removeListener('resume', onSystemResume);
     });
 
     activeContainer.startMobileCompanionIfEnabled();
@@ -133,7 +146,9 @@ function bootstrapMainProcess(): void {
     void activeContainer
       .initSlackRuntime(false)
       .then(() => {
-        activeContainer.startSlackListener();
+        if (!activeContainer.isDisposed) {
+          activeContainer.startSlackListener();
+        }
       })
       .catch(() => undefined);
   });
@@ -142,8 +157,6 @@ function bootstrapMainProcess(): void {
     windowTray.showAndFocusWindow();
   });
 
-  let quitCleanupStarted = false;
-  let quitCleanupDone = false;
   app.on('before-quit', (event) => {
     windowTray.setQuitting(true);
     if (quitCleanupDone) {
@@ -160,7 +173,7 @@ function bootstrapMainProcess(): void {
     }
     quitCleanupStarted = true;
     void active
-      .cleanupResourcesAsync(2000)
+      .cleanupResourcesAsync(3000)
       .catch(() => undefined)
       .finally(() => {
         quitCleanupDone = true;

@@ -45,6 +45,7 @@ export interface ImMessageStreamProps {
   readonly hasMore: boolean;
   readonly isActive?: boolean;
   readonly actionBusy: boolean;
+  readonly stopBusy?: boolean;
   readonly composerDisabled: boolean;
   readonly highlightedMessageId: string | null;
   readonly highlightNonce: number;
@@ -68,7 +69,7 @@ export interface ImMessageStreamProps {
     effort: LocalImEffort,
   ) => void;
   readonly onRetryAction: (message: LocalImMessage, retryKey: string) => void;
-  readonly onStopRun: () => void;
+  readonly onStopRun: (chatId: string, topicId: string | null) => void;
   readonly onQuickPrompt: (prompt: string) => void;
 }
 
@@ -88,6 +89,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   hasMore,
   isActive = true,
   actionBusy,
+  stopBusy = false,
   composerDisabled,
   highlightedMessageId,
   highlightNonce,
@@ -505,6 +507,7 @@ export const ImMessageStream = memo(function ImMessageStream({
                 isActive={isActive}
                 highlighted={highlightedMessageId === msg.id}
                 actionBusy={interactive ? actionBusy : false}
+                stopBusy={interactive ? stopBusy : false}
                 imageCacheRef={imageCacheRef}
                 onOpenContextMenu={handleOpenMessageContextMenu}
                 onJumpToMessage={onJumpToMessage}

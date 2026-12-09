@@ -13,11 +13,19 @@ import type {
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import type { StatusTone } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
-import { chatScopeKey, getDraftEntry, notifyImComposerCache, type ImComposerCache } from './im-ui-utils';
+import {
+  cancelPendingImDraft,
+  chatScopeKey,
+  getDraftEntry,
+  notifyImComposerCache,
+  schedulePersistImDraft,
+  type ImComposerCache,
+} from './im-ui-utils';
 
 export interface UseImViewActionsOptions {
   readonly api: SpacefoldDeskApi;
   readonly activeFolder: LocalImFolder;
+  readonly chats: readonly LocalImChat[];
   readonly selectedChat: LocalImChat | null;
   readonly selectedChatId: string | null;
   readonly selectedTopic: LocalImTopic | null;
@@ -48,6 +56,7 @@ export interface UseImViewActionsOptions {
 export function useImViewActions({
   api,
   activeFolder,
+  chats,
   selectedChat,
   selectedChatId,
   selectedTopic,
@@ -66,6 +75,8 @@ export function useImViewActions({
 }: UseImViewActionsOptions) {
   const activeFolderRef = useRef(activeFolder);
   activeFolderRef.current = activeFolder;
+  const chatsRef = useRef(chats);
+  chatsRef.current = chats;
   const selectedChatRef = useRef(selectedChat);
   selectedChatRef.current = selectedChat;
   const selectedChatIdRef = useRef(selectedChatId);
@@ -161,15 +172,22 @@ export function useImViewActions({
     [handleSendAction],
   );
 
-  const handleStopRun = useCallback((): void => {
-    const chatId = selectedChatIdRef.current;
-    if (!chatId) return;
-    void handleSendAction(
-      chatId,
-      { type: 'stop', topicId: selectedTopicIdRef.current ?? undefined },
-      '已发送停止指令',
-    );
-  }, [handleSendAction]);
+  const handleStopRun = useCallback(
+    (explicitChatId?: string, explicitTopicId?: string | null): void => {
+      const chatId = explicitChatId ?? selectedChatIdRef.current;
+      if (!chatId) return;
+      const resolvedTopicId =
+        explicitChatId !== undefined
+          ? explicitTopicId ?? undefined
+          : selectedTopicIdRef.current ?? undefined;
+      void handleSendAction(
+        chatId,
+        { type: 'stop', topicId: resolvedTopicId },
+        '已发送停止指令',
+      );
+    },
+    [handleSendAction],
+  );
 
   const handleApprovalDecision = useCallback(
     (message: LocalImMessage, approved: boolean): void => {
@@ -279,19 +297,22 @@ export function useImViewActions({
       const targetChatId = 'assistant:main';
       const targetScope = chatScopeKey(targetChatId, null);
       const cache = composerCacheRef.current;
+      cancelPendingImDraft(cache, targetScope);
       const cur = getDraftEntry(cache, targetScope);
       cache.draftsByScope = {
         ...cache.draftsByScope,
         [targetScope]: { ...cur, text: prompt, replyTo: null },
       };
       notifyImComposerCache(cache);
+      const targetChat = chatsRef.current.find((c) => c.id === targetChatId);
+      schedulePersistImDraft(api.im, cache, targetChatId, null, targetChat?.lastSeq);
       if (activeFolderRef.current === 'channels') {
         setActiveFolder('all');
       }
       void handleSelectChat(targetChatId);
       onNotify('已带入上下文切换至「主助手」，可直接编辑或回车发送', 'emerald');
     },
-    [composerCacheRef, handleSelectChat, onNotify, setActiveFolder],
+    [api.im, composerCacheRef, handleSelectChat, onNotify, setActiveFolder],
   );
 
   return {

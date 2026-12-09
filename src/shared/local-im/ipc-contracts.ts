@@ -162,13 +162,13 @@ export type LocalImPatchTopicInput = z.infer<typeof LocalImPatchTopicInputSchema
 
 export const LocalImGetSessionInputSchema = z.object({
   chatId: LocalImIdSchema,
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
 });
 export type LocalImGetSessionInput = z.infer<typeof LocalImGetSessionInputSchema>;
 
 export const LocalImGetMessagesInputSchema = z.object({
   chatId: LocalImIdSchema,
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
   beforeSeq: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(200).optional(),
 });
@@ -176,9 +176,9 @@ export type LocalImGetMessagesInput = z.infer<typeof LocalImGetMessagesInputSche
 
 export const LocalImSendMessageBodySchema = z.object({
   text: z.string().max(64 * 1024),
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
   clientMsgId: z.string().trim().min(1).max(128),
-  replyToId: LocalImIdSchema.optional(),
+  replyToId: LocalImIdSchema.nullable().optional(),
   attachmentIds: z.array(LocalImIdSchema).max(20).optional(),
 });
 export type LocalImSendMessageBody = z.infer<typeof LocalImSendMessageBodySchema>;
@@ -192,38 +192,38 @@ export const LocalImActionPayloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('approval'),
     approved: z.boolean(),
-    messageId: LocalImIdSchema.optional(),
-    topicId: LocalImIdSchema.optional(),
+    messageId: LocalImIdSchema.nullable().optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('model_select'),
     backend: LocalImBackendSchema,
     model: z.string().trim().min(1).max(128).optional(),
     switchBackend: z.boolean().optional(),
-    messageId: LocalImIdSchema.optional(),
-    topicId: LocalImIdSchema.optional(),
+    messageId: LocalImIdSchema.nullable().optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('effort_select'),
     backend: LocalImBackendSchema,
     effort: LocalImEffortSchema.optional(),
-    messageId: LocalImIdSchema.optional(),
+    messageId: LocalImIdSchema.nullable().optional(),
     fromModelPanel: z.boolean().optional(),
-    topicId: LocalImIdSchema.optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('stop'),
-    topicId: LocalImIdSchema.optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('retry'),
     retryKey: z.string().trim().min(1).max(128),
-    topicId: LocalImIdSchema.optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal('workspace_set'),
     workspacePath: z.string().trim().min(1).max(1024),
-    topicId: LocalImIdSchema.optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
   }),
 ]);
 export type LocalImActionPayload = z.infer<typeof LocalImActionPayloadSchema>;
@@ -235,7 +235,7 @@ export const LocalImActionInputSchema = z.object({
 export type LocalImActionInput = z.infer<typeof LocalImActionInputSchema>;
 
 export const LocalImMarkReadBodySchema = z.object({
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
   readSeq: z.number().int().nonnegative(),
 });
 export type LocalImMarkReadBody = z.infer<typeof LocalImMarkReadBodySchema>;
@@ -246,9 +246,10 @@ export const LocalImMarkReadInputSchema = LocalImMarkReadBodySchema.extend({
 export type LocalImMarkReadInput = z.infer<typeof LocalImMarkReadInputSchema>;
 
 export const LocalImSaveDraftBodySchema = z.object({
-  topicId: LocalImIdSchema.optional(),
+  topicId: LocalImIdSchema.nullable().optional(),
   text: z.string().max(16 * 1024),
   replyToId: LocalImIdSchema.nullable().optional(),
+  baseSeq: z.number().int().nonnegative().optional(),
 });
 export type LocalImSaveDraftBody = z.infer<typeof LocalImSaveDraftBodySchema>;
 
@@ -271,7 +272,7 @@ export type LocalImUploadAttachmentInput = z.infer<typeof LocalImUploadAttachmen
 
 export const LocalImSearchInputSchema = z.object({
   q: z.string().trim().min(1, '搜索关键词不能为空').max(256),
-  chatId: LocalImIdSchema.optional(),
+  chatId: LocalImIdSchema.nullable().optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
 export type LocalImSearchInput = z.infer<typeof LocalImSearchInputSchema>;

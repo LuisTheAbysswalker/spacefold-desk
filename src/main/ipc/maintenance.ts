@@ -1,7 +1,8 @@
 import { dialog, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, extname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
@@ -38,6 +39,7 @@ import {
   type ProjectSummary,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
+import { buildEnrichedEnv } from '../services/env-utils';
 import { isPathInsideRoot } from '../services/safe-file-preview';
 import { handleTrustedIpc } from './origin-guard';
 
@@ -45,6 +47,39 @@ const execFileAsync = promisify(execFile);
 
 const GIT_DETECT_TIMEOUT_MS = 5_000;
 const MAX_IMPORT_JSON_FILE_BYTES = 5 * 1024 * 1024;
+const DELETE_SYNC_DRAIN_TIMEOUT_MS = 2_000;
+const POTENTIALLY_EXECUTABLE_EXTENSIONS = new Set([
+  '.command',
+  '.tool',
+  '.scpt',
+  '.workflow',
+  '.terminal',
+  '.dmg',
+  '.pkg',
+  '.sh',
+]);
+
+export function isPotentiallyExecutableRepoFile(filePath: string, mode: number): boolean {
+  if ((mode & 0o111) !== 0) {
+    return true;
+  }
+  return POTENTIALLY_EXECUTABLE_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+async function waitBounded(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    timer.unref();
+  });
+  try {
+    await Promise.race([promise.catch(() => undefined), deadline]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 function stripLineFragment(rawFilePath: string): string {
   let cleaned = rawFilePath.trim();
@@ -64,7 +99,11 @@ export async function resolveRepoFileForOpen(
   repoPath: string,
   rawFilePath: string,
 ): Promise<
-  | { readonly ok: true; readonly targetReal: string }
+  | {
+      readonly ok: true;
+      readonly targetReal: string;
+      readonly isPotentiallyExecutable: boolean;
+    }
   | { readonly ok: false; readonly message: string }
 > {
   if (/[\0\r\n]/.test(rawFilePath)) {
@@ -108,12 +147,21 @@ export async function resolveRepoFileForOpen(
     return { ok: false, message: '目标不是常规文件' };
   }
 
-  return { ok: true, targetReal };
+  return {
+    ok: true,
+    targetReal,
+    isPotentiallyExecutable: isPotentiallyExecutableRepoFile(targetReal, info.mode),
+  };
 }
 
 async function runGitDetect(repoPath: string, args: readonly string[]): Promise<string | null> {
   try {
     const res = await execFileAsync('git', ['-C', repoPath, ...args], {
+      env: buildEnrichedEnv(homedir(), {
+        stripSecrets: true,
+        preserveKeys: [],
+        extra: { GIT_TERMINAL_PROMPT: '0' },
+      }),
       timeout: GIT_DETECT_TIMEOUT_MS,
       maxBuffer: 256 * 1024,
       encoding: 'utf8',
@@ -316,7 +364,11 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       if (!parsed.success) {
         return { ok: false, message: '项目 ID 无效' };
       }
-      getSync()?.cancelSync(parsed.data);
+      const sync = getSync();
+      if (sync) {
+        sync.cancelSync(parsed.data);
+        await waitBounded(sync.waitForSync(parsed.data), DELETE_SYNC_DRAIN_TIMEOUT_MS);
+      }
       const deleted = store.deleteProject(parsed.data);
       if (!deleted) {
         return { ok: false, message: '项目不存在或已被删除' };
@@ -817,7 +869,7 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       if (!resolved.ok) {
         return resolved;
       }
-      if (parsed.data.reveal) {
+      if (parsed.data.reveal || resolved.isPotentiallyExecutable) {
         shell.showItemInFolder(resolved.targetReal);
         return { ok: true };
       }

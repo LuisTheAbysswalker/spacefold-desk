@@ -399,4 +399,295 @@ describe('LinearOAuthService (OAuth 2.1 DCR + PKCE & Dual-Transport GraphQL/MCP)
     }
     expect(browserOpened).toBe(false);
   });
+
+  it('fails closed on fetchActiveTeamIssues when disconnected or empty teamKey, and handles expired/401/missing-expires_in tokens', async () => {
+    let nowMs = 1_700_000_000_000;
+    let refreshMode: 'missing_expires' | 'unauthorized' = 'missing_expires';
+    const seenRedirectModes: Array<RequestRedirect | undefined> = [];
+
+    const mockFetch: FetchLike = async (input, init) => {
+      seenRedirectModes.push(init?.redirect);
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('oauth-authorization-server')) {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+        });
+      }
+      if (url.endsWith('/register')) {
+        return makeJsonResponse(201, { client_id: 'cid_edge' });
+      }
+      if (url.endsWith('/token')) {
+        const body = String(init?.body ?? '');
+        if (body.includes('grant_type=authorization_code')) {
+          return makeJsonResponse(200, {
+            access_token: 'lin_tok_v1',
+            refresh_token: 'lin_ref_v1',
+            expires_in: 120,
+          });
+        }
+        if (refreshMode === 'missing_expires') {
+          return makeJsonResponse(200, {
+            access_token: 'lin_tok_v2',
+            refresh_token: 'lin_ref_v2',
+            // intentionally omit expires_in
+          });
+        }
+        return makeJsonResponse(401, { error: 'invalid_grant' });
+      }
+      if (url === 'https://api.linear.app/graphql') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+        if (body.query?.includes('viewer')) {
+          return makeJsonResponse(200, {
+            data: {
+              viewer: { name: 'Lu', email: 'lu@example.com' },
+              organization: { name: 'Spacefold' },
+              teams: { nodes: [{ id: 't1', key: 'ENG', name: 'Engineering' }] },
+            },
+          });
+        }
+        return makeJsonResponse(200, { data: { issues: { nodes: [] } } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const callbackFetches: Array<Promise<Response>> = [];
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+      openExternalUrl: (authUrl) => {
+        const parsed = new URL(authUrl);
+        callbackFetches.push(
+          fetch(
+            `${parsed.searchParams.get('redirect_uri')}?code=ok&state=${encodeURIComponent(
+              parsed.searchParams.get('state')!,
+            )}`,
+          ),
+        );
+      },
+    });
+
+    // Disconnected -> fail closed (ok: false) so conflictNotes are never wiped
+    const disconnectedIssues = await service.fetchActiveTeamIssues('ENG', new AbortController().signal);
+    expect(disconnectedIssues.ok).toBe(false);
+
+    // Login
+    const loginRes = await service.startOAuthLogin();
+    await (await callbackFetches[0])?.text();
+    expect(loginRes.ok).toBe(true);
+    // All fetch calls must use redirect: 'manual'
+    expect(seenRedirectModes.every((r) => r === 'manual')).toBe(true);
+
+    // Empty teamKey -> fail closed (ok: false)
+    const emptyTeamRes = await service.fetchActiveTeamIssues('   ', new AbortController().signal);
+    expect(emptyTeamRes.ok).toBe(false);
+
+    // Refresh omitting expires_in must clear expiresAtMs to null (not keep expired timestamp)
+    nowMs += 200_000;
+    const afterRefresh = await service.fetchActiveTeamIssues('ENG', new AbortController().signal);
+    expect(afterRefresh.ok).toBe(true);
+    const statusAfterRefresh = await service.getAuthStatus();
+    expect(statusAfterRefresh.connected).toBe(true);
+    expect(statusAfterRefresh.expiresAt).toBeNull();
+
+    // Force an expired OAuth credential with NO refreshToken -> reports connected: false
+    const expiredOnlyPayload = JSON.stringify({
+      version: 1,
+      clientId: 'cid_edge',
+      tokenEndpoint: 'https://mcp.linear.app/token',
+      accessToken: 'lin_dead',
+      refreshToken: null,
+      expiresAtMs: nowMs - 1_000,
+      transportHint: 'graphql',
+      viewerName: 'Lu',
+      viewerEmail: 'lu@example.com',
+      organizationName: 'Spacefold',
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+    const { writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    await writeFile(
+      join(tempDir, 'maintenance-linear-oauth.enc'),
+      safeStorage.encryptString(expiredOnlyPayload),
+    );
+    expect((await service.getAuthStatus()).connected).toBe(false);
+    expect((await service.fetchActiveTeamIssues('ENG', new AbortController().signal)).ok).toBe(false);
+
+    // Expired credential with refreshToken returning HTTP 401 -> clears dead OAuth credential
+    const deadRefreshPayload = JSON.stringify({
+      version: 1,
+      clientId: 'cid_edge',
+      tokenEndpoint: 'https://mcp.linear.app/token',
+      accessToken: 'lin_dead2',
+      refreshToken: 'lin_ref_revoked',
+      expiresAtMs: nowMs - 1_000,
+      transportHint: 'graphql',
+      viewerName: 'Lu',
+      viewerEmail: 'lu@example.com',
+      organizationName: 'Spacefold',
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+    await writeFile(
+      join(tempDir, 'maintenance-linear-oauth.enc'),
+      safeStorage.encryptString(deadRefreshPayload),
+    );
+    refreshMode = 'unauthorized';
+    const failRefreshRes = await service.fetchActiveTeamIssues('ENG', new AbortController().signal);
+    expect(failRefreshRes.ok).toBe(false);
+    expect((await service.getAuthStatus()).connected).toBe(false);
+  });
+
+  it('prevents disconnect race from resurrecting stale OAuth credentials and hardens loopback callback validation', async () => {
+    let nowMs = 1_700_000_000_000;
+    let releaseTokenExchange!: () => void;
+    const tokenExchangeStarted = new Promise<void>((resolve) => {
+      releaseTokenExchange = resolve;
+    });
+    let allowTokenExchange!: () => void;
+    const waitTokenExchange = new Promise<void>((resolve) => {
+      allowTokenExchange = resolve;
+    });
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('oauth-authorization-server')) {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+        });
+      }
+      if (url.endsWith('/register')) {
+        return makeJsonResponse(201, { client_id: 'cid_harden' });
+      }
+      if (url.endsWith('/token')) {
+        releaseTokenExchange();
+        await waitTokenExchange;
+        return makeJsonResponse(200, {
+          access_token: 'lin_tok_race',
+          refresh_token: 'lin_ref_race',
+          expires_in: 3600,
+        });
+      }
+      if (url === 'https://api.linear.app/graphql') {
+        return makeJsonResponse(200, {
+          data: {
+            viewer: { name: 'Lu', email: 'lu@example.com' },
+            organization: { name: 'Spacefold' },
+            teams: { nodes: [] },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    let capturedRedirectUri = '';
+    let capturedState = '';
+    let releaseAuthUrl!: () => void;
+    const authUrlReady = new Promise<void>((resolve) => {
+      releaseAuthUrl = resolve;
+    });
+
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+      openExternalUrl: (authUrl) => {
+        const parsed = new URL(authUrl);
+        capturedRedirectUri = parsed.searchParams.get('redirect_uri') ?? '';
+        capturedState = parsed.searchParams.get('state') ?? '';
+        releaseAuthUrl();
+      },
+    });
+
+    // 0. Spoofed ?error=access_denied with wrong state MUST fail on state check (NOT canceled: true!)
+    const spoofService = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+      openExternalUrl: (authUrl) => {
+        const parsed = new URL(authUrl);
+        void fetch(`${parsed.searchParams.get('redirect_uri')}?error=access_denied&state=wrong_state`);
+      },
+    });
+    const spoofRes = await spoofService.startOAuthLogin();
+    expect(spoofRes.ok).toBe(false);
+    if (!spoofRes.ok) {
+      expect(spoofRes.message).toContain('state');
+      expect(spoofRes.canceled).not.toBe(true);
+    }
+
+    const loginPromise = service.startOAuthLogin();
+    await authUrlReady;
+
+    // 1. POST to callback must be rejected with 405 and keep pendingOAuth active
+    const postRes = await fetch(capturedRedirectUri, { method: 'POST' });
+    expect(postRes.status).toBe(405);
+    expect((await service.getAuthStatus()).pendingOAuth).toBe(true);
+
+    // 2. Valid callback arrives -> token exchange starts, pendingOAuth stays true until persisted!
+    const validCbPromise = fetch(
+      `${capturedRedirectUri}?code=good_code&state=${encodeURIComponent(capturedState)}`,
+    );
+    await tokenExchangeStarted;
+    expect((await service.getAuthStatus()).pendingOAuth).toBe(true);
+
+    // Complete token exchange + login
+    allowTokenExchange();
+    const cbRes = await validCbPromise;
+    expect(cbRes.status).toBe(200);
+    await cbRes.text();
+    const loginRes = await loginPromise;
+    expect(loginRes.ok).toBe(true);
+    expect((await service.getAuthStatus()).pendingOAuth).toBe(false);
+
+    // 4. Concurrent disconnect() during refresh must NOT resurrect deleted OAuth record
+    nowMs += 3_550_000;
+    let releaseRefresh!: () => void;
+    const refreshEntered = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let allowRefresh!: () => void;
+    const waitRefresh = new Promise<void>((resolve) => {
+      allowRefresh = resolve;
+    });
+
+    const raceService = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      now: () => nowMs,
+      openExternalUrl: () => undefined,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/token')) {
+          releaseRefresh();
+          await waitRefresh;
+          return makeJsonResponse(200, {
+            access_token: 'lin_tok_stale_resurrect',
+            refresh_token: 'lin_ref_stale',
+            expires_in: 3600,
+          });
+        }
+        return makeJsonResponse(200, { data: { issues: { nodes: [] } } });
+      },
+    });
+
+    const fetchPromise = raceService.fetchActiveTeamIssues('ENG', new AbortController().signal);
+    await refreshEntered;
+    await raceService.disconnect();
+    allowRefresh();
+    await fetchPromise;
+
+    // Credential MUST stay disconnected (not resurrected by stale refresh write)
+    expect((await raceService.getAuthStatus()).connected).toBe(false);
+  });
 });

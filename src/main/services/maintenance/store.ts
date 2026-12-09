@@ -28,6 +28,7 @@ import {
   type MaintenanceEffort,
   type MaintenanceItem,
   type MaintenanceItemStatus,
+  type MaintenanceMobileSnapshot,
   type MaintenancePatchItemInput,
   type MaintenancePriority,
   type MaintenanceProject,
@@ -119,6 +120,7 @@ const ProjectSummaryRowSchema = ProjectRowSchema.extend({
   today_count: z.number().int().nonnegative(),
   today_done_count: z.number().int().nonnegative(),
   suspected_fixed_count: z.number().int().nonnegative(),
+  p0_open_count: z.number().int().nonnegative(),
 });
 
 const ItemRowSchema = z.object({
@@ -235,6 +237,7 @@ export interface CreateSyncRunInput {
   readonly projectId: string;
   readonly mode: MaintenanceSyncMode;
   readonly fromCommit: string | null;
+  readonly startedAt?: string;
 }
 
 export interface FinishSyncRunInput {
@@ -340,6 +343,7 @@ function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): Proj
     todayCount: row.today_count,
     todayDoneCount: row.today_done_count,
     suspectedFixedCount: row.suspected_fixed_count,
+    p0OpenCount: row.p0_open_count,
   };
 }
 
@@ -484,6 +488,12 @@ export class MaintenanceStore {
     this.initSchema();
   }
 
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error('MaintenanceStore is closed');
+    }
+  }
+
   private nowIso(): string {
     return this.nowFn().toISOString();
   }
@@ -503,6 +513,7 @@ export class MaintenanceStore {
   }
 
   private runInTransaction<T>(fn: () => T): T {
+    this.assertOpen();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
@@ -639,6 +650,7 @@ export class MaintenanceStore {
   // -------------------------------------------------------------------------
 
   listProjects(todayDate: string = this.getTodayDate()): ProjectSummary[] {
+    this.assertOpen();
     const stmt = this.db.prepare(`
       SELECT
         p.*,
@@ -649,7 +661,9 @@ export class MaintenanceStore {
         (SELECT COUNT(*) FROM maintenance_items i
           WHERE i.project_id = p.id AND i.today_date = ? AND i.status = 'done') AS today_done_count,
         (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count
+          WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count,
+        (SELECT COUNT(*) FROM maintenance_items i
+          WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.priority = 'P0') AS p0_open_count
       FROM maintenance_projects p
       ORDER BY p.created_at ASC
     `);
@@ -665,6 +679,7 @@ export class MaintenanceStore {
   }
 
   getProjectById(projectId: string): MaintenanceProject | null {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT * FROM maintenance_projects WHERE id = ?')
       .get(projectId);
@@ -677,6 +692,7 @@ export class MaintenanceStore {
     projectId: string,
     todayDate: string = this.getTodayDate(),
   ): ProjectSummary | null {
+    this.assertOpen();
     const row = this.db
       .prepare(`
         SELECT
@@ -688,7 +704,9 @@ export class MaintenanceStore {
           (SELECT COUNT(*) FROM maintenance_items i
             WHERE i.project_id = p.id AND i.today_date = ? AND i.status = 'done') AS today_done_count,
           (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count
+            WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count,
+          (SELECT COUNT(*) FROM maintenance_items i
+            WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.priority = 'P0') AS p0_open_count
         FROM maintenance_projects p
         WHERE p.id = ?
       `)
@@ -699,6 +717,7 @@ export class MaintenanceStore {
   }
 
   createProject(rawInput: MaintenanceCreateProjectInput): ProjectSummary {
+    this.assertOpen();
     const input = MaintenanceCreateProjectInputSchema.parse(rawInput);
     const now = this.nowIso();
     const id = `proj_${randomUUID().slice(0, 12)}`;
@@ -755,6 +774,7 @@ export class MaintenanceStore {
   }
 
   updateProject(rawInput: MaintenanceUpdateProjectInput): ProjectSummary | null {
+    this.assertOpen();
     const input = MaintenanceUpdateProjectInputSchema.parse(rawInput);
     const existing = this.getProjectById(input.projectId);
     if (!existing) {
@@ -819,6 +839,7 @@ export class MaintenanceStore {
   }
 
   deleteProject(projectId: string): boolean {
+    this.assertOpen();
     const result = this.db
       .prepare('DELETE FROM maintenance_projects WHERE id = ?')
       .run(projectId);
@@ -834,6 +855,7 @@ export class MaintenanceStore {
       readonly lastSyncedCommit?: string | null;
     },
   ): void {
+    this.assertOpen();
     const existing = this.getProjectById(projectId);
     if (!existing) return;
     const now = this.nowIso();
@@ -862,6 +884,7 @@ export class MaintenanceStore {
   // -------------------------------------------------------------------------
 
   getItemById(itemId: string): MaintenanceItem | null {
+    this.assertOpen();
     const row = this.db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(itemId);
     if (!row) return null;
     const parsed = ItemRowSchema.safeParse(row);
@@ -869,6 +892,7 @@ export class MaintenanceStore {
   }
 
   listItems(options?: { readonly projectId?: string | null }): MaintenanceItem[] {
+    this.assertOpen();
     const rows =
       options?.projectId !== undefined && options.projectId !== null
         ? this.db
@@ -888,6 +912,7 @@ export class MaintenanceStore {
   }
 
   listActiveProjectItems(projectId: string): MaintenanceItem[] {
+    this.assertOpen();
     const rows = this.db
       .prepare(`
         SELECT * FROM maintenance_items
@@ -902,6 +927,7 @@ export class MaintenanceStore {
     projectId: string | null = null,
     todayDate: string = this.getTodayDate(),
   ): MaintenanceItem[] {
+    this.assertOpen();
     const rows =
       projectId !== null
         ? this.db
@@ -925,6 +951,7 @@ export class MaintenanceStore {
     projectId: string | null = null,
     todayDate: string = this.getTodayDate(),
   ): MaintenanceItem[] {
+    this.assertOpen();
     const rows =
       projectId !== null
         ? this.db
@@ -950,6 +977,7 @@ export class MaintenanceStore {
   }
 
   listBacklogPreview(projectId: string | null = null, limit: number = 30): MaintenanceItem[] {
+    this.assertOpen();
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows =
       projectId !== null
@@ -992,6 +1020,7 @@ export class MaintenanceStore {
   }
 
   createItem(rawInput: MaintenanceCreateItemInput): MaintenanceItem {
+    this.assertOpen();
     const input = MaintenanceCreateItemInputSchema.parse(rawInput);
     const project = this.getProjectById(input.projectId);
     if (!project) {
@@ -1084,6 +1113,7 @@ export class MaintenanceStore {
   }
 
   patchItem(rawInput: MaintenancePatchItemInput): MaintenanceItem | null {
+    this.assertOpen();
     const input = MaintenancePatchItemInputSchema.parse(rawInput);
     const now = this.nowIso();
     const todayDateDefault = this.getTodayDate();
@@ -1234,6 +1264,7 @@ export class MaintenanceStore {
   }
 
   deleteItem(itemId: string): { readonly deleted: boolean; readonly projectId: string | null } {
+    this.assertOpen();
     const existing = this.getItemById(itemId);
     if (!existing) {
       return { deleted: false, projectId: null };
@@ -1243,6 +1274,7 @@ export class MaintenanceStore {
   }
 
   reorderTodayItems(input: MaintenanceReorderTodayInput): number {
+    this.assertOpen();
     const todayDate = input.todayDate ?? this.getTodayDate();
     const now = this.nowIso();
     return this.runInTransaction(() => {
@@ -1274,6 +1306,7 @@ export class MaintenanceStore {
   }
 
   applyCarryover(input: MaintenanceCarryoverInput): number {
+    this.assertOpen();
     const todayDate = input.todayDate ?? this.getTodayDate();
     const now = this.nowIso();
     const candidates = this.listCarryoverItems(input.projectId ?? null, todayDate);
@@ -1332,6 +1365,7 @@ export class MaintenanceStore {
     readonly updated: number;
     readonly skipped: number;
   } | { readonly ok: false; readonly message: string } {
+    this.assertOpen();
     const project = this.getProjectById(projectId);
     if (!project) {
       return { ok: false, message: '目标项目不存在' };
@@ -1541,6 +1575,7 @@ export class MaintenanceStore {
     projectId: string,
     candidates: readonly SyncedFindingCandidate[],
   ): UpsertSyncedFindingsResult {
+    this.assertOpen();
     const now = this.nowIso();
     return this.runInTransaction(() => {
       const addedItems: MaintenanceItem[] = [];
@@ -1635,6 +1670,7 @@ export class MaintenanceStore {
     resolutionCommit: string,
     resolutionNote: string,
   ): boolean {
+    this.assertOpen();
     const now = this.nowIso();
     const res = this.db
       .prepare(`
@@ -1655,6 +1691,7 @@ export class MaintenanceStore {
     externalIssueUrl?: string | null,
     prUrl?: string | null,
   ): void {
+    this.assertOpen();
     const now = this.nowIso();
     this.db
       .prepare(`
@@ -1675,8 +1712,9 @@ export class MaintenanceStore {
   }
 
   createSyncRun(input: CreateSyncRunInput): MaintenanceSyncRun {
+    this.assertOpen();
     const id = `run_${randomUUID().slice(0, 12)}`;
-    const startedAt = this.nowIso();
+    const startedAt = input.startedAt ?? this.nowIso();
     this.db
       .prepare(`
         INSERT INTO maintenance_sync_runs (
@@ -1693,6 +1731,7 @@ export class MaintenanceStore {
   }
 
   finishSyncRun(input: FinishSyncRunInput): MaintenanceSyncRun | null {
+    this.assertOpen();
     const finishedAt = this.nowIso();
     this.db
       .prepare(`
@@ -1730,6 +1769,7 @@ export class MaintenanceStore {
   }
 
   listSyncRuns(projectId: string, limit: number = 20): MaintenanceSyncRun[] {
+    this.assertOpen();
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const rows = this.db
       .prepare(`
@@ -1749,6 +1789,19 @@ export class MaintenanceStore {
     return runs;
   }
 
+  hasSyncRunSince(projectId: string, sinceIso: string): boolean {
+    this.assertOpen();
+    const row = this.db
+      .prepare(`
+        SELECT 1 AS hit
+        FROM maintenance_sync_runs
+        WHERE project_id = ? AND started_at >= ?
+        LIMIT 1
+      `)
+      .get(projectId, sinceIso);
+    return row !== undefined;
+  }
+
   // -------------------------------------------------------------------------
   // Snapshot & Standup Formatter (3 Universal Presets: compact | detailed | markdown)
   // -------------------------------------------------------------------------
@@ -1759,6 +1812,7 @@ export class MaintenanceStore {
     readonly syncActiveProjectIds?: readonly string[];
     readonly hasLinearApiKey?: boolean;
   } = {}): MaintenanceBoardSnapshot {
+    this.assertOpen();
     const todayDate = options.todayDate ?? this.getTodayDate();
     const projects = this.listProjects(todayDate);
     let selectedProjectId: string | null = options.projectId ?? null;
@@ -1787,11 +1841,43 @@ export class MaintenanceStore {
     };
   }
 
+  getMobileBoardSnapshot(options: {
+    readonly projectId?: string | null;
+    readonly todayDate?: string;
+    readonly syncActiveProjectIds?: readonly string[];
+  } = {}): Omit<MaintenanceMobileSnapshot, 'ok'> {
+    this.assertOpen();
+    const todayDate = options.todayDate ?? this.getTodayDate();
+    const projects = this.listProjects(todayDate);
+    let selectedProjectId: string | null = options.projectId ?? null;
+    if (
+      selectedProjectId !== null &&
+      !projects.some((project) => project.id === selectedProjectId)
+    ) {
+      selectedProjectId = null;
+    }
+
+    const todayItems = this.listTodayItems(selectedProjectId, todayDate);
+    const carryoverItems = this.listCarryoverItems(selectedProjectId, todayDate);
+    const backlogPreview = this.listBacklogPreview(selectedProjectId, 40);
+
+    return {
+      todayDate,
+      projects,
+      selectedProjectId,
+      todayItems,
+      carryoverItems,
+      backlogPreview,
+      syncActiveProjectIds: [...(options.syncActiveProjectIds ?? [])],
+    };
+  }
+
   formatStandupText(rawInput: MaintenanceStandupInput = {}): {
     readonly format: MaintenanceStandupFormat;
     readonly text: string;
     readonly itemCount: number;
   } {
+    this.assertOpen();
     const format = MaintenanceStandupFormatSchema.parse(rawInput.format ?? 'compact');
     const todayDate = rawInput.todayDate ?? this.getTodayDate();
     const projectId = rawInput.projectId ?? null;

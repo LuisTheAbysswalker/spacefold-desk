@@ -7,6 +7,7 @@ import {
 } from '../../../shared/constants';
 import type {
   MaintenanceAiRunner,
+  MaintenanceBoardSnapshot,
   MaintenanceCategory,
   MaintenanceEffort,
   MaintenanceItem,
@@ -247,6 +248,16 @@ export function sortBacklogItems(items: readonly MaintenanceItem[]): Maintenance
     }
     return b.updatedAt.localeCompare(a.updatedAt);
   });
+}
+
+export function computeAttentionBadgeCount(snapshot: MaintenanceBoardSnapshot | null): number {
+  if (!snapshot) {
+    return 0;
+  }
+  const suspected = snapshot.projects.reduce((acc, p) => acc + p.suspectedFixedCount, 0);
+  const p0Open = snapshot.projects.reduce((acc, p) => acc + (p.p0OpenCount ?? 0), 0);
+  const carryover = snapshot.carryoverItems.length;
+  return suspected + p0Open + carryover;
 }
 
 export interface MaintenanceHandoffPayload {

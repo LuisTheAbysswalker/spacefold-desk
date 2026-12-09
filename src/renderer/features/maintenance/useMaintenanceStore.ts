@@ -20,7 +20,11 @@ import type {
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import type { StatusTone } from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
-import { getLocalIsoDate, sortTodayItemsForDisplay } from './maintenance-ui-utils';
+import {
+  computeAttentionBadgeCount,
+  getLocalIsoDate,
+  sortTodayItemsForDisplay,
+} from './maintenance-ui-utils';
 
 export interface UseMaintenanceStoreOptions {
   readonly api: SpacefoldDeskApi;
@@ -65,6 +69,7 @@ function recomputeSnapshotDerived(
     let todayCount = 0;
     let todayDoneCount = 0;
     let suspectedFixedCount = 0;
+    let p0OpenCount = 0;
     for (const item of projItems) {
       if (item.status === 'backlog') backlogCount += 1;
       if (item.todayDate === todayDate) {
@@ -75,12 +80,13 @@ function recomputeSnapshotDerived(
           }
         }
       }
-      if (
-        item.resolutionHint === 'suspected_fixed' &&
-        item.status !== 'done' &&
-        item.status !== 'ignored'
-      ) {
-        suspectedFixedCount += 1;
+      if (item.status !== 'done' && item.status !== 'ignored') {
+        if (item.resolutionHint === 'suspected_fixed') {
+          suspectedFixedCount += 1;
+        }
+        if (item.priority === 'P0') {
+          p0OpenCount += 1;
+        }
       }
     }
     return {
@@ -89,6 +95,7 @@ function recomputeSnapshotDerived(
       todayCount,
       todayDoneCount,
       suspectedFixedCount,
+      p0OpenCount,
     };
   });
 
@@ -117,21 +124,6 @@ function replaceItemInList(
   return found ? next : [updated, ...next];
 }
 
-function computeAttentionBadgeCount(snapshot: MaintenanceBoardSnapshot | null): number {
-  if (!snapshot) {
-    return 0;
-  }
-  const suspected = snapshot.projects.reduce((acc, p) => acc + p.suspectedFixedCount, 0);
-  if (suspected > 0) {
-    return suspected;
-  }
-  const p0Open = snapshot.items.filter(
-    (item) =>
-      item.priority === 'P0' && item.status !== 'done' && item.status !== 'ignored',
-  ).length;
-  return p0Open;
-}
-
 export function useMaintenanceStore({
   api,
   isActive,
@@ -140,6 +132,7 @@ export function useMaintenanceStore({
 }: UseMaintenanceStoreOptions) {
   const [snapshot, setSnapshot] = useState<MaintenanceBoardSnapshot | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [switchingProject, setSwitchingProject] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -198,35 +191,45 @@ export function useMaintenanceStore({
   }, []);
 
   const refreshSnapshot = useCallback(
-    async (opts?: { readonly projectId?: string | null; readonly silent?: boolean }): Promise<void> => {
+    async (opts?: {
+      readonly projectId?: string | null;
+      readonly silent?: boolean;
+      readonly projectSwitch?: boolean;
+    }): Promise<boolean> => {
       const targetProjectId =
         opts && 'projectId' in opts ? opts.projectId : selectedProjectIdRef.current;
       const reqSeq = ++reqSeqRef.current;
       if (!opts?.silent && snapshotRef.current === null) {
         setLoading(true);
       }
+      if (opts?.projectSwitch) {
+        setSwitchingProject(true);
+      }
       try {
         const res = await api.maintenance.getSnapshot(
           targetProjectId ? { projectId: targetProjectId } : undefined,
         );
         if (!mountedRef.current || reqSeqRef.current !== reqSeq) {
-          return;
+          return false;
         }
         if (res.ok) {
           const { ok: _ok, ...snap } = res;
           applySnapshot(snap);
           setErrorBanner(null);
-        } else {
-          setErrorBanner(res.message);
+          return true;
         }
+        setErrorBanner(res.message);
+        return false;
       } catch (error: unknown) {
         if (!mountedRef.current || reqSeqRef.current !== reqSeq) {
-          return;
+          return false;
         }
         setErrorBanner(getErrorMessage(error, '加载维护看板数据失败'));
+        return false;
       } finally {
         if (mountedRef.current && reqSeqRef.current === reqSeq) {
           setLoading(false);
+          setSwitchingProject(false);
         }
       }
     },
@@ -272,6 +275,7 @@ export function useMaintenanceStore({
       }
       if (!isActiveRef.current) {
         pendingEventRefreshRef.current = true;
+        return;
       }
       void refreshSnapshot({ silent: true });
     });
@@ -280,12 +284,17 @@ export function useMaintenanceStore({
 
   const selectProject = useCallback(
     async (projectId: string): Promise<void> => {
-      if (projectId === selectedProjectIdRef.current) {
+      const prevTarget = selectedProjectIdRef.current;
+      if (projectId === prevTarget && snapshotRef.current?.selectedProjectId === projectId) {
         return;
       }
+      // Track target in ref for concurrent refreshes while deferring visible filter update
+      // until the new snapshot resolves (prevents flashing empty Backlog/Today panes)
       selectedProjectIdRef.current = projectId;
-      setSelectedProjectId(projectId);
-      await refreshSnapshot({ projectId, silent: true });
+      const ok = await refreshSnapshot({ projectId, silent: true, projectSwitch: true });
+      if (!ok && mountedRef.current && selectedProjectIdRef.current === projectId) {
+        selectedProjectIdRef.current = snapshotRef.current?.selectedProjectId ?? prevTarget;
+      }
     },
     [refreshSnapshot],
   );
@@ -951,12 +960,16 @@ export function useMaintenanceStore({
           return res.ok;
         }
         if (res.ok) {
-          if (selectedProjectIdRef.current === projectId) {
+          const deletedSelected = selectedProjectIdRef.current === projectId;
+          if (deletedSelected) {
             selectedProjectIdRef.current = null;
             setSelectedProjectId(null);
           }
           onNotifyRef.current(`已移除仓库「${projectName}」`, 'neutral');
-          await refreshSnapshot({ projectId: null, silent: true });
+          await refreshSnapshot({
+            projectId: deletedSelected ? null : selectedProjectIdRef.current,
+            silent: true,
+          });
           return true;
         }
         onNotifyRef.current(res.message || '移除仓库失败', 'crimson');
@@ -1126,9 +1139,14 @@ export function useMaintenanceStore({
 
   const cancelLinearOAuth = useCallback(async (): Promise<void> => {
     try {
-      await api.maintenance.cancelLinearOAuth();
-    } catch {
-      // Best-effort cancel
+      const res = await api.maintenance.cancelLinearOAuth();
+      if (!res.ok && mountedRef.current) {
+        onNotifyRef.current(res.message || '取消 Linear 授权失败', 'crimson');
+      }
+    } catch (error: unknown) {
+      if (mountedRef.current) {
+        onNotifyRef.current(getErrorMessage(error, '取消 Linear 授权失败'), 'crimson');
+      }
     }
   }, [api.maintenance]);
 
@@ -1262,6 +1280,7 @@ export function useMaintenanceStore({
   return {
     snapshot,
     loading,
+    switchingProject,
     errorBanner,
     dismissErrorBanner,
     selectedProject,

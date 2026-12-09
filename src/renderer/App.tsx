@@ -45,6 +45,7 @@ import { MobileBridgePopover } from './features/bridge/MobileBridgePopover';
 import { DevicesView } from './features/devices/DevicesView';
 import type { ImFocusTarget, ImHandoffRequest } from './features/im/LocalImView';
 import type { MaintenanceHandoffPayload } from './features/maintenance';
+import { computeAttentionBadgeCount } from './features/maintenance/maintenance-ui-utils';
 import type { SettingsSection } from './features/settings/SettingsView';
 import { useSshSessions } from './hooks/useSshSessions';
 
@@ -568,12 +569,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         setImConnected(imStatusRes.value.connected);
       }
       if (maintRes.status === 'fulfilled' && maintRes.value && maintRes.value.ok) {
-        const snap = maintRes.value;
-        const suspected = snap.projects.reduce((acc, p) => acc + p.suspectedFixedCount, 0);
-        const p0Open = snap.items.filter(
-          (i) => i.priority === 'P0' && i.status !== 'done' && i.status !== 'ignored',
-        ).length;
-        setMaintenanceBadgeCount(suspected > 0 ? suspected : p0Open);
+        setMaintenanceBadgeCount(computeAttentionBadgeCount(maintRes.value));
       }
     });
 

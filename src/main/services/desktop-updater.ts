@@ -38,6 +38,8 @@ const MAX_FULL_BYTES = 512 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const MANIFEST_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const EXEC_HELPER_TIMEOUT_MS = 120_000;
+const STALE_STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PROGRESS_THROTTLE_MS = 120;
 const EXPECTED_APP_NAME = 'Spacefold Desk.app';
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
@@ -410,6 +412,10 @@ while [ "$i" -lt 60 ]; do
   i=$((i + 1))
 done
 
+if kill -0 "$PARENT_PID" 2>/dev/null; then
+  exit 3
+fi
+
 if [ "$MODE" = "app_patch" ]; then
   RESOURCES_DIR="$TARGET_APP/Contents/Resources"
   LIVE_APP_DIR="$RESOURCES_DIR/app"
@@ -461,9 +467,15 @@ fi
 /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
 `;
 
+export interface ExecFileOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
 export type ExecFileFn = (
   file: string,
   args: readonly string[],
+  options?: ExecFileOptions,
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type SpawnDetachedHelperFn = (scriptPath: string, args: readonly string[]) => void;
@@ -518,8 +530,12 @@ export class DesktopUpdateService {
     this.fetchFn = options.fetchFn ?? fetch;
     this.execFileFn =
       options.execFileFn ??
-      (async (file, args) => {
-        const res = await execFileAsync(file, [...args], { maxBuffer: 16 * 1024 * 1024 });
+      (async (file, args, opts) => {
+        const res = await execFileAsync(file, [...args], {
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: opts?.timeoutMs ?? EXEC_HELPER_TIMEOUT_MS,
+          signal: opts?.signal,
+        });
         return { stdout: String(res.stdout), stderr: String(res.stderr) };
       });
     this.spawnDetachedFn =
@@ -739,6 +755,10 @@ export class DesktopUpdateService {
     if (this.installing) {
       return this.getStatus();
     }
+    return this.runCheckForUpdates();
+  }
+
+  private async runCheckForUpdates(): Promise<DesktopUpdateStatus> {
     if (this.inFlightCheck) {
       return this.inFlightCheck;
     }
@@ -1018,6 +1038,32 @@ export class DesktopUpdateService {
     });
   }
 
+  private async pruneStaleStagingArtifacts(): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.stagingBaseDir);
+    } catch {
+      return;
+    }
+    const cutoffMs = Date.now() - STALE_STAGING_MAX_AGE_MS;
+    for (const name of entries) {
+      const isStageDir = name.startsWith('stage-');
+      const isHelperScript = name.startsWith('apply-update-') && name.endsWith('.sh');
+      if (!isStageDir && !isHelperScript) {
+        continue;
+      }
+      const fullPath = join(this.stagingBaseDir, name);
+      try {
+        const st = await lstat(fullPath);
+        if (st.mtimeMs < cutoffMs) {
+          await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } catch {
+        // Ignore entries disappearing concurrently
+      }
+    }
+  }
+
   async installUpdate(): Promise<ActionResult> {
     if (this.installing) {
       return { ok: false, message: '更新正在进行中，请稍候' };
@@ -1029,59 +1075,70 @@ export class DesktopUpdateService {
       };
     }
 
-    if (!this.cachedManifest || !this.status.updateAvailable) {
-      const checked = await this.checkForUpdates();
-      if (!checked.updateAvailable || !this.cachedManifest) {
-        return {
-          ok: false,
-          message: checked.error ?? checked.message ?? '当前已是最新版本',
-        };
-      }
-    }
-
-    const manifest = this.cachedManifest;
-    const chosen = selectDesktopUpdateMode({
-      manifest,
-      currentRuntimeFingerprint: this.currentRuntimeFingerprint,
-    });
-    const maxBytes = chosen.mode === 'app_patch' ? MAX_PATCH_BYTES : MAX_FULL_BYTES;
-
-    // Verify target install location is writable before downloading
-    try {
-      const writeProbePath =
-        chosen.mode === 'app_patch'
-          ? join(this.appBundlePath, 'Contents', 'Resources')
-          : dirname(this.appBundlePath);
-      await access(writeProbePath, fsConstants.W_OK);
-    } catch {
-      const msg = `当前应用目录不可写（${this.appBundlePath}），请将 Spacefold Desk.app 移至当前用户可写目录或手动下载覆盖`;
-      this.emitStatus({ phase: 'error', error: msg, message: null });
-      return { ok: false, message: msg };
-    }
-
+    // Lock synchronously BEFORE any await to eliminate TOCTOU duplicate install races
     this.installing = true;
-    const abortController = new AbortController();
-    this.activeAbortController = abortController;
-    const runToken = `${Date.now()}-${randomBytes(4).toString('hex')}`;
-    const stagingDir = join(this.stagingBaseDir, `stage-${runToken}`);
-    const extractDir = join(stagingDir, 'extracted');
-    const safeArchiveName = chosen.mode === 'app_patch' ? 'app-patch.tar.gz' : 'full-bundle.zip';
-    const archivePath = join(stagingDir, safeArchiveName);
-
-    this.emitStatus({
-      phase: 'downloading',
-      selectedMode: chosen.mode,
-      downloadedBytes: 0,
-      totalBytes: chosen.pkg.size,
-      percent: 0,
-      error: null,
-      message:
-        chosen.mode === 'app_patch'
-          ? '正在下载轻量增量包...'
-          : '正在下载完整安装包...',
-    });
+    let abortController: AbortController | null = null;
+    let stagingDir: string | null = null;
+    let helperScriptPath: string | null = null;
 
     try {
+      if (!this.cachedManifest || !this.status.updateAvailable) {
+        const checked = await this.runCheckForUpdates();
+        if (!checked.updateAvailable || !this.cachedManifest) {
+          return {
+            ok: false,
+            message: checked.error ?? checked.message ?? '当前已是最新版本',
+          };
+        }
+      }
+
+      const manifest = this.cachedManifest;
+      const chosen = selectDesktopUpdateMode({
+        manifest,
+        currentRuntimeFingerprint: this.currentRuntimeFingerprint,
+      });
+      const maxBytes = chosen.mode === 'app_patch' ? MAX_PATCH_BYTES : MAX_FULL_BYTES;
+
+      // Verify target install location is writable before downloading
+      try {
+        const writeProbePath =
+          chosen.mode === 'app_patch'
+            ? join(this.appBundlePath, 'Contents', 'Resources')
+            : dirname(this.appBundlePath);
+        await access(writeProbePath, fsConstants.W_OK);
+      } catch {
+        const msg = `当前应用目录不可写（${this.appBundlePath}），请将 Spacefold Desk.app 移至当前用户可写目录或手动下载覆盖`;
+        this.emitStatus({ phase: 'error', error: msg, message: null });
+        return { ok: false, message: msg };
+      }
+
+      await this.pruneStaleStagingArtifacts();
+
+      abortController = new AbortController();
+      this.activeAbortController = abortController;
+      const execOpts: ExecFileOptions = {
+        signal: abortController.signal,
+        timeoutMs: EXEC_HELPER_TIMEOUT_MS,
+      };
+      const runToken = `${Date.now()}-${randomBytes(4).toString('hex')}`;
+      stagingDir = join(this.stagingBaseDir, `stage-${runToken}`);
+      const extractDir = join(stagingDir, 'extracted');
+      const safeArchiveName = chosen.mode === 'app_patch' ? 'app-patch.tar.gz' : 'full-bundle.zip';
+      const archivePath = join(stagingDir, safeArchiveName);
+
+      this.emitStatus({
+        phase: 'downloading',
+        selectedMode: chosen.mode,
+        downloadedBytes: 0,
+        totalBytes: chosen.pkg.size,
+        percent: 0,
+        error: null,
+        message:
+          chosen.mode === 'app_patch'
+            ? '正在下载轻量增量包...'
+            : '正在下载完整安装包...',
+      });
+
       if (chosen.mode === 'app_patch') {
         this.assertAppPatchTransportAllowed(chosen.pkg.url);
       }
@@ -1099,17 +1156,21 @@ export class DesktopUpdateService {
 
       let stagedPayloadPath: string;
       if (chosen.mode === 'app_patch') {
-        const tarList = await this.execFileFn('/usr/bin/tar', ['-tzf', archivePath]);
+        const tarList = await this.execFileFn('/usr/bin/tar', ['-tzf', archivePath], execOpts);
         validateArchiveEntryList(tarList.stdout);
 
-        await this.execFileFn('/usr/bin/tar', [
-          '-xzf',
-          archivePath,
-          '-C',
-          extractDir,
-          '--no-same-owner',
-          '--no-same-permissions',
-        ]);
+        await this.execFileFn(
+          '/usr/bin/tar',
+          [
+            '-xzf',
+            archivePath,
+            '-C',
+            extractDir,
+            '--no-same-owner',
+            '--no-same-permissions',
+          ],
+          execOpts,
+        );
         await assertExtractedTreeContained(extractDir);
 
         const candidateAppDir = existsSync(join(extractDir, 'app', 'dist-electron', 'main.cjs'))
@@ -1142,10 +1203,10 @@ export class DesktopUpdateService {
         }
         stagedPayloadPath = candidateAppDir;
       } else {
-        const zipList = await this.execFileFn('/usr/bin/unzip', ['-Z1', archivePath]);
+        const zipList = await this.execFileFn('/usr/bin/unzip', ['-Z1', archivePath], execOpts);
         validateArchiveEntryList(zipList.stdout);
 
-        await this.execFileFn('/usr/bin/ditto', ['-xk', archivePath, extractDir]);
+        await this.execFileFn('/usr/bin/ditto', ['-xk', archivePath, extractDir], execOpts);
         await assertExtractedTreeContained(extractDir);
 
         const candidateBundle = join(extractDir, EXPECTED_APP_NAME);
@@ -1157,7 +1218,11 @@ export class DesktopUpdateService {
           throw new Error(`完整更新包内未找到有效的 ${EXPECTED_APP_NAME}`);
         }
         // Strictly verify full bundle signature (including nested code)
-        await this.execFileFn('/usr/bin/codesign', ['--verify', '--deep', '--strict', candidateBundle]);
+        await this.execFileFn(
+          '/usr/bin/codesign',
+          ['--verify', '--deep', '--strict', candidateBundle],
+          execOpts,
+        );
         const nestedHost = join(
           candidateBundle,
           'Contents',
@@ -1166,13 +1231,21 @@ export class DesktopUpdateService {
           'SpacefoldHost.app',
         );
         if (existsSync(nestedHost)) {
-          await this.execFileFn('/usr/bin/codesign', ['--verify', '--deep', '--strict', nestedHost]);
+          await this.execFileFn(
+            '/usr/bin/codesign',
+            ['--verify', '--deep', '--strict', nestedHost],
+            execOpts,
+          );
         }
 
         // If the running app bundle has a non-adhoc TeamIdentifier, enforce exact TeamIdentifier match
         let currentTeamId: string | null = null;
         try {
-          const currentSig = await this.execFileFn('/usr/bin/codesign', ['-dvv', this.appBundlePath]);
+          const currentSig = await this.execFileFn(
+            '/usr/bin/codesign',
+            ['-dvv', this.appBundlePath],
+            execOpts,
+          );
           currentTeamId = parseCodesignTeamIdentifier(`${currentSig.stdout}\n${currentSig.stderr}`);
         } catch (err: unknown) {
           const errText = `${err instanceof Error ? err.message : String(err)}\n${readExecErrorStderr(err)}`;
@@ -1182,7 +1255,11 @@ export class DesktopUpdateService {
           currentTeamId = null;
         }
         if (currentTeamId !== null) {
-          const candidateSig = await this.execFileFn('/usr/bin/codesign', ['-dvv', candidateBundle]);
+          const candidateSig = await this.execFileFn(
+            '/usr/bin/codesign',
+            ['-dvv', candidateBundle],
+            execOpts,
+          );
           const candidateTeamId = parseCodesignTeamIdentifier(
             `${candidateSig.stdout}\n${candidateSig.stderr}`,
           );
@@ -1196,7 +1273,7 @@ export class DesktopUpdateService {
       }
 
       // Stage detached atomic swap helper (all paths passed strictly as positional argv)
-      const helperScriptPath = join(this.stagingBaseDir, `apply-update-${runToken}.sh`);
+      helperScriptPath = join(this.stagingBaseDir, `apply-update-${runToken}.sh`);
       await writeFile(helperScriptPath, APPLY_UPDATE_SCRIPT, { encoding: 'utf8', mode: 0o700 });
       await chmod(helperScriptPath, 0o700);
 
@@ -1219,9 +1296,14 @@ export class DesktopUpdateService {
       this.requestQuitFn();
       return { ok: true };
     } catch (err: unknown) {
-      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      if (stagingDir) {
+        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (helperScriptPath) {
+        await rm(helperScriptPath, { force: true }).catch(() => undefined);
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      const cancelled = abortController.signal.aborted;
+      const cancelled = abortController?.signal.aborted === true;
       this.emitStatus({
         phase: cancelled ? 'available' : 'error',
         downloadedBytes: 0,
@@ -1232,7 +1314,7 @@ export class DesktopUpdateService {
       return { ok: false, message: msg };
     } finally {
       this.installing = false;
-      if (this.activeAbortController === abortController) {
+      if (abortController && this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }
     }

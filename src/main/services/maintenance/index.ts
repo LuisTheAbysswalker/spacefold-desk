@@ -37,6 +37,7 @@ export {
   extractAiFindingsFromStdout,
   matchSuspectedFixedCommit,
   matchTrackerConflict,
+  parseAiFindingsFromStdout,
   parseGitLogWithFiles,
   type MaintenanceSyncServiceDeps,
   type ParsedGitCommit,

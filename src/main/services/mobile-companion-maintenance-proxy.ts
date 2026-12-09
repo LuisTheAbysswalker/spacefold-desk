@@ -1,25 +1,45 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { z } from 'zod';
 import {
   MaintenanceCreateItemInputSchema,
   MaintenanceIdSchema,
+  MaintenanceIsoDateSchema,
   MaintenancePatchItemBodySchema,
   MaintenanceStandupInputSchema,
   MaintenanceTriggerSyncInputSchema,
   type MaintenanceBoardSnapshot,
   type MaintenanceCreateItemInput,
   type MaintenanceItem,
+  type MaintenanceMobileSnapshot,
   type MaintenancePatchItemInput,
   type MaintenancePushEvent,
+  type MaintenanceReorderTodayInput,
   type MaintenanceStandupFormat,
   type MaintenanceStandupInput,
   type MaintenanceSyncMode,
   type MaintenanceTriggerSyncResult,
 } from '../../shared/maintenance-types';
 
+const MobileMaintenanceReorderBodySchema = z
+  .object({
+    projectId: MaintenanceIdSchema.nullable().optional(),
+    todayDate: MaintenanceIsoDateSchema.optional(),
+    orderedIds: z.array(MaintenanceIdSchema).min(1).max(200).optional(),
+    orderedItemIds: z.array(MaintenanceIdSchema).min(1).max(200).optional(),
+  })
+  .refine(
+    (data) =>
+      (data.orderedIds !== undefined && data.orderedIds.length > 0) ||
+      (data.orderedItemIds !== undefined && data.orderedItemIds.length > 0),
+    'orderedIds 不能为空',
+  );
+
 export interface MobileCompanionMaintenanceServiceLike {
-  getSnapshot(projectId?: string | null): MaintenanceBoardSnapshot;
+  getSnapshot(projectId?: string | null): MaintenanceBoardSnapshot | Omit<MaintenanceMobileSnapshot, 'ok'>;
+  getMobileSnapshot?(projectId?: string | null): Omit<MaintenanceMobileSnapshot, 'ok'>;
   createItem(input: MaintenanceCreateItemInput): MaintenanceItem;
   patchItem(input: MaintenancePatchItemInput): MaintenanceItem | null;
+  reorderTodayItems?(input: MaintenanceReorderTodayInput): number;
   formatStandupText(input: MaintenanceStandupInput): {
     readonly format: MaintenanceStandupFormat;
     readonly text: string;
@@ -98,17 +118,27 @@ export async function handleMobileCompanionMaintenanceRequest(
       projectId = checked.data;
     }
 
-    const snap = svc.getSnapshot(projectId);
-    sendJson(res, 200, {
-      ok: true,
-      todayDate: snap.todayDate,
-      projects: snap.projects,
-      selectedProjectId: snap.selectedProjectId,
-      todayItems: snap.todayItems,
-      carryoverItems: snap.carryoverItems,
-      backlogPreview: snap.backlogPreview,
-      syncActiveProjectIds: snap.syncActiveProjectIds,
-    });
+    try {
+      const snap = svc.getMobileSnapshot
+        ? svc.getMobileSnapshot(projectId)
+        : svc.getSnapshot(projectId);
+      sendJson(res, 200, {
+        ok: true,
+        todayDate: snap.todayDate,
+        projects: snap.projects,
+        selectedProjectId: snap.selectedProjectId,
+        todayItems: snap.todayItems,
+        carryoverItems: snap.carryoverItems,
+        backlogPreview: snap.backlogPreview,
+        syncActiveProjectIds: snap.syncActiveProjectIds,
+      });
+    } catch (err: unknown) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'maintenance_unavailable',
+        message: err instanceof Error ? err.message : '维护看板服务暂时不可用',
+      });
+    }
     return true;
   }
 
@@ -175,21 +205,76 @@ export async function handleMobileCompanionMaintenanceRequest(
       });
       return true;
     }
-    const updated = svc.patchItem({ id: idParsed.data, ...parsed.data });
-    if (!updated) {
-      sendJson(res, 404, {
+    try {
+      const updated = svc.patchItem({ id: idParsed.data, ...parsed.data });
+      if (!updated) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'item_not_found',
+          message: '任务不存在',
+        });
+        return true;
+      }
+      svc.onMutation?.({
+        kind: 'items_changed',
+        projectId: updated.projectId,
+        updatedAt: nowMs(),
+      });
+      sendJson(res, 200, { ok: true, item: updated });
+    } catch (err: unknown) {
+      sendJson(res, 500, {
         ok: false,
-        error: 'item_not_found',
-        message: '任务不存在',
+        error: 'patch_failed',
+        message: err instanceof Error ? err.message : '更新任务失败',
+      });
+    }
+    return true;
+  }
+
+  // POST /api/v1/maintenance/reorder
+  if (pathname === '/api/v1/maintenance/reorder' && method === 'POST') {
+    const svc = requireServiceOr503();
+    if (!svc) return true;
+    if (!svc.reorderTodayItems) {
+      req.resume();
+      sendJson(res, 501, {
+        ok: false,
+        error: 'reorder_unsupported',
+        message: '当前维护看板服务不支持重排接口',
       });
       return true;
     }
-    svc.onMutation?.({
-      kind: 'items_changed',
-      projectId: updated.projectId,
-      updatedAt: nowMs(),
-    });
-    sendJson(res, 200, { ok: true, item: updated });
+    const body = await deps.readJsonBodyOrRespond(req, res, false);
+    if (body === undefined) return true;
+    const parsed = MobileMaintenanceReorderBodySchema.safeParse(body);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_request',
+        message: `重排今日任务参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+      });
+      return true;
+    }
+    const orderedItemIds = parsed.data.orderedIds ?? parsed.data.orderedItemIds ?? [];
+    try {
+      const updatedCount = svc.reorderTodayItems({
+        projectId: parsed.data.projectId ?? null,
+        todayDate: parsed.data.todayDate,
+        orderedItemIds,
+      });
+      svc.onMutation?.({
+        kind: 'items_changed',
+        projectId: parsed.data.projectId ?? null,
+        updatedAt: nowMs(),
+      });
+      sendJson(res, 200, { ok: true, updatedCount });
+    } catch (err: unknown) {
+      sendJson(res, 500, {
+        ok: false,
+        error: 'reorder_failed',
+        message: err instanceof Error ? err.message : '重排今日任务失败',
+      });
+    }
     return true;
   }
 

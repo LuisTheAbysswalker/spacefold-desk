@@ -88,6 +88,7 @@ export const ImChannelPane = memo(function ImChannelPane({
         errorText={errorText}
         busyAction={busyAction}
         disconnected={disconnected}
+        selectedIntelTopicId={selectedIntelTopicId}
         showCreateCron={showCreateCron}
         onToggleShowCreateCron={handleToggleShowCreateCron}
         onRunAction={runAction}

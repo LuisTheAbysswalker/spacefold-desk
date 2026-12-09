@@ -39,6 +39,7 @@ import {
   formatFileSize,
   getDraftEntry,
   notifyImComposerCache,
+  persistImDraftNow,
   schedulePersistImDraft,
   type ImComposerCache,
   type ImDraftEntry,
@@ -119,6 +120,8 @@ export const ImComposer = memo(function ImComposer({
   onNotify,
 }: ImComposerProps): ReactElement {
   const scopeKey = chatScopeKey(chat.id, topic?.id);
+  const scopeLastSeqRef = useRef<number>(topic ? topic.lastSeq : chat.lastSeq);
+  scopeLastSeqRef.current = topic ? topic.lastSeq : chat.lastSeq;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const slashOptionRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
@@ -255,7 +258,7 @@ export const ImComposer = memo(function ImComposer({
         [scopeKey]: { ...cur, text: nextText },
       };
       notifyImComposerCache(cache);
-      schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null);
+      schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null, scopeLastSeqRef.current);
     },
     [api.im, chat.id, composerCacheRef, scopeKey, topic?.id],
   );
@@ -268,7 +271,7 @@ export const ImComposer = memo(function ImComposer({
       [scopeKey]: { ...cur, replyTo: null },
     };
     notifyImComposerCache(cache);
-    schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null);
+    schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null, scopeLastSeqRef.current);
   }, [api.im, chat.id, composerCacheRef, scopeKey, topic?.id]);
 
   const handleRemoveAttachment = useCallback(
@@ -562,17 +565,10 @@ export const ImComposer = memo(function ImComposer({
           },
         };
         notifyImComposerCache(cache);
-        void api.im
-          .saveDraft({
-            chatId: chat.id,
-            topicId: topic?.id ?? undefined,
-            text: remainingText,
-            replyToId: remainingReplyTo?.id ?? null,
-          })
-          .catch(() => undefined);
+        persistImDraftNow(api.im, cache, chat.id, topic?.id ?? null);
       } else {
         // Reschedule draft persistence so server draft stays aligned after a failed send
-        schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null);
+        schedulePersistImDraft(api.im, cache, chat.id, topic?.id ?? null, scopeLastSeqRef.current);
       }
     },
     [api.im, chat.id, composerCacheRef, disabled, onSendMessage, scopeKey, topic?.id],

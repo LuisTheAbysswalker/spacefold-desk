@@ -18,6 +18,7 @@ export interface ImChannelHeaderProps {
   readonly errorText: string | null;
   readonly busyAction: string | null;
   readonly disconnected: boolean;
+  readonly selectedIntelTopicId?: string | null;
   readonly showCreateCron: boolean;
   readonly onToggleShowCreateCron: () => void;
   readonly onRunAction: RunChannelActionFn;
@@ -36,6 +37,7 @@ export const ImChannelHeader = memo(function ImChannelHeader({
   errorText,
   busyAction,
   disconnected,
+  selectedIntelTopicId = null,
   showCreateCron,
   onToggleShowCreateCron,
   onRunAction,
@@ -136,7 +138,12 @@ export const ImChannelHeader = memo(function ImChannelHeader({
               icon="orbitalSync"
               loading={busyAction === 'refresh_all_intel'}
               disabled={busy || disconnected}
-              onClick={() => void onRunAction('refresh_all_intel', { type: 'refresh_all_intel' })}
+              onClick={() =>
+                void onRunAction('refresh_all_intel', {
+                  type: 'refresh_all_intel',
+                  ...(selectedIntelTopicId ? { filterTopicId: selectedIntelTopicId } : {}),
+                })
+              }
             >
               抓取最新情报
             </SpacefoldButton>

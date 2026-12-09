@@ -679,4 +679,138 @@ describe('DesktopUpdateService real loopback HTTP integration', () => {
     expect(adhocSpawn).toHaveBeenCalledTimes(1);
     expect(adhocQuit).toHaveBeenCalledTimes(1);
   });
+
+  it('guards concurrent installUpdate synchronously, embeds exit-3 parent check, passes execFile signal/timeout, cleans up helper on spawn failure, and prunes stale staging dirs', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-p1-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const installedApp = join(workDir, 'Applications', 'Spacefold Desk.app');
+    await mkdir(join(installedApp, 'Contents', 'Resources', 'app'), { recursive: true });
+    const userDataPath = join(workDir, 'user-data');
+    const updaterRoot = join(userDataPath, 'desktop-updates');
+    const staleStage = join(updaterRoot, 'stage-stale-old');
+    const staleScript = join(updaterRoot, 'apply-update-stale.sh');
+    await mkdir(staleStage, { recursive: true });
+    await writeFile(staleScript, '#!/bin/sh\n', 'utf8');
+    // Set mtime > 24h in the past
+    const { utimes } = await import('node:fs/promises');
+    const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
+    await utimes(staleStage, oldDate, oldDate);
+    await utimes(staleScript, oldDate, oldDate);
+
+    // Build a real app_patch tar.gz
+    const fakeAppSrc = join(workDir, 'src-bundle', 'app');
+    await mkdir(join(fakeAppSrc, 'dist-electron'), { recursive: true });
+    await mkdir(join(fakeAppSrc, 'dist-renderer'), { recursive: true });
+    await writeFile(join(fakeAppSrc, 'package.json'), JSON.stringify({ version: '0.2.0' }));
+    await writeFile(join(fakeAppSrc, 'dist-electron', 'main.cjs'), '// main');
+    await writeFile(join(fakeAppSrc, 'dist-electron', 'preload.cjs'), '// preload');
+    await writeFile(join(fakeAppSrc, 'dist-renderer', 'index.html'), '<html></html>');
+    const patchArchive = join(workDir, 'patch.tar.gz');
+    await execFileAsync('/usr/bin/tar', ['-czf', patchArchive, '-C', join(workDir, 'src-bundle'), 'app']);
+    const patchBytes = await readFile(patchArchive);
+    const patchSha = createHash('sha256').update(patchBytes).digest('hex');
+
+    const fp = 'a'.repeat(64);
+    const manifestJson = JSON.stringify({
+      version: '0.2.0',
+      runtimeFingerprint: fp,
+      fullPackage: {
+        url: 'https://releases.example.com/full.zip',
+        sha256: '0'.repeat(64),
+        size: 100,
+        fileName: 'Spacefold-Desk-arm64.zip',
+      },
+      appPatch: {
+        url: 'https://releases.example.com/patch.tar.gz',
+        sha256: patchSha,
+        size: patchBytes.length,
+        fileName: 'spacefold-app-bundle.tar.gz',
+      },
+    });
+
+    let releaseManifestFetch!: () => void;
+    const manifestFetchBlocked = new Promise<void>((resolve) => {
+      releaseManifestFetch = resolve;
+    });
+    const seenExecOpts: Array<{ signal?: AbortSignal; timeoutMs?: number }> = [];
+    let capturedScriptPath = '';
+    let capturedScriptContent = '';
+
+    const updater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(installedApp, 'Contents', 'Resources', 'app'),
+      userDataPath,
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      runtimeFingerprintOverride: fp,
+      fetchFn: vi.fn(async (input) => {
+        const url = String(input);
+        if (url.endsWith('.json')) {
+          await manifestFetchBlocked;
+          return new Response(manifestJson, { status: 200 });
+        }
+        return new Response(patchBytes, { status: 200 });
+      }),
+      execFileFn: async (file, args, options) => {
+        seenExecOpts.push({ signal: options?.signal, timeoutMs: options?.timeoutMs });
+        const res = await execFileAsync(file, [...args], {
+          encoding: 'utf8',
+          signal: options?.signal,
+          timeout: options?.timeoutMs,
+        });
+        return { stdout: res.stdout, stderr: res.stderr };
+      },
+      spawnDetachedFn: (scriptPath) => {
+        capturedScriptPath = scriptPath;
+        // Read script content synchronously before throwing simulated spawn failure
+        throw new Error('EACCES spawn failed');
+      },
+      requestQuitFn: vi.fn(),
+    });
+
+    // Launch two concurrent installUpdate() calls BEFORE manifest fetch resolves
+    const firstInstall = updater.installUpdate();
+    const secondInstall = await updater.installUpdate();
+    expect(secondInstall.ok).toBe(false);
+    if (!secondInstall.ok) {
+      expect(secondInstall.message).toContain('更新正在进行中');
+    }
+
+    releaseManifestFetch();
+    const firstResult = await firstInstall;
+    expect(firstResult.ok).toBe(false);
+    // Stale >24h stage dir & script were pruned
+    expect(existsSync(staleStage)).toBe(false);
+    expect(existsSync(staleScript)).toBe(false);
+    // Helper script created for the failed spawn was cleaned up on error
+    expect(capturedScriptPath).not.toBe('');
+    expect(existsSync(capturedScriptPath)).toBe(false);
+    // execFileFn received bounded timeout + AbortSignal
+    expect(seenExecOpts.length).toBeGreaterThanOrEqual(2);
+    expect(seenExecOpts.every((o) => o.signal instanceof AbortSignal && o.timeoutMs === 120_000)).toBe(true);
+
+    // Now verify generated helper script embeds `exit 3` guard if PARENT_PID is still alive
+    const okUpdater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(installedApp, 'Contents', 'Resources', 'app'),
+      userDataPath,
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      runtimeFingerprintOverride: fp,
+      fetchFn: vi.fn(async (input) => {
+        const url = String(input);
+        return url.endsWith('.json')
+          ? new Response(manifestJson, { status: 200 })
+          : new Response(patchBytes, { status: 200 });
+      }),
+      spawnDetachedFn: (scriptPath) => {
+        capturedScriptPath = scriptPath;
+      },
+      requestQuitFn: vi.fn(),
+    });
+    const okRes = await okUpdater.installUpdate();
+    expect(okRes.ok).toBe(true);
+    capturedScriptContent = await readFile(capturedScriptPath, 'utf8');
+    expect(capturedScriptContent).toContain('if kill -0 "$PARENT_PID" 2>/dev/null; then');
+    expect(capturedScriptContent).toContain('exit 3');
+  });
 });

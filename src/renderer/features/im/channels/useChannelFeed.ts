@@ -39,6 +39,7 @@ export function useChannelFeed({
   const [switchingIntelTopic, setSwitchingIntelTopic] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const activeChannelIdRef = useRef<LocalImManagedChannelId>(channelId);
   activeChannelIdRef.current = channelId;
@@ -56,6 +57,8 @@ export function useChannelFeed({
 
   // Reset per-channel local sub-state when switching channels
   useEffect(() => {
+    loadSeqRef.current += 1;
+    actionSeqRef.current += 1;
     feedRef.current = null;
     loadedChannelIdRef.current = null;
     busyActionRef.current = null;
@@ -153,31 +156,42 @@ export function useChannelFeed({
     async (actionKey, action) => {
       if (busyActionRef.current !== null || disconnected) return false;
       const targetChannelId = channelId;
-      const actionLoadSeq = ++loadSeqRef.current;
+      const actionSeq = ++actionSeqRef.current;
       busyActionRef.current = actionKey;
       setBusyAction(actionKey);
       try {
         const res = await api.im.runChannelAction({ channelId: targetChannelId, action });
-        if (!mountedRef.current || activeChannelIdRef.current !== targetChannelId) {
+        if (
+          !mountedRef.current ||
+          activeChannelIdRef.current !== targetChannelId ||
+          actionSeqRef.current !== actionSeq
+        ) {
           return false;
         }
         if (!res.ok) {
+          setErrorText(res.message);
           onNotify(res.message, 'crimson');
           return false;
         }
-        if (loadSeqRef.current === actionLoadSeq && activeChannelIdRef.current === targetChannelId) {
-          feedRef.current = res.feed;
-          loadedChannelIdRef.current = targetChannelId;
-          setFeed(res.feed);
-          setErrorText(null);
-        }
-        if (res.message) {
-          onNotify(res.message, 'emerald');
-        }
+        // Invalidate any earlier in-flight loadFeed so it cannot overwrite the fresh action result
+        loadSeqRef.current += 1;
+        feedRef.current = res.feed;
+        loadedChannelIdRef.current = targetChannelId;
+        setFeed(res.feed);
+        setErrorText(null);
+        const fallbackSuccess =
+          action.type === 'compact_session' ? '上下文已压缩' : '操作已完成';
+        onNotify(res.message?.trim() ? res.message : fallbackSuccess, 'emerald');
         return true;
       } catch (err: unknown) {
-        if (mountedRef.current && activeChannelIdRef.current === targetChannelId) {
-          onNotify(getErrorMessage(err, '频道操作执行失败'), 'crimson');
+        if (
+          mountedRef.current &&
+          activeChannelIdRef.current === targetChannelId &&
+          actionSeqRef.current === actionSeq
+        ) {
+          const message = getErrorMessage(err, '频道操作执行失败');
+          setErrorText(message);
+          onNotify(message, 'crimson');
         }
         return false;
       } finally {

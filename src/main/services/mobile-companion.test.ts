@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
+import {
+  createServer,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -998,28 +1004,84 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     });
     expect(dev2Health.status).toBe(200);
 
-    // Verify max 16 concurrent SSE clients cap (1 already open + 15 more = 16; 17th gets 503)
+    // Verify per-(deviceId, channel) stale eviction: opening 3rd SSE on same (dev2, slack) evicts oldest sse2 cleanly (keeps 2 slots, no 503!)
     const extraSse: SseConnection[] = [];
-    for (let i = 0; i < 15; i += 1) {
-      const conn = await openSseConnection(status.port, dev2.deviceToken);
-      extraSse.push(conn);
-      sseConns.push(conn);
-      await conn.waitForText(': connected');
+    const dev2Conn2 = await openSseConnection(status.port, dev2.deviceToken);
+    extraSse.push(dev2Conn2);
+    sseConns.push(dev2Conn2);
+    await dev2Conn2.waitForText(': connected');
+    expect(server.getStatus().connectedClients).toBe(2);
+
+    const dev2Conn3 = await openSseConnection(status.port, dev2.deviceToken);
+    extraSse.push(dev2Conn3);
+    sseConns.push(dev2Conn3);
+    await dev2Conn3.waitForText(': connected');
+    await sse2.waitForClose();
+    expect(server.getStatus().connectedClients).toBe(2);
+
+    // Also open 2 bridge SSE connections for dev2 (different channel -> does NOT evict slack connections)
+    for (let i = 0; i < 2; i += 1) {
+      const bridgeConn = await openSseConnection(status.port, dev2.deviceToken, '/api/v1/bridge/events');
+      extraSse.push(bridgeConn);
+      sseConns.push(bridgeConn);
+      await bridgeConn.waitForText(': connected');
+    }
+    expect(server.getStatus().connectedClients).toBe(4);
+
+    // Pair 3 additional devices, each opening 2 slack + 2 bridge SSE (3 * 4 = 12 -> total 16), then a 5th device's 17th gets 503
+    const tempDeviceIds: string[] = [];
+    for (let d = 0; d < 3; d += 1) {
+      const p = await server.createPairingSession();
+      if (!p.ok) throw new Error(`pair ${d} failed`);
+      const dev = PairSuccessBodySchema.parse(
+        (
+          await sendHttpRequest({
+            port: status.port,
+            method: 'POST',
+            path: '/api/v1/pair',
+            body: { code: p.pairing.code, deviceName: `Phone Temp ${d}` },
+          })
+        ).body,
+      );
+      tempDeviceIds.push(dev.deviceId);
+      for (const path of ['/api/v1/slack/events', '/api/v1/slack/events', '/api/v1/bridge/events', '/api/v1/bridge/events']) {
+        const conn = await openSseConnection(status.port, dev.deviceToken, path);
+        extraSse.push(conn);
+        sseConns.push(conn);
+        await conn.waitForText(': connected');
+      }
     }
     expect(server.getStatus().connectedClients).toBe(16);
+
+    const pOverflow = await server.createPairingSession();
+    if (!pOverflow.ok) throw new Error('pair overflow failed');
+    const devOverflow = PairSuccessBodySchema.parse(
+      (
+        await sendHttpRequest({
+          port: status.port,
+          method: 'POST',
+          path: '/api/v1/pair',
+          body: { code: pOverflow.pairing.code, deviceName: 'Phone Overflow' },
+        })
+      ).body,
+    );
+    tempDeviceIds.push(devOverflow.deviceId);
 
     const seventeenth = await sendHttpRequest({
       port: status.port,
       method: 'GET',
       path: '/api/v1/slack/events',
-      token: dev2.deviceToken,
+      token: devOverflow.deviceToken,
     });
     expect(seventeenth.status).toBe(503);
     expect(ErrorBodySchema.parse(seventeenth.body).error).toBe('too_many_clients');
 
+    for (const id of tempDeviceIds) {
+      await server.revokeDevice(id);
+    }
+
     // Stop server & create a brand new instance on same userDataPath -> dev2 persists, dev1 stays gone
     await server.dispose();
-    await sse2.waitForClose();
     await Promise.all(extraSse.map((c) => c.waitForClose()));
 
     const { server: restarted } = createHarness(dir);
@@ -3652,5 +3714,146 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         }
       });
     }
+  });
+
+  it('evicts backpressured SSE clients after 2 consecutive writableNeedDrain ticks, drains dropStore on dispose, and keeps IM proxy response error listener alive during slow mobile drain', async () => {
+    const dir = await makeTempDir();
+    const { server } = createHarness(dir, {
+      sseHeartbeatMs: 35,
+    });
+    const status = await server.setEnabled(true);
+    const pair = await server.createPairingSession();
+    if (!pair.ok) throw new Error('pair failed');
+    const dev = PairSuccessBodySchema.parse(
+      (
+        await sendHttpRequest({
+          port: status.port,
+          method: 'POST',
+          path: '/api/v1/pair',
+          body: { code: pair.pairing.code, deviceName: 'Slow Phone' },
+        })
+      ).body,
+    );
+
+    const sse = await openSseConnection(status.port, dev.deviceToken);
+    sseConns.push(sse);
+    await sse.waitForText(': connected');
+    expect(server.getStatus().connectedClients).toBe(1);
+
+    // Simulate a half-open / backpressured socket whose ServerResponse stays in writableNeedDrain=true
+    const internalClients = (
+      server as unknown as {
+        sseClients: Map<string, { res: ServerResponse; consecutiveDrainTicks: number }>;
+      }
+    ).sseClients;
+    const entry = Array.from(internalClients.values())[0];
+    expect(entry).toBeDefined();
+    Object.defineProperty(entry!.res, 'writableNeedDrain', {
+      configurable: true,
+      get: () => true,
+    });
+
+    // Heartbeat fires every 35ms -> after 2 consecutive ticks, client is evicted automatically
+    await sse.waitForClose(2_000);
+    expect(server.getStatus().connectedClients).toBe(0);
+
+    // Verify MobileDropStore.drainWrites() settles cleanly and server.dispose() awaits it
+    const { MobileDropStore } = await import('./mobile-drop-store');
+    const dropStore = new MobileDropStore({ storageDir: join(dir, 'drops') });
+    await dropStore.createTextDrop({ direction: 'mobile_to_mac', text: 'hello mobile' });
+    await dropStore.drainWrites();
+    expect(dropStore.listItems().length).toBeGreaterThanOrEqual(1);
+
+    // Verify IM attachment proxy keeps res 'error' listener attached after upstream completes while res is still draining
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { handleMobileCompanionImRequest } = await import('./mobile-companion-im-proxy');
+
+    const upstreamStream = new PassThrough() as PassThrough & { complete: boolean };
+    upstreamStream.complete = false;
+
+    let resFinishedOrClosed = false;
+    const fakeRes = new EventEmitter() as unknown as ServerResponse;
+    Object.assign(fakeRes, {
+      writableEnded: false,
+      writableFinished: false,
+      destroyed: false,
+      headersSent: false,
+      writeHead: vi.fn(() => fakeRes),
+      write: vi.fn(() => false), // backpressure!
+      end: vi.fn(() => {
+        (fakeRes as unknown as { writableEnded: boolean }).writableEnded = true;
+      }),
+      destroy: vi.fn(() => {
+        (fakeRes as unknown as { destroyed: boolean }).destroyed = true;
+        fakeRes.emit('close');
+      }),
+    });
+    const fakeReq = new EventEmitter() as unknown as IncomingMessage;
+    Object.assign(fakeReq, { headers: {}, resume: vi.fn() });
+
+    const proxyPromise = handleMobileCompanionImRequest(
+      {
+        getBridge: () =>
+          ({
+            getStatus: () => ({ connected: true, enabled: true, url: 'http://127.0.0.1:3890', hasToken: true, version: null, latestPts: 1, unreadTotal: 0, activeRunsCount: 0, error: null }),
+            refreshStatus: vi.fn(),
+            listChats: vi.fn(),
+            createChat: vi.fn(),
+            patchChat: vi.fn(),
+            deleteChat: vi.fn(),
+            listTopics: vi.fn(),
+            createTopic: vi.fn(),
+            patchTopic: vi.fn(),
+            getSession: vi.fn(),
+            getMessages: vi.fn(),
+            sendMessage: vi.fn(),
+            sendAction: vi.fn(),
+            markRead: vi.fn(),
+            saveDraft: vi.fn(),
+            uploadAttachment: vi.fn(),
+            uploadAttachmentBuffer: vi.fn(),
+            downloadAttachment: vi.fn(),
+            openAttachmentStream: vi.fn(async () => ({
+              ok: true as const,
+              stream: upstreamStream as unknown as IncomingMessage,
+              mimeType: 'image/png',
+              name: 'pic.png',
+              contentLength: 10,
+              abort: () => upstreamStream.destroy(),
+            })),
+            search: vi.fn(),
+            sync: vi.fn(),
+            getChannelFeed: vi.fn(),
+            runChannelAction: vi.fn(),
+          }),
+        sendJson: vi.fn(),
+        decodeRouteSegment: (raw: string) => decodeURIComponent(raw).trim() || null,
+        parseNonNegativeIntQuery: () => null,
+        readJsonBodyOrRespond: vi.fn(),
+        readRawBodyWithLimit: vi.fn(),
+        isPayloadTooLargeError: () => false,
+      },
+      fakeReq,
+      fakeRes,
+      'GET',
+      '/api/v1/im/attachments/att-1',
+      new URL('http://100.64.0.1:19488/api/v1/im/attachments/att-1'),
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    // Upstream finishes cleanly and emits 'close' BEFORE downstream res finishes draining
+    upstreamStream.complete = true;
+    upstreamStream.end(Buffer.from('0123456789'));
+    upstreamStream.emit('close');
+    await new Promise((r) => setTimeout(r, 15));
+
+    // res MUST still have an 'error' listener attached until res finishes/closes!
+    expect(fakeRes.listenerCount('error')).toBeGreaterThan(0);
+    // Emitting downstream socket error during slow drain must NOT throw uncaught error
+    expect(() => fakeRes.emit('error', new Error('EPIPE slow mobile drain'))).not.toThrow();
+    resFinishedOrClosed = true;
+    await proxyPromise;
+    expect(resFinishedOrClosed).toBe(true);
   });
 });

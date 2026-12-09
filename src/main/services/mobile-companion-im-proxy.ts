@@ -786,10 +786,16 @@ export async function handleMobileCompanionImRequest(
         done();
       };
       const onUpstreamClose = (): void => {
-        if (!opened.stream.complete && !res.writableEnded && !res.destroyed) {
-          res.destroy();
+        if (!opened.stream.complete) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+          done();
+          return;
         }
-        done();
+        if (res.writableFinished || res.destroyed) {
+          done();
+        }
       };
       const onUpstreamData = (chunk: Buffer | string): void => {
         streamedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk, 'utf8');

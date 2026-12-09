@@ -6,6 +6,7 @@ import type {
   LocalImFolder,
   LocalImMessage,
   LocalImQuotedMessage,
+  LocalImReactionState,
   LocalImStreamFrame,
   LocalImTopic,
   LocalImTraceStep,
@@ -296,9 +297,23 @@ export function insertOptimisticUserMessage(
  * active `_isStreamPlaceholder` with `_sortSeq <= incoming.seq` is bumped past `incoming.seq + 0.6`
  * so `[User, Assistant(streaming)]` order is strictly preserved at every frame.
  */
+const REACTION_PROGRESSION_RANK: Readonly<
+  Record<NonNullable<LocalImReactionState>, number>
+> = {
+  queued: 1,
+  working: 2,
+  done: 3,
+  error: 3,
+};
+
+export function reactionProgressionRank(state: LocalImReactionState): number {
+  return state === null ? 0 : REACTION_PROGRESSION_RANK[state];
+}
+
 export function reconcileCanonicalMessage(
   existing: readonly ImDisplayMessage[],
   incoming: LocalImMessage,
+  options?: { readonly preserveLiveReaction?: boolean },
 ): ImDisplayMessage[] {
   const cleanIncoming: ImDisplayMessage = {
     ...incoming,
@@ -320,11 +335,19 @@ export function reconcileCanonicalMessage(
   let nextList: ImDisplayMessage[];
   if (matchedIdx >= 0) {
     const prev = existing[matchedIdx]!;
-    // Preserve replyTo snippet & live reactionState if stale HTTP 200 / patch omits them
+    // Preserve replyTo snippet if stale HTTP 200 / patch omits it.
+    // For stale creation-time responses (`preserveLiveReaction: true`), never regress/wipe a live SSE reaction;
+    // for authoritative canonical updates/snapshots (default), allow explicit `reactionState: null` to clear stale reactions.
+    const nextReactionState: LocalImReactionState = options?.preserveLiveReaction
+      ? reactionProgressionRank(cleanIncoming.reactionState) >=
+        reactionProgressionRank(prev.reactionState)
+        ? cleanIncoming.reactionState
+        : prev.reactionState
+      : cleanIncoming.reactionState;
     const merged: ImDisplayMessage = {
       ...cleanIncoming,
       replyTo: cleanIncoming.replyTo ?? prev.replyTo ?? null,
-      reactionState: cleanIncoming.reactionState ?? prev.reactionState ?? null,
+      reactionState: nextReactionState,
     };
     const replaced = [...existing];
     replaced[matchedIdx] = merged;
@@ -589,11 +612,13 @@ export interface ImPendingDraftTimer {
   readonly chatId: string;
   readonly topicId: string | null;
   readonly timer: ReturnType<typeof setTimeout>;
+  readonly baseSeq?: number;
 }
 
 export interface ImComposerCache {
   draftsByScope: Record<string, ImDraftEntry>;
   readonly pendingSaveTimers: Map<string, ImPendingDraftTimer>;
+  readonly inFlightDraftSaves: Map<string, number>;
   readonly sendingScopes: Set<string>;
   readonly uploadingScopes: Set<string>;
   readonly listeners: Set<() => void>;
@@ -603,6 +628,7 @@ export function createImComposerCache(): ImComposerCache {
   return {
     draftsByScope: {},
     pendingSaveTimers: new Map(),
+    inFlightDraftSaves: new Map(),
     sendingScopes: new Set(),
     uploadingScopes: new Set(),
     listeners: new Set(),
@@ -633,11 +659,46 @@ export function cancelPendingImDraft(cache: ImComposerCache, scopeKey: string): 
   }
 }
 
+export function persistImDraftNow(
+  imApi: SpacefoldDeskImApi,
+  cache: ImComposerCache,
+  chatId: string,
+  topicId?: string | null,
+  baseSeq?: number,
+): void {
+  const scopeKey = chatScopeKey(chatId, topicId);
+  const entry = getDraftEntry(cache, scopeKey);
+  const normalizedTopicId = topicId ?? null;
+  const nextCount = (cache.inFlightDraftSaves.get(scopeKey) ?? 0) + 1;
+  cache.inFlightDraftSaves.set(scopeKey, nextCount);
+  const decrement = (): void => {
+    const current = cache.inFlightDraftSaves.get(scopeKey) ?? 0;
+    if (current <= 1) {
+      cache.inFlightDraftSaves.delete(scopeKey);
+    } else {
+      cache.inFlightDraftSaves.set(scopeKey, current - 1);
+    }
+  };
+  try {
+    const req = imApi.saveDraft({
+      chatId,
+      topicId: normalizedTopicId ?? undefined,
+      text: entry.text,
+      replyToId: entry.replyTo?.id ?? null,
+      ...(baseSeq !== undefined ? { baseSeq } : {}),
+    });
+    void Promise.resolve(req).catch(() => undefined).finally(decrement);
+  } catch {
+    decrement();
+  }
+}
+
 export function flushPendingImDraft(
   imApi: SpacefoldDeskImApi,
   cache: ImComposerCache,
   chatId: string,
   topicId?: string | null,
+  baseSeq?: number,
 ): void {
   const scopeKey = chatScopeKey(chatId, topicId);
   const pending = cache.pendingSaveTimers.get(scopeKey);
@@ -646,15 +707,7 @@ export function flushPendingImDraft(
   }
   clearTimeout(pending.timer);
   cache.pendingSaveTimers.delete(scopeKey);
-  const entry = getDraftEntry(cache, scopeKey);
-  void imApi
-    .saveDraft({
-      chatId: pending.chatId,
-      topicId: pending.topicId ?? undefined,
-      text: entry.text,
-      replyToId: entry.replyTo?.id ?? null,
-    })
-    .catch(() => undefined);
+  persistImDraftNow(imApi, cache, pending.chatId, pending.topicId, baseSeq ?? pending.baseSeq);
 }
 
 export function flushAllPendingImDrafts(
@@ -664,15 +717,7 @@ export function flushAllPendingImDrafts(
   for (const [scopeKey, pending] of Array.from(cache.pendingSaveTimers.entries())) {
     clearTimeout(pending.timer);
     cache.pendingSaveTimers.delete(scopeKey);
-    const entry = getDraftEntry(cache, scopeKey);
-    void imApi
-      .saveDraft({
-        chatId: pending.chatId,
-        topicId: pending.topicId ?? undefined,
-        text: entry.text,
-        replyToId: entry.replyTo?.id ?? null,
-      })
-      .catch(() => undefined);
+    persistImDraftNow(imApi, cache, pending.chatId, pending.topicId, pending.baseSeq);
   }
 }
 
@@ -681,6 +726,7 @@ export function schedulePersistImDraft(
   cache: ImComposerCache,
   chatId: string,
   topicId?: string | null,
+  baseSeq?: number,
 ): void {
   const scopeKey = chatScopeKey(chatId, topicId);
   const existing = cache.pendingSaveTimers.get(scopeKey);
@@ -690,23 +736,20 @@ export function schedulePersistImDraft(
   const normalizedTopicId = topicId ?? null;
   const timer = setTimeout(() => {
     cache.pendingSaveTimers.delete(scopeKey);
-    const entry = getDraftEntry(cache, scopeKey);
-    void imApi
-      .saveDraft({
-        chatId,
-        topicId: normalizedTopicId ?? undefined,
-        text: entry.text,
-        replyToId: entry.replyTo?.id ?? null,
-      })
-      .catch(() => undefined);
+    persistImDraftNow(imApi, cache, chatId, normalizedTopicId, baseSeq);
   }, IM_DRAFT_DEBOUNCE_MS);
-  cache.pendingSaveTimers.set(scopeKey, { chatId, topicId: normalizedTopicId, timer });
+  cache.pendingSaveTimers.set(scopeKey, {
+    chatId,
+    topicId: normalizedTopicId,
+    timer,
+    baseSeq,
+  });
 }
 
 /**
  * Safely merges a remote `draft_updated` push event into local cache without
- * clobbering uncommitted local edits while a debounce timer is active
- * (per [slack/draft-sync-debounce-race]).
+ * clobbering uncommitted local edits while a debounce timer, in-flight draft save,
+ * or active message send is in progress (per [slack/draft-sync-debounce-race]).
  */
 export function applyRemoteImDraftUpdate(
   cache: ImComposerCache,
@@ -716,7 +759,11 @@ export function applyRemoteImDraftUpdate(
   remoteReplyTo?: LocalImQuotedMessage | null,
 ): void {
   const scopeKey = chatScopeKey(chatId, topicId);
-  if (cache.pendingSaveTimers.has(scopeKey)) {
+  if (
+    cache.pendingSaveTimers.has(scopeKey) ||
+    (cache.inFlightDraftSaves.get(scopeKey) ?? 0) > 0 ||
+    cache.sendingScopes.has(scopeKey)
+  ) {
     return;
   }
   const current = getDraftEntry(cache, scopeKey);

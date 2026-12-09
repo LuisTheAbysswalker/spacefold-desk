@@ -240,13 +240,25 @@ export function useImRealtimeSync({
             pruneInactiveMessageScopes(
               {
                 ...prev,
-                [msgScope]: reconcileCanonicalMessage(prev[msgScope] ?? EMPTY_MESSAGES, hydratedMsg),
+                [msgScope]: reconcileCanonicalMessage(prev[msgScope] ?? EMPTY_MESSAGES, hydratedMsg, {
+                  preserveLiveReaction: eventType === 'message_created',
+                }),
               },
               activeScopeSnap,
               protectedSnap,
               orderSnap,
             ),
           );
+
+          if (eventType === 'message_created' && msg.senderRole === 'user') {
+            applyRemoteImDraftUpdate(
+              composerCacheRef.current,
+              msg.chatId,
+              msg.topicId ?? null,
+              '',
+              null,
+            );
+          }
 
           const isTerminalAssistant = isTerminalAssistantMessage(msg);
           let nextChatRunning: boolean | undefined;
@@ -274,12 +286,13 @@ export function useImRealtimeSync({
             !isViewingThisScope &&
             msg.senderRole !== 'user';
 
+          const msgOptions = { isCreated: eventType === 'message_created' };
           setChats((prev) =>
-            reduceChatsForMessage(prev, msg, shouldIncrementUnread, nextChatRunning),
+            reduceChatsForMessage(prev, msg, shouldIncrementUnread, nextChatRunning, msgOptions),
           );
           if (msg.topicId) {
             setTopicsByChatId((prev) =>
-              reduceTopicsForMessage(prev, msg, shouldIncrementUnread, isTerminalAssistant),
+              reduceTopicsForMessage(prev, msg, shouldIncrementUnread, isTerminalAssistant, msgOptions),
             );
           }
           break;
@@ -383,6 +396,12 @@ export function useImRealtimeSync({
           setChats(sortChatsTelegramStyle(res.snapshot.chats));
           setHasHydratedChats(true);
           setTopicsByChatId(groupAndSortTopics(res.snapshot.topics));
+          for (const chat of res.snapshot.chats) {
+            applyRemoteImDraftUpdate(composerCacheRef.current, chat.id, null, chat.draftText ?? '');
+          }
+          for (const topic of res.snapshot.topics) {
+            applyRemoteImDraftUpdate(composerCacheRef.current, topic.chatId, topic.id, topic.draftText ?? '');
+          }
           const activeScopeKey = selectedChatIdRef.current
             ? chatScopeKey(selectedChatIdRef.current, selectedTopicIdRef.current)
             : null;
@@ -428,6 +447,7 @@ export function useImRealtimeSync({
     appliedTopicReadRef,
     applyPtsEvent,
     bufferedPtsEventsRef,
+    composerCacheRef,
     hasInitializedPtsRef,
     latestPtsRef,
     loadMessagesForScope,

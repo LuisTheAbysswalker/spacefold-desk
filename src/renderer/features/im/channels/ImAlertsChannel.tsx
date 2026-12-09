@@ -206,6 +206,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                         variant="ghost"
                         size="xs"
                         icon="sparkle"
+                        disabled={disconnected}
                         onClick={() => askAboutAlert(alert)}
                       >
                         让主助手排查 →

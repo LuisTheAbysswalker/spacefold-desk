@@ -71,7 +71,8 @@ function deriveSlug(name: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+$/, '')
     .slice(0, 64);
 }
 
@@ -154,6 +155,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     return ['08:30'];
   });
   const [draftCronTime, setDraftCronTime] = useState<string>('18:00');
+  const [cronTimeDirty, setCronTimeDirty] = useState<boolean>(false);
+  const [cronDuplicateHint, setCronDuplicateHint] = useState<string | null>(null);
   const [syncWeekdaysOnly, setSyncWeekdaysOnly] = useState<boolean>(
     isEdit ? project.syncWeekdaysOnly : true,
   );
@@ -162,24 +165,31 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     (rawTime?: string): void => {
       const candidate = (rawTime ?? draftCronTime).trim();
       if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(candidate)) {
+        setCronDuplicateHint(null);
         setValidationError('定时同步时间格式须为 HH:MM（如 08:30）');
         return;
       }
       if (syncCronTimes.includes(candidate)) {
         setValidationError(null);
+        setCronDuplicateHint(`时间点 ${candidate} 已在同步列表中，无需重复添加`);
+        setCronTimeDirty(false);
         return;
       }
       if (syncCronTimes.length >= 12) {
+        setCronDuplicateHint(null);
         setValidationError('每个仓库最多配置 12 个定时触发时间');
         return;
       }
       setValidationError(null);
+      setCronDuplicateHint(null);
+      setCronTimeDirty(false);
       setSyncCronTimes((prev) => Array.from(new Set([...prev, candidate])).sort());
     },
     [draftCronTime, syncCronTimes],
   );
 
   const handleRemoveCronTime = useCallback((target: string): void => {
+    setCronDuplicateHint(null);
     setSyncCronTimes((prev) => {
       if (prev.length <= 1) return prev;
       return prev.filter((item) => item !== target);
@@ -188,6 +198,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
 
   const handleApplyCronPreset = useCallback((preset: readonly string[]): void => {
     setValidationError(null);
+    setCronDuplicateHint(null);
+    setCronTimeDirty(false);
     setSyncCronTimes(Array.from(new Set(preset)).sort());
   }, []);
   const [aiRunner, setAiRunner] = useState<MaintenanceAiRunner>(
@@ -220,6 +232,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   const [loadingLinearTeams, setLoadingLinearTeams] = useState<boolean>(false);
   const [linearTeamsError, setLinearTeamsError] = useState<string | null>(null);
   const skipNextAutoTeamFetchRef = useRef<boolean>(false);
+  const teamsReqSeqRef = useRef<number>(0);
+  const validationErrorRef = useRef<HTMLDivElement | null>(null);
   const modalMountedRef = useRef<boolean>(true);
   useEffect(() => {
     modalMountedRef.current = true;
@@ -228,21 +242,38 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     };
   }, []);
   const linearConnected = linearAuthStatus.connected || hasLinearApiKey;
+  const isLinearOAuthPending = linearOAuthBusy || linearAuthStatus.pendingOAuth;
+  const isLinearOAuthPendingRef = useRef<boolean>(isLinearOAuthPending);
+  isLinearOAuthPendingRef.current = isLinearOAuthPending;
   const [pickingDir, setPickingDir] = useState<boolean>(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
 
   const [runs, setRuns] = useState<readonly MaintenanceSyncRun[]>([]);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
+  const editProjectId = isEdit ? project.id : null;
+
+  const handleRequestClose = useCallback((): void => {
+    if (isLinearOAuthPendingRef.current) {
+      void onCancelLinearOAuth();
+    }
+    onClose();
+  }, [onCancelLinearOAuth, onClose]);
 
   useEffect(() => {
-    if (!isEdit || activeTab !== 'history') {
+    if (validationError && validationErrorRef.current) {
+      validationErrorRef.current.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [validationError]);
+
+  useEffect(() => {
+    if (!editProjectId || activeTab !== 'history') {
       return;
     }
     let active = true;
     setLoadingRuns(true);
-    void onLoadSyncRuns(project.id).then((list) => {
-      if (active) {
+    void onLoadSyncRuns(editProjectId).then((list) => {
+      if (active && modalMountedRef.current) {
         setRuns(list);
         setLoadingRuns(false);
       }
@@ -250,7 +281,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     return () => {
       active = false;
     };
-  }, [activeTab, isEdit, onLoadSyncRuns, project]);
+  }, [activeTab, editProjectId, onLoadSyncRuns]);
 
   const handlePickRepoDir = useCallback(async (): Promise<void> => {
     if (pickingDir) {
@@ -260,6 +291,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     setValidationError(null);
     try {
       const picked = await api.maintenance.pickRepoDir();
+      if (!modalMountedRef.current) return;
       if (!picked.canceled) {
         setRepoPath(picked.repoPath);
         if (!name.trim()) {
@@ -277,7 +309,9 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
         }
       }
     } finally {
-      setPickingDir(false);
+      if (modalMountedRef.current) {
+        setPickingDir(false);
+      }
     }
   }, [api.maintenance, isEdit, name, pickingDir, slug]);
 
@@ -290,10 +324,11 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   }, []);
 
   const loadLinearTeamsList = useCallback(async (): Promise<void> => {
+    const reqSeq = ++teamsReqSeqRef.current;
     setLoadingLinearTeams(true);
     setLinearTeamsError(null);
     const res = await onListLinearTeams();
-    if (!modalMountedRef.current) return;
+    if (!modalMountedRef.current || teamsReqSeqRef.current !== reqSeq) return;
     setLoadingLinearTeams(false);
     if (res.ok) {
       setLinearTeams(res.teams);
@@ -304,18 +339,25 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   }, [onListLinearTeams]);
 
   useEffect(() => {
-    if (trackerType !== 'linear' || !linearConnected) {
+    if (!linearConnected) {
+      teamsReqSeqRef.current += 1;
+      setLinearTeams([]);
+      setLinearTeamsError(null);
+      setLoadingLinearTeams(false);
+      return;
+    }
+    if (trackerType !== 'linear') {
       return;
     }
     if (skipNextAutoTeamFetchRef.current) {
       skipNextAutoTeamFetchRef.current = false;
       return;
     }
-    let cancelled = false;
+    const reqSeq = ++teamsReqSeqRef.current;
     setLoadingLinearTeams(true);
     setLinearTeamsError(null);
     void onListLinearTeams().then((res) => {
-      if (cancelled) return;
+      if (!modalMountedRef.current || teamsReqSeqRef.current !== reqSeq) return;
       setLoadingLinearTeams(false);
       if (res.ok) {
         setLinearTeams(res.teams);
@@ -325,7 +367,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
       }
     });
     return () => {
-      cancelled = true;
+      teamsReqSeqRef.current += 1;
     };
   }, [linearConnected, onListLinearTeams, trackerType]);
 
@@ -335,6 +377,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     if (!modalMountedRef.current) return;
     if (res.ok && res.teams && res.teams.length > 0) {
       skipNextAutoTeamFetchRef.current = true;
+      teamsReqSeqRef.current += 1;
       setLinearTeams(res.teams);
       if (!trackerTeamKey.trim() && res.teams.length === 1 && res.teams[0]) {
         setTrackerTeamKey(res.teams[0].key);
@@ -344,7 +387,9 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
 
   const handleDisconnectLinear = useCallback(async (): Promise<void> => {
     const ok = await onDisconnectLinear();
+    if (!modalMountedRef.current) return;
     if (ok) {
+      teamsReqSeqRef.current += 1;
       setLinearTeams([]);
       setLinearTeamsError(null);
       setLinearKeyInput('');
@@ -368,9 +413,13 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   }, [linearConnected, linearKeyInput, loadLinearTeamsList, onSetLinearKey]);
 
   const handleClearLinearKey = useCallback(async (): Promise<void> => {
-    await onSetLinearKey(null);
-    setLinearTeams([]);
-    setLinearTeamsError(null);
+    const ok = await onSetLinearKey(null);
+    if (!modalMountedRef.current) return;
+    if (ok) {
+      teamsReqSeqRef.current += 1;
+      setLinearTeams([]);
+      setLinearTeamsError(null);
+    }
   }, [onSetLinearKey]);
 
   const handleSubmit = useCallback(
@@ -387,15 +436,26 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
         setValidationError('请选择或填写本地 Git 仓库路径');
         return;
       }
+      const nextSlotList = [...syncCronTimes];
+      if (syncEnabled && cronTimeDirty) {
+        const candidateDraft = draftCronTime.trim();
+        if (
+          /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(candidateDraft) &&
+          !nextSlotList.includes(candidateDraft) &&
+          nextSlotList.length < 12
+        ) {
+          nextSlotList.push(candidateDraft);
+        }
+      }
       if (
-        syncCronTimes.length === 0 ||
-        syncCronTimes.some((slot) => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(slot.trim()))
+        nextSlotList.length === 0 ||
+        nextSlotList.some((slot) => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(slot.trim()))
       ) {
         setValidationError('请至少配置一个 HH:MM 格式的定时同步时间（如 08:30）');
         return;
       }
       const normalizedCronTimes = Array.from(
-        new Set(syncCronTimes.map((slot) => slot.trim())),
+        new Set(nextSlotList.map((slot) => slot.trim())),
       ).sort();
       setValidationError(null);
 
@@ -422,8 +482,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           syncCronTimes: normalizedCronTimes,
           syncWeekdaysOnly,
         });
-        if (updated) {
-          onClose();
+        if (updated && modalMountedRef.current) {
+          handleRequestClose();
         }
       } else {
         const cleanSlug = slug.trim() ? deriveSlug(slug) : deriveSlug(trimmedName);
@@ -442,18 +502,20 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           syncCronTimes: normalizedCronTimes,
           syncWeekdaysOnly,
         });
-        if (created) {
-          onClose();
+        if (created && modalMountedRef.current) {
+          handleRequestClose();
         }
       }
     },
     [
       aiModel,
       aiRunner,
+      cronTimeDirty,
       defaultBranch,
+      draftCronTime,
+      handleRequestClose,
       isEdit,
       name,
-      onClose,
       onCreateProject,
       onUpdateProject,
       parsedAgy.effort,
@@ -475,19 +537,21 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
       return;
     }
     const ok = await onDeleteProject(project.id, project.name);
-    if (ok) {
-      onClose();
+    if (ok && modalMountedRef.current) {
+      handleRequestClose();
     }
-  }, [isEdit, onClose, onDeleteProject, project]);
+  }, [handleRequestClose, isEdit, onDeleteProject, project]);
 
   const handleTriggerDeepAudit = useCallback(async (): Promise<void> => {
     if (!isEdit) {
       return;
     }
     const ok = await onTriggerSync(project.id, 'deep');
-    if (ok) {
+    if (ok && modalMountedRef.current) {
       const nextRuns = await onLoadSyncRuns(project.id);
-      setRuns(nextRuns);
+      if (modalMountedRef.current) {
+        setRuns(nextRuns);
+      }
     }
   }, [isEdit, onLoadSyncRuns, onTriggerSync, project]);
 
@@ -501,7 +565,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
       }
       busy={busy}
       maxWidthClass="max-w-2xl"
-      onClose={onClose}
+      onClose={handleRequestClose}
       footer={
         activeTab === 'settings' ? (
           <div className="flex w-full items-center justify-between gap-2">
@@ -541,7 +605,12 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
               ) : null}
             </div>
             <div className="flex items-center gap-2">
-              <SpacefoldButton variant="ghost" size="sm" disabled={busy} onClick={onClose}>
+              <SpacefoldButton
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={handleRequestClose}
+              >
                 取消
               </SpacefoldButton>
               <SpacefoldButton
@@ -570,7 +639,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
             ) : (
               <span />
             )}
-            <SpacefoldButton variant="primary" size="sm" onClick={onClose}>
+            <SpacefoldButton variant="primary" size="sm" onClick={handleRequestClose}>
               完成
             </SpacefoldButton>
           </div>
@@ -619,7 +688,11 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           className="space-y-4"
         >
           {validationError ? (
-            <div className="rounded-xl border border-sf-amber/30 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-amber">
+            <div
+              ref={validationErrorRef}
+              role="alert"
+              className="rounded-xl border border-sf-amber/30 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-amber"
+            >
               {validationError}
             </div>
           ) : null}
@@ -756,7 +829,11 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                   type="time"
                   value={draftCronTime}
                   disabled={!syncEnabled || syncCronTimes.length >= 12}
-                  onChange={(e) => setDraftCronTime(e.target.value)}
+                  onChange={(e) => {
+                    setDraftCronTime(e.target.value);
+                    setCronTimeDirty(true);
+                    setCronDuplicateHint(null);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -778,6 +855,11 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                   已设 {syncCronTimes.length}/12 个时间点
                 </span>
               </div>
+              {cronDuplicateHint ? (
+                <p role="status" className="text-[10.5px] text-sf-amber">
+                  {cronDuplicateHint}
+                </p>
+              ) : null}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -950,7 +1032,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    {linearOAuthBusy ? (
+                    {isLinearOAuthPending ? (
                       <>
                         <SpacefoldButton
                           variant="secondary"
@@ -1093,7 +1175,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                           variant="secondary"
                           size="xs"
                           loading={linearKeyBusy}
-                          disabled={linearKeyInput.trim().length === 0 || linearOAuthBusy}
+                          disabled={linearKeyInput.trim().length === 0 || isLinearOAuthPending}
                           onClick={() => void handleSaveLinearKey()}
                         >
                           保存密钥
@@ -1102,7 +1184,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
                           <SpacefoldButton
                             variant="ghost"
                             size="xs"
-                            disabled={linearKeyBusy || linearOAuthBusy}
+                            disabled={linearKeyBusy || isLinearOAuthPending}
                             onClick={() => void handleClearLinearKey()}
                           >
                             清除
@@ -1215,10 +1297,18 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
 }: MaintenanceImportModalProps): ReactElement {
   const [rawJson, setRawJson] = useState<string>('');
   const [errorText, setErrorText] = useState<string | null>(null);
+  const importMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    importMountedRef.current = true;
+    return () => {
+      importMountedRef.current = false;
+    };
+  }, []);
 
   const handlePickFile = useCallback(async (): Promise<void> => {
     setErrorText(null);
     const res = await onImportJsonFile(project.id);
+    if (!importMountedRef.current) return;
     if (res.ok) {
       onClose();
     } else if (!res.canceled) {
@@ -1234,6 +1324,7 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
     }
     setErrorText(null);
     const res = await onImportJsonText(project.id, trimmed);
+    if (!importMountedRef.current) return;
     if (res.ok) {
       onClose();
     } else {

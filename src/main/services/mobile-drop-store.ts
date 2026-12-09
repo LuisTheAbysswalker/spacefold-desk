@@ -293,6 +293,10 @@ export class MobileDropStore {
     return this.downloadsDir;
   }
 
+  async drainWrites(): Promise<void> {
+    await this.mutationQueue.catch(() => undefined);
+  }
+
   listItems(): MobileDropItem[] {
     return this.items.map((item) => ({ ...item }));
   }

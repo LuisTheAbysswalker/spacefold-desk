@@ -27,10 +27,11 @@ export interface ImContextHeaderProps {
   readonly topic: LocalImTopic | null;
   readonly session: LocalImSessionRuntime | null;
   readonly actionBusy: boolean;
+  readonly stopBusy?: boolean;
   readonly onSelectModel: (backend: LocalImBackend, model?: string, switchBackend?: boolean) => void;
   readonly onSelectEffort: (backend: LocalImBackend, effort: LocalImEffort) => void;
   readonly onSetWorkspace: (workspacePath: string) => void;
-  readonly onStopRun: () => void;
+  readonly onStopRun: (chatId: string, topicId: string | null) => void;
   readonly onTogglePin: () => void;
   readonly onToggleMute: () => void;
   readonly onOpenSearch: () => void;
@@ -93,6 +94,7 @@ export const ImContextHeader = memo(function ImContextHeader({
   topic,
   session,
   actionBusy,
+  stopBusy = false,
   onSelectModel,
   onSelectEffort,
   onSetWorkspace,
@@ -266,8 +268,8 @@ export const ImContextHeader = memo(function ImContextHeader({
             <SpacefoldButton
               variant="danger"
               size="xs"
-              disabled={actionBusy}
-              onClick={onStopRun}
+              disabled={stopBusy}
+              onClick={() => onStopRun(chat.id, topic?.id ?? null)}
               title="停止当前执行"
             >
               <span aria-hidden="true" className="inline-block h-2 w-2 rounded-[1.5px] bg-current" />

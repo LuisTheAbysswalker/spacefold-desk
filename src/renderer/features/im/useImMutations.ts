@@ -23,6 +23,7 @@ import type { StatusTone } from '../../components/ui';
 import { createClientId, getErrorMessage } from '../../lib/bridge';
 import {
   EMPTY_MESSAGES,
+  hasRunningScopeForChat,
   hydratePendingReaction,
   patchScopeEntity,
   recordSeenMessageId,
@@ -97,10 +98,12 @@ export function useImMutations({
   const [loadingEarlierScopes, setLoadingEarlierScopes] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [actionBusy, setActionBusy] = useState(false);
+  const [inFlightActionKeys, setInFlightActionKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [createBusy, setCreateBusy] = useState(false);
 
-  const actionInFlightRef = useRef<boolean>(false);
+  const actionInFlightKeysRef = useRef<Set<string>>(new Set());
   const loadingEarlierScopesRef = useRef<Set<string>>(new Set());
 
   const purgeLoadingEarlierForChat = useCallback((chatId: string): void => {
@@ -244,7 +247,9 @@ export function useImMutations({
           );
           setMessagesByScope((prev) => ({
             ...prev,
-            [scope]: reconcileCanonicalMessage(prev[scope] ?? EMPTY_MESSAGES, hydratedMsg),
+            [scope]: reconcileCanonicalMessage(prev[scope] ?? EMPTY_MESSAGES, hydratedMsg, {
+              preserveLiveReaction: true,
+            }),
           }));
           // Clear entity draftText on send so sidebar never shows stale server draft
           patchScopeEntity(setChats, setTopicsByChatId, input.chatId, input.topicId, (entity) =>
@@ -288,22 +293,51 @@ export function useImMutations({
   );
 
   // Actions: approval / model_select / effort_select / stop / retry / workspace_set
+  // Tracked per `${scopeKey}:${actionType}` so non-stop actions NEVER block `stop`!
   const handleSendAction = useCallback(
     async (chatId: string, action: LocalImActionPayload, successToast?: string): Promise<void> => {
-      if (actionInFlightRef.current) return;
-      actionInFlightRef.current = true;
-      setActionBusy(true);
+      const topicId = action.topicId ?? null;
+      const scope = chatScopeKey(chatId, topicId);
+      const actionKey = `${scope}:${action.type}`;
+      if (actionInFlightKeysRef.current.has(actionKey)) return;
+      if (action.type !== 'stop') {
+        const scopePrefix = `${scope}:`;
+        for (const key of actionInFlightKeysRef.current) {
+          if (key.startsWith(scopePrefix) && key !== `${scope}:stop`) {
+            return;
+          }
+        }
+      }
+
+      actionInFlightKeysRef.current.add(actionKey);
+      setInFlightActionKeys(new Set(actionInFlightKeysRef.current));
       try {
         const res = await api.im.sendAction({ chatId, action });
         if (!mountedRef.current) return;
         if (res.ok) {
-          const scope = chatScopeKey(chatId, action.topicId ?? null);
           if (res.session) {
             setSessionByScope((prev) => ({ ...prev, [scope]: res.session! }));
             if (res.session.status === 'running') {
               streamingScopesRef.current.add(scope);
             } else {
               streamingScopesRef.current.delete(scope);
+            }
+          }
+          if (action.type === 'stop' && res.session?.status !== 'running') {
+            streamingScopesRef.current.delete(scope);
+            if (topicId) {
+              patchScopeEntity(setChats, setTopicsByChatId, chatId, topicId, (entity) =>
+                entity.isRunning ? { ...entity, isRunning: false } : null,
+              );
+              if (!hasRunningScopeForChat(streamingScopesRef.current, chatId)) {
+                patchScopeEntity(setChats, setTopicsByChatId, chatId, null, (entity) =>
+                  entity.isRunning ? { ...entity, isRunning: false } : null,
+                );
+              }
+            } else {
+              patchScopeEntity(setChats, setTopicsByChatId, chatId, null, (entity) =>
+                entity.isRunning ? { ...entity, isRunning: false } : null,
+              );
             }
           }
           if (res.updatedMessage) {
@@ -328,9 +362,9 @@ export function useImMutations({
           onNotify(getErrorMessage(error, '执行操作失败'), 'crimson');
         }
       } finally {
-        actionInFlightRef.current = false;
+        actionInFlightKeysRef.current.delete(actionKey);
         if (mountedRef.current) {
-          setActionBusy(false);
+          setInFlightActionKeys(new Set(actionInFlightKeysRef.current));
         }
       }
     },
@@ -340,8 +374,10 @@ export function useImMutations({
       onNotify,
       pendingReactionsByMsgIdRef,
       seenMessageIdsRef,
+      setChats,
       setMessagesByScope,
       setSessionByScope,
+      setTopicsByChatId,
       streamingScopesRef,
     ],
   );
@@ -594,7 +630,7 @@ export function useImMutations({
 
   return {
     loadingEarlierScopes,
-    actionBusy,
+    inFlightActionKeys,
     createBusy,
     purgeLoadingEarlierForChat,
     handleLoadEarlier,

@@ -26,7 +26,13 @@ import { ImOfflineWorkspace } from './ImOfflineWorkspace';
 import { ImRecoveryBanner } from './ImRecoveryBanner';
 import { useImViewActions } from './useImViewActions';
 import { useLocalImStore, type ImFocusTarget } from './useLocalImStore';
-import { chatScopeKey, getDraftEntry, notifyImComposerCache } from './im-ui-utils';
+import {
+  cancelPendingImDraft,
+  chatScopeKey,
+  getDraftEntry,
+  notifyImComposerCache,
+  schedulePersistImDraft,
+} from './im-ui-utils';
 
 export type { ImFocusTarget };
 
@@ -110,20 +116,24 @@ export const LocalImView = memo(function LocalImView({
     }
     const scope = chatScopeKey(targetChat.id, null);
     const cache = composerCacheRef.current;
+    cancelPendingImDraft(cache, scope);
     const prev = getDraftEntry(cache, scope);
     cache.draftsByScope = {
       ...cache.draftsByScope,
       [scope]: {
         ...prev,
         text: handoffRequest.prompt,
+        replyTo: null,
       },
     };
     notifyImComposerCache(cache);
+    schedulePersistImDraft(api.im, cache, targetChat.id, null, targetChat.lastSeq);
     if (store.selectedChatId !== targetChat.id || store.selectedTopicId !== null) {
       void handleSelectChat(targetChat.id);
     }
     onClearHandoffRequest?.();
   }, [
+    api.im,
     composerCacheRef,
     handleSelectChat,
     handoffRequest,
@@ -168,6 +178,7 @@ export const LocalImView = memo(function LocalImView({
   const actions = useImViewActions({
     api,
     activeFolder: store.activeFolder,
+    chats: store.chats,
     selectedChat: store.selectedChat,
     selectedChatId: store.selectedChatId,
     selectedTopic: store.selectedTopic,
@@ -385,7 +396,7 @@ export const LocalImView = memo(function LocalImView({
               chat={store.selectedChat}
               channelId={managedChannelId}
               disconnected={isDisconnected}
-              refreshSignal={`${store.selectedChat.lastSeq}:${store.selectedChat.updatedAt}`}
+              refreshSignal={`${store.selectedChat.lastSeq}:${store.selectedChat.readSeq}:${store.selectedChat.updatedAt}`}
               onTogglePin={actions.handleHeaderTogglePin}
               onToggleMute={actions.handleHeaderToggleMute}
               onCopyText={actions.handleCopyText}
@@ -401,6 +412,7 @@ export const LocalImView = memo(function LocalImView({
                 topic={store.selectedTopic}
                 session={store.activeSession}
                 actionBusy={store.actionBusy}
+                stopBusy={store.stopBusy}
                 onSelectModel={actions.handleSelectModel}
                 onSelectEffort={actions.handleSelectEffort}
                 onSetWorkspace={actions.handleSetWorkspace}
@@ -425,6 +437,7 @@ export const LocalImView = memo(function LocalImView({
                 loadingMore={store.loadingEarlier}
                 hasMore={store.activeHasMore}
                 actionBusy={store.actionBusy}
+                stopBusy={store.stopBusy}
                 composerDisabled={composerDisabled}
                 highlightedMessageId={store.highlightedMessageId}
                 highlightNonce={store.highlightNonce}

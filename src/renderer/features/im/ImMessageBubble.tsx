@@ -144,6 +144,7 @@ export interface ImMessageBubbleProps {
   readonly isActive?: boolean;
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
+  readonly stopBusy?: boolean;
   readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onOpenContextMenu?: (
     message: LocalImMessage,
@@ -166,7 +167,7 @@ export interface ImMessageBubbleProps {
     effort: LocalImEffort,
   ) => void;
   readonly onRetryAction: (message: LocalImMessage, retryKey: string) => void;
-  readonly onStopRun: () => void;
+  readonly onStopRun: (chatId: string, topicId: string | null) => void;
 }
 
 export const ImMessageBubble = memo(function ImMessageBubble({
@@ -176,6 +177,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   isActive = true,
   highlighted,
   actionBusy,
+  stopBusy = false,
   imageCacheRef,
   onOpenContextMenu,
   onJumpToMessage,
@@ -317,8 +319,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             {showStop ? (
               <button
                 type="button"
-                disabled={actionBusy}
-                onClick={onStopRun}
+                disabled={stopBusy}
+                onClick={() => onStopRun(message.chatId, message.topicId ?? null)}
                 aria-label="停止生成"
                 title="停止生成"
                 className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
@@ -488,8 +490,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
                 {showStop ? (
                   <button
                     type="button"
-                    disabled={actionBusy}
-                    onClick={onStopRun}
+                    disabled={stopBusy}
+                    onClick={() => onStopRun(message.chatId, message.topicId ?? null)}
                     aria-label="停止生成"
                     title="停止生成"
                     className="inline-flex items-center gap-1 rounded-full border border-[var(--sf-border)] bg-[var(--sf-im-inset)] px-2 py-0.5 text-[10px] font-medium text-sf-muted transition-colors hover:border-sf-crimson/40 hover:bg-[var(--sf-crimson-soft)] hover:text-sf-crimson disabled:opacity-45"
@@ -542,17 +544,20 @@ export const ImMessageBubble = memo(function ImMessageBubble({
         {/* Telegram-Style Reaction Capsule Pill below user message */}
         {reactionBadge ? (
           <div
-            key={message.reactionState ?? 'none'}
             role="status"
             title={reactionBadge.label}
             aria-label={reactionBadge.label}
-            className={`sf-reaction-pop mt-1.5 inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-2 pr-1 shadow-sm select-none ${
+            className={`mt-1.5 inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-2 pr-1 shadow-sm select-none ${
               message.reactionState === 'error'
                 ? 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)]'
                 : 'border-[var(--sf-border-strong)] bg-[var(--sf-im-bubble-assistant)]'
             }`}
           >
-            <span className="text-[13px] leading-none" aria-hidden="true">
+            <span
+              key={message.reactionState ?? 'none'}
+              className="sf-reaction-pop inline-block text-[13px] leading-none"
+              aria-hidden="true"
+            >
               {reactionBadge.emoji}
             </span>
             <img

@@ -1,10 +1,16 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { MaintenanceTrackerType } from '../../../shared/maintenance-types';
+import {
+  GH_CLI_AUTH_ENV_KEYS,
+  buildEnrichedEnv,
+  resolveCliBinaryPath,
+} from '../env-utils';
 import type { SafeStorageLike } from '../preferences';
 
 const execFileAsync = promisify(execFile);
@@ -214,8 +220,15 @@ async function defaultRunGhCommand(
   args: readonly string[],
   options: { readonly cwd: string; readonly timeoutMs: number; readonly signal: AbortSignal },
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  const result = await execFileAsync('gh', [...args], {
+  const home = homedir();
+  const ghBin = resolveCliBinaryPath('gh', home);
+  const result = await execFileAsync(ghBin, [...args], {
     cwd: options.cwd,
+    env: buildEnrichedEnv(home, {
+      stripSecrets: true,
+      preserveKeys: GH_CLI_AUTH_ENV_KEYS,
+      extra: { GIT_TERMINAL_PROMPT: '0' },
+    }),
     timeout: options.timeoutMs,
     maxBuffer: 2 * 1024 * 1024,
     signal: options.signal,
@@ -374,7 +387,7 @@ export class LinearGraphqlTrackerAdapter implements IssueTrackerAdapter {
     const teamKey = context.teamKey?.trim() ?? '';
     if (teamKey.length === 0) {
       return {
-        ok: true,
+        ok: false,
         activeEntries: [],
         warning: '项目未设置 Linear Team Key，已跳过 Linear 工单冲突检测',
       };
@@ -383,7 +396,7 @@ export class LinearGraphqlTrackerAdapter implements IssueTrackerAdapter {
     const apiKey = await this.loadApiKey();
     if (!apiKey) {
       return {
-        ok: true,
+        ok: false,
         activeEntries: [],
         warning: '未配置 Linear API Key，已跳过 Linear 工单冲突检测',
       };
