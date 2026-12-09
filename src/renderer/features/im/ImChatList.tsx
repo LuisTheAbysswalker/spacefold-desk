@@ -434,7 +434,7 @@ export const ImChatList = memo(function ImChatList({
                     <span
                       className={`inline-flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
                         hasApproval
-                          ? 'bg-sf-amber text-[#0B0B0F]'
+                          ? 'bg-sf-amber text-sf-on-accent'
                           : active
                             ? 'bg-sf-accent text-sf-on-accent'
                             : 'bg-sf-elevated text-sf-muted border border-[var(--sf-border)]'

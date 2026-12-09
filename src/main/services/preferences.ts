@@ -144,10 +144,48 @@ export class PreferencesStore {
     return DeskPreferencesSchema.parse({});
   }
 
+  /**
+   * Fail-closed loader for write transactions: only falls back to defaults on `ENOENT`.
+   * Throws on non-`ENOENT` filesystem errors or corrupt JSON so transient I/O errors
+   * or partially damaged files never silently wipe all persisted user preferences.
+   */
+  async loadForWrite(): Promise<DeskPreferences> {
+    let raw: string;
+    try {
+      raw = await readFile(this.filePath, 'utf8');
+    } catch (err: unknown) {
+      if (isNodeErrno(err) && err.code === 'ENOENT') {
+        return DeskPreferencesSchema.parse({});
+      }
+      throw err;
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : 'invalid JSON';
+      throw new Error(`偏好设置文件 JSON 损坏，已拒绝覆盖写入（${detail}）`);
+    }
+
+    const parsed = DeskPreferencesSchema.safeParse(parsedJson);
+    if (parsed.success) {
+      return parsed.data;
+    }
+
+    const recordParsed = RawRecordSchema.safeParse(parsedJson);
+    if (recordParsed.success) {
+      await this.backupCorruptFile(raw, false);
+      return recoverPreferencesPerField(recordParsed.data);
+    }
+
+    throw new Error('偏好设置文件结构无效，已拒绝覆盖写入');
+  }
+
   async update(mutator: (current: DeskPreferences) => DeskPreferences): Promise<DeskPreferences> {
     let result: DeskPreferences = DeskPreferencesSchema.parse({});
     await this.enqueueWrite(async () => {
-      const current = await this.load();
+      const current = await this.loadForWrite();
       const candidate = mutator(current);
       const validated = DeskPreferencesSchema.parse(candidate);
       await this.writeAtomic(validated);

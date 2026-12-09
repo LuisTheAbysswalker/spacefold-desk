@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DEFAULT_LOCAL_IM_URL,
@@ -85,6 +85,15 @@ export function GeneralSettingsSection({
     readonly text: string;
   } | null>(null);
 
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     const bridge = getBridgeState();
     if (bridge.status !== 'available' || !bridge.api.im) {
@@ -135,6 +144,7 @@ export function GeneralSettingsSection({
     setImFeedback(null);
     try {
       const res = await bridge.api.im.updateConfig({ enabled: nextEnabled });
+      if (!mountedRef.current) return;
       if (res.ok) {
         setImStatus(res.status);
         setImEnabledDraft(res.status.enabled ?? nextEnabled);
@@ -147,10 +157,13 @@ export function GeneralSettingsSection({
         setImFeedback({ tone: 'error', text: res.message });
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImEnabledDraft(!nextEnabled);
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '切换 Agent IM 状态失败') });
     } finally {
-      setImSaving(false);
+      if (mountedRef.current) {
+        setImSaving(false);
+      }
     }
   };
 
@@ -171,6 +184,7 @@ export function GeneralSettingsSection({
         url: urlCheck.normalizedUrl,
         ...(trimmedToken.length > 0 ? { token: trimmedToken } : {}),
       });
+      if (!mountedRef.current) return;
       if (res.ok) {
         setImStatus(res.status);
         setImUrlDraft(res.status.url);
@@ -183,9 +197,12 @@ export function GeneralSettingsSection({
         setImFeedback({ tone: 'error', text: res.message });
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '保存 Agent IM 配置失败') });
     } finally {
-      setImSaving(false);
+      if (mountedRef.current) {
+        setImSaving(false);
+      }
     }
   };
 
@@ -196,6 +213,7 @@ export function GeneralSettingsSection({
     setImFeedback(null);
     try {
       const res = await bridge.api.im.updateConfig({ token: null });
+      if (!mountedRef.current) return;
       if (res.ok) {
         setImStatus(res.status);
         setImTokenDraft('');
@@ -204,9 +222,12 @@ export function GeneralSettingsSection({
         setImFeedback({ tone: 'error', text: res.message });
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '清除令牌失败') });
     } finally {
-      setImSaving(false);
+      if (mountedRef.current) {
+        setImSaving(false);
+      }
     }
   };
 
@@ -217,8 +238,10 @@ export function GeneralSettingsSection({
     setImFeedback(null);
     try {
       const next = await bridge.api.im.reconnect();
+      if (!mountedRef.current) return;
       setImStatus(next);
       const svc = await bridge.api.im.getServiceStatus?.().catch(() => null);
+      if (!mountedRef.current) return;
       if (svc) setImService(svc);
       setImFeedback({
         tone: next.connected ? 'neutral' : 'error',
@@ -227,9 +250,12 @@ export function GeneralSettingsSection({
           : (next.error ?? '未能连接到本地 Agent IM 服务'),
       });
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '重连失败') });
     } finally {
-      setImReconnecting(false);
+      if (mountedRef.current) {
+        setImReconnecting(false);
+      }
     }
   };
 
@@ -239,7 +265,7 @@ export function GeneralSettingsSection({
     setImFeedback(null);
     try {
       const res = await bridge.api.im.pickProjectDir();
-      if (res.canceled) return;
+      if (!mountedRef.current || res.canceled) return;
       setImService(res.service);
       setImProjectDraft(res.service.projectPath);
       setImFeedback({
@@ -249,6 +275,7 @@ export function GeneralSettingsSection({
           : (res.service.projectError ?? '所选目录校验未通过'),
       });
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '选择项目目录失败') });
     }
   };
@@ -260,6 +287,7 @@ export function GeneralSettingsSection({
     setImFeedback(null);
     try {
       const res = await bridge.api.im.setProjectDir(nextPath);
+      if (!mountedRef.current) return;
       if (res.ok) {
         setImService(res.service);
         setImProjectDraft(res.service.projectPath);
@@ -271,9 +299,12 @@ export function GeneralSettingsSection({
         setImFeedback({ tone: 'error', text: res.message });
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '保存项目目录失败') });
     } finally {
-      setImSaving(false);
+      if (mountedRef.current) {
+        setImSaving(false);
+      }
     }
   };
 
@@ -283,6 +314,7 @@ export function GeneralSettingsSection({
     setImLogsLoading(true);
     try {
       const res = await bridge.api.im.getServiceLogs(80);
+      if (!mountedRef.current) return;
       if (res.ok) {
         setImLogPath(res.logPath);
         setImLogs(res.lines);
@@ -290,9 +322,12 @@ export function GeneralSettingsSection({
         setImFeedback({ tone: 'error', text: res.message });
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '读取启动日志失败') });
     } finally {
-      setImLogsLoading(false);
+      if (mountedRef.current) {
+        setImLogsLoading(false);
+      }
     }
   };
 
@@ -309,6 +344,7 @@ export function GeneralSettingsSection({
         bridge.api.im.setProjectDir
       ) {
         const saved = await bridge.api.im.setProjectDir(imProjectDraft.trim());
+        if (!mountedRef.current) return;
         if (saved.ok) {
           setImService(saved.service);
         }
@@ -319,6 +355,7 @@ export function GeneralSettingsSection({
           : action === 'stop'
             ? await bridge.api.im.stopService()
             : await bridge.api.im.restartService();
+      if (!mountedRef.current) return;
       if (res.service) {
         setImService(res.service);
         setImProjectDraft(res.service.projectPath);
@@ -337,9 +374,12 @@ export function GeneralSettingsSection({
         void handleLoadImLogs();
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setImFeedback({ tone: 'error', text: getErrorMessage(err, '执行服务控制失败') });
     } finally {
-      setImServiceBusy(false);
+      if (mountedRef.current) {
+        setImServiceBusy(false);
+      }
     }
   };
 
@@ -356,6 +396,7 @@ export function GeneralSettingsSection({
     const target = imService?.projectPath || imProjectDraft.trim();
     if (bridge.status !== 'available' || !bridge.api.im?.revealLocalFile || !target) return;
     const res = await bridge.api.im.revealLocalFile(target);
+    if (!mountedRef.current) return;
     if (!res.ok) {
       setImFeedback({ tone: 'error', text: res.message });
     }
@@ -422,11 +463,14 @@ export function GeneralSettingsSection({
     setSavingFeed(true);
     try {
       await onSetDesktopUpdateFeedUrl(nextUrl);
+      if (!mountedRef.current) return;
       if (nextUrl.trim().length === 0) {
         setFeedDraft('');
       }
     } finally {
-      setSavingFeed(false);
+      if (mountedRef.current) {
+        setSavingFeed(false);
+      }
     }
   };
 

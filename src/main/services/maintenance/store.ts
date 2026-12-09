@@ -47,6 +47,7 @@ import {
 } from '../../../shared/maintenance-types';
 
 export const MAINTENANCE_DB_FILENAME = 'maintenance-board.sqlite';
+export const MAX_SYNC_RUNS_PER_PROJECT = 200;
 
 export function defaultMaintenanceDbPath(userDataPath: string): string {
   return join(userDataPath, MAINTENANCE_DB_FILENAME);
@@ -250,6 +251,20 @@ export interface FinishSyncRunInput {
   readonly conflictsFound: number;
   readonly warnings: readonly string[];
   readonly errorMessage: string | null;
+}
+
+export interface ProjectSyncStatePatch {
+  readonly status: MaintenanceSyncStatus;
+  readonly error?: string | null;
+  readonly lastSyncedAt?: string | null;
+  readonly lastSyncedCommit?: string | null;
+}
+
+export interface CompleteSyncRunInput {
+  readonly projectId: string;
+  readonly projectSyncState: ProjectSyncStatePatch;
+  readonly syncRun: FinishSyncRunInput;
+  readonly maxRunsPerProject?: number;
 }
 
 const CRON_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -466,6 +481,24 @@ const PROTECTED_IMPORT_STATUSES = new Set<MaintenanceItemStatus>([
 
 const PRIORITY_RANK_SQL = `CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END`;
 
+const PROJECT_SUMMARY_SELECT_SQL = `
+  SELECT
+    p.*,
+    COALESCE(SUM(CASE WHEN i.status = 'backlog' THEN 1 ELSE 0 END), 0) AS backlog_count,
+    COALESCE(SUM(CASE WHEN i.today_date = ? AND i.status IN ('today', 'in_progress', 'done') THEN 1 ELSE 0 END), 0) AS today_count,
+    COALESCE(SUM(CASE WHEN i.today_date = ? AND i.status = 'done' THEN 1 ELSE 0 END), 0) AS today_done_count,
+    COALESCE(SUM(CASE WHEN i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed' THEN 1 ELSE 0 END), 0) AS suspected_fixed_count,
+    COALESCE(SUM(CASE WHEN i.status IN ('backlog', 'today', 'in_progress') AND i.priority = 'P0' THEN 1 ELSE 0 END), 0) AS p0_open_count
+  FROM maintenance_projects p
+  LEFT JOIN maintenance_items i ON i.project_id = p.id
+`;
+
+function warnInvalidDbRow(entity: string, err: z.ZodError): void {
+  const first = err.issues[0];
+  const detail = first ? `${first.path.join('.') || '<root>'}: ${first.message}` : err.message;
+  console.warn(`[maintenance-store] dropping invalid ${entity} row (${detail})`);
+}
+
 export interface MaintenanceStoreOptions {
   readonly now?: () => Date;
 }
@@ -483,6 +516,7 @@ export class MaintenanceStore {
     this.nowFn = options.now ?? (() => new Date());
 
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
@@ -590,6 +624,9 @@ export class MaintenanceStore {
       CREATE INDEX IF NOT EXISTS idx_maintenance_items_today
         ON maintenance_items(today_date, status, today_order);
 
+      CREATE INDEX IF NOT EXISTS idx_maintenance_items_proj_today_status
+        ON maintenance_items(project_id, today_date, status, today_order);
+
       CREATE INDEX IF NOT EXISTS idx_maintenance_items_resolution
         ON maintenance_items(project_id, resolution_hint);
 
@@ -623,7 +660,7 @@ export class MaintenanceStore {
       this.db.exec('ALTER TABLE maintenance_projects ADD COLUMN sync_cron_times_json TEXT');
     }
 
-    // Recover orphaned syncing/running rows left behind by an unclean exit or restart
+    // Recover orphaned syncing/running rows and demote any duplicate in_progress rows before creating partial unique index
     const now = this.nowIso();
     this.runInTransaction(() => {
       this.db
@@ -642,7 +679,33 @@ export class MaintenanceStore {
           WHERE status = 'running'
         `)
         .run(now);
+      this.db
+        .prepare(`
+          UPDATE maintenance_items
+          SET status = 'today', updated_at = ?
+          WHERE status = 'in_progress'
+            AND today_date IS NOT NULL
+            AND id NOT IN (
+              SELECT id FROM (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY project_id, today_date
+                         ORDER BY updated_at DESC, created_at DESC, id DESC
+                       ) AS rn
+                FROM maintenance_items
+                WHERE status = 'in_progress' AND today_date IS NOT NULL
+              )
+              WHERE rn = 1
+            )
+        `)
+        .run(now);
     });
+
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_maintenance_items_single_in_progress
+        ON maintenance_items(project_id, today_date)
+        WHERE status = 'in_progress' AND today_date IS NOT NULL;
+    `);
   }
 
   // -------------------------------------------------------------------------
@@ -652,19 +715,8 @@ export class MaintenanceStore {
   listProjects(todayDate: string = this.getTodayDate()): ProjectSummary[] {
     this.assertOpen();
     const stmt = this.db.prepare(`
-      SELECT
-        p.*,
-        (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.status = 'backlog') AS backlog_count,
-        (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.today_date = ? AND i.status IN ('today', 'in_progress', 'done')) AS today_count,
-        (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.today_date = ? AND i.status = 'done') AS today_done_count,
-        (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count,
-        (SELECT COUNT(*) FROM maintenance_items i
-          WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.priority = 'P0') AS p0_open_count
-      FROM maintenance_projects p
+      ${PROJECT_SUMMARY_SELECT_SQL}
+      GROUP BY p.id
       ORDER BY p.created_at ASC
     `);
     const rows = stmt.all(todayDate, todayDate);
@@ -673,6 +725,8 @@ export class MaintenanceStore {
       const parsed = ProjectSummaryRowSchema.safeParse(raw);
       if (parsed.success) {
         summaries.push(rowToProjectSummary(parsed.data));
+      } else {
+        warnInvalidDbRow('project_summary', parsed.error);
       }
     }
     return summaries;
@@ -685,7 +739,11 @@ export class MaintenanceStore {
       .get(projectId);
     if (!row) return null;
     const parsed = ProjectRowSchema.safeParse(row);
-    return parsed.success ? rowToProject(parsed.data) : null;
+    if (!parsed.success) {
+      warnInvalidDbRow('project', parsed.error);
+      return null;
+    }
+    return rowToProject(parsed.data);
   }
 
   getProjectSummaryById(
@@ -695,25 +753,18 @@ export class MaintenanceStore {
     this.assertOpen();
     const row = this.db
       .prepare(`
-        SELECT
-          p.*,
-          (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.status = 'backlog') AS backlog_count,
-          (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.today_date = ? AND i.status IN ('today', 'in_progress', 'done')) AS today_count,
-          (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.today_date = ? AND i.status = 'done') AS today_done_count,
-          (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.resolution_hint = 'suspected_fixed') AS suspected_fixed_count,
-          (SELECT COUNT(*) FROM maintenance_items i
-            WHERE i.project_id = p.id AND i.status IN ('backlog', 'today', 'in_progress') AND i.priority = 'P0') AS p0_open_count
-        FROM maintenance_projects p
+        ${PROJECT_SUMMARY_SELECT_SQL}
         WHERE p.id = ?
+        GROUP BY p.id
       `)
       .get(todayDate, todayDate, projectId);
     if (!row) return null;
     const parsed = ProjectSummaryRowSchema.safeParse(row);
-    return parsed.success ? rowToProjectSummary(parsed.data) : null;
+    if (!parsed.success) {
+      warnInvalidDbRow('project_summary', parsed.error);
+      return null;
+    }
+    return rowToProjectSummary(parsed.data);
   }
 
   createProject(rawInput: MaintenanceCreateProjectInput): ProjectSummary {
@@ -846,16 +897,12 @@ export class MaintenanceStore {
     return Number(result.changes) > 0;
   }
 
-  setProjectSyncState(
-    projectId: string,
-    patch: {
-      readonly status: MaintenanceSyncStatus;
-      readonly error?: string | null;
-      readonly lastSyncedAt?: string | null;
-      readonly lastSyncedCommit?: string | null;
-    },
-  ): void {
+  setProjectSyncState(projectId: string, patch: ProjectSyncStatePatch): void {
     this.assertOpen();
+    this.setProjectSyncStateInternal(projectId, patch);
+  }
+
+  private setProjectSyncStateInternal(projectId: string, patch: ProjectSyncStatePatch): void {
     const existing = this.getProjectById(projectId);
     if (!existing) return;
     const now = this.nowIso();
@@ -888,7 +935,11 @@ export class MaintenanceStore {
     const row = this.db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(itemId);
     if (!row) return null;
     const parsed = ItemRowSchema.safeParse(row);
-    return parsed.success ? rowToItem(parsed.data) : null;
+    if (!parsed.success) {
+      warnInvalidDbRow('item', parsed.error);
+      return null;
+    }
+    return rowToItem(parsed.data);
   }
 
   listItems(options?: { readonly projectId?: string | null }): MaintenanceItem[] {
@@ -1046,12 +1097,15 @@ export class MaintenanceStore {
 
       const id = `item_${randomUUID().slice(0, 12)}`;
       const isTodayScoped = input.status === 'today' || input.status === 'in_progress';
-      const resolvedTodayDate =
+      let resolvedTodayDate: string | null =
         input.todayDate !== undefined
           ? input.todayDate
           : isTodayScoped
             ? todayDateDefault
             : null;
+      if (isTodayScoped && resolvedTodayDate === null) {
+        resolvedTodayDate = todayDateDefault;
+      }
       const resolvedOrder =
         resolvedTodayDate !== null
           ? this.getNextTodayOrder(input.projectId, resolvedTodayDate)
@@ -1309,15 +1363,27 @@ export class MaintenanceStore {
     this.assertOpen();
     const todayDate = input.todayDate ?? this.getTodayDate();
     const now = this.nowIso();
-    const candidates = this.listCarryoverItems(input.projectId ?? null, todayDate);
     const idFilter =
       input.itemIds && input.itemIds.length > 0 ? new Set(input.itemIds) : null;
-    const targets = idFilter ? candidates.filter((item) => idFilter.has(item.id)) : candidates;
-    if (targets.length === 0) {
-      return 0;
-    }
 
     return this.runInTransaction(() => {
+      const candidates = this.listCarryoverItems(input.projectId ?? null, todayDate);
+      const targets = idFilter ? candidates.filter((item) => idFilter.has(item.id)) : candidates;
+      if (targets.length === 0) {
+        return 0;
+      }
+
+      const carryoverStmt = this.db.prepare(`
+        UPDATE maintenance_items
+        SET status = 'today', today_date = ?, today_order = ?, updated_at = ?
+        WHERE id = ?
+      `);
+      const backlogStmt = this.db.prepare(`
+        UPDATE maintenance_items
+        SET status = 'backlog', today_date = NULL, today_order = 0, updated_at = ?
+        WHERE id = ?
+      `);
+
       let affected = 0;
       const nextOrderByProject = new Map<string, number>();
 
@@ -1328,22 +1394,10 @@ export class MaintenanceStore {
             nextOrder = this.getNextTodayOrder(item.projectId, todayDate);
           }
           nextOrderByProject.set(item.projectId, nextOrder + 1);
-          const res = this.db
-            .prepare(`
-              UPDATE maintenance_items
-              SET status = 'today', today_date = ?, today_order = ?, updated_at = ?
-              WHERE id = ?
-            `)
-            .run(todayDate, nextOrder, now, item.id);
+          const res = carryoverStmt.run(todayDate, nextOrder, now, item.id);
           affected += Number(res.changes);
         } else {
-          const res = this.db
-            .prepare(`
-              UPDATE maintenance_items
-              SET status = 'backlog', today_date = NULL, today_order = 0, updated_at = ?
-              WHERE id = ?
-            `)
-            .run(now, item.id);
+          const res = backlogStmt.run(now, item.id);
           affected += Number(res.changes);
         }
       }
@@ -1422,6 +1476,42 @@ export class MaintenanceStore {
           .run(envelopeTrackerType ?? 'linear', envelopeTrackerTeamKey.trim(), now, projectId);
       }
 
+      const selectByFingerprintStmt = this.db.prepare(
+        'SELECT * FROM maintenance_items WHERE project_id = ? AND fingerprint = ?',
+      );
+      const updateExistingStmt = this.db.prepare(`
+        UPDATE maintenance_items
+        SET title = ?,
+            summary = ?,
+            standup_line = ?,
+            category = ?,
+            priority = ?,
+            effort = ?,
+            files_json = ?,
+            tags_json = ?,
+            external_issue_key = COALESCE(?, external_issue_key),
+            external_issue_url = COALESCE(?, external_issue_url),
+            pr_url = COALESCE(?, pr_url),
+            notes = COALESCE(notes, ?),
+            updated_at = ?
+        WHERE id = ?
+      `);
+      const demoteInProgressStmt = this.db.prepare(`
+        UPDATE maintenance_items
+        SET status = 'today', updated_at = ?
+        WHERE project_id = ? AND today_date = ? AND status = 'in_progress'
+      `);
+      const insertItemStmt = this.db.prepare(`
+        INSERT INTO maintenance_items (
+          id, project_id, fingerprint, title, summary, standup_line,
+          category, priority, effort, status,
+          resolution_hint, resolution_commit, resolution_note,
+          today_date, today_order, files_json, tags_json,
+          external_issue_key, external_issue_url, conflict_note, pr_url,
+          source_kind, notes, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+      `);
+
       let added = 0;
       let updated = 0;
       let skipped = 0;
@@ -1446,13 +1536,12 @@ export class MaintenanceStore {
         const notes = raw.notes?.trim() || null;
         const fingerprint = raw.fingerprint ?? computeItemFingerprint(title, files);
 
-        const existingRaw = this.db
-          .prepare('SELECT * FROM maintenance_items WHERE project_id = ? AND fingerprint = ?')
-          .get(projectId, fingerprint);
+        const existingRaw = selectByFingerprintStmt.get(projectId, fingerprint);
 
         if (existingRaw) {
           const parsedExisting = ItemRowSchema.safeParse(existingRaw);
           if (!parsedExisting.success) {
+            warnInvalidDbRow('item', parsedExisting.error);
             skipped += 1;
             continue;
           }
@@ -1462,40 +1551,22 @@ export class MaintenanceStore {
             continue;
           }
 
-          this.db
-            .prepare(`
-              UPDATE maintenance_items
-              SET title = ?,
-                  summary = ?,
-                  standup_line = ?,
-                  category = ?,
-                  priority = ?,
-                  effort = ?,
-                  files_json = ?,
-                  tags_json = ?,
-                  external_issue_key = COALESCE(?, external_issue_key),
-                  external_issue_url = COALESCE(?, external_issue_url),
-                  pr_url = COALESCE(?, pr_url),
-                  notes = COALESCE(notes, ?),
-                  updated_at = ?
-              WHERE id = ?
-            `)
-            .run(
-              title,
-              summary || existing.summary,
-              standupLine || existing.standupLine,
-              category,
-              priority,
-              effort,
-              JSON.stringify(files.length > 0 ? files : existing.files),
-              JSON.stringify(tags.length > 0 ? tags : existing.tags),
-              externalIssueKey,
-              externalIssueUrl,
-              prUrl,
-              notes,
-              now,
-              existing.id,
-            );
+          updateExistingStmt.run(
+            title,
+            summary || existing.summary,
+            standupLine || existing.standupLine,
+            category,
+            priority,
+            effort,
+            JSON.stringify(files.length > 0 ? files : existing.files),
+            JSON.stringify(tags.length > 0 ? tags : existing.tags),
+            externalIssueKey,
+            externalIssueUrl,
+            prUrl,
+            notes,
+            now,
+            existing.id,
+          );
           updated += 1;
           continue;
         }
@@ -1508,50 +1579,33 @@ export class MaintenanceStore {
         const completedAt = requestedStatus === 'done' ? now : null;
 
         if (requestedStatus === 'in_progress' && resolvedTodayDate !== null) {
-          this.db
-            .prepare(`
-              UPDATE maintenance_items
-              SET status = 'today', updated_at = ?
-              WHERE project_id = ? AND today_date = ? AND status = 'in_progress'
-            `)
-            .run(now, projectId, resolvedTodayDate);
+          demoteInProgressStmt.run(now, projectId, resolvedTodayDate);
         }
 
-        this.db
-          .prepare(`
-            INSERT INTO maintenance_items (
-              id, project_id, fingerprint, title, summary, standup_line,
-              category, priority, effort, status,
-              resolution_hint, resolution_commit, resolution_note,
-              today_date, today_order, files_json, tags_json,
-              external_issue_key, external_issue_url, conflict_note, pr_url,
-              source_kind, notes, created_at, updated_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            id,
-            projectId,
-            fingerprint,
-            title,
-            summary,
-            standupLine,
-            category,
-            priority,
-            effort,
-            requestedStatus,
-            resolvedTodayDate,
-            resolvedOrder,
-            JSON.stringify(files),
-            JSON.stringify(tags),
-            externalIssueKey,
-            externalIssueUrl,
-            prUrl,
-            sourceKind,
-            notes,
-            now,
-            now,
-            completedAt,
-          );
+        insertItemStmt.run(
+          id,
+          projectId,
+          fingerprint,
+          title,
+          summary,
+          standupLine,
+          category,
+          priority,
+          effort,
+          requestedStatus,
+          resolvedTodayDate,
+          resolvedOrder,
+          JSON.stringify(files),
+          JSON.stringify(tags),
+          externalIssueKey,
+          externalIssueUrl,
+          prUrl,
+          sourceKind,
+          notes,
+          now,
+          now,
+          completedAt,
+        );
         added += 1;
       }
 
@@ -1578,6 +1632,29 @@ export class MaintenanceStore {
     this.assertOpen();
     const now = this.nowIso();
     return this.runInTransaction(() => {
+      const selectByFingerprintStmt = this.db.prepare(
+        'SELECT * FROM maintenance_items WHERE project_id = ? AND fingerprint = ?',
+      );
+      const updateBacklogStmt = this.db.prepare(`
+        UPDATE maintenance_items
+        SET summary = ?,
+            files_json = ?,
+            tags_json = ?,
+            updated_at = ?
+        WHERE id = ?
+      `);
+      const insertFindingStmt = this.db.prepare(`
+        INSERT INTO maintenance_items (
+          id, project_id, fingerprint, title, summary, standup_line,
+          category, priority, effort, status,
+          resolution_hint, resolution_commit, resolution_note,
+          today_date, today_order, files_json, tags_json,
+          external_issue_key, external_issue_url, conflict_note, pr_url,
+          source_kind, notes, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'backlog', NULL, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, NULL)
+      `);
+      const selectByIdStmt = this.db.prepare('SELECT * FROM maintenance_items WHERE id = ?');
+
       const addedItems: MaintenanceItem[] = [];
       let updatedCount = 0;
       let skippedCount = 0;
@@ -1595,69 +1672,57 @@ export class MaintenanceStore {
         const fingerprint =
           candidate.fingerprint?.trim() || computeItemFingerprint(title, files);
 
-        const existingRaw = this.db
-          .prepare('SELECT * FROM maintenance_items WHERE project_id = ? AND fingerprint = ?')
-          .get(projectId, fingerprint);
+        const existingRaw = selectByFingerprintStmt.get(projectId, fingerprint);
 
         if (existingRaw) {
           const parsed = ItemRowSchema.safeParse(existingRaw);
-          if (!parsed.success || PROTECTED_IMPORT_STATUSES.has(parsed.data.status)) {
+          if (!parsed.success) {
+            warnInvalidDbRow('item', parsed.error);
+            skippedCount += 1;
+            continue;
+          }
+          if (PROTECTED_IMPORT_STATUSES.has(parsed.data.status)) {
             skippedCount += 1;
             continue;
           }
           // Existing backlog item: refresh summary/files softly without overwriting user notes or status
           const existing = rowToItem(parsed.data);
-          this.db
-            .prepare(`
-              UPDATE maintenance_items
-              SET summary = ?,
-                  files_json = ?,
-                  tags_json = ?,
-                  updated_at = ?
-              WHERE id = ?
-            `)
-            .run(
-              summary || existing.summary,
-              JSON.stringify(files.length > 0 ? files : existing.files),
-              JSON.stringify(tags.length > 0 ? tags : existing.tags),
-              now,
-              existing.id,
-            );
+          updateBacklogStmt.run(
+            summary || existing.summary,
+            JSON.stringify(files.length > 0 ? files : existing.files),
+            JSON.stringify(tags.length > 0 ? tags : existing.tags),
+            now,
+            existing.id,
+          );
           updatedCount += 1;
           continue;
         }
 
         const id = `item_${randomUUID().slice(0, 12)}`;
-        this.db
-          .prepare(`
-            INSERT INTO maintenance_items (
-              id, project_id, fingerprint, title, summary, standup_line,
-              category, priority, effort, status,
-              resolution_hint, resolution_commit, resolution_note,
-              today_date, today_order, files_json, tags_json,
-              external_issue_key, external_issue_url, conflict_note, pr_url,
-              source_kind, notes, created_at, updated_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'backlog', NULL, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, NULL)
-          `)
-          .run(
-            id,
-            projectId,
-            fingerprint,
-            title,
-            summary,
-            standupLine,
-            candidate.category,
-            candidate.priority,
-            candidate.effort,
-            JSON.stringify(files),
-            JSON.stringify(tags),
-            candidate.sourceKind,
-            now,
-            now,
-          );
-        const inserted = this.getItemById(id);
-        if (inserted) {
-          addedItems.push(inserted);
+        insertFindingStmt.run(
+          id,
+          projectId,
+          fingerprint,
+          title,
+          summary,
+          standupLine,
+          candidate.category,
+          candidate.priority,
+          candidate.effort,
+          JSON.stringify(files),
+          JSON.stringify(tags),
+          candidate.sourceKind,
+          now,
+          now,
+        );
+        const insertedRow = selectByIdStmt.get(id);
+        if (insertedRow) {
+          const parsedInserted = ItemRowSchema.safeParse(insertedRow);
+          if (parsedInserted.success) {
+            addedItems.push(rowToItem(parsedInserted.data));
+          } else {
+            warnInvalidDbRow('item', parsedInserted.error);
+          }
         }
       }
 
@@ -1732,6 +1797,10 @@ export class MaintenanceStore {
 
   finishSyncRun(input: FinishSyncRunInput): MaintenanceSyncRun | null {
     this.assertOpen();
+    return this.finishSyncRunInternal(input);
+  }
+
+  private finishSyncRunInternal(input: FinishSyncRunInput): MaintenanceSyncRun | null {
     const finishedAt = this.nowIso();
     this.db
       .prepare(`
@@ -1765,7 +1834,38 @@ export class MaintenanceStore {
       .get(input.runId);
     if (!row) return null;
     const parsed = SyncRunRowSchema.safeParse(row);
-    return parsed.success ? rowToSyncRun(parsed.data) : null;
+    if (!parsed.success) {
+      warnInvalidDbRow('sync_run', parsed.error);
+      return null;
+    }
+    return rowToSyncRun(parsed.data);
+  }
+
+  private pruneSyncRunsInternal(projectId: string, maxRuns: number): void {
+    const safeMax = Math.max(1, Math.floor(maxRuns));
+    this.db
+      .prepare(`
+        DELETE FROM maintenance_sync_runs
+        WHERE project_id = ?
+          AND id NOT IN (
+            SELECT id FROM maintenance_sync_runs
+            WHERE project_id = ?
+            ORDER BY started_at DESC, rowid DESC
+            LIMIT ?
+          )
+      `)
+      .run(projectId, projectId, safeMax);
+  }
+
+  completeSyncRun(input: CompleteSyncRunInput): MaintenanceSyncRun | null {
+    this.assertOpen();
+    const maxRuns = input.maxRunsPerProject ?? MAX_SYNC_RUNS_PER_PROJECT;
+    return this.runInTransaction(() => {
+      this.setProjectSyncStateInternal(input.projectId, input.projectSyncState);
+      const finished = this.finishSyncRunInternal(input.syncRun);
+      this.pruneSyncRunsInternal(input.projectId, maxRuns);
+      return finished;
+    });
   }
 
   listSyncRuns(projectId: string, limit: number = 20): MaintenanceSyncRun[] {
@@ -1784,6 +1884,8 @@ export class MaintenanceStore {
       const parsed = SyncRunRowSchema.safeParse(raw);
       if (parsed.success) {
         runs.push(rowToSyncRun(parsed.data));
+      } else {
+        warnInvalidDbRow('sync_run', parsed.error);
       }
     }
     return runs;
@@ -1988,6 +2090,8 @@ export class MaintenanceStore {
       const parsed = ItemRowSchema.safeParse(raw);
       if (parsed.success) {
         items.push(rowToItem(parsed.data));
+      } else {
+        warnInvalidDbRow('item', parsed.error);
       }
     }
     return items;

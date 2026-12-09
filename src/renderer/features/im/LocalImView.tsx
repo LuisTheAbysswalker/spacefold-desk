@@ -527,7 +527,9 @@ export const LocalImView = memo(function LocalImView({
           api={api}
           target={filePreviewTarget}
           onOpenUrl={actions.handleOpenUrl}
+          onOpenFileChip={handleOpenFileChip}
           onCopyText={actions.handleCopyText}
+          onNotify={onNotify}
           onClose={handleCloseFilePreview}
         />
       ) : null}

@@ -471,9 +471,10 @@ export class LocalImLauncherService {
       await this.sleep(150);
     }
 
+    let identityVerdict: 'match' | 'mismatch' | 'unverifiable' | null = null;
     if (this.processManager.isPidSignallable(managedAlive.pid)) {
-      const verdict = await this.processManager.verifyRecordIdentity(managedAlive);
-      if (verdict === 'match') {
+      identityVerdict = await this.processManager.verifyRecordIdentity(managedAlive);
+      if (identityVerdict === 'match') {
         try {
           this.processManager.signalManagedProcess(managedAlive.pid, 'SIGKILL');
         } catch {
@@ -481,6 +482,15 @@ export class LocalImLauncherService {
         }
         await this.sleep(200);
       }
+    }
+
+    if (
+      identityVerdict !== 'mismatch' &&
+      this.processManager.isPidSignallable(managedAlive.pid)
+    ) {
+      return this.failOperation(
+        `停止 local-im-agent 失败：进程 PID ${managedAlive.pid} 仍在运行，已保留托管记录以便重试`,
+      );
     }
 
     await this.processManager.clearRecord();

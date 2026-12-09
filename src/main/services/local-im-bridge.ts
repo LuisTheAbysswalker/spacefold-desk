@@ -141,6 +141,7 @@ export class LocalImBridgeService {
   private url: string;
   private cachedToken: string | null = null;
   private tokenLoaded = false;
+  private tokenReloadQueue: Promise<void> = Promise.resolve();
   private disposed = false;
   private started = false;
   private generation = 0;
@@ -301,6 +302,7 @@ export class LocalImBridgeService {
     readonly url?: string;
     readonly reloadToken?: boolean;
   }): Promise<LocalImResult<{ readonly status: LocalImStatus }>> {
+    const prevUrl = this.url;
     if (config.url !== undefined) {
       const checked = validateLocalImUrl(config.url);
       if (!checked.ok) {
@@ -308,6 +310,7 @@ export class LocalImBridgeService {
       }
       this.url = checked.normalizedUrl;
     }
+    const urlChanged = this.url !== prevUrl;
     if (config.enabled !== undefined) {
       this.enabled = config.enabled;
     }
@@ -319,6 +322,9 @@ export class LocalImBridgeService {
     this.refreshInFlight = null;
     this.clearStatusRefreshTimer();
     this.sse.disconnect();
+    if (!this.enabled || urlChanged) {
+      this.transport.abortAll();
+    }
     this.notifications.clearChatMeta();
 
     this.updateStatus({
@@ -425,12 +431,18 @@ export class LocalImBridgeService {
   // Typed HTTP Client Methods (/api/im/v1/*)
   // -------------------------------------------------------------------------
 
-  async sync(sincePts: number): Promise<LocalImResult<LocalImSyncResponse>> {
+  async sync(
+    sincePts: number,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSyncResponse>> {
     const safePts = Number.isInteger(sincePts) && sincePts >= 0 ? sincePts : 0;
     const res = await this.transport.requestJson(
       'GET',
       `/api/im/v1/sync?sincePts=${safePts}`,
       LocalImSyncResponseSchema,
+      undefined,
+      undefined,
+      options?.signal,
     );
     if (!res.ok) return res;
     if (res.data.latestPts !== this.status.latestPts) {
@@ -442,7 +454,10 @@ export class LocalImBridgeService {
     return { ok: true, ...res.data };
   }
 
-  listChats(folder: LocalImFolder = 'all'): Promise<LocalImResult<LocalImListChatsData>> {
+  listChats(
+    folder: LocalImFolder = 'all',
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImListChatsData>> {
     return this.callEndpoint({
       method: 'GET',
       input: folder,
@@ -451,6 +466,7 @@ export class LocalImBridgeService {
       buildRequest: (f) => ({ path: `/api/im/v1/chats?folder=${encodeURIComponent(f)}` }),
       responseSchema: LocalImListChatsDataSchema,
       onSuccess: (data) => this.notifications.ingestChatList(data.chats),
+      signal: options?.signal,
     });
   }
 
@@ -546,7 +562,10 @@ export class LocalImBridgeService {
     });
   }
 
-  getMessages(input: LocalImGetMessagesInput): Promise<LocalImResult<LocalImGetMessagesData>> {
+  getMessages(
+    input: LocalImGetMessagesInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImGetMessagesData>> {
     return this.callEndpoint({
       method: 'GET',
       input,
@@ -563,10 +582,14 @@ export class LocalImBridgeService {
         };
       },
       responseSchema: LocalImGetMessagesDataSchema,
+      signal: options?.signal,
     });
   }
 
-  sendMessage(input: LocalImSendMessageInput): Promise<LocalImResult<LocalImSendMessageData>> {
+  sendMessage(
+    input: LocalImSendMessageInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSendMessageData>> {
     return this.callEndpoint({
       method: 'POST',
       input,
@@ -577,10 +600,14 @@ export class LocalImBridgeService {
         body,
       }),
       responseSchema: LocalImSendMessageDataSchema,
+      signal: options?.signal,
     });
   }
 
-  sendAction(input: LocalImActionInput): Promise<LocalImResult<LocalImActionResponseData>> {
+  sendAction(
+    input: LocalImActionInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImActionResponseData>> {
     return this.callEndpoint({
       method: 'POST',
       input,
@@ -591,6 +618,7 @@ export class LocalImBridgeService {
         body: action,
       }),
       responseSchema: LocalImActionResponseDataSchema,
+      signal: options?.signal,
     });
   }
 
@@ -651,6 +679,7 @@ export class LocalImBridgeService {
     readonly name: string;
     readonly mimeType: string;
     readonly buffer: Buffer;
+    readonly signal?: AbortSignal;
   }): Promise<LocalImResult<LocalImUploadAttachmentData>> {
     return this.transport.uploadAttachmentBuffer(input);
   }
@@ -666,7 +695,10 @@ export class LocalImBridgeService {
     return this.transport.openAttachmentStream(attachmentId, options);
   }
 
-  search(input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>> {
+  search(
+    input: LocalImSearchInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSearchData>> {
     return this.callEndpoint({
       method: 'GET',
       input,
@@ -680,11 +712,13 @@ export class LocalImBridgeService {
         return { path: `/api/im/v1/search?${params.toString()}` };
       },
       responseSchema: LocalImSearchDataSchema,
+      signal: options?.signal,
     });
   }
 
   getChannelFeed(
     input: LocalImGetChannelFeedInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>> {
     return this.callEndpoint({
       method: 'GET',
@@ -697,11 +731,13 @@ export class LocalImBridgeService {
       },
       responseSchema: LocalImChannelFeedSchema,
       mapData: (feed) => ({ feed }),
+      signal: options?.signal,
     });
   }
 
   runChannelAction(
     input: LocalImRunChannelActionInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<LocalImChannelActionResponseData>> {
     return this.callEndpoint({
       method: 'POST',
@@ -714,6 +750,7 @@ export class LocalImBridgeService {
         timeoutMs: DEFAULT_CHANNEL_ACTION_TIMEOUT_MS,
       }),
       responseSchema: LocalImChannelActionResponseDataSchema,
+      signal: options?.signal,
     });
   }
 
@@ -734,6 +771,7 @@ export class LocalImBridgeService {
     readonly responseSchema: z.ZodType<TRaw, z.ZodTypeDef, unknown>;
     readonly onSuccess?: (data: TRaw, parsedInput: TInput) => void;
     readonly mapData?: (data: TRaw) => TOut;
+    readonly signal?: AbortSignal;
   }): Promise<LocalImResult<TOut>> {
     const parsed = options.inputSchema.safeParse(options.input);
     if (!parsed.success) {
@@ -750,6 +788,7 @@ export class LocalImBridgeService {
       options.responseSchema,
       req.body,
       req.timeoutMs,
+      options.signal,
     );
     if (!res.ok) {
       return res;
@@ -850,18 +889,32 @@ export class LocalImBridgeService {
     this.statusRefreshTimer.unref();
   }
 
-  private async reloadToken(): Promise<void> {
-    try {
-      const loaded = await this.loadTokenFn();
-      this.cachedToken = loaded && loaded.trim().length > 0 ? loaded.trim() : null;
-    } catch {
-      this.cachedToken = null;
-    }
-    this.tokenLoaded = true;
-    this.status = {
-      ...this.status,
-      hasToken: this.cachedToken !== null,
+  private reloadToken(): Promise<void> {
+    const task = async (): Promise<void> => {
+      if (this.disposed) {
+        return;
+      }
+      try {
+        const loaded = await this.loadTokenFn();
+        if (this.disposed) {
+          return;
+        }
+        this.cachedToken = loaded && loaded.trim().length > 0 ? loaded.trim() : null;
+      } catch {
+        if (this.disposed) {
+          return;
+        }
+        this.cachedToken = null;
+      }
+      this.tokenLoaded = true;
+      this.status = {
+        ...this.status,
+        hasToken: this.cachedToken !== null,
+      };
     };
+    const next = this.tokenReloadQueue.then(task, task);
+    this.tokenReloadQueue = next.catch(() => undefined);
+    return next;
   }
 
   private emitEvent(event: LocalImPushEvent): void {

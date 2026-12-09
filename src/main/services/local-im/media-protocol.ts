@@ -86,6 +86,8 @@ export function createLocalImMediaProtocolHandler(
     for (const [key, value] of parsed.searchParams.entries()) {
       if (key === 'thumb' && (value === '1' || value === '0')) {
         thumb = value === '1';
+      } else if (key === 'retry' && /^\d{1,6}$/.test(value)) {
+        // Cache-busting retry counter allowed for renderer image reloads
       } else {
         return emptyErrorResponse(400);
       }

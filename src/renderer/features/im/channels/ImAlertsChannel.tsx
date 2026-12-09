@@ -58,9 +58,15 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
       {/* Sub-tab bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-5 py-2.5">
-        <div className="inline-flex items-center gap-1 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5">
+        <div
+          role="tablist"
+          aria-label="告警频道视图"
+          className="inline-flex items-center gap-1 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={alertsTab === 'history'}
             onClick={() => setAlertsTab('history')}
             className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
               alertsTab === 'history'
@@ -72,6 +78,8 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={alertsTab === 'rules'}
             onClick={() => setAlertsTab('rules')}
             className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
               alertsTab === 'rules'
@@ -86,6 +94,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
         {alertsTab === 'history' ? (
           <button
             type="button"
+            aria-pressed={alertsOnlyUnacked}
             onClick={() => setAlertsOnlyUnacked((prev) => !prev)}
             className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
               alertsOnlyUnacked

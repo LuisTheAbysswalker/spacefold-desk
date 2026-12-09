@@ -50,6 +50,7 @@ class FakeAcpChild extends EventEmitter implements AcpChildProcessLike {
       this.stderr.write(stderrText);
     }
     this.emit('exit', code, null);
+    this.emit('close', code, null);
   }
 
   kill(signal?: NodeJS.Signals | number): boolean {

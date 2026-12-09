@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, type ReactElement } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
 import type { SpacefoldDeskApi, SshSessionEvent } from '../../../shared/types';
 import { getErrorMessage } from '../../lib/bridge';
 import { assertNever } from '../../lib/exhaustive';

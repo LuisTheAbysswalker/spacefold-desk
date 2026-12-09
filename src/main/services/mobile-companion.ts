@@ -96,6 +96,7 @@ import type {
   ListDesktopSessionsOptions,
   ListDesktopSessionsResult,
 } from './agy-desktop-history';
+import { isUnsafeInlineAttachmentMime } from './local-im-bridge';
 import {
   formatImSseEventPayload,
   handleMobileCompanionImRequest,
@@ -571,7 +572,10 @@ export interface MobileCompanionSlackServiceLike {
   reactTodo(rawInput: unknown): Promise<SlackActionResult>;
   getFrequentReactions(rawInput?: unknown): Promise<SlackFrequentReactionsResult>;
   listMentionTargets(rawInput?: unknown): Promise<SlackMentionTargetsResult>;
-  assistReply(rawInput: unknown): Promise<SlackReplyAssistResult>;
+  assistReply(
+    rawInput: unknown,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SlackReplyAssistResult>;
   cancelAssist(): ActionResult;
 }
 
@@ -660,12 +664,16 @@ export interface AgyAcpBridgeLike {
     rawPath: string,
     options?: { readonly startLine?: number; readonly endLine?: number },
   ): Promise<AgyBridgeResult<{ readonly file: AgyFilePreview }>>;
-  listInteractiveSessions(): Promise<AgySessionSummary[]>;
+  listInteractiveSessions(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<AgySessionSummary[]>;
   createSession(
     input: AgyCreateSessionInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>>;
   getSessionDetail(
     sessionId: string,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>>;
   sendPrompt(
     sessionId: string,
@@ -680,11 +688,13 @@ export interface AgyAcpBridgeLike {
   updateSessionConfig(
     sessionId: string,
     input: AgySessionConfigInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<AgyConfigUpdatedData>>;
   respondPermission(
     sessionId: string,
     permissionId: string,
     decision: AgyPermissionDecision,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<AgyPermissionRespondedData>>;
 }
 
@@ -1325,6 +1335,8 @@ export class MobileCompanionServer {
     this.clearRetryTimer();
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
+    this.cachedClipboardSnapshot = null;
+    this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
     if (this.ownsMacPowerControl) {
       this.macPowerControl.dispose();
@@ -1369,6 +1381,8 @@ export class MobileCompanionServer {
       clearInterval(this.clipboardPollTimer);
       this.clipboardPollTimer = null;
     }
+    this.cachedClipboardSnapshot = null;
+    this.cachedClipboardProbeToken = null;
   }
 
   private clearClipboardRestoreTimer(): void {
@@ -1821,6 +1835,9 @@ export class MobileCompanionServer {
         }
       });
     });
+    // Disable Node's 5-minute default total request timeout so slow 100 MB mobile file drops
+    // over cellular are not cut mid-stream; JSON & small raw body readers enforce explicit timeouts.
+    httpServer.requestTimeout = 0;
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -1881,6 +1898,8 @@ export class MobileCompanionServer {
     this.activePairing = null;
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
+    this.cachedClipboardSnapshot = null;
+    this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
     this.disconnectAllSseClients();
     const existingServer = this.server;
@@ -2562,10 +2581,18 @@ export class MobileCompanionServer {
         });
         return;
       }
-      const result = await this.runTrackedSlackOp(() =>
-        this.slackInboxService.assistReply(parsed.data),
-      );
-      this.sendJson(res, 200, result);
+      const { signal, cleanup } = this.createRequestAbortSignal(res);
+      let result: SlackReplyAssistResult;
+      try {
+        result = await this.runTrackedSlackOp(() =>
+          this.slackInboxService.assistReply(parsed.data, { signal }),
+        );
+      } finally {
+        cleanup();
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        this.sendJson(res, 200, result);
+      }
       return;
     }
 
@@ -2961,9 +2988,13 @@ export class MobileCompanionServer {
         return;
       }
 
+      const safeContentType = isUnsafeInlineAttachmentMime(resolved.mime)
+        ? 'application/octet-stream'
+        : resolved.mime || 'application/octet-stream';
       const baseHeaders: Record<string, string | number> = {
-        'Content-Type': resolved.mime,
+        'Content-Type': safeContentType,
         'Content-Disposition': buildContentDisposition(resolved.fileName),
+        'Content-Security-Policy': "sandbox; default-src 'none'",
         'X-File-Sha256': resolved.item.sha256 ?? '',
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
@@ -3048,12 +3079,47 @@ export class MobileCompanionServer {
     return Number.isSafeInteger(num) && num >= 0 ? num : 'invalid';
   }
 
+  private createRequestAbortSignal(res: ServerResponse): {
+    readonly signal: AbortSignal;
+    readonly cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    };
+    res.once('close', onClose);
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        res.off('close', onClose);
+      },
+    };
+  }
+
   private async handleAgyRequest(
     req: IncomingMessage,
     res: ServerResponse,
     method: string,
     pathname: string,
     parsedUrl: URL,
+  ): Promise<boolean> {
+    const { signal, cleanup } = this.createRequestAbortSignal(res);
+    try {
+      return await this.handleAgyRequestWithSignal(req, res, method, pathname, parsedUrl, signal);
+    } finally {
+      cleanup();
+    }
+  }
+
+  private async handleAgyRequestWithSignal(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    parsedUrl: URL,
+    signal: AbortSignal,
   ): Promise<boolean> {
     if (pathname === '/api/v1/agy/status' && method === 'GET') {
       if (!this.agyAcpBridge) {
@@ -3165,7 +3231,7 @@ export class MobileCompanionServer {
 
       const [interactive, desktopResult] = await Promise.all([
         sourceParam !== 'desktop' && this.agyAcpBridge
-          ? this.agyAcpBridge.listInteractiveSessions()
+          ? this.agyAcpBridge.listInteractiveSessions({ signal })
           : Promise.resolve([]),
         sourceParam !== 'interactive' && this.agyDesktopHistory
           ? this.agyDesktopHistory.listSessions({
@@ -3208,7 +3274,7 @@ export class MobileCompanionServer {
         });
         return true;
       }
-      const created = await this.agyAcpBridge.createSession(parsed.data);
+      const created = await this.agyAcpBridge.createSession(parsed.data, { signal });
       if (!created.ok) {
         this.sendJson(res, created.status, {
           ok: false,
@@ -3254,7 +3320,7 @@ export class MobileCompanionServer {
         this.sendJson(res, 200, { ok: true, sessionId: closed.sessionId });
         return true;
       }
-      const detail = await this.agyAcpBridge.getSessionDetail(sessionId);
+      const detail = await this.agyAcpBridge.getSessionDetail(sessionId, { signal });
       if (!detail.ok) {
         this.sendJson(res, detail.status, {
           ok: false,
@@ -3390,7 +3456,9 @@ export class MobileCompanionServer {
         });
         return true;
       }
-      const result = await this.agyAcpBridge.updateSessionConfig(sessionId, parsed.data);
+      const result = await this.agyAcpBridge.updateSessionConfig(sessionId, parsed.data, {
+        signal,
+      });
       if (!result.ok) {
         this.sendJson(res, result.status, {
           ok: false,
@@ -3446,6 +3514,7 @@ export class MobileCompanionServer {
         sessionId,
         permId,
         parsed.data.decision,
+        { signal },
       );
       if (!result.ok) {
         this.sendJson(res, result.status, {
@@ -3554,18 +3623,32 @@ export class MobileCompanionServer {
         return true;
       }
 
-      let created = await this.agyAcpBridge.createSession({
-        cwd: forkCtx.workspacePath ?? this.agyFallbackHomeDir,
-        modelId: parsed.data.modelId,
-        modeId: parsed.data.modeId,
-      });
-      // If the historical workspace folder no longer exists on disk, fall back to home dir cleanly
-      if (!created.ok && created.error === 'invalid_cwd' && forkCtx.workspacePath !== null) {
-        created = await this.agyAcpBridge.createSession({
-          cwd: this.agyFallbackHomeDir,
+      let created = await this.agyAcpBridge.createSession(
+        {
+          cwd: forkCtx.workspacePath ?? this.agyFallbackHomeDir,
           modelId: parsed.data.modelId,
           modeId: parsed.data.modeId,
-        });
+        },
+        { signal },
+      );
+      // If the historical workspace folder no longer exists on disk, fall back to home dir cleanly
+      if (
+        !signal.aborted &&
+        !created.ok &&
+        created.error === 'invalid_cwd' &&
+        forkCtx.workspacePath !== null
+      ) {
+        created = await this.agyAcpBridge.createSession(
+          {
+            cwd: this.agyFallbackHomeDir,
+            modelId: parsed.data.modelId,
+            modeId: parsed.data.modeId,
+          },
+          { signal },
+        );
+      }
+      if (signal.aborted) {
+        return true;
       }
       if (!created.ok) {
         this.sendJson(res, created.status, {
@@ -3585,7 +3668,9 @@ export class MobileCompanionServer {
         images: [],
       });
 
-      const refreshed = await this.agyAcpBridge.getSessionDetail(created.session.sessionId);
+      const refreshed = await this.agyAcpBridge.getSessionDetail(created.session.sessionId, {
+        signal,
+      });
       const finalSession = refreshed.ok ? refreshed.session : created.session;
 
       this.sendJson(res, 200, {
@@ -4082,12 +4167,29 @@ export class MobileCompanionServer {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let settled = false;
+      const bodyTimeoutMs = 30_000;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimer = (): void => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+      };
 
       const fail = (err: Error): void => {
         if (settled) return;
         settled = true;
+        clearTimer();
         reject(err);
       };
+
+      timeoutHandle = setTimeout(() => {
+        timeoutHandle = null;
+        fail(new Error('读取 JSON 请求体超时'));
+        req.resume();
+      }, bodyTimeoutMs);
+      timeoutHandle.unref();
 
       req.on('data', (chunk: Buffer | string) => {
         if (settled) return;
@@ -4105,9 +4207,16 @@ export class MobileCompanionServer {
         fail(err);
       });
 
+      req.on('close', () => {
+        if (!settled && !req.complete) {
+          fail(new Error('请求连接已提前中断'));
+        }
+      });
+
       req.on('end', () => {
         if (settled) return;
         settled = true;
+        clearTimer();
         const raw = Buffer.concat(chunks).toString('utf8').trim();
         if (raw.length === 0) {
           if (allowEmpty) {
@@ -4144,15 +4253,37 @@ export class MobileCompanionServer {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let settled = false;
+      const idleTimeoutMs = 60_000;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimer = (): void => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+      };
 
       const fail = (err: Error): void => {
         if (settled) return;
         settled = true;
+        clearTimer();
         reject(err);
       };
 
+      const bumpIdleTimer = (): void => {
+        clearTimer();
+        timeoutHandle = setTimeout(() => {
+          timeoutHandle = null;
+          fail(new Error('读取请求体超时'));
+          req.resume();
+        }, idleTimeoutMs);
+        timeoutHandle.unref();
+      };
+      bumpIdleTimer();
+
       req.on('data', (chunk: Buffer | string) => {
         if (settled) return;
+        bumpIdleTimer();
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
         totalBytes += buf.length;
         if (totalBytes > maxBytes) {
@@ -4167,9 +4298,16 @@ export class MobileCompanionServer {
         fail(err);
       });
 
+      req.on('close', () => {
+        if (!settled && !req.complete) {
+          fail(new Error('请求连接已提前中断'));
+        }
+      });
+
       req.on('end', () => {
         if (settled) return;
         settled = true;
+        clearTimer();
         resolve(Buffer.concat(chunks));
       });
     });
@@ -4184,6 +4322,7 @@ export class MobileCompanionServer {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'Content-Length': payload.length,
+      ...(statusCode === 413 ? { Connection: 'close' } : {}),
     });
     res.end(payload);
   }

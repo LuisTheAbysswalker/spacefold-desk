@@ -929,6 +929,21 @@ describe('LocalImBridgeService', () => {
     expect(
       (await handler(new Request('spacefold-im-media://attachment/a/b'))).status,
     ).toBe(400);
+    const retryThumbResp = await handler(
+      new Request('spacefold-im-media://attachment/att-img?thumb=1&retry=2'),
+    );
+    expect(retryThumbResp.status).toBe(200);
+    expect(Buffer.from(await retryThumbResp.arrayBuffer()).equals(thumbBytes)).toBe(true);
+
+    const retryFullResp = await handler(
+      new Request('spacefold-im-media://attachment/att-img?retry=1'),
+    );
+    expect(retryFullResp.status).toBe(200);
+    expect(Buffer.from(await retryFullResp.arrayBuffer()).equals(fullBytes)).toBe(true);
+
+    expect(
+      (await handler(new Request('spacefold-im-media://attachment/att-img?retry=abc'))).status,
+    ).toBe(400);
     expect(
       (await handler(new Request('spacefold-im-media://attachment/att-img?foo=bar'))).status,
     ).toBe(400);

@@ -410,7 +410,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
                       aria-hidden="true"
                       className="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-sf-bg"
                     >
-                      <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-sf-emerald opacity-60" />
+                      <span className="absolute inline-flex h-2 w-2 animate-ping motion-reduce:animate-none rounded-full bg-sf-emerald opacity-60" />
                       <span className="relative inline-flex h-2 w-2 rounded-full bg-sf-emerald" />
                     </span>
                   ) : null}

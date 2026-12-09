@@ -82,7 +82,11 @@ export function shellSingleQuote(value: string): string {
 
 /**
  * Escapes a string safely for inclusion inside an AppleScript double-quoted string literal.
+ * Strips CR, LF, and NUL characters so line breaks can never break out of the literal.
  */
 export function escapeAppleScriptString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return value
+    .replace(/[\r\n\0]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"');
 }

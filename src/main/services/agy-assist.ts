@@ -58,6 +58,7 @@ export interface AgyAssistRequest {
   readonly tone?: SlackReplyAssistTone;
   readonly stylePrompt?: string;
   readonly onStreamDelta?: (delta: string, fullText: string) => void;
+  readonly signal?: AbortSignal;
 }
 
 export interface RunAgyCliOptions {
@@ -486,10 +487,20 @@ export class AgyAssistService {
       };
     }
 
+    if (req.signal?.aborted) {
+      return { ok: false, message: '请求已取消' };
+    }
+
     // Cancel any previous in-flight assist request cleanly before launching a new one
     this.cancelActive();
     const controller = new AbortController();
     this.activeController = controller;
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
+    if (req.signal) {
+      req.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     const binPath = resolveAgyBinaryPath(this.homeDir, this.fileExists);
     const prompt = buildSlackAssistPrompt(req);
@@ -607,6 +618,9 @@ export class AgyAssistService {
         message: `AGY 调用失败: ${detail.slice(0, 220)}`,
       };
     } finally {
+      if (req.signal) {
+        req.signal.removeEventListener('abort', onExternalAbort);
+      }
       if (this.activeController === controller) {
         this.activeController = null;
       }

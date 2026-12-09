@@ -498,4 +498,48 @@ describe('LocalImLauncherService', () => {
     expect(secondStart.ok).toBe(true);
     expect(probeNodeVersion).toHaveBeenCalledTimes(probesAfterFirstStart);
   });
+
+  it('fails closed and retains managed PID record when process remains alive after SIGKILL', async () => {
+    const tmp = await makeTempDir();
+    const userData = join(tmp, 'userData');
+    await mkdir(userData, { recursive: true });
+    const fakeProj = await createFakeProject(tmp);
+    const pidFile = join(userData, 'local-im-managed.json');
+    await writeFile(
+      pidFile,
+      JSON.stringify({
+        pid: 9444,
+        projectPath: fakeProj,
+        startedAt: Date.now() - 10_000,
+        logPath: join(fakeProj, '.agent-runs', 'desk-launched.log'),
+        processStartTime: 'Tue Dec  8 12:00:00 2026',
+      }),
+      'utf8',
+    );
+
+    let nowTick = 1_000;
+    const launcher = new LocalImLauncherService({
+      userDataPath: userData,
+      initialProjectPath: fakeProj,
+      homeDir: tmp,
+      stopTimeoutMs: 200,
+      now: () => nowTick,
+      sleep: async (ms) => {
+        nowTick += ms;
+      },
+      readProcessCommand: async () => `/opt/homebrew/bin/node ${join(fakeProj, 'dist', 'index.js')}`,
+      readProcessStartTime: async () => 'Tue Dec  8 12:00:00 2026',
+      // Process refuses to die even after SIGTERM and SIGKILL
+      signalProcess: () => undefined,
+      getBridgeStatus: () => makeStatus(false),
+      refreshBridgeStatus: async () => makeStatus(false),
+      reconnectBridge: async () => makeStatus(false),
+    });
+
+    const stopRes = await launcher.stopService();
+    expect(stopRes.ok).toBe(false);
+    // PID record MUST still exist on disk so future retries can target the still-running process
+    const persisted = await readFile(pidFile, 'utf8');
+    expect(persisted).toContain('9444');
+  });
 });

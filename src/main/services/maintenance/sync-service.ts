@@ -420,6 +420,8 @@ export function buildAiRunnerArgs(
     case 'claude':
       return [
         '-p',
+        '--permission-mode',
+        'plan',
         '--output-format',
         'json',
         ...(trimmedModel.length > 0 ? ['--model', trimmedModel] : []),
@@ -595,12 +597,16 @@ export function matchTrackerConflict(
   return null;
 }
 
+const PROMPT_DATA_XML_TAG_RE =
+  /<\/?(?:project_review_focus|git_commits|git_diff|repo_files)(?:\s[^>]*)?>/gi;
+
+function sanitizePromptDataBlock(raw: string): string {
+  return raw.replace(PROMPT_DATA_XML_TAG_RE, '[tag]');
+}
+
 function sanitizeReviewFocus(rawFocus: string | null): string | null {
   if (!rawFocus) return null;
-  const cleaned = rawFocus
-    .replace(/<\/?project_review_focus[^>]*>/gi, '[tag]')
-    .trim()
-    .slice(0, 2000);
+  const cleaned = sanitizePromptDataBlock(rawFocus).trim().slice(0, 2000);
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -635,17 +641,21 @@ export function buildMaintenanceReviewPrompt(params: {
   }
 
   if (params.commits.length > 0) {
-    const commitLines = params.commits
-      .slice(0, 30)
-      .map((c) => `- ${c.sha.slice(0, 8)} ${c.subject} [${c.files.slice(0, 5).join(', ')}]`)
-      .join('\n');
+    const commitLines = sanitizePromptDataBlock(
+      params.commits
+        .slice(0, 30)
+        .map((c) => `- ${c.sha.slice(0, 8)} ${c.subject} [${c.files.slice(0, 5).join(', ')}]`)
+        .join('\n'),
+    );
     parts.push(`<git_commits>\n${commitLines}\n</git_commits>`);
   }
 
   if (params.diffText.trim().length > 0) {
-    parts.push(`<git_diff>\n${params.diffText.slice(0, MAX_DIFF_CHARS_FOR_AI)}\n</git_diff>`);
+    const safeDiff = sanitizePromptDataBlock(params.diffText.slice(0, MAX_DIFF_CHARS_FOR_AI));
+    parts.push(`<git_diff>\n${safeDiff}\n</git_diff>`);
   } else if (params.fileTreeSummary.trim().length > 0) {
-    parts.push(`<repo_files>\n${params.fileTreeSummary.slice(0, 12_000)}\n</repo_files>`);
+    const safeTree = sanitizePromptDataBlock(params.fileTreeSummary.slice(0, 12_000));
+    parts.push(`<repo_files>\n${safeTree}\n</repo_files>`);
   }
 
   parts.push(
@@ -789,21 +799,45 @@ export class MaintenanceSyncService {
 
     this.runAiCli =
       deps.runAiCli ??
-      ((req) => {
+      (async (req) => {
         const binPath = resolveCliBinaryPath(req.runner, this.homeDir);
         const args = buildAiRunnerArgs(req.runner, req.model, req.timeoutMs);
-        return spawnWithStdinAndTimeout({
-          binPath,
-          args,
-          cwd: req.repoPath,
-          env: buildEnrichedEnv(this.homeDir, {
-            stripSecrets: true,
-            extra: { GIT_TERMINAL_PROMPT: '0' },
-          }),
-          stdinText: req.prompt,
-          timeoutMs: req.timeoutMs,
-          signal: req.signal,
+        const env = buildEnrichedEnv(this.homeDir, {
+          stripSecrets: true,
+          extra: { GIT_TERMINAL_PROMPT: '0' },
         });
+        try {
+          return await spawnWithStdinAndTimeout({
+            binPath,
+            args,
+            cwd: req.repoPath,
+            env,
+            stdinText: req.prompt,
+            timeoutMs: req.timeoutMs,
+            signal: req.signal,
+          });
+        } catch (err: unknown) {
+          if (
+            req.runner === 'claude' &&
+            err instanceof CliProcessError &&
+            /unknown option.*--permission-mode|unrecognized.*--permission-mode/i.test(err.stderr)
+          ) {
+            const fallbackArgs = args.filter(
+              (_arg, idx) =>
+                args[idx] !== '--permission-mode' && args[idx - 1] !== '--permission-mode',
+            );
+            return spawnWithStdinAndTimeout({
+              binPath,
+              args: fallbackArgs,
+              cwd: req.repoPath,
+              env,
+              stdinText: req.prompt,
+              timeoutMs: req.timeoutMs,
+              signal: req.signal,
+            });
+          }
+          throw err;
+        }
       });
   }
 
@@ -1361,27 +1395,29 @@ export class MaintenanceSyncService {
         }
       }
 
-      // Stage 4: Persist sync run, update project status, emit events & DND-aware P0 notification
+      // Stage 4: Atomically persist sync run + project sync state + prune old runs, emit events & DND-aware P0 notification
       assertNotAborted();
       const nowIso = this.nowFn().toISOString();
-      this.store.setProjectSyncState(project.id, {
-        status: 'ok',
-        error: null,
-        lastSyncedAt: nowIso,
-        lastSyncedCommit: toCommit,
-      });
-
       const finished =
-        this.store.finishSyncRun({
-          runId: run.id,
-          status: 'ok',
-          toCommit,
-          commitsScanned,
-          itemsAdded,
-          itemsSuspectedFixed,
-          conflictsFound,
-          warnings,
-          errorMessage: null,
+        this.store.completeSyncRun({
+          projectId: project.id,
+          projectSyncState: {
+            status: 'ok',
+            error: null,
+            lastSyncedAt: nowIso,
+            lastSyncedCommit: toCommit,
+          },
+          syncRun: {
+            runId: run.id,
+            status: 'ok',
+            toCommit,
+            commitsScanned,
+            itemsAdded,
+            itemsSuspectedFixed,
+            conflictsFound,
+            warnings,
+            errorMessage: null,
+          },
         }) ?? run;
 
       const updatedAt = this.nowFn().getTime();
@@ -1433,22 +1469,24 @@ export class MaintenanceSyncService {
       }
 
       const nextProjectStatus = wasCanceled ? 'idle' : 'error';
-      this.store.setProjectSyncState(project.id, {
-        status: nextProjectStatus,
-        error: wasCanceled ? null : errMessage,
-      });
-
       const finished =
-        this.store.finishSyncRun({
-          runId: run.id,
-          status: wasCanceled ? 'canceled' : 'error',
-          toCommit,
-          commitsScanned,
-          itemsAdded,
-          itemsSuspectedFixed,
-          conflictsFound,
-          warnings,
-          errorMessage: errMessage,
+        this.store.completeSyncRun({
+          projectId: project.id,
+          projectSyncState: {
+            status: nextProjectStatus,
+            error: wasCanceled ? null : errMessage,
+          },
+          syncRun: {
+            runId: run.id,
+            status: wasCanceled ? 'canceled' : 'error',
+            toCommit,
+            commitsScanned,
+            itemsAdded,
+            itemsSuspectedFixed,
+            conflictsFound,
+            warnings,
+            errorMessage: errMessage,
+          },
         }) ?? run;
 
       this.emitEvent({

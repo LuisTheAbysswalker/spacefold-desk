@@ -1,4 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
+import {
+  spawn,
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+  type SpawnOptions,
+  type SpawnOptionsWithoutStdio,
+} from 'node:child_process';
 import { createServer, connect as netConnect } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -28,13 +34,21 @@ import {
 
 export const SSH_OUTPUT_FLUSH_INTERVAL_MS = 16;
 export const SSH_OUTPUT_MAX_BUFFER_BYTES = 32 * 1024;
+export const SSH_STDOUT_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
 export const MAX_TUNNEL_STDERR_BYTES = 8 * 1024;
+export const MAX_ERROR_TUNNEL_ENTRIES = 50;
 
 export type ProcessSpawnFn = (
   command: string,
   args: readonly string[],
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
+
+export type TunnelSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess;
 
 const PtyFrameSchema = z.discriminatedUnion('type', [
   z.object({
@@ -63,6 +77,7 @@ interface ManagedSshSession {
   readonly generation: number;
   readonly child: ChildProcessWithoutNullStreams;
   readonly decoder: StringDecoder;
+  readonly stdoutDecoder: StringDecoder;
   stdoutBuffer: string;
   pendingOutputChunks: string[];
   pendingOutputBytes: number;
@@ -174,6 +189,7 @@ export class SshPtyManager {
       generation: this.nextGeneration,
       child,
       decoder: new StringDecoder('utf8'),
+      stdoutDecoder: new StringDecoder('utf8'),
       stdoutBuffer: '',
       pendingOutputChunks: [],
       pendingOutputBytes: 0,
@@ -183,9 +199,15 @@ export class SshPtyManager {
     };
     this.sessions.set(input.sessionId, session);
 
-    // Permanent stdin error listener so EPIPE on a dying pty_helper never crashes the main process
+    // Permanent stream error listeners so EPIPE/stream faults on a dying pty_helper never crash main process
     child.stdin.on('error', () => {
       // Handled via writable/destroyed checks and child 'close'/'error' lifecycle
+    });
+    child.stdout.on('error', () => {
+      // Handled via child 'close'/'error' lifecycle
+    });
+    child.stderr.on('error', () => {
+      // Handled via child 'close'/'error' lifecycle
     });
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -239,6 +261,13 @@ export class SshPtyManager {
         session.pendingOutputChunks = [];
         session.pendingOutputBytes = 0;
         return;
+      }
+      const trailingStdout = session.stdoutDecoder.end();
+      if (trailingStdout.length > 0) {
+        this.consumeStdoutText(session, trailingStdout);
+        if (!this.isCurrentSession(session)) {
+          return;
+        }
       }
       const remaining = session.decoder.end();
       if (remaining.length > 0) {
@@ -400,7 +429,27 @@ export class SshPtyManager {
   }
 
   private handleStdoutChunk(session: ManagedSshSession, chunk: Buffer): void {
-    session.stdoutBuffer += chunk.toString('utf8');
+    const text = session.stdoutDecoder.write(chunk);
+    if (text.length > 0) {
+      this.consumeStdoutText(session, text);
+    }
+  }
+
+  private consumeStdoutText(session: ManagedSshSession, text: string): void {
+    if (session.stdoutBuffer.length + text.length > SSH_STDOUT_BUFFER_MAX_BYTES) {
+      const lastNewline = text.lastIndexOf('\n');
+      if (lastNewline === -1) {
+        // Drop oversized unterminated frame to cap memory at 2 MB
+        session.stdoutBuffer = '';
+        return;
+      }
+      session.stdoutBuffer = text.slice(lastNewline + 1);
+      if (session.stdoutBuffer.length > SSH_STDOUT_BUFFER_MAX_BYTES) {
+        session.stdoutBuffer = '';
+      }
+      return;
+    }
+    session.stdoutBuffer += text;
     let newlineIdx = session.stdoutBuffer.indexOf('\n');
     while (newlineIdx !== -1) {
       const rawLine = session.stdoutBuffer.slice(0, newlineIdx).trim();
@@ -538,7 +587,7 @@ interface ManagedTunnel {
   readonly targetKey: string;
   readonly tupleKey: string;
   info: ActiveTunnel;
-  child: ChildProcessWithoutNullStreams;
+  child: ChildProcess;
   killTimer: NodeJS.Timeout | null;
   starting: boolean;
   canceled: boolean;
@@ -549,7 +598,7 @@ export interface TunnelManagerOptions {
   sshBin?: string;
   openExternal?: (url: string) => Promise<void>;
   probePortTimeoutMs?: number;
-  spawnFn?: ProcessSpawnFn;
+  spawnFn?: TunnelSpawnFn;
   allocatePort?: () => Promise<number>;
   probePort?: (port: number, timeoutMs?: number) => Promise<boolean>;
   onTunnelsChanged?: () => void;
@@ -600,7 +649,7 @@ export class TunnelManager {
   private readonly sshBin: string;
   private readonly openExternal: (url: string) => Promise<void>;
   private readonly probePortTimeoutMs: number;
-  private readonly spawnFn: ProcessSpawnFn;
+  private readonly spawnFn: TunnelSpawnFn;
   private readonly allocatePort: () => Promise<number>;
   private readonly probePort: (port: number, timeoutMs?: number) => Promise<boolean>;
   private readonly onTunnelsChanged: () => void;
@@ -736,10 +785,10 @@ export class TunnelManager {
         target,
       ];
 
-      let child: ChildProcessWithoutNullStreams;
+      let child: ChildProcess;
       try {
         child = this.spawnFn(this.sshBin, args, {
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['pipe', 'ignore', 'pipe'],
         });
       } catch (err: unknown) {
         return {
@@ -748,12 +797,15 @@ export class TunnelManager {
         };
       }
 
-      child.stdin.on('error', () => {
+      child.stdin?.on('error', () => {
         // Ignore EPIPE on tunnel stdin
+      });
+      child.stderr?.on('error', () => {
+        // Ignore stderr pipe errors on tunnel exit
       });
 
       let stderrText = '';
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         stderrText = appendBoundedStderr(stderrText, chunk.toString('utf8'));
       });
 
@@ -780,6 +832,25 @@ export class TunnelManager {
         canceled: false,
         cancelWait: null,
       };
+
+      // Persistent runtime error listener so post-startup child errors never throw uncaught exceptions
+      child.on('error', (err: Error) => {
+        if (entry.starting || entry.canceled) {
+          return;
+        }
+        const tracked = this.tunnels.get(tunnelId);
+        if (tracked !== entry) {
+          return;
+        }
+        this.activeTupleKeys.delete(tupleKey);
+        tracked.info = {
+          ...tracked.info,
+          status: 'error',
+          error: stderrText.trim() || `SSH 隧道运行异常: ${err.message}`,
+        };
+        this.pruneStaleErrorTunnels();
+        this.onTunnelsChanged();
+      });
 
       // Track immediately before awaiting readiness so closeTunnel / disposeAll during the 8s window
       // always terminate the child and never leave orphan SSH processes.
@@ -844,6 +915,7 @@ export class TunnelManager {
             status: 'error',
             error: stderrText.trim() || `SSH 隧道异常退出 (code ${code})`,
           };
+          this.pruneStaleErrorTunnels();
         }
         this.onTunnelsChanged();
       });
@@ -960,12 +1032,29 @@ export class TunnelManager {
               pollSleepTimer = null;
               r();
             }, 120);
+            pollSleepTimer.unref();
           });
         }
       };
 
       void poll();
     });
+  }
+
+  private pruneStaleErrorTunnels(): void {
+    const errorIds: string[] = [];
+    for (const [id, tunnel] of this.tunnels.entries()) {
+      if (tunnel.info.status === 'error') {
+        errorIds.push(id);
+      }
+    }
+    const overflow = errorIds.length - MAX_ERROR_TUNNEL_ENTRIES;
+    for (let i = 0; i < overflow; i += 1) {
+      const id = errorIds[i];
+      if (id !== undefined) {
+        this.tunnels.delete(id);
+      }
+    }
   }
 
   private terminateTunnel(entry: ManagedTunnel): void {

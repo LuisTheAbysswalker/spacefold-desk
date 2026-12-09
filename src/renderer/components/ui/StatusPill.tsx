@@ -80,7 +80,7 @@ export function StatusPill({
           <span className="relative flex h-1.5 w-1.5 shrink-0">
             {indicator === 'pulse' ? (
               <span
-                className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${styles.dot}`}
+                className={`absolute inline-flex h-full w-full animate-ping motion-reduce:animate-none rounded-full opacity-60 ${styles.dot}`}
               />
             ) : null}
             <span className={`relative inline-flex h-1.5 w-1.5 rounded-full ${styles.dot}`} />

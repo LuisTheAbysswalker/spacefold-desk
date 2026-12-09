@@ -1489,14 +1489,14 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
         {agyWaitingPermissionCount > 0 ? (
           <span
             data-testid="mobile-bridge-agy-badge"
-            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-amber px-1 text-[10px] font-semibold leading-none text-[#0B0B0F] sf-tabular"
+            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-amber px-1 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular"
           >
             {agyWaitingPermissionCount > 99 ? '99+' : agyWaitingPermissionCount}
           </span>
         ) : unreadCount > 0 ? (
           <span
             data-testid="mobile-bridge-unread-badge"
-            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-emerald px-1 text-[10px] font-semibold leading-none text-[#0B0B0F] sf-tabular"
+            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-emerald px-1 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular"
           >
             {unreadCount > 99 ? '99+' : unreadCount}
           </span>

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolve } from 'node:path';
 import type { SshSessionEvent } from '../../shared/types';
 import {
+  escapeAppleScriptString,
   isValidIpAddress,
   isValidSshUsername,
   normalizeHttpPath,
@@ -12,6 +13,7 @@ import {
 } from './net-validation';
 import {
   appendBoundedStderr,
+  MAX_ERROR_TUNNEL_ENTRIES,
   MAX_TUNNEL_STDERR_BYTES,
   SshPtyManager,
   TunnelManager,
@@ -69,6 +71,12 @@ describe('net-validation', () => {
     expect(normalizeHttpPath('dashboard')).toBe('/dashboard');
     expect(normalizeHttpPath('/api/v1?x=1')).toBe('/api/v1?x=1');
     expect(() => normalizeHttpPath('//evil.com')).toThrow();
+  });
+
+  it('strips CR, LF, and NUL control characters while escaping quotes and backslashes in escapeAppleScriptString', () => {
+    expect(escapeAppleScriptString('hello "world" \\ test')).toBe('hello \\"world\\" \\\\ test');
+    expect(escapeAppleScriptString('line1\nline2\r\nline3\0end')).toBe('line1line2line3end');
+    expect(escapeAppleScriptString('a"\r\n"b\\c')).toBe('a\\"\\"b\\\\c');
   });
 });
 
@@ -463,6 +471,50 @@ describe('TunnelManager', () => {
     expect(onTunnelsChanged).toHaveBeenCalledTimes(2);
     expect(tunnels.listActiveTunnels()).toHaveLength(0);
 
+    tunnels.disposeAll();
+  });
+
+  it('spawns tunnels with ignored stdout, keeps persistent child error listener post-startup, and caps stale error entries at 50', async () => {
+    const spawned: FakeChildProcess[] = [];
+    const spawnOptions: Array<unknown> = [];
+    let nextPort = 44000;
+
+    const tunnels = new TunnelManager({
+      probePortTimeoutMs: 2000,
+      allocatePort: async () => {
+        nextPort += 1;
+        return nextPort;
+      },
+      probePort: async () => true,
+      spawnFn: (_cmd, _args, opts) => {
+        spawnOptions.push(opts);
+        const child = createFakeChild();
+        spawned.push(child);
+        return child as unknown as ChildProcessWithoutNullStreams;
+      },
+    });
+
+    for (let i = 0; i < MAX_ERROR_TUNNEL_ENTRIES + 5; i += 1) {
+      const opened = await tunnels.openPortOrTunnel({
+        peerIp: '100.64.9.1',
+        port: 10000 + i,
+        path: '',
+        https: false,
+        viaSsh: true,
+      });
+      expect(opened.ok).toBe(true);
+      const child = spawned[i]!;
+      if (i === 0) {
+        expect(spawnOptions[0]).toEqual({ stdio: ['pipe', 'ignore', 'pipe'] });
+        // Post-startup runtime child 'error' must be handled without throwing uncaughtException
+        expect(() => child.emit('error', new Error('runtime ssh fault'))).not.toThrow();
+      } else {
+        child.emit('close', 255);
+      }
+    }
+
+    const remaining = tunnels.listActiveTunnels();
+    expect(remaining.filter((t) => t.status === 'error')).toHaveLength(MAX_ERROR_TUNNEL_ENTRIES);
     tunnels.disposeAll();
   });
 });

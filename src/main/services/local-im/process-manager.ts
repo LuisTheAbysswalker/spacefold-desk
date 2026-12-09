@@ -1,7 +1,9 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import {
   access,
+  chmod,
   mkdir,
   open,
   readFile,
@@ -338,14 +340,20 @@ export class ManagedProcessManager {
   }
 
   async saveRecord(record: ManagedProcessRecord): Promise<void> {
-    this.managed = record;
     await mkdir(dirname(this.managedPidPath), { recursive: true });
-    const tmpPath = `${this.managedPidPath}.tmp.${process.pid}.${this.now()}`;
-    await writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await rename(tmpPath, this.managedPidPath);
+    const tmpPath = `${this.managedPidPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await chmod(tmpPath, 0o600);
+      await rename(tmpPath, this.managedPidPath);
+      this.managed = record;
+    } catch (err: unknown) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
   }
 
   async clearRecord(): Promise<void> {

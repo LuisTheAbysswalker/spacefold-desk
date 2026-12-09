@@ -292,9 +292,13 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       if (!dirInfo || !dirInfo.isDirectory()) {
         return { ok: false, message: '指定的本地仓库路径不存在或不是目录' };
       }
+      const canonicalRepoPath = await realpath(parsed.data.repoPath).catch(() => null);
+      if (!canonicalRepoPath) {
+        return { ok: false, message: '指定的本地仓库路径不存在或无法访问' };
+      }
 
       try {
-        const project = store.createProject(parsed.data);
+        const project = store.createProject({ ...parsed.data, repoPath: canonicalRepoPath });
         container.emitMaintenanceEvent({
           kind: 'projects_changed',
           projectId: project.id,
@@ -325,15 +329,25 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
           message: parsed.error.issues[0]?.message ?? '更新项目参数无效',
         };
       }
+      let canonicalRepoPath: string | undefined;
       if (parsed.data.repoPath !== undefined) {
         const dirInfo = await stat(parsed.data.repoPath).catch(() => null);
         if (!dirInfo || !dirInfo.isDirectory()) {
           return { ok: false, message: '指定的本地仓库路径不存在或不是目录' };
         }
+        const resolved = await realpath(parsed.data.repoPath).catch(() => null);
+        if (!resolved) {
+          return { ok: false, message: '指定的本地仓库路径不存在或无法访问' };
+        }
+        canonicalRepoPath = resolved;
       }
 
       try {
-        const project = store.updateProject(parsed.data);
+        const project = store.updateProject(
+          canonicalRepoPath !== undefined
+            ? { ...parsed.data, repoPath: canonicalRepoPath }
+            : parsed.data,
+        );
         if (!project) {
           return { ok: false, message: '项目不存在' };
         }

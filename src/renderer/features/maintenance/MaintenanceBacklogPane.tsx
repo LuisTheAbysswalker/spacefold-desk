@@ -116,7 +116,7 @@ const BacklogRow = memo(function BacklogRow({
           type="button"
           aria-expanded={expanded}
           onClick={() => onToggleExpand(item.id)}
-          className="flex min-w-0 flex-1 items-start gap-3 text-left outline-none"
+          className="flex min-w-0 flex-1 items-start gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)]"
         >
           {/* Priority indicator + code */}
           <div className="mt-1 flex shrink-0 items-center gap-1.5">

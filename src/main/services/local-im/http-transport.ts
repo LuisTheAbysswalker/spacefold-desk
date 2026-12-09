@@ -230,6 +230,7 @@ export class LocalImHttpTransport {
     schema: z.ZodType<T, z.ZodTypeDef, unknown>,
     body?: unknown,
     timeoutMs: number = this.requestTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<
     | { ok: true; data: T }
     | { ok: false; message: string; statusCode?: number; errorCode?: string }
@@ -249,6 +250,7 @@ export class LocalImHttpTransport {
       body: bodyBuffer,
       timeoutMs,
       maxResponseBytes: MAX_JSON_RESPONSE_BYTES,
+      signal,
     });
     if (!raw.ok) {
       return raw;
@@ -275,6 +277,7 @@ export class LocalImHttpTransport {
     readonly name: string;
     readonly mimeType: string;
     readonly buffer: Buffer;
+    readonly signal?: AbortSignal;
   }): Promise<LocalImResult<LocalImUploadAttachmentData>> {
     const cleanName = input.name.trim();
     if (cleanName.length === 0 || cleanName.length > 256 || /[\0\r\n/\\]/.test(cleanName)) {
@@ -300,6 +303,7 @@ export class LocalImHttpTransport {
       body: input.buffer,
       timeoutMs: this.uploadTimeoutMs,
       maxResponseBytes: MAX_JSON_RESPONSE_BYTES,
+      signal: input.signal,
     });
     if (!raw.ok) {
       return raw;
@@ -582,11 +586,18 @@ export class LocalImHttpTransport {
     readonly body?: Buffer;
     readonly timeoutMs: number;
     readonly maxResponseBytes: number;
+    readonly signal?: AbortSignal;
   }): Promise<
     | { ok: true; bytes: Buffer; headers: http.IncomingHttpHeaders; statusCode: number }
     | { ok: false; message: string; statusCode?: number; errorCode?: string }
   > {
+    if (options.signal?.aborted) {
+      return { ok: false, message: 'Agent IM 请求已取消', statusCode: 499 };
+    }
     await this.ensureTokenLoaded();
+    if (options.signal?.aborted) {
+      return { ok: false, message: 'Agent IM 请求已取消', statusCode: 499 };
+    }
     const ctx = this.getContext();
     if (!ctx.enabled) {
       return { ok: false, message: 'Agent IM 连接已在设置中停用', statusCode: 503 };
@@ -616,6 +627,17 @@ export class LocalImHttpTransport {
       let settled = false;
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       let req: ClientRequest | null = null;
+      let activeRes: IncomingMessage | null = null;
+
+      const onExternalAbort = (): void => {
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (req && !req.destroyed) {
+          req.destroy();
+        }
+        finish({ ok: false, message: 'Agent IM 请求已取消', statusCode: 499 });
+      };
 
       const finish = (
         result:
@@ -628,11 +650,22 @@ export class LocalImHttpTransport {
           clearTimeout(timeoutHandle);
           timeoutHandle = null;
         }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
         if (req) {
           this.activeRequests.delete(req);
         }
         resolve(result);
       };
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          finish({ ok: false, message: 'Agent IM 请求已取消', statusCode: 499 });
+          return;
+        }
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
 
       req = http.request(
         {
@@ -644,6 +677,7 @@ export class LocalImHttpTransport {
           headers: reqHeaders,
         },
         (res) => {
+          activeRes = res;
           const chunks: Buffer[] = [];
           let totalBytes = 0;
 

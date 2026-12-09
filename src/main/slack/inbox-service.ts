@@ -968,7 +968,10 @@ export class SlackInboxService {
     };
   }
 
-  async assistReply(rawInput: unknown): Promise<SlackReplyAssistResult> {
+  async assistReply(
+    rawInput: unknown,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SlackReplyAssistResult> {
     const parsed = SlackReplyAssistWithOverridesSchema.safeParse(rawInput);
     if (!parsed.success) {
       return {
@@ -1005,6 +1008,7 @@ export class SlackInboxService {
       effort: effectiveEffort,
       tone: parsed.data.tone,
       stylePrompt: agyConfig.stylePrompt,
+      ...(options?.signal ? { signal: options.signal } : {}),
       onStreamDelta: (delta, fullText) => {
         streamed = true;
         this.onAssistStream?.({

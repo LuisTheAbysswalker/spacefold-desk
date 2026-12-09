@@ -200,6 +200,7 @@ export interface AcpChildProcessLike {
   readonly stdout: Readable | null;
   readonly stderr: Readable | null;
   kill(signal?: NodeJS.Signals | number): boolean;
+  on(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
   on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
   on(event: 'error', listener: (err: Error) => void): this;
 }
@@ -1029,7 +1030,13 @@ export class AgyAcpBridgeService {
     });
 
     proc.stdin?.on('error', () => {
-      // Handled via exit/error events
+      // Handled via close/error events
+    });
+    proc.stdout?.on('error', () => {
+      // Handled via close/error events
+    });
+    proc.stderr?.on('error', () => {
+      // Handled via close/error events
     });
 
     const handleTermination = (reason: string): void => {
@@ -1051,7 +1058,7 @@ export class AgyAcpBridgeService {
       handleTermination(`启动 agy acp 失败: ${err.message}`);
     });
 
-    proc.on('exit', (code, signal) => {
+    proc.on('close', (code, signal) => {
       const detail = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`;
       const stderrSnippet = this.stderrTail.trim().slice(-240);
       const suffix = stderrSnippet.length > 0 ? `: ${stderrSnippet}` : '';
@@ -1194,23 +1201,49 @@ export class AgyAcpBridgeService {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error(`AGY ACP 请求 ${method} 已取消`));
+    }
     const id = this.nextRpcId;
     this.nextRpcId += 1;
 
     return new Promise((resolvePromise, rejectPromise) => {
+      const onAbort = (): void => {
+        if (this.pendingRpc.delete(id)) {
+          clearTimeout(timer);
+          rejectPromise(new Error(`AGY ACP 请求 ${method} 已取消`));
+        }
+      };
+
+      const cleanupAbort = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+
       const timer = setTimeout(() => {
         if (this.pendingRpc.delete(id)) {
+          cleanupAbort();
           rejectPromise(new Error(`AGY ACP 请求 ${method} 超时`));
         }
       }, timeoutMs);
       timer.unref();
 
       this.pendingRpc.set(id, {
-        resolve: resolvePromise,
-        reject: rejectPromise,
+        resolve: (value) => {
+          cleanupAbort();
+          resolvePromise(value);
+        },
+        reject: (err) => {
+          cleanupAbort();
+          rejectPromise(err);
+        },
         timer,
       });
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       const written = this.writeJsonRpcMessage(proc, {
         jsonrpc: '2.0',
@@ -1220,6 +1253,7 @@ export class AgyAcpBridgeService {
       });
       if (!written) {
         clearTimeout(timer);
+        cleanupAbort();
         this.pendingRpc.delete(id);
         rejectPromise(new Error('AGY ACP 进程输入管道不可写'));
       }
@@ -1230,13 +1264,20 @@ export class AgyAcpBridgeService {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number = this.rpcTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) {
+      throw new Error(`AGY ACP 请求 ${method} 已取消`);
+    }
     await this.ensureProcessReady();
+    if (signal?.aborted) {
+      throw new Error(`AGY ACP 请求 ${method} 已取消`);
+    }
     const proc = this.child;
     if (!proc) {
       throw new Error('AGY ACP 进程未就绪');
     }
-    return this.sendRpcRequestRaw(proc, method, params, timeoutMs);
+    return this.sendRpcRequestRaw(proc, method, params, timeoutMs, signal);
   }
 
   private sendRpcNotification(method: string, params: Record<string, unknown>): boolean {
@@ -2258,9 +2299,11 @@ export class AgyAcpBridgeService {
     };
   }
 
-  async listInteractiveSessions(): Promise<AgySessionSummary[]> {
+  async listInteractiveSessions(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<AgySessionSummary[]> {
     try {
-      const raw = await this.sendRpcRequest('session/list', {});
+      const raw = await this.sendRpcRequest('session/list', {}, this.rpcTimeoutMs, options?.signal);
       const parsed = AcpSessionListResultSchema.safeParse(raw);
       if (parsed.success) {
         const nowMs = this.now();
@@ -2292,6 +2335,7 @@ export class AgyAcpBridgeService {
 
   async createSession(
     input: AgyCreateSessionInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>> {
     const validatedCwd = await this.resolveAndValidateCwd(input.cwd);
     if (!validatedCwd.ok) {
@@ -2299,10 +2343,15 @@ export class AgyAcpBridgeService {
     }
 
     try {
-      const raw = await this.sendRpcRequest('session/new', {
-        cwd: validatedCwd.cwd,
-        mcpServers: [],
-      });
+      const raw = await this.sendRpcRequest(
+        'session/new',
+        {
+          cwd: validatedCwd.cwd,
+          mcpServers: [],
+        },
+        this.rpcTimeoutMs,
+        options?.signal,
+      );
       const parsed = AcpSessionEnvelopeSchema.safeParse(raw);
       const sessionId = parsed.success ? parsed.data.sessionId : undefined;
       if (!sessionId) {
@@ -2329,23 +2378,35 @@ export class AgyAcpBridgeService {
 
       try {
         if (input.modelId && input.modelId !== session.modelId) {
-          await this.sendRpcRequest('session/set_model', {
-            sessionId,
-            modelId: input.modelId,
-          });
+          await this.sendRpcRequest(
+            'session/set_model',
+            {
+              sessionId,
+              modelId: input.modelId,
+            },
+            this.rpcTimeoutMs,
+            options?.signal,
+          );
           session.modelId = input.modelId;
         }
 
         if (input.modeId && input.modeId !== session.modeId) {
-          await this.sendRpcRequest('session/set_mode', {
-            sessionId,
-            modeId: input.modeId,
-          });
+          await this.sendRpcRequest(
+            'session/set_mode',
+            {
+              sessionId,
+              modeId: input.modeId,
+            },
+            this.rpcTimeoutMs,
+            options?.signal,
+          );
           session.modeId = input.modeId;
         }
       } catch (configErr: unknown) {
         this.sessions.delete(sessionId);
-        void this.sendRpcRequest('session/close', { sessionId }).catch(() => undefined);
+        if (this.child !== null && this.initialized) {
+          void this.sendRpcRequest('session/close', { sessionId }).catch(() => undefined);
+        }
         throw configErr;
       }
 
@@ -2444,6 +2505,7 @@ export class AgyAcpBridgeService {
 
   async getSessionDetail(
     sessionId: string,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>> {
     const trimmed = sessionId.trim();
     if (trimmed.length === 0) {
@@ -2452,6 +2514,14 @@ export class AgyAcpBridgeService {
         status: 400,
         error: 'invalid_session_id',
         message: '会话 ID 无效',
+      };
+    }
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        status: 499,
+        error: 'request_aborted',
+        message: '请求已取消',
       };
     }
 
@@ -2790,6 +2860,7 @@ export class AgyAcpBridgeService {
   async updateSessionConfig(
     sessionId: string,
     input: AgySessionConfigInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<AgyConfigUpdatedData>> {
     const trimmed = sessionId.trim();
     if (trimmed.length === 0) {
@@ -2817,37 +2888,63 @@ export class AgyAcpBridgeService {
 
     try {
       if (input.modelId !== undefined) {
-        await this.sendRpcRequest('session/set_model', {
-          sessionId: trimmed,
-          modelId: input.modelId,
-        });
-        session.modelId = input.modelId;
+        await this.sendRpcRequest(
+          'session/set_model',
+          {
+            sessionId: trimmed,
+            modelId: input.modelId,
+          },
+          this.rpcTimeoutMs,
+          options?.signal,
+        );
+        const latestForModel = this.sessions.get(trimmed);
+        if (latestForModel) {
+          latestForModel.modelId = input.modelId;
+        }
       }
 
       if (input.modeId !== undefined) {
-        await this.sendRpcRequest('session/set_mode', {
-          sessionId: trimmed,
-          modeId: input.modeId,
-        });
-        session.modeId = input.modeId;
+        await this.sendRpcRequest(
+          'session/set_mode',
+          {
+            sessionId: trimmed,
+            modeId: input.modeId,
+          },
+          this.rpcTimeoutMs,
+          options?.signal,
+        );
+        const latestForMode = this.sessions.get(trimmed);
+        if (latestForMode) {
+          latestForMode.modeId = input.modeId;
+        }
+      }
+
+      const latestSession = this.sessions.get(trimmed);
+      if (!latestSession) {
+        return {
+          ok: false,
+          status: 404,
+          error: 'not_found',
+          message: '会话已关闭',
+        };
       }
 
       if (input.alwaysAllowInSession !== undefined) {
-        session.alwaysAllowInSession = input.alwaysAllowInSession;
+        latestSession.alwaysAllowInSession = input.alwaysAllowInSession;
         if (input.alwaysAllowInSession) {
           this.autoApproveQueuedPermissionsForSession(trimmed, 'allow_session');
         }
       }
 
-      session.updatedAt = this.now();
-      this.emitSessionUpdated(session);
+      latestSession.updatedAt = this.now();
+      this.emitSessionUpdated(latestSession);
 
       return {
         ok: true,
         sessionId: trimmed,
-        modelId: session.modelId,
-        modeId: session.modeId,
-        alwaysAllowInSession: session.alwaysAllowInSession,
+        modelId: latestSession.modelId,
+        modeId: latestSession.modeId,
+        alwaysAllowInSession: latestSession.alwaysAllowInSession,
       };
     } catch (err: unknown) {
       return {
@@ -2892,6 +2989,7 @@ export class AgyAcpBridgeService {
     sessionId: string,
     permissionId: string,
     decision: AgyPermissionDecision,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<AgyBridgeResult<AgyPermissionRespondedData>> {
     const trimmedSessionId = sessionId.trim();
     const trimmedPermId = permissionId.trim();
@@ -2967,12 +3065,18 @@ export class AgyAcpBridgeService {
 
     if (decision === 'switch_auto') {
       try {
-        await this.sendRpcRequest('session/set_mode', {
-          sessionId: trimmedSessionId,
-          modeId: 'auto',
-        });
-        if (session) {
-          session.modeId = 'auto';
+        await this.sendRpcRequest(
+          'session/set_mode',
+          {
+            sessionId: trimmedSessionId,
+            modeId: 'auto',
+          },
+          this.rpcTimeoutMs,
+          options?.signal,
+        );
+        const latestAfterMode = this.sessions.get(trimmedSessionId);
+        if (latestAfterMode) {
+          latestAfterMode.modeId = 'auto';
         }
         this.autoApproveQueuedPermissionsForSession(trimmedSessionId, 'switch_auto');
       } catch {
@@ -2980,12 +3084,13 @@ export class AgyAcpBridgeService {
       }
     }
 
-    if (session) {
+    const latestSession = this.sessions.get(trimmedSessionId);
+    if (latestSession) {
       if (this.countSessionPendingPermissions(trimmedSessionId) === 0) {
-        session.status = session.activeTurnId !== null ? 'running' : 'idle';
+        latestSession.status = latestSession.activeTurnId !== null ? 'running' : 'idle';
       }
-      session.updatedAt = this.now();
-      this.emitSessionUpdated(session);
+      latestSession.updatedAt = this.now();
+      this.emitSessionUpdated(latestSession);
     }
 
     return {
@@ -2993,8 +3098,8 @@ export class AgyAcpBridgeService {
       sessionId: trimmedSessionId,
       permissionId: trimmedPermId,
       decision,
-      modeId: session?.modeId ?? null,
-      alwaysAllowInSession: session?.alwaysAllowInSession ?? false,
+      modeId: latestSession?.modeId ?? null,
+      alwaysAllowInSession: latestSession?.alwaysAllowInSession ?? false,
     };
   }
 

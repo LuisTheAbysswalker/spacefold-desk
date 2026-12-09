@@ -853,7 +853,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const cancelSync = useCallback(
@@ -883,7 +883,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const createProject = useCallback(
@@ -915,7 +915,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const updateProject = useCallback(
@@ -945,7 +945,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const deleteProject = useCallback(
@@ -983,7 +983,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const importJsonFile = useCallback(
@@ -1017,7 +1017,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const importJsonText = useCallback(
@@ -1051,7 +1051,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const setLinearKey = useCallback(

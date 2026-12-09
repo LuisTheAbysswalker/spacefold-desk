@@ -368,16 +368,11 @@ export class MainServiceContainer {
     this.mobileCompanionServer?.broadcastMaintenanceEvent(event);
   }
 
-  async updateSlackAgyConfig(
-    input: SlackAgyConfigInput,
-  ): Promise<{ model: string; effort: AgyEffortLevel }> {
+  async updateSlackAgyConfig(input: SlackAgyConfigInput): Promise<DeskPreferences> {
     const nextPrefs = await this.preferencesStore.setSlackAgyConfig(input);
     this.configuredSlackAgyModel = nextPrefs.slackAgyModel;
     this.configuredSlackAgyEffort = nextPrefs.slackAgyEffort;
-    return {
-      model: nextPrefs.slackAgyModel,
-      effort: nextPrefs.slackAgyEffort,
-    };
+    return nextPrefs;
   }
 
   getSlackPrefsSnapshot(): MobileCompanionSlackPreferences {
@@ -868,7 +863,13 @@ export class MainServiceContainer {
         model: this.configuredSlackAgyModel,
         effort: this.configuredSlackAgyEffort,
       }),
-      updateAgyConfig: (input) => this.updateSlackAgyConfig(input),
+      updateAgyConfig: async (input) => {
+        const nextPrefs = await this.updateSlackAgyConfig(input);
+        return {
+          model: nextPrefs.slackAgyModel,
+          effort: nextPrefs.slackAgyEffort,
+        };
+      },
       getSlackPrefs: () => this.getSlackPrefsSnapshot(),
       updateSlackPrefs: async (patch) => {
         await this.updateSlackSettings(patch);
@@ -989,36 +990,6 @@ export class MainServiceContainer {
     this.slackStore = null;
     this.maintenanceStore?.close();
     this.maintenanceStore = null;
-    this.windowTray.destroyTray();
-  }
-
-  cleanupResources(): void {
-    this.disposed = true;
-    this.runCleanupHooks();
-    globalShortcut.unregisterAll();
-    void this.mobileCompanionServer?.dispose();
-    if (this.localImMediaProtocolRegistered && typeof protocol?.unhandle === 'function') {
-      this.localImMediaProtocolRegistered = false;
-      try {
-        protocol.unhandle(LOCAL_IM_MEDIA_PROTOCOL_SCHEME);
-      } catch {
-        // Ignore teardown race during shutdown
-      }
-    }
-    this.agyAcpBridge?.dispose();
-    this.localImLauncher?.dispose();
-    this.localImBridge?.dispose();
-    this.maintenanceSyncService?.dispose();
-    this.macPowerControl?.dispose();
-    this.agyAssistService?.dispose();
-    this.desktopUpdateService?.dispose();
-    this.slackListener?.stop();
-    this.slackStore?.close();
-    this.slackStore = null;
-    this.maintenanceStore?.close();
-    this.maintenanceStore = null;
-    this.sshPtyManager?.disposeAll();
-    this.tunnelManager?.disposeAll();
     this.windowTray.destroyTray();
   }
 }

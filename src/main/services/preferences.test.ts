@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PreferencesStore, type SafeStorageLike } from './preferences';
@@ -357,5 +357,34 @@ describe('PreferencesStore', () => {
     expect(await store.hasLocalImToken()).toBe(false);
     const files = await readdir(dir);
     expect(files).not.toContain('local-im-token.enc');
+  });
+
+  it('fails closed in loadForWrite/update on corrupt JSON or non-ENOENT filesystem errors without wiping preferences', async () => {
+    // 1. Corrupt JSON must reject update() and preserve file verbatim
+    const dirCorrupt = await makeTempDir();
+    const corruptStore = new PreferencesStore(dirCorrupt);
+    const corruptRaw = '{ "theme": "light", "broken": ';
+    await writeFile(corruptStore.path, corruptRaw, 'utf8');
+
+    await expect(corruptStore.loadForWrite()).rejects.toThrow(/JSON 损坏/);
+    await expect(corruptStore.setTheme('dark')).rejects.toThrow(/JSON 损坏/);
+    expect(await readFile(corruptStore.path, 'utf8')).toBe(corruptRaw);
+
+    // 2. Non-ENOENT filesystem error (e.g. EISDIR at preferences path) must throw instead of resetting to defaults
+    const dirIo = await makeTempDir();
+    const ioStore = new PreferencesStore(dirIo);
+    await mkdir(ioStore.path, { recursive: true });
+
+    await expect(ioStore.loadForWrite()).rejects.toThrow();
+    await expect(ioStore.setSshFontSize(18)).rejects.toThrow();
+    expect((await stat(ioStore.path)).isDirectory()).toBe(true);
+
+    // 3. ENOENT still falls back cleanly to defaults so first-run writes succeed
+    const dirFresh = await makeTempDir();
+    const freshStore = new PreferencesStore(dirFresh);
+    const initial = await freshStore.loadForWrite();
+    expect(initial.theme).toBe('dark');
+    const saved = await freshStore.setTheme('light');
+    expect(saved.theme).toBe('light');
   });
 });

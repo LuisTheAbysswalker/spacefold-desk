@@ -89,6 +89,13 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
     () => sortedItems.filter((item) => item.status !== 'done'),
     [sortedItems],
   );
+  const activeIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    activeItems.forEach((item, index) => {
+      map.set(item.id, index);
+    });
+    return map;
+  }, [activeItems]);
   const doneCount = sortedItems.length - activeItems.length;
   const totalCount = sortedItems.length;
   const progressValue = totalCount > 0 ? doneCount / totalCount : 0;
@@ -252,7 +259,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
           sortedItems.map((item) => {
             const isDone = item.status === 'done';
             const isInProgress = item.status === 'in_progress';
-            const activeIdx = activeItems.findIndex((i) => i.id === item.id);
+            const activeIdx = activeIndexById.get(item.id) ?? -1;
             const canMoveUp = !isDone && activeIdx > 0;
             const canMoveDown = !isDone && activeIdx >= 0 && activeIdx < activeItems.length - 1;
             const itemBusy = busyKeys.has(`item:${item.id}`) || reordering;
@@ -280,7 +287,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                     onClick={() => void onToggleDone(item)}
                     className={`mt-0.5 flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
                       isDone
-                        ? 'border-sf-emerald bg-sf-emerald text-[#0B0B0F]'
+                        ? 'border-sf-emerald bg-sf-emerald text-sf-on-accent'
                         : 'border-[var(--sf-border-strong)] bg-transparent text-transparent hover:border-sf-text'
                     }`}
                   >
@@ -418,6 +425,14 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
         {quickAddOpen ? (
           <form
             onSubmit={(e) => void handleQuickAddSubmit(e)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !e.nativeEvent.isComposing && !creatingQuick) {
+                e.preventDefault();
+                e.stopPropagation();
+                setQuickAddOpen(false);
+                setQuickTitle('');
+              }
+            }}
             className="rounded-xl border border-[var(--sf-border-strong)] bg-sf-elevated p-3 space-y-2.5"
           >
             <input

@@ -60,8 +60,14 @@ import { buildContentDisposition } from './mobile-drop-store';
 
 export interface LocalImBridgeLike {
   refreshStatus(): Promise<LocalImStatus>;
-  sync(sincePts: number): Promise<LocalImResult<LocalImSyncResponse>>;
-  listChats(folder?: LocalImFolder): Promise<LocalImResult<LocalImListChatsData>>;
+  sync(
+    sincePts: number,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSyncResponse>>;
+  listChats(
+    folder?: LocalImFolder,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImListChatsData>>;
   createChat(input: LocalImCreateChatInput): Promise<LocalImResult<LocalImCreateChatData>>;
   patchChat(input: LocalImPatchChatInput): Promise<LocalImResult<LocalImPatchChatData>>;
   deleteChat(chatId: string): Promise<LocalImResult<LocalImDeleteChatData>>;
@@ -69,9 +75,18 @@ export interface LocalImBridgeLike {
   createTopic(input: LocalImCreateTopicInput): Promise<LocalImResult<LocalImCreateTopicData>>;
   patchTopic(input: LocalImPatchTopicInput): Promise<LocalImResult<LocalImPatchTopicData>>;
   getSession(input: LocalImGetSessionInput): Promise<LocalImResult<LocalImGetSessionData>>;
-  getMessages(input: LocalImGetMessagesInput): Promise<LocalImResult<LocalImGetMessagesData>>;
-  sendMessage(input: LocalImSendMessageInput): Promise<LocalImResult<LocalImSendMessageData>>;
-  sendAction(input: LocalImActionInput): Promise<LocalImResult<LocalImActionResponseData>>;
+  getMessages(
+    input: LocalImGetMessagesInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImGetMessagesData>>;
+  sendMessage(
+    input: LocalImSendMessageInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSendMessageData>>;
+  sendAction(
+    input: LocalImActionInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImActionResponseData>>;
   markRead(input: LocalImMarkReadInput): Promise<LocalImResult<LocalImMarkReadData>>;
   saveDraft(input: LocalImSaveDraftInput): Promise<LocalImResult<LocalImSaveDraftData>>;
   uploadAttachment(
@@ -81,18 +96,24 @@ export interface LocalImBridgeLike {
     readonly name: string;
     readonly mimeType: string;
     readonly buffer: Buffer;
+    readonly signal?: AbortSignal;
   }): Promise<LocalImResult<LocalImUploadAttachmentData>>;
   downloadAttachment(attachmentId: string): Promise<LocalImAttachmentDownloadResult>;
   openAttachmentStream(
     attachmentId: string,
     options?: { readonly thumb?: boolean; readonly signal?: AbortSignal },
   ): Promise<LocalImAttachmentStreamResult>;
-  search(input: LocalImSearchInput): Promise<LocalImResult<LocalImSearchData>>;
+  search(
+    input: LocalImSearchInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSearchData>>;
   getChannelFeed(
     input: LocalImGetChannelFeedInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<{ readonly feed: LocalImChannelFeed }>>;
   runChannelAction(
     input: LocalImRunChannelActionInput,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<LocalImChannelActionResponseData>>;
 }
 
@@ -201,6 +222,42 @@ export async function handleMobileCompanionImRequest(
 ): Promise<boolean> {
   const { sendJson } = deps;
 
+  const requestAbort = new AbortController();
+  const handleClientClose = (): void => {
+    if (!res.writableFinished) {
+      requestAbort.abort();
+    }
+  };
+  res.once('close', handleClientClose);
+  const { signal } = requestAbort;
+
+  try {
+    return await handleMobileCompanionImRequestInner(
+      deps,
+      req,
+      res,
+      method,
+      pathname,
+      parsedUrl,
+      sendJson,
+      signal,
+    );
+  } finally {
+    res.off('close', handleClientClose);
+  }
+}
+
+async function handleMobileCompanionImRequestInner(
+  deps: MobileCompanionImProxyDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  pathname: string,
+  parsedUrl: URL,
+  sendJson: MobileCompanionImProxyDeps['sendJson'],
+  signal: AbortSignal,
+): Promise<boolean> {
+
   const requireBridgeOr503 = (): LocalImBridgeLike | null => {
     const bridge = deps.getBridge();
     if (!bridge) {
@@ -248,7 +305,7 @@ export async function handleMobileCompanionImRequest(
       });
       return true;
     }
-    replyIm(await active.sync(parsedPts ?? 0));
+    replyIm(await active.sync(parsedPts ?? 0, { signal }));
     return true;
   }
 
@@ -266,7 +323,7 @@ export async function handleMobileCompanionImRequest(
       });
       return true;
     }
-    replyIm(await active.listChats(parsedFolder.data));
+    replyIm(await active.listChats(parsedFolder.data, { signal }));
     return true;
   }
 
@@ -461,12 +518,15 @@ export async function handleMobileCompanionImRequest(
         return true;
       }
       replyIm(
-        await active.getMessages({
-          chatId,
-          ...(topicParsed.value !== undefined ? { topicId: topicParsed.value } : {}),
-          ...(beforeSeq !== null ? { beforeSeq } : {}),
-          ...(limit !== null ? { limit } : {}),
-        }),
+        await active.getMessages(
+          {
+            chatId,
+            ...(topicParsed.value !== undefined ? { topicId: topicParsed.value } : {}),
+            ...(beforeSeq !== null ? { beforeSeq } : {}),
+            ...(limit !== null ? { limit } : {}),
+          },
+          { signal },
+        ),
       );
       return true;
     }
@@ -481,7 +541,7 @@ export async function handleMobileCompanionImRequest(
       });
       return true;
     }
-    replyIm(await active.sendMessage({ chatId, ...parsed.data }));
+    replyIm(await active.sendMessage({ chatId, ...parsed.data }, { signal }));
     return true;
   }
 
@@ -511,7 +571,7 @@ export async function handleMobileCompanionImRequest(
       });
       return true;
     }
-    replyIm(await active.sendAction({ chatId, action: parsed.data }));
+    replyIm(await active.sendAction({ chatId, action: parsed.data }, { signal }));
     return true;
   }
 
@@ -616,6 +676,7 @@ export async function handleMobileCompanionImRequest(
           name: parsed.data.name,
           mimeType: parsed.data.mimeType,
           buffer: decodedBytes,
+          signal,
         }),
       );
       return true;
@@ -678,6 +739,7 @@ export async function handleMobileCompanionImRequest(
         name: decodedName,
         mimeType: contentType || 'application/octet-stream',
         buffer: rawBytes,
+        signal,
       }),
     );
     return true;
@@ -851,11 +913,14 @@ export async function handleMobileCompanionImRequest(
       return true;
     }
     replyIm(
-      await active.search({
-        q,
-        ...(chatParsed.value !== undefined ? { chatId: chatParsed.value } : {}),
-        ...(limit !== null ? { limit } : {}),
-      }),
+      await active.search(
+        {
+          q,
+          ...(chatParsed.value !== undefined ? { chatId: chatParsed.value } : {}),
+          ...(limit !== null ? { limit } : {}),
+        },
+        { signal },
+      ),
     );
     return true;
   }
@@ -885,10 +950,13 @@ export async function handleMobileCompanionImRequest(
       return true;
     }
     replyIm(
-      await active.getChannelFeed({
-        channelId: parsedChannel.data,
-        ...(topicParsed.value !== undefined ? { topicId: topicParsed.value } : {}),
-      }),
+      await active.getChannelFeed(
+        {
+          channelId: parsedChannel.data,
+          ...(topicParsed.value !== undefined ? { topicId: topicParsed.value } : {}),
+        },
+        { signal },
+      ),
     );
     return true;
   }
@@ -921,10 +989,13 @@ export async function handleMobileCompanionImRequest(
       return true;
     }
     replyIm(
-      await active.runChannelAction({
-        channelId: parsedChannel.data,
-        action: parsedAction.data,
-      }),
+      await active.runChannelAction(
+        {
+          channelId: parsedChannel.data,
+          action: parsedAction.data,
+        },
+        { signal },
+      ),
     );
     return true;
   }

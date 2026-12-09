@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactElement } from 'react';
 import { assertNever } from '../../lib/exhaustive';
 import {
   SPACEFOLD_ORB_FRAG_SHADER,
@@ -151,7 +151,7 @@ function MicroWormholeSvg({
  * - `ambient: true`: calm 9s slow-orbit brand emblem in sidebar & settings
  * - `size < 12` or missing WebGL2 context: crisp micro-vector tilted-ring SVG fallback
  */
-export function SpacefoldOrb({
+export const SpacefoldOrb = memo(function SpacefoldOrb({
   size = 32,
   ambient = false,
   armed = false,
@@ -237,4 +237,4 @@ export function SpacefoldOrb({
       className={`block shrink-0 ${className}`.trim()}
     />
   );
-}
+});

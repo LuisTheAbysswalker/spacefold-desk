@@ -170,6 +170,7 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
 }: AttachmentImageThumbProps): ReactElement {
   const [retrySeq, setRetrySeq] = useState(0);
   const [protocolError, setProtocolError] = useState(false);
+  const [protocolLoaded, setProtocolLoaded] = useState(false);
 
   const protocolThumbUrl = useMemo(
     () => (canUseImMediaProtocol() ? buildImMediaProtocolUrl(attachment.id, { thumb: true }) : null),
@@ -191,6 +192,7 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
 
   useEffect(() => {
     setProtocolError(false);
+    setProtocolLoaded(false);
   }, [attachment.id, retrySeq]);
 
   useEffect(() => {
@@ -260,6 +262,9 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
       );
     }
 
+    const effectiveThumbUrl =
+      retrySeq > 0 ? `${protocolThumbUrl}&retry=${retrySeq}` : protocolThumbUrl;
+
     return (
       <button
         type="button"
@@ -271,16 +276,32 @@ const ImAttachmentImageThumb = memo(function ImAttachmentImageThumb({
           })
         }
         title={`预览图片：${attachment.name}`}
-        className="group relative overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed transition hover:border-[var(--sf-border-strong)]"
+        className={`group relative overflow-hidden rounded-xl border border-[var(--sf-border)] bg-sf-recessed transition hover:border-[var(--sf-border-strong)] ${
+          protocolLoaded ? '' : 'min-h-24 min-w-36'
+        }`}
       >
+        {!protocolLoaded ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 bg-sf-recessed px-2 text-center"
+          >
+            <SpacefoldOrb size={16} />
+            <span className="max-w-full truncate text-[10px] text-sf-muted">
+              {attachment.name}
+            </span>
+          </div>
+        ) : null}
         <img
           key={retrySeq}
-          src={protocolThumbUrl}
+          src={effectiveThumbUrl}
           alt={attachment.name}
           loading="lazy"
           decoding="async"
+          onLoad={() => setProtocolLoaded(true)}
           onError={() => setProtocolError(true)}
-          className="max-h-52 max-w-[280px] object-cover transition-transform duration-150 group-hover:scale-[1.01]"
+          className={`max-h-52 max-w-[280px] object-cover transition-transform duration-150 group-hover:scale-[1.01] ${
+            protocolLoaded ? 'opacity-100' : 'opacity-0'
+          }`}
         />
         <span className="absolute bottom-1.5 left-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90 truncate max-w-[200px]">
           {attachment.name}

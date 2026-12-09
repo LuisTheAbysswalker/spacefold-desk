@@ -1,4 +1,3 @@
-@import '@xterm/xterm/css/xterm.css';
 @import './styles/tokens.css';
 
 @tailwind base;

@@ -338,7 +338,7 @@ export const MaintenanceCreateProjectInputSchema = z.object({
     .string()
     .trim()
     .max(96)
-    .regex(/^[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
+    .regex(/^(?!-)[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
     .nullable()
     .optional()
     .transform((v) => (v && v.length > 0 ? v : null)),
@@ -377,7 +377,7 @@ export const MaintenanceUpdateProjectInputSchema = z.object({
     .string()
     .trim()
     .max(96)
-    .regex(/^[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
+    .regex(/^(?!-)[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
     .nullable()
     .optional()
     .transform((v) => (v === undefined ? undefined : v && v.length > 0 ? v : null)),

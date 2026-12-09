@@ -440,7 +440,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     onOpenTerminalTab: openTerminalTab,
   });
 
-  // Global Cmd+1..5 navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
+  // Global Cmd+1..6 navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
   const navigateToTabRef = useRef(navigateToTab);
   navigateToTabRef.current = navigateToTab;
   const toggleSidebarRef = useRef(toggleSidebar);
@@ -1449,7 +1449,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
           <span
             className={`pointer-events-none absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9.5px] font-semibold leading-none sf-tabular shadow-sm ${
               badge.emphasize
-                ? 'bg-sf-amber text-[#0B0B0F]'
+                ? 'bg-sf-amber text-sf-on-accent'
                 : 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text'
             }`}
           >
@@ -1839,7 +1839,7 @@ export function App(): ReactElement {
       return (
         <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-sf-surface text-sf-text">
           <SpacefoldAmbientCanvas />
-          <header className="relative z-10 flex shrink-0 items-center gap-3 border-b border-[var(--sf-border-subtle)] bg-sf-topbar px-6 py-4">
+          <header className="relative z-10 flex shrink-0 items-center gap-3 border-b border-[var(--sf-border-subtle)] bg-[var(--sf-topbar)] px-6 py-4">
             <SpacefoldOrb ambient size={34} className="text-sf-text" />
             <div>
               <h1 className="text-sm font-semibold tracking-tight">Spacefold Desk</h1>

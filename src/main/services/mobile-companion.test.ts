@@ -1630,6 +1630,9 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         tone: 'concise',
         requestId: 'req-summary-1',
       }),
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+      }),
     );
 
     // 6. GET & PATCH /api/v1/slack/preferences
@@ -2220,7 +2223,37 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     });
     expect(getRes.status).toBe(200);
     expect(getRes.headers['x-file-sha256']).toBe(macSha);
+    expect(getRes.headers['content-security-policy']).toBe("sandbox; default-src 'none'");
     expect(getRes.rawBuffer.equals(macPayload)).toBe(true);
+
+    // 5b. Unsafe inline MIME (e.g. SVG / HTML) is downgraded to application/octet-stream with sandbox CSP
+    const unsafeSvgFile = join(dir, 'diagram.svg');
+    await writeFile(unsafeSvgFile, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8');
+    const svgBatch = await server.sendDesktopFilesDrop([unsafeSvgFile]);
+    expect(svgBatch.ok).toBe(true);
+    if (!svgBatch.ok) throw new Error('expected svg batch ok');
+    const svgDropId = svgBatch.items[0]!.id;
+    const svgRes = await sendHttpRequest({
+      port: status.port,
+      method: 'GET',
+      path: `/api/v1/bridge/drops/${svgDropId}/file`,
+      token,
+    });
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers['content-type']).toBe('application/octet-stream');
+    expect(svgRes.headers['content-security-policy']).toBe("sandbox; default-src 'none'");
+
+    // 5c. Oversized JSON payload returns HTTP 413 with Connection: close
+    const tooLargeRes = await sendHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/api/v1/bridge/drops',
+      token,
+      body: JSON.stringify({ kind: 'text', text: 'x'.repeat(600 * 1024) }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(tooLargeRes.status).toBe(413);
+    expect(tooLargeRes.headers.connection).toBe('close');
 
     // 6. GET /api/v1/bridge/drops lists all created items, DELETE removes and broadcasts drop_deleted
     const listRes = await sendHttpRequest({

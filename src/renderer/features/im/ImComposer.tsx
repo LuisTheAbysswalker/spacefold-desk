@@ -311,14 +311,18 @@ export const ImComposer = memo(function ImComposer({
 
   const handlePickFiles = useCallback(async (): Promise<void> => {
     const cache = composerCacheRef.current;
-    if (disabled || cache.uploadingScopes.has(scopeKey)) {
+    const targetScope = scopeKey;
+    if (disabled || cache.uploadingScopes.has(targetScope)) {
       return;
     }
-    acquireUploadScope(cache, scopeKey);
+    acquireUploadScope(cache, targetScope);
     try {
       const res = await api.im.pickAndUploadAttachments();
+      if (!cache.uploadingScopes.has(targetScope)) {
+        return;
+      }
       if (!res.canceled) {
-        appendAttachmentsToScope(scopeKey, res.attachments);
+        appendAttachmentsToScope(targetScope, res.attachments);
         if (res.errors && res.errors.length > 0) {
           onNotify(res.errors[0] ?? '部分附件上传失败', 'amber');
         }
@@ -326,7 +330,7 @@ export const ImComposer = memo(function ImComposer({
     } catch (error: unknown) {
       onNotify(getErrorMessage(error, '上传附件失败'), 'crimson');
     } finally {
-      releaseUploadScope(cache, scopeKey);
+      releaseUploadScope(cache, targetScope);
     }
   }, [api.im, appendAttachmentsToScope, composerCacheRef, disabled, onNotify, scopeKey]);
 
@@ -339,8 +343,10 @@ export const ImComposer = memo(function ImComposer({
 
       void (async () => {
         try {
-          const uploaded: LocalImAttachment[] = [];
           for (const file of files) {
+            if (!cache.uploadingScopes.has(targetScope)) {
+              break;
+            }
             if (file.size > LOCAL_IM_MAX_ATTACHMENT_BYTES) {
               onNotify(`文件 ${file.name || '附件'} 超过 16 MiB 限制`, 'amber');
               continue;
@@ -351,18 +357,23 @@ export const ImComposer = memo(function ImComposer({
                 ? file.name.trim()
                 : `attachment-${Date.now()}.${ext}`;
             const dataBase64 = await readBlobAsBase64(file);
+            if (!cache.uploadingScopes.has(targetScope)) {
+              break;
+            }
             const res = await api.im.uploadAttachment({
               name,
               mimeType: file.type || 'application/octet-stream',
               dataBase64,
             });
+            if (!cache.uploadingScopes.has(targetScope)) {
+              break;
+            }
             if (res.ok) {
-              uploaded.push(res.attachment);
+              appendAttachmentsToScope(targetScope, [res.attachment]);
             } else {
               onNotify(res.message, 'crimson');
             }
           }
-          appendAttachmentsToScope(targetScope, uploaded);
         } catch (error: unknown) {
           onNotify(getErrorMessage(error, '上传附件失败'), 'crimson');
         } finally {

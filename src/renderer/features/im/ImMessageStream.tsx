@@ -348,12 +348,36 @@ export const ImMessageStream = memo(function ImMessageStream({
     }
   }, [messages, runProgrammaticScroll, scopeKey, scrollToBottom]);
 
-  // Precompute day dividers & bubble grouping so Date.parse doesn't run O(N) on unrelated renders
+  // Cache formatted day labels by (msg.id, msg.createdAt) across renders so 60fps SSE
+  // streaming frames never re-run Date.parse across all N historical messages.
+  const dayLabelCacheRef = useRef<{
+    dayKey: string;
+    entries: Map<string, { readonly createdAt: string; readonly label: string }>;
+  }>({
+    dayKey: '',
+    entries: new Map(),
+  });
+
   const messageRows = useMemo(() => {
     const nowMs = Date.now();
+    const nowDate = new Date(nowMs);
+    const currentDayKey = `${nowDate.getFullYear()}-${nowDate.getMonth()}-${nowDate.getDate()}`;
+    const cache = dayLabelCacheRef.current;
+    if (cache.dayKey !== currentDayKey || cache.entries.size > 2000) {
+      cache.dayKey = currentDayKey;
+      cache.entries.clear();
+    }
+
     let previousDayLabel = '';
     return messages.map((msg, idx) => {
-      const dayLabel = formatImDayLabel(msg.createdAt, nowMs);
+      const cached = cache.entries.get(msg.id);
+      let dayLabel: string;
+      if (cached && cached.createdAt === msg.createdAt) {
+        dayLabel = cached.label;
+      } else {
+        dayLabel = formatImDayLabel(msg.createdAt, nowMs);
+        cache.entries.set(msg.id, { createdAt: msg.createdAt, label: dayLabel });
+      }
       const showDayDivider = dayLabel.length > 0 && dayLabel !== previousDayLabel;
       if (dayLabel.length > 0) {
         previousDayLabel = dayLabel;

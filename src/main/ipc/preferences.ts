@@ -89,10 +89,7 @@ export function registerPreferencesIpc(container: MainServiceContainer): void {
         rawConfig,
         'Slack AGY 模型配置',
       );
-      const nextPrefs = await preferencesStore.setSlackAgyConfig(config);
-      container.configuredSlackAgyModel = nextPrefs.slackAgyModel;
-      container.configuredSlackAgyEffort = nextPrefs.slackAgyEffort;
-      return nextPrefs;
+      return container.updateSlackAgyConfig(config);
     },
   );
 

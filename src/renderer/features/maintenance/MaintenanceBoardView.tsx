@@ -1,4 +1,12 @@
-import { memo, useCallback, useMemo, useState, type ReactElement } from 'react';
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+} from 'react';
 import type {
   MaintenanceCategory,
   MaintenanceItem,
@@ -90,10 +98,25 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   const [statusFilter, setStatusFilter] = useState<BacklogStatusFilter>('open');
   const [categoryFilter, setCategoryFilter] = useState<MaintenanceCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [projectModalMode, setProjectModalMode] = useState<'create' | 'edit' | null>(null);
   const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
   const [openImportAfterCreate, setOpenImportAfterCreate] = useState<boolean>(false);
   const [dismissedSyncErrorKey, setDismissedSyncErrorKey] = useState<string | null>(null);
+
+  const {
+    createProject,
+    selectProject,
+    refreshSnapshot,
+    triggerSync,
+    cancelSync,
+    dismissErrorBanner,
+    errorBanner,
+    selectedProject,
+  } = store;
+
+  const selectedProjectRef = useRef(selectedProject);
+  selectedProjectRef.current = selectedProject;
 
   const projectItems = useMemo(() => {
     if (!store.snapshot || !store.selectedProject) {
@@ -153,7 +176,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   }, [projectItems]);
 
   const filteredBacklogItems = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
     const matched = projectItems.filter((item) => {
       switch (statusFilter) {
         case 'open':
@@ -203,7 +226,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       return true;
     });
     return sortBacklogItems(matched);
-  }, [categoryFilter, projectItems, searchQuery, statusFilter]);
+  }, [categoryFilter, deferredSearchQuery, projectItems, statusFilter]);
 
   const hasActiveFilter =
     statusFilter !== 'open' || categoryFilter !== null || searchQuery.trim().length > 0;
@@ -243,76 +266,78 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   }, []);
 
   const handleCreateProject = useCallback(
-    async (input: Parameters<typeof store.createProject>[0]) => {
-      const created = await store.createProject(input);
+    async (input: Parameters<typeof createProject>[0]) => {
+      const created = await createProject(input);
       if (created && openImportAfterCreate) {
         setOpenImportAfterCreate(false);
         setImportModalOpen(true);
       }
       return created;
     },
-    [openImportAfterCreate, store],
+    [createProject, openImportAfterCreate],
   );
 
   const handleSelectProject = useCallback(
     (projectId: string): void => {
-      void store.selectProject(projectId);
+      void selectProject(projectId);
     },
-    [store],
+    [selectProject],
   );
 
   const handleRetryLoad = useCallback((): void => {
-    void store.refreshSnapshot();
-  }, [store]);
+    void refreshSnapshot();
+  }, [refreshSnapshot]);
 
   const handleTriggerSync = useCallback((): void => {
-    if (store.selectedProject) {
-      void store.triggerSync(store.selectedProject.id, 'incremental');
+    const currentProject = selectedProjectRef.current;
+    if (currentProject) {
+      void triggerSync(currentProject.id, 'incremental');
     }
-  }, [store]);
+  }, [triggerSync]);
 
   const handleCancelSync = useCallback((): void => {
-    if (store.selectedProject) {
-      void store.cancelSync(store.selectedProject.id);
+    const currentProject = selectedProjectRef.current;
+    if (currentProject) {
+      void cancelSync(currentProject.id);
     }
-  }, [store]);
+  }, [cancelSync]);
 
   const handleHandoffItemToAi = useCallback(
     (item: MaintenanceItem): void => {
-      const prompt = buildMaintenanceHandoffPrompt(store.selectedProject, item);
+      const currentProject = selectedProjectRef.current;
+      const prompt = buildMaintenanceHandoffPrompt(currentProject, item);
       void onHandoffToAi({
-        project: store.selectedProject,
+        project: currentProject,
         item,
         prompt,
       });
     },
-    [onHandoffToAi, store.selectedProject],
+    [onHandoffToAi],
   );
 
   const projectSyncErrorKey =
-    store.selectedProject &&
-    store.selectedProject.lastSyncStatus === 'error' &&
-    store.selectedProject.lastSyncError
-      ? `${store.selectedProject.id}:${store.selectedProject.lastSyncError}`
+    selectedProject &&
+    selectedProject.lastSyncStatus === 'error' &&
+    selectedProject.lastSyncError
+      ? `${selectedProject.id}:${selectedProject.lastSyncError}`
       : null;
 
   const visibleSyncError =
-    store.errorBanner ??
+    errorBanner ??
     (projectSyncErrorKey && projectSyncErrorKey !== dismissedSyncErrorKey
-      ? store.selectedProject?.lastSyncError ?? null
+      ? selectedProject?.lastSyncError ?? null
       : null);
 
   const handleDismissBanner = useCallback((): void => {
-    if (store.errorBanner) {
-      store.dismissErrorBanner();
+    if (errorBanner) {
+      dismissErrorBanner();
     } else if (projectSyncErrorKey) {
       setDismissedSyncErrorKey(projectSyncErrorKey);
     }
-  }, [projectSyncErrorKey, store]);
+  }, [dismissErrorBanner, errorBanner, projectSyncErrorKey]);
 
   const projects = store.snapshot?.projects ?? [];
   const todayDate = store.snapshot?.todayDate ?? getLocalIsoDate();
-  const selectedProject = store.selectedProject;
   const syncBusy = selectedProject
     ? store.busyKeys.has(`sync:${selectedProject.id}`) ||
       store.busyKeys.has(`cancelSync:${selectedProject.id}`)

@@ -7,6 +7,7 @@ import {
 } from '../../../shared/local-im-types';
 
 const MAX_NOTIFIED_IDS = 200;
+const MAX_CHAT_META_CACHE = 500;
 
 export interface LocalImNotificationPayload {
   readonly title: string;
@@ -67,11 +68,28 @@ export class LocalImNotificationFilter {
   }
 
   ingestChat(chat: LocalImChat): void {
+    this.chatMetaCache.delete(chat.id);
     this.chatMetaCache.set(chat.id, {
       title: chat.title,
       mutedUntil: chat.mutedUntil ?? null,
       kind: chat.kind,
     });
+    while (this.chatMetaCache.size > MAX_CHAT_META_CACHE) {
+      const oldestKey = this.chatMetaCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.chatMetaCache.delete(oldestKey);
+    }
+  }
+
+  private getChatMetaLru(chatId: string): ChatMetaEntry | undefined {
+    const entry = this.chatMetaCache.get(chatId);
+    if (entry !== undefined) {
+      this.chatMetaCache.delete(chatId);
+      this.chatMetaCache.set(chatId, entry);
+    }
+    return entry;
   }
 
   deleteChat(chatId: string): void {
@@ -109,7 +127,7 @@ export class LocalImNotificationFilter {
         }
       }
     }
-    const cached = this.chatMetaCache.get(chatId);
+    const cached = this.getChatMetaLru(chatId);
     if (cached && cached.mutedUntil !== null && cached.mutedUntil > this.now()) {
       return true;
     }
@@ -165,7 +183,7 @@ export class LocalImNotificationFilter {
     }
     this.rememberNotifiedId(message.id);
 
-    const cachedMeta = this.chatMetaCache.get(event.chatId);
+    const cachedMeta = this.getChatMetaLru(event.chatId);
     const payloadChatTitle =
       payloadRec &&
       typeof payloadRec.chat === 'object' &&

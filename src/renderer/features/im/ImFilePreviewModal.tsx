@@ -1,7 +1,12 @@
 import { memo, useCallback, useEffect, useState, type ReactElement } from 'react';
 import type { LocalImFilePreviewResult } from '../../../shared/local-im-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
-import { EmptyErrorState, SpacefoldButton, SpacefoldModal } from '../../components/ui';
+import {
+  EmptyErrorState,
+  SpacefoldButton,
+  SpacefoldModal,
+  type StatusTone,
+} from '../../components/ui';
 import { getErrorMessage } from '../../lib/bridge';
 import type { ImAttachmentImage } from './ImAttachmentGallery';
 import { ImMarkdownContent } from './im-markdown';
@@ -16,7 +21,9 @@ export interface ImFilePreviewModalProps {
   readonly api: SpacefoldDeskApi;
   readonly target: ImFilePreviewTarget;
   readonly onOpenUrl?: (url: string) => void;
+  readonly onOpenFileChip?: (fileUrl: string, label: string) => void;
   readonly onCopyText: (text: string, toastLabel?: string) => void;
+  readonly onNotify?: (message: string, tone: StatusTone) => void;
   readonly onClose: () => void;
 }
 
@@ -38,7 +45,9 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
   api,
   target,
   onOpenUrl,
+  onOpenFileChip,
   onCopyText,
+  onNotify,
   onClose,
 }: ImFilePreviewModalProps): ReactElement {
   const filePath = decodeFilePath(target.fileUrl);
@@ -72,8 +81,17 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
   }, [api, filePath]);
 
   const handleReveal = useCallback((): void => {
-    void api.im.revealLocalFile(filePath).catch(() => undefined);
-  }, [api, filePath]);
+    void api.im
+      .revealLocalFile(filePath)
+      .then((res) => {
+        if (!res.ok) {
+          onNotify?.(res.message || '无法在 Finder 中定位该文件', 'crimson');
+        }
+      })
+      .catch((error: unknown) => {
+        onNotify?.(getErrorMessage(error, '无法在 Finder 中定位该文件'), 'crimson');
+      });
+  }, [api, filePath, onNotify]);
 
   const isMarkdown =
     state.status === 'ready' &&
@@ -176,6 +194,7 @@ export const ImFilePreviewModal = memo(function ImFilePreviewModal({
           <ImMarkdownContent
             text={state.data.content}
             onOpenUrl={onOpenUrl}
+            onOpenFileChip={onOpenFileChip}
             onCopyCode={handleCopyCode}
           />
         </div>
@@ -207,10 +226,17 @@ export const ImImageLightboxModal = memo(function ImImageLightboxModal({
   onClose,
 }: ImImageLightboxModalProps): ReactElement {
   const [imgError, setImgError] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   useEffect(() => {
     setImgError(false);
+    setRetrySeq(0);
   }, [image.dataUrl]);
+
+  const effectiveSrc =
+    retrySeq > 0 && image.dataUrl.startsWith('spacefold-im-media://')
+      ? `${image.dataUrl}${image.dataUrl.includes('?') ? '&' : '?'}retry=${retrySeq}`
+      : image.dataUrl;
 
   return (
     <SpacefoldModal
@@ -227,10 +253,24 @@ export const ImImageLightboxModal = memo(function ImImageLightboxModal({
             size="sm"
             title="图片加载失败"
             description="请确认本地 Agent IM 服务已连接后重试"
+            actions={
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="orbitalSync"
+                onClick={() => {
+                  setImgError(false);
+                  setRetrySeq((n) => n + 1);
+                }}
+              >
+                重试
+              </SpacefoldButton>
+            }
           />
         ) : (
           <img
-            src={image.dataUrl}
+            key={retrySeq}
+            src={effectiveSrc}
             alt={image.name}
             onError={() => setImgError(true)}
             className="max-h-[68vh] max-w-full rounded-lg object-contain"
