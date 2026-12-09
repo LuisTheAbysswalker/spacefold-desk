@@ -4,12 +4,14 @@ import type {
   MaintenanceCreateItemInput,
   MaintenanceCreateProjectInput,
   MaintenanceDeepAuditLens,
+  MaintenanceImportDedupMode,
   MaintenanceImportResult,
   MaintenanceItem,
   MaintenanceItemStatus,
   MaintenanceLinearAuthResult,
   MaintenanceLinearAuthStatus,
   MaintenanceLinearTeam,
+  MaintenanceOpenApiStatus,
   MaintenancePatchItemBody,
   MaintenancePushEvent,
   MaintenanceStandupFormat,
@@ -141,6 +143,7 @@ export function useMaintenanceStore({
   const [syncProgressByProject, setSyncProgressByProject] = useState<
     Readonly<Record<string, MaintenanceSyncProgress | null>>
   >({});
+  const [openApiStatus, setOpenApiStatus] = useState<MaintenanceOpenApiStatus | null>(null);
 
   // Parent-owned persistent refs (strictly complies with PITFALLS.md)
   const mountedRef = useRef<boolean>(true);
@@ -571,6 +574,87 @@ export function useMaintenanceStore({
       );
     },
     [patchItemOptimistic],
+  );
+
+  const updateItemDetails = useCallback(
+    async (
+      item: MaintenanceItem,
+      patch: MaintenancePatchItemBody,
+      successToast?: string,
+    ): Promise<boolean> => {
+      return patchItemOptimistic(item, patch, {
+        ...(successToast ? { successToast } : {}),
+        errorFallback: '更新任务信息失败',
+      });
+    },
+    [patchItemOptimistic],
+  );
+
+  const markItemDone = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      return patchItemOptimistic(
+        item,
+        { status: 'done', resolutionHint: null },
+        { successToast: '已标记为已解决', errorFallback: '标记已解决失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const reopenItem = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      return patchItemOptimistic(
+        item,
+        { status: 'backlog', todayDate: null, resolutionHint: null },
+        { successToast: '已重新打开并移回发现池', errorFallback: '重新打开失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const clearConflictNote = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      return patchItemOptimistic(
+        item,
+        { conflictNote: null },
+        { successToast: '已清除协作冲突提示', errorFallback: '清除冲突提示失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const batchConfirmSuspectedFixed = useCallback(
+    async (items: readonly MaintenanceItem[]): Promise<boolean> => {
+      if (items.length === 0) return false;
+      const lockKey = 'batch:suspected_fixed';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.batchPatchItems({
+          itemIds: items.map((i) => i.id),
+          patch: { status: 'done', resolutionHint: null },
+        });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          onNotifyRef.current(`已批量确认 ${res.updatedCount} 项为已解决并归档`, 'emerald');
+          await refreshSnapshot({ silent: true });
+          return true;
+        }
+        onNotifyRef.current(res.message || '批量确认已解决失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '批量确认已解决失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
 
   const deleteItem = useCallback(
@@ -1114,22 +1198,39 @@ export function useMaintenanceStore({
   );
 
   const importJsonText = useCallback(
-    async (projectId: string, rawJson: string): Promise<MaintenanceImportResult> => {
-      const lockKey = 'import:json';
+    async (
+      projectId: string,
+      rawJson: string,
+      options?: {
+        readonly dedupMode?: MaintenanceImportDedupMode;
+        readonly dryRun?: boolean;
+        readonly addToToday?: boolean;
+      },
+    ): Promise<MaintenanceImportResult> => {
+      const lockKey = options?.dryRun ? 'import:preview' : 'import:json';
       if (!acquireLock(lockKey)) {
         return { ok: false, message: '已有导入正在进行中' };
       }
       try {
-        const res = await api.maintenance.importJsonText({ projectId, rawJson });
+        const payload = {
+          projectId,
+          rawJson,
+          ...(options?.dedupMode !== undefined ? { dedupMode: options.dedupMode } : {}),
+          ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+          ...(options?.addToToday !== undefined ? { addToToday: options.addToToday } : {}),
+        };
+        const res = await api.maintenance.importJsonText(payload);
         if (!mountedRef.current) {
           return res;
         }
         if (res.ok) {
-          onNotifyRef.current(
-            `导入完成：新增 ${res.added} 条，更新 ${res.updated} 条，跳过 ${res.skipped} 条`,
-            'emerald',
-          );
-          await refreshSnapshot({ projectId, silent: true });
+          if (!res.dryRun) {
+            onNotifyRef.current(
+              `导入完成：新增 ${res.added} 条，更新 ${res.updated} 条，跳过 ${res.skipped} 条`,
+              'emerald',
+            );
+            await refreshSnapshot({ projectId, silent: true });
+          }
         } else {
           onNotifyRef.current(res.message || '导入 JSON 清单失败', 'crimson');
         }
@@ -1146,6 +1247,123 @@ export function useMaintenanceStore({
     },
     [acquireLock, api.maintenance, refreshSnapshot, releaseLock],
   );
+
+  const exportProjectJson = useCallback(
+    async (projectId: string, includeClosed: boolean = false): Promise<boolean> => {
+      const lockKey = 'export:json';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.exportJson({ projectId, includeClosed });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (!res.ok) {
+          onNotifyRef.current(res.message || '导出清单失败', 'crimson');
+          return false;
+        }
+        const copyRes = await api.copyToClipboard(res.json);
+        if (!mountedRef.current) {
+          return copyRes.ok;
+        }
+        if (copyRes.ok) {
+          onNotifyRef.current(`已复制 ${res.itemCount} 条任务 JSON 清单到剪贴板`, 'emerald');
+          return true;
+        }
+        onNotifyRef.current(copyRes.message || '复制导出清单失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '导出清单失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api, releaseLock],
+  );
+
+  const loadOpenApiStatus = useCallback(async (): Promise<MaintenanceOpenApiStatus | null> => {
+    if (typeof api.maintenance.getOpenApiStatus !== 'function') {
+      return null;
+    }
+    try {
+      const res = await api.maintenance.getOpenApiStatus();
+      if (!mountedRef.current || !res.ok) {
+        return null;
+      }
+      setOpenApiStatus(res.status);
+      return res.status;
+    } catch {
+      return null;
+    }
+  }, [api.maintenance]);
+
+  const setOpenApiEnabled = useCallback(
+    async (enabled: boolean): Promise<boolean> => {
+      const lockKey = 'openapi:toggle';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.setOpenApiEnabled({ enabled });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          setOpenApiStatus(res.status);
+          onNotifyRef.current(
+            res.status.running
+              ? `本地开放接口已启动 (${res.status.baseUrl})`
+              : enabled && res.status.error
+                ? res.status.error
+                : '本地开放接口已停用',
+            res.status.running ? 'emerald' : res.status.error ? 'crimson' : 'neutral',
+          );
+          return true;
+        }
+        onNotifyRef.current(res.message || '切换开放接口状态失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '切换开放接口状态失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, releaseLock],
+  );
+
+  const rotateOpenApiToken = useCallback(async (): Promise<boolean> => {
+    const lockKey = 'openapi:rotate';
+    if (!acquireLock(lockKey)) {
+      return false;
+    }
+    try {
+      const res = await api.maintenance.rotateOpenApiToken();
+      if (!mountedRef.current) {
+        return res.ok;
+      }
+      if (res.ok) {
+        setOpenApiStatus(res.status);
+        onNotifyRef.current('已重新生成开放接口 Token 并刷新本地发现文件', 'emerald');
+        return true;
+      }
+      onNotifyRef.current(res.message || '重置 Token 失败', 'crimson');
+      return false;
+    } catch (error: unknown) {
+      if (mountedRef.current) {
+        onNotifyRef.current(getErrorMessage(error, '重置 Token 失败'), 'crimson');
+      }
+      return false;
+    } finally {
+      releaseLock(lockKey);
+    }
+  }, [acquireLock, api.maintenance, releaseLock]);
 
   const setLinearKey = useCallback(
     async (apiKey: string | null): Promise<boolean> => {
@@ -1381,6 +1599,12 @@ export function useMaintenanceStore({
     void loadSyncProgress(selectedProject.id);
   }, [isActive, loadSyncProgress, selectedProject?.id]);
 
+  // Hydrate local Open API status when active
+  useEffect(() => {
+    if (!isActive) return;
+    void loadOpenApiStatus();
+  }, [isActive, loadOpenApiStatus]);
+
   return {
     snapshot,
     loading,
@@ -1391,6 +1615,7 @@ export function useMaintenanceStore({
     selectedProjectId: selectedProject?.id ?? null,
     isSelectedProjectSyncing,
     selectedProjectSyncProgress,
+    openApiStatus,
     busyKeys,
     refreshSnapshot,
     selectProject,
@@ -1402,6 +1627,11 @@ export function useMaintenanceStore({
     confirmSuspectedFixed,
     updateItemNotes,
     updateItemStandupLine,
+    updateItemDetails,
+    markItemDone,
+    reopenItem,
+    clearConflictNote,
+    batchConfirmSuspectedFixed,
     deleteItem,
     reorderToday,
     handleCarryover,
@@ -1415,6 +1645,10 @@ export function useMaintenanceStore({
     deleteProject,
     importJsonFile,
     importJsonText,
+    exportProjectJson,
+    loadOpenApiStatus,
+    setOpenApiEnabled,
+    rotateOpenApiToken,
     setLinearKey,
     linearAuthStatus,
     startLinearOAuth,

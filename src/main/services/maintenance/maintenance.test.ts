@@ -2306,4 +2306,113 @@ describe('Maintenance Board Backend Core', () => {
       '解决大文件下载异常断连问题，保障线上稳定',
     );
   });
+
+  it('supports markdown-fenced incremental JSON import, semantic dedup, standupLine preservation, batch patch, and privacy-safe export', () => {
+    const project = store.createProject({
+      name: 'demo-service',
+      repoPath: join(tempRoot, 'demo-service'),
+    });
+
+    // 1. Markdown-fenced single object with AI synonym fields
+    const fencedSingle = [
+      '```json',
+      JSON.stringify({
+        name: '为队列消费增加死信重试上限',
+        description: '防止坏消息无限重试耗尽队列配额',
+        standup_line: '优化消息队列重试上限，避免异常任务拖垮消费吞吐',
+        category: 'stability',
+        priority: 'urgent',
+        effort: 'small',
+        file: 'src/queue/worker.ts',
+      }),
+      '```',
+    ].join('\n');
+
+    const first = store.importJsonItems(project.id, fencedSingle);
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.added).toBe(1);
+      expect(first.addedItems?.[0]?.category).toBe('reliability');
+      expect(first.addedItems?.[0]?.priority).toBe('P0');
+      expect(first.addedItems?.[0]?.effort).toBe('S');
+    }
+
+    const originalId = store.listItems({ projectId: project.id })[0]!.id;
+
+    // 2. Re-importing exact same fingerprint WITHOUT standupLine must preserve customized standupLine
+    const reimport = store.importJsonItems(
+      project.id,
+      JSON.stringify([
+        {
+          title: '为队列消费增加死信重试上限',
+          summary: '补充了监控告警建议',
+          files: ['src/queue/worker.ts'],
+        },
+      ]),
+    );
+    expect(reimport.ok).toBe(true);
+    if (reimport.ok) {
+      expect(reimport.updated).toBe(1);
+    }
+    expect(store.getItemById(originalId)?.standupLine).toBe(
+      '优化消息队列重试上限，避免异常任务拖垮消费吞吐',
+    );
+
+    // 3. Semantic duplicate + batch duplicate + dryRun preview
+    const dryRunRes = store.importJsonItems(
+      project.id,
+      JSON.stringify({
+        findings: [
+          {
+            title: '队列消费缺少死信重试上限保护',
+            files: ['src/queue/worker.ts'],
+          },
+          {
+            title: '为健康检查接口增加超时断路器',
+            files: ['src/http/health.ts'],
+          },
+          {
+            title: '健康检查接口缺少超时断路器',
+            files: ['src/http/health.ts'],
+          },
+        ],
+      }),
+      { dryRun: true, dedupMode: 'semantic' },
+    );
+    expect(dryRunRes.ok).toBe(true);
+    if (dryRunRes.ok) {
+      expect(dryRunRes.dryRun).toBe(true);
+      expect(dryRunRes.added).toBe(1);
+      expect(dryRunRes.skipped).toBe(2);
+      expect(dryRunRes.skippedItems?.map((s) => s.reason)).toEqual([
+        'semantic_duplicate',
+        'batch_duplicate',
+      ]);
+    }
+    // Dry run must not write anything
+    expect(store.listItems({ projectId: project.id })).toHaveLength(1);
+
+    // 4. Batch patch items atomically
+    const secondItem = store.createItem({
+      projectId: project.id,
+      title: '第二条疑似已解决任务',
+      status: 'backlog',
+    });
+    const batch = store.batchPatchItems([originalId, secondItem.id], {
+      status: 'done',
+      resolutionHint: null,
+    });
+    expect(batch.updatedCount).toBe(2);
+    expect(store.getItemById(originalId)?.status).toBe('done');
+    expect(store.getItemById(secondItem.id)?.status).toBe('done');
+
+    // 5. Privacy-safe JSON export excludes local repoPath
+    const exported = store.exportProjectItemsJson(project.id, true);
+    expect(exported.ok).toBe(true);
+    if (exported.ok) {
+      expect(exported.itemCount).toBe(2);
+      expect(exported.json).not.toContain(project.repoPath);
+      expect(exported.json).toContain('为队列消费增加死信重试上限');
+    }
+  });
 });

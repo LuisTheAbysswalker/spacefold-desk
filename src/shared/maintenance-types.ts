@@ -87,13 +87,51 @@ export type MaintenanceItemStatus = z.infer<typeof MaintenanceItemStatusSchema>;
 export const MaintenanceResolutionHintSchema = z.enum(['suspected_fixed']).nullable();
 export type MaintenanceResolutionHint = z.infer<typeof MaintenanceResolutionHintSchema>;
 
+export const DEFAULT_MAINTENANCE_OPEN_API_PORT = 19489;
+
 export const MaintenanceSourceKindSchema = z.enum([
   'seed',
   'incremental_sync',
   'deep_audit',
   'manual',
+  'external_api',
 ]);
 export type MaintenanceSourceKind = z.infer<typeof MaintenanceSourceKindSchema>;
+
+export const MaintenanceImportDedupModeSchema = z.enum(['semantic', 'fingerprint', 'off']);
+export type MaintenanceImportDedupMode = z.infer<typeof MaintenanceImportDedupModeSchema>;
+
+export const MaintenanceImportSkippedReasonSchema = z.enum([
+  'protected_status',
+  'semantic_duplicate',
+  'batch_duplicate',
+  'invalid',
+]);
+export type MaintenanceImportSkippedReason = z.infer<typeof MaintenanceImportSkippedReasonSchema>;
+
+export const MaintenanceImportSkippedItemSchema = z.object({
+  title: z.string(),
+  reason: MaintenanceImportSkippedReasonSchema,
+  matchedItemId: z.string().optional(),
+  matchedTitle: z.string().optional(),
+  matchedStatus: MaintenanceItemStatusSchema.optional(),
+});
+export type MaintenanceImportSkippedItem = z.infer<typeof MaintenanceImportSkippedItemSchema>;
+
+export const MaintenanceOpenApiStatusSchema = z.object({
+  enabled: z.boolean(),
+  running: z.boolean(),
+  host: z.string(),
+  port: z.number().int().min(1).max(65535),
+  baseUrl: z.string().nullable(),
+  mcpUrl: z.string().nullable(),
+  token: z.string().nullable(),
+  tokenMasked: z.string().nullable(),
+  discoveryFilePath: z.string(),
+  mcpBridgeScriptPath: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type MaintenanceOpenApiStatus = z.infer<typeof MaintenanceOpenApiStatusSchema>;
 
 export const MaintenanceStandupFormatSchema = z.enum(['compact', 'detailed', 'markdown']);
 export type MaintenanceStandupFormat = z.infer<typeof MaintenanceStandupFormatSchema>;
@@ -621,8 +659,31 @@ export type MaintenanceStandupInput = z.input<typeof MaintenanceStandupInputSche
 export const MaintenanceImportJsonInputSchema = z.object({
   projectId: MaintenanceIdSchema,
   rawJson: z.string().min(2, 'JSON 内容不能为空').max(5 * 1024 * 1024, 'JSON 内容超过 5 MB 上限'),
+  dedupMode: MaintenanceImportDedupModeSchema.optional(),
+  dryRun: z.boolean().optional(),
+  addToToday: z.boolean().optional(),
+  sourceKind: MaintenanceSourceKindSchema.optional(),
 });
 export type MaintenanceImportJsonInput = z.input<typeof MaintenanceImportJsonInputSchema>;
+
+export const MaintenanceBatchPatchItemsInputSchema = z.object({
+  itemIds: z.array(MaintenanceIdSchema).min(1, '至少选择一条任务').max(200),
+  patch: MaintenancePatchItemBodySchema,
+});
+export type MaintenanceBatchPatchItemsInput = z.input<typeof MaintenanceBatchPatchItemsInputSchema>;
+
+export const MaintenanceExportJsonInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  includeClosed: z.boolean().default(false),
+});
+export type MaintenanceExportJsonInput = z.input<typeof MaintenanceExportJsonInputSchema>;
+
+export const MaintenanceSetOpenApiEnabledInputSchema = z.object({
+  enabled: z.boolean(),
+});
+export type MaintenanceSetOpenApiEnabledInput = z.input<
+  typeof MaintenanceSetOpenApiEnabledInputSchema
+>;
 
 export const MaintenanceTriggerSyncInputSchema = z.object({
   projectId: MaintenanceIdSchema,
@@ -676,6 +737,15 @@ export type MaintenanceItemResult =
   | { readonly ok: true; readonly item: MaintenanceItem }
   | { readonly ok: false; readonly message: string };
 
+export interface MaintenanceImportPreviewItem {
+  readonly title: string;
+  readonly standupLine: string;
+  readonly priority: MaintenancePriority;
+  readonly category: MaintenanceCategory;
+  readonly effort: MaintenanceEffort;
+  readonly action: 'add' | 'update';
+}
+
 export type MaintenanceImportResult =
   | {
       readonly ok: true;
@@ -683,9 +753,35 @@ export type MaintenanceImportResult =
       readonly added: number;
       readonly updated: number;
       readonly skipped: number;
+      readonly dryRun?: boolean;
+      readonly addedItems?: readonly MaintenanceItem[];
+      readonly updatedItems?: readonly MaintenanceItem[];
+      readonly skippedItems?: readonly MaintenanceImportSkippedItem[];
+      readonly previewItems?: readonly MaintenanceImportPreviewItem[];
       readonly canceled?: false;
     }
   | { readonly ok: false; readonly canceled?: boolean; readonly message: string };
+
+export type MaintenanceBatchPatchResult =
+  | {
+      readonly ok: true;
+      readonly updatedCount: number;
+      readonly items: readonly MaintenanceItem[];
+    }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceExportJsonResult =
+  | {
+      readonly ok: true;
+      readonly projectId: string;
+      readonly json: string;
+      readonly itemCount: number;
+    }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceOpenApiStatusResult =
+  | { readonly ok: true; readonly status: MaintenanceOpenApiStatus }
+  | { readonly ok: false; readonly message: string };
 
 export type MaintenanceCarryoverResult =
   | { readonly ok: true; readonly affectedCount: number }
@@ -758,8 +854,12 @@ export interface SpacefoldDeskMaintenanceApi {
   pickRepoDir: () => Promise<MaintenancePickRepoResult>;
   importJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
   importJsonText: (input: MaintenanceImportJsonInput) => Promise<MaintenanceImportResult>;
+  exportJson: (input: MaintenanceExportJsonInput) => Promise<MaintenanceExportJsonResult>;
   createItem: (input: MaintenanceCreateItemInput) => Promise<MaintenanceItemResult>;
   patchItem: (input: MaintenancePatchItemInput) => Promise<MaintenanceItemResult>;
+  batchPatchItems: (
+    input: MaintenanceBatchPatchItemsInput,
+  ) => Promise<MaintenanceBatchPatchResult>;
   deleteItem: (itemId: string) => Promise<ActionResult>;
   reorderToday: (input: MaintenanceReorderTodayInput) => Promise<ActionResult>;
   carryoverItems: (input: MaintenanceCarryoverInput) => Promise<MaintenanceCarryoverResult>;
@@ -768,6 +868,11 @@ export interface SpacefoldDeskMaintenanceApi {
   cancelSync: (projectId: string) => Promise<ActionResult>;
   listSyncRuns: (input: MaintenanceListSyncRunsInput) => Promise<MaintenanceSyncRunsResult>;
   getSyncProgress: (projectId: string) => Promise<MaintenanceSyncProgressResult>;
+  getOpenApiStatus: () => Promise<MaintenanceOpenApiStatusResult>;
+  setOpenApiEnabled: (
+    input: MaintenanceSetOpenApiEnabledInput,
+  ) => Promise<MaintenanceOpenApiStatusResult>;
+  rotateOpenApiToken: () => Promise<MaintenanceOpenApiStatusResult>;
   getLinearKeyStatus: () => Promise<MaintenanceLinearKeyStatusResult>;
   setLinearKey: (input: MaintenanceSetLinearKeyInput) => Promise<MaintenanceLinearKeyStatusResult>;
   getLinearAuthStatus: () => Promise<MaintenanceLinearAuthResult>;

@@ -22,6 +22,7 @@ import {
   StatusPill,
 } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
+import { ImMarkdownContent } from '../im/im-markdown';
 import {
   CATEGORY_LABEL_MAP,
   CATEGORY_TONE_MAP,
@@ -55,6 +56,8 @@ export interface MaintenanceTodayPaneProps {
   readonly onCopyStandup: (format: MaintenanceStandupFormat) => Promise<boolean>;
   readonly onCopyPlainText: (text: string, successMessage: string) => Promise<boolean>;
   readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
+  readonly onOpenRepoFile: (projectId: string, filePath: string) => void;
+  readonly onOpenExternalUrl: (url: string) => void;
   readonly onHandoffToAi: (item: MaintenanceItem) => void;
 }
 
@@ -77,11 +80,15 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   onCopyStandup,
   onCopyPlainText,
   onUpdateStandupLine,
+  onOpenRepoFile,
+  onOpenExternalUrl,
   onHandoffToAi,
 }: MaintenanceTodayPaneProps): ReactElement {
   const [paneTab, setPaneTab] = useState<TodayPaneTab>('today');
   const [standupFormat, setStandupFormat] = useState<MaintenanceStandupFormat>('compact');
   const [presetMenuOpen, setPresetMenuOpen] = useState<boolean>(false);
+  const [todayStandupPreviewOpen, setTodayStandupPreviewOpen] = useState<boolean>(false);
+  const [expandedTodayItemId, setExpandedTodayItemId] = useState<string | null>(null);
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
   const [quickTitle, setQuickTitle] = useState<string>('');
   const [quickPriority, setQuickPriority] = useState<MaintenancePriority>('P1');
@@ -122,6 +129,21 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   const doneCount = sortedItems.length - activeItems.length;
   const totalCount = sortedItems.length;
   const progressValue = totalCount > 0 ? doneCount / totalCount : 0;
+
+  const todayStandupPreviewText = useMemo(() => {
+    if (!todayStandupPreviewOpen) return '';
+    return formatDayStandupText(
+      {
+        date: todayDate,
+        heading: formatLocalizedTodayHeading(todayDate),
+        isToday: true,
+        items: sortedItems,
+        doneCount,
+        totalCount,
+      },
+      standupFormat,
+    );
+  }, [doneCount, sortedItems, standupFormat, todayDate, todayStandupPreviewOpen, totalCount]);
 
   const activePreset =
     STANDUP_PRESETS.find((p) => p.id === standupFormat) ?? STANDUP_PRESETS[0]!;
@@ -275,6 +297,21 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
           {/* Right Header Action: Standup Copy (today) or Multi-Day Audit Export (history) */}
           {paneTab === 'today' ? (
             <div ref={presetMenuRef} className="relative ml-auto flex shrink-0 items-center gap-1">
+              {totalCount > 0 ? (
+                <button
+                  type="button"
+                  aria-pressed={todayStandupPreviewOpen}
+                  onClick={() => setTodayStandupPreviewOpen((prev) => !prev)}
+                  title="预览即将复制的早会文案"
+                  className={`inline-flex h-7 items-center justify-center rounded-lg border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    todayStandupPreviewOpen
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                  }`}
+                >
+                  {todayStandupPreviewOpen ? '收起预览' : '预览'}
+                </button>
+              ) : null}
               <SpacefoldButton
                 variant="primary"
                 size="xs"
@@ -359,10 +396,25 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
         ) : null}
 
         {paneTab === 'today' ? (
-          <SpacefoldProgressBar
-            value={progressValue}
-            tone={totalCount > 0 && doneCount === totalCount ? 'emerald' : 'neutral'}
-          />
+          <>
+            <SpacefoldProgressBar
+              value={progressValue}
+              tone={totalCount > 0 && doneCount === totalCount ? 'emerald' : 'neutral'}
+            />
+            {todayStandupPreviewOpen && totalCount > 0 ? (
+              <div
+                data-testid="today-standup-preview"
+                className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-2.5"
+              >
+                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] text-sf-muted">
+                  <span>早会文案预览（{activePreset.label}）</span>
+                </div>
+                <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11.5px] leading-relaxed text-sf-text/90">
+                  {todayStandupPreviewText}
+                </pre>
+              </div>
+            ) : null}
+          </>
         ) : null}
       </div>
 
@@ -600,6 +652,13 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
             const canMoveUp = !isDone && activeIdx > 0;
             const canMoveDown = !isDone && activeIdx >= 0 && activeIdx < activeItems.length - 1;
             const itemBusy = busyKeys.has(`item:${item.id}`) || reordering;
+            const hasPeekDetail =
+              item.summary.trim().length > 0 ||
+              item.files.length > 0 ||
+              Boolean(item.notes?.trim()) ||
+              Boolean(item.externalIssueUrl) ||
+              Boolean(item.prUrl);
+            const detailExpanded = expandedTodayItemId === item.id;
 
             return (
               <article
@@ -776,6 +835,22 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                     >
                       {standupInfo.isCustomized ? '改口径' : '润色口径'}
                     </button>
+                    {hasPeekDetail ? (
+                      <button
+                        type="button"
+                        aria-expanded={detailExpanded}
+                        onClick={() =>
+                          setExpandedTodayItemId((prev) => (prev === item.id ? null : item.id))
+                        }
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          detailExpanded
+                            ? 'bg-sf-accent-soft text-sf-text'
+                            : 'text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                        }`}
+                      >
+                        {detailExpanded ? '收起详情' : '详情'}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={itemBusy}
@@ -822,6 +897,61 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                     </button>
                   </div>
                 </div>
+
+                {/* Collapsible Today card detail drawer */}
+                {detailExpanded && hasPeekDetail ? (
+                  <div className="mt-2.5 space-y-2 border-t border-[var(--sf-border-subtle)] pt-2.5 text-xs">
+                    {item.summary.trim().length > 0 ? (
+                      <div className="leading-relaxed text-sf-text/90">
+                        <ImMarkdownContent text={item.summary} onOpenUrl={onOpenExternalUrl} />
+                      </div>
+                    ) : null}
+                    {item.files.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {item.files.map((filePath) => (
+                          <button
+                            key={filePath}
+                            type="button"
+                            title={`打开 ${filePath}`}
+                            onClick={() => onOpenRepoFile(item.projectId, filePath)}
+                            className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-2 py-0.5 font-mono text-[10.5px] text-sf-text transition-colors hover:border-[var(--sf-border-strong)]"
+                          >
+                            <span className="truncate">{filePath}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {item.notes && item.notes.trim().length > 0 ? (
+                      <p className="rounded-lg bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
+                        备注：{item.notes.trim()}
+                      </p>
+                    ) : null}
+                    {item.externalIssueUrl || item.prUrl ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {item.externalIssueUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenExternalUrl(item.externalIssueUrl!)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-2 py-0.5 text-[10.5px] text-sf-text hover:border-[var(--sf-border-strong)]"
+                          >
+                            <CosmicIcon glyph="externalLink" size={10} />
+                            <span>{item.externalIssueKey || '关联工单'}</span>
+                          </button>
+                        ) : null}
+                        {item.prUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenExternalUrl(item.prUrl!)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-2 py-0.5 text-[10.5px] text-sf-text hover:border-[var(--sf-border-strong)]"
+                          >
+                            <CosmicIcon glyph="wormholeLink" size={10} />
+                            <span>查看 PR</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </article>
             );
           })
@@ -960,16 +1090,36 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
           </div>
 
           {carryoverExpanded ? (
-            <ul className="max-h-32 space-y-1 overflow-y-auto pt-1">
+            <ul className="max-h-36 space-y-1 overflow-y-auto pt-1">
               {carryoverItems.map((item) => (
                 <li
                   key={item.id}
                   className="flex items-center justify-between gap-2 rounded-lg bg-sf-elevated px-2.5 py-1.5 text-[11.5px]"
                 >
-                  <span className="truncate text-sf-text">{item.title}</span>
+                  <span className="min-w-0 flex-1 truncate text-sf-text">
+                    {resolveStandupDisplay(item).text}
+                  </span>
                   <span className="shrink-0 font-mono text-[10px] text-sf-muted">
                     {item.todayDate}
                   </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={carryoverBusy}
+                      onClick={() => void onCarryover('carryover', [item.id])}
+                      className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-sf-text transition-colors hover:bg-sf-recessed"
+                    >
+                      顺延
+                    </button>
+                    <button
+                      type="button"
+                      disabled={carryoverBusy}
+                      onClick={() => void onCarryover('return_to_backlog', [item.id])}
+                      className="rounded px-1.5 py-0.5 text-[10.5px] text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                    >
+                      退回
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>

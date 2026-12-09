@@ -11,6 +11,7 @@ import type {
   MaintenanceCategory,
   MaintenanceEffort,
   MaintenanceItem,
+  MaintenanceOpenApiStatus,
   MaintenancePriority,
   MaintenanceStandupFormat,
   MaintenanceTrackerType,
@@ -92,7 +93,10 @@ export const SOURCE_KIND_LABELS: Readonly<Record<MaintenanceItem['sourceKind'], 
   incremental_sync: '增量同步',
   deep_audit: '全仓深挖',
   manual: '手动创建',
+  external_api: '外部接入',
 };
+
+export type BacklogSortMode = 'priority' | 'recent';
 
 export interface StandupPresetSpec {
   readonly id: MaintenanceStandupFormat;
@@ -192,6 +196,7 @@ export function encodeAgyModelAndEffort(model: string, effort: AgyEffortLevel): 
 export function buildMaintenanceHandoffPrompt(
   project: ProjectSummary | null,
   item: MaintenanceItem,
+  options: { readonly openApiRunning?: boolean; readonly discoveryFilePath?: string } = {},
 ): string {
   const lines: string[] = [];
   lines.push(`请协助处理以下工程维护任务：`);
@@ -199,7 +204,12 @@ export function buildMaintenanceHandoffPrompt(
     lines.push(`- 仓库：${project.name}（分支：${project.defaultBranch}）`);
     lines.push(`- 路径：${project.repoPath}`);
   }
+  lines.push(`- 任务 ID：${item.id}`);
   lines.push(`- 标题：[${item.priority} / ${CATEGORY_LABEL_MAP[item.category]} / ${item.effort}] ${item.title}`);
+  const standupInfo = resolveStandupDisplay(item);
+  if (standupInfo.isCustomized) {
+    lines.push(`- 早会口径：${standupInfo.text}`);
+  }
   if (item.summary.trim().length > 0) {
     lines.push(`- 背景说明：\n${item.summary.trim()}`);
   }
@@ -211,6 +221,9 @@ export function buildMaintenanceHandoffPrompt(
       `- 关联工单：${item.externalIssueKey}${item.externalIssueUrl ? ` (${item.externalIssueUrl})` : ''}`,
     );
   }
+  if (item.prUrl) {
+    lines.push(`- 关联 PR：${item.prUrl}`);
+  }
   if (item.conflictNote) {
     lines.push(`- 协作提示：${item.conflictNote}`);
   }
@@ -218,7 +231,131 @@ export function buildMaintenanceHandoffPrompt(
     lines.push(`- 个人备注：${item.notes.trim()}`);
   }
   lines.push(`\n请先核实上述文件与当前代码状态，再给出简洁方案并推进修复与验证。`);
+  if (options.openApiRunning) {
+    const discoveryPath = options.discoveryFilePath || '~/.config/spacefold-desk/maintenance-api.json';
+    lines.push(
+      `如已接入 Spacefold Maintenance MCP（调用 maintenance_update_item，或通过本地开放接口 ${discoveryPath}），开始处理时请将任务 ${item.id} 更新为 in_progress，修复验证完成后标记为 done 并回写 resolutionCommit / prUrl / resolutionNote。`,
+    );
+  }
   return lines.join('\n');
+}
+
+export function buildMcpStdioConfigSnippet(bridgeScriptPath: string | null): string {
+  const scriptPath =
+    bridgeScriptPath || '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs';
+  return JSON.stringify(
+    {
+      mcpServers: {
+        'spacefold-maintenance': {
+          command: 'node',
+          args: [scriptPath],
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+export function buildMcpHttpConfigSnippet(
+  openApiStatus: MaintenanceOpenApiStatus | null,
+  includeToken: boolean = false,
+): string {
+  const mcpUrl = openApiStatus?.mcpUrl ?? 'http://127.0.0.1:19489/mcp';
+  const tokenVal =
+    includeToken && openApiStatus?.token ? openApiStatus.token : '<YOUR_SPACEFOLD_MAINTENANCE_TOKEN>';
+  return JSON.stringify(
+    {
+      mcpServers: {
+        'spacefold-maintenance': {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${tokenVal}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+export function buildAntigravitySyncPrompt(
+  project: ProjectSummary | null,
+  openApiStatus: MaintenanceOpenApiStatus | null,
+): string {
+  const repoHint = project
+    ? `目标仓库：${project.name}（slug: ${project.slug}，repoPath: ${project.repoPath}）`
+    : '目标仓库：当前工作区仓库（传入 repoPath 自动匹配）';
+  const discoveryPath =
+    openApiStatus?.discoveryFilePath || '~/.config/spacefold-desk/maintenance-api.json';
+  const baseUrl = openApiStatus?.baseUrl || 'http://127.0.0.1:19489';
+
+  return [
+    '请把我们刚才排查发现的问题/优化点，增量同步到 Spacefold Desk 维护看板：',
+    `- ${repoHint}`,
+    '- 如已连接 `spacefold-maintenance` MCP：先调用 `maintenance_list_items` 检查已有条目避免重复，再调用 `maintenance_ingest_issues` 增量入库。',
+    `- 如未配置 MCP：直接读取本机 ${discoveryPath} 中的 \`url\` 与 \`token\`，向 \`POST ${baseUrl}/api/v1/open/maintenance/ingest\` 发送 Bearer 鉴权请求。`,
+    '- 字段要求：每条包含技术向 `title`、Markdown 3 要点 `summary`（现状与证据/缺口或风险/建议方案）、`category`、`priority`（P0/P1/P2）、`effort`（S/M/L）、真实存在的 `files`，以及面向产品/用户的 15~30 字 `standupLine`（禁止出现文件名、函数名、变量名或代码标识符）。',
+  ].join('\n');
+}
+
+export function buildOpenApiCurlSnippet(
+  project: ProjectSummary | null,
+  openApiStatus: MaintenanceOpenApiStatus | null,
+): string {
+  const discoveryPath =
+    openApiStatus?.discoveryFilePath || '~/.config/spacefold-desk/maintenance-api.json';
+  const selectorLine = project
+    ? `    "repoPath": ${JSON.stringify(project.repoPath)},`
+    : `    "repoPath": "$(pwd)",`;
+
+  return [
+    `# 自动读取本机 0600 发现文件（免硬编码端口与 Token）`,
+    `API_CFG="${discoveryPath}"`,
+    `API_URL=$(node -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).url" "$API_CFG")`,
+    `API_TOKEN=$(node -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token" "$API_CFG")`,
+    '',
+    `curl -sS -X POST "$API_URL/api/v1/open/maintenance/ingest" \\`,
+    `  -H "Authorization: Bearer $API_TOKEN" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{`,
+    selectorLine,
+    `    "dedupMode": "semantic",`,
+    `    "items": [`,
+    `      {`,
+    `        "title": "为 Webhook 回调增加幂等键校验",`,
+    `        "standupLine": "保障外部回调幂等处理，避免并发重试触发重复入账",`,
+    `        "summary": "- **现状与证据**：入口缺少幂等键去重\\n- **缺口或风险**：网络超时重试可能双写\\n- **建议方案**：增加唯一键约束与幂等缓存",`,
+    `        "category": "reliability",`,
+    `        "priority": "P1",`,
+    `        "effort": "M",`,
+    `        "files": ["src/server/webhook.ts"],`,
+    `        "tags": ["idempotency"]`,
+    `      }`,
+    `    ]`,
+    `  }'`,
+  ].join('\n');
+}
+
+export function buildAgentJsonFormatPrompt(): string {
+  return [
+    '请把你刚才发现的代码问题或增强建议整理为一个严格 JSON 数组，方便增量导入 Spacefold 维护看板：',
+    '```json',
+    '[',
+    '  {',
+    '    "title": "简明技术标题（面向工程师）",',
+    '    "standupLine": "15-30字产品/用户价值早会口径（禁止文件名、函数名、代码标识符）",',
+    '    "summary": "- **现状与证据**：...\\n- **缺口或风险**：...\\n- **建议方案**：...",',
+    '    "category": "security | cost | feature | performance | reliability | structure | bug",',
+    '    "priority": "P0 | P1 | P2",',
+    '    "effort": "S | M | L",',
+    '    "files": ["relative/path/to/file.ts"],',
+    '    "tags": ["tag"]',
+    '  }',
+    ']',
+    '```',
+  ].join('\n');
 }
 
 export function sortTodayItemsForDisplay(items: readonly MaintenanceItem[]): MaintenanceItem[] {
@@ -235,8 +372,18 @@ export function sortTodayItemsForDisplay(items: readonly MaintenanceItem[]): Mai
   });
 }
 
-export function sortBacklogItems(items: readonly MaintenanceItem[]): MaintenanceItem[] {
+export function sortBacklogItems(
+  items: readonly MaintenanceItem[],
+  mode: BacklogSortMode = 'priority',
+): MaintenanceItem[] {
   return [...items].sort((a, b) => {
+    if (mode === 'recent') {
+      const updatedDiff = b.updatedAt.localeCompare(a.updatedAt);
+      if (updatedDiff !== 0) {
+        return updatedDiff;
+      }
+      return PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
+    }
     const prioDiff = PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
     if (prioDiff !== 0) {
       return prioDiff;

@@ -6,9 +6,11 @@ import { basename, extname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
+  MaintenanceBatchPatchItemsInputSchema,
   MaintenanceCarryoverInputSchema,
   MaintenanceCreateItemInputSchema,
   MaintenanceCreateProjectInputSchema,
+  MaintenanceExportJsonInputSchema,
   MaintenanceHandoffAcpInputSchema,
   MaintenanceIdSchema,
   MaintenanceImportJsonInputSchema,
@@ -17,18 +19,22 @@ import {
   MaintenancePatchItemInputSchema,
   MaintenanceReorderTodayInputSchema,
   MaintenanceSetLinearKeyInputSchema,
+  MaintenanceSetOpenApiEnabledInputSchema,
   MaintenanceSnapshotInputSchema,
   MaintenanceStandupInputSchema,
   MaintenanceTriggerSyncInputSchema,
   MaintenanceUpdateProjectInputSchema,
   type ActionResult,
+  type MaintenanceBatchPatchResult,
   type MaintenanceCarryoverResult,
+  type MaintenanceExportJsonResult,
   type MaintenanceHandoffAcpResult,
   type MaintenanceImportResult,
   type MaintenanceItemResult,
   type MaintenanceLinearAuthResult,
   type MaintenanceLinearKeyStatusResult,
   type MaintenanceLinearTeamsResult,
+  type MaintenanceOpenApiStatusResult,
   type MaintenancePickRepoResult,
   type MaintenanceProjectResult,
   type MaintenanceSnapshotResult,
@@ -232,6 +238,7 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
   const getSync = () => container.maintenanceSyncService;
   const getSecrets = () => container.maintenanceSecretStore;
   const getLinearOAuth = () => container.maintenanceLinearOAuth;
+  const getOpenApi = () => container.maintenanceOpenApiServer;
 
   handleTrustedIpc(
     IPC_CHANNELS.MAINTENANCE_GET_SNAPSHOT,
@@ -491,8 +498,13 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
           message: parsed.error.issues[0]?.message ?? '导入 JSON 参数无效',
         };
       }
-      const result = store.importJsonItems(parsed.data.projectId, parsed.data.rawJson);
-      if (result.ok) {
+      const result = store.importJsonItems(parsed.data.projectId, parsed.data.rawJson, {
+        dedupMode: parsed.data.dedupMode,
+        dryRun: parsed.data.dryRun,
+        addToToday: parsed.data.addToToday,
+        defaultSourceKind: parsed.data.sourceKind ?? 'seed',
+      });
+      if (result.ok && !result.dryRun && result.added + result.updated > 0) {
         container.emitMaintenanceEvent({
           kind: 'items_changed',
           projectId: parsed.data.projectId,
@@ -500,6 +512,24 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
         });
       }
       return result;
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_EXPORT_JSON,
+    async (_ev, rawInput: unknown): Promise<MaintenanceExportJsonResult> => {
+      const store = getStore();
+      if (!store) {
+        return { ok: false, message: '维护看板存储服务尚未初始化' };
+      }
+      const parsed = MaintenanceExportJsonInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '导出 JSON 参数无效',
+        };
+      }
+      return store.exportProjectItemsJson(parsed.data.projectId, parsed.data.includeClosed);
     },
   );
 
@@ -558,6 +588,36 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
         updatedAt: Date.now(),
       });
       return { ok: true, item };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_BATCH_PATCH_ITEMS,
+    async (_ev, rawInput: unknown): Promise<MaintenanceBatchPatchResult> => {
+      const store = getStore();
+      if (!store) {
+        return { ok: false, message: '维护看板存储服务尚未初始化' };
+      }
+      const parsed = MaintenanceBatchPatchItemsInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '批量更新任务参数无效',
+        };
+      }
+      const result = store.batchPatchItems(parsed.data.itemIds, parsed.data.patch);
+      if (result.updatedCount > 0) {
+        const projectIds = Array.from(new Set(result.items.map((item) => item.projectId)));
+        const nowMs = Date.now();
+        for (const projectId of projectIds) {
+          container.emitMaintenanceEvent({
+            kind: 'items_changed',
+            projectId,
+            updatedAt: nowMs,
+          });
+        }
+      }
+      return { ok: true, updatedCount: result.updatedCount, items: result.items };
     },
   );
 
@@ -731,6 +791,59 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
         ok: true,
         progress: sync.getSyncProgress(parsed.data),
       };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_GET_OPEN_API_STATUS,
+    async (): Promise<MaintenanceOpenApiStatusResult> => {
+      const openApi = getOpenApi();
+      if (!openApi) {
+        return { ok: false, message: '本地开放接口服务尚未初始化' };
+      }
+      return { ok: true, status: openApi.getStatus() };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_SET_OPEN_API_ENABLED,
+    async (_ev, rawInput: unknown): Promise<MaintenanceOpenApiStatusResult> => {
+      const openApi = getOpenApi();
+      if (!openApi) {
+        return { ok: false, message: '本地开放接口服务尚未初始化' };
+      }
+      const parsed = MaintenanceSetOpenApiEnabledInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return { ok: false, message: '开关参数无效' };
+      }
+      try {
+        const status = await openApi.setEnabled(parsed.data.enabled);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '切换本地开放接口状态失败',
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_ROTATE_OPEN_API_TOKEN,
+    async (): Promise<MaintenanceOpenApiStatusResult> => {
+      const openApi = getOpenApi();
+      if (!openApi) {
+        return { ok: false, message: '本地开放接口服务尚未初始化' };
+      }
+      try {
+        const status = await openApi.rotateToken();
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '重置开放接口 Token 失败',
+        };
+      }
     },
   );
 

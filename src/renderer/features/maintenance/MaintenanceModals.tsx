@@ -11,10 +11,12 @@ import type {
   MaintenanceAiRunner,
   MaintenanceCreateProjectInput,
   MaintenanceDeepAuditLens,
+  MaintenanceImportDedupMode,
   MaintenanceImportResult,
   MaintenanceLinearAuthResult,
   MaintenanceLinearAuthStatus,
   MaintenanceLinearTeam,
+  MaintenanceOpenApiStatus,
   MaintenanceSyncMode,
   MaintenanceSyncRun,
   MaintenanceTrackerType,
@@ -33,6 +35,11 @@ import { AgyModelEffortPicker } from '../slack/AgyModelEffortPicker';
 import {
   AI_RUNNER_OPTIONS,
   TRACKER_OPTIONS,
+  buildAgentJsonFormatPrompt,
+  buildAntigravitySyncPrompt,
+  buildMcpHttpConfigSnippet,
+  buildMcpStdioConfigSnippet,
+  buildOpenApiCurlSnippet,
   encodeAgyModelAndEffort,
   formatIsoRelativeTime,
   parseAgyModelAndEffort,
@@ -1347,11 +1354,30 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   );
 });
 
+export type MaintenanceImportModalTab = 'import' | 'open_api';
+
 export interface MaintenanceImportModalProps {
   readonly project: ProjectSummary;
+  readonly initialTab?: MaintenanceImportModalTab;
   readonly busy: boolean;
+  readonly previewBusy?: boolean;
+  readonly exportBusy?: boolean;
+  readonly openApiStatus?: MaintenanceOpenApiStatus | null;
+  readonly openApiBusy?: boolean;
   readonly onImportJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
-  readonly onImportJsonText: (projectId: string, rawJson: string) => Promise<MaintenanceImportResult>;
+  readonly onImportJsonText: (
+    projectId: string,
+    rawJson: string,
+    options?: {
+      readonly dedupMode?: MaintenanceImportDedupMode;
+      readonly dryRun?: boolean;
+      readonly addToToday?: boolean;
+    },
+  ) => Promise<MaintenanceImportResult>;
+  readonly onExportJson?: (projectId: string, includeClosed: boolean) => Promise<boolean>;
+  readonly onCopyPlainText?: (text: string, successMessage: string) => Promise<boolean>;
+  readonly onSetOpenApiEnabled?: (enabled: boolean) => Promise<boolean>;
+  readonly onRotateOpenApiToken?: () => Promise<boolean>;
   readonly onClose: () => void;
 }
 
@@ -1359,7 +1385,7 @@ const SAMPLE_SCHEMA_HINT = `[
   {
     "title": "为 Webhook 入口补充幂等键去重",
     "standupLine": "保障外部回调幂等处理，避免重试引发重复记账",
-    "summary": "重复回调在并发重试下可能产生双写记录，建议增加幂等表约束。",
+    "summary": "- **现状与证据**：入口缺少幂等键去重\\n- **缺口或风险**：并发重试可能双写\\n- **建议方案**：补充唯一键约束",
     "category": "reliability",
     "priority": "P1",
     "effort": "M",
@@ -1368,15 +1394,47 @@ const SAMPLE_SCHEMA_HINT = `[
   }
 ]`;
 
+function skippedReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'protected_status':
+      return '已有进度保护（已完成/已忽略/今日）';
+    case 'semantic_duplicate':
+      return '与现有条目语义重复';
+    case 'batch_duplicate':
+      return '批次内重复';
+    default:
+      return '格式无效';
+  }
+}
+
 export const MaintenanceImportModal = memo(function MaintenanceImportModal({
   project,
+  initialTab = 'import',
   busy,
+  previewBusy = false,
+  exportBusy = false,
+  openApiStatus = null,
+  openApiBusy = false,
   onImportJsonFile,
   onImportJsonText,
+  onExportJson,
+  onCopyPlainText,
+  onSetOpenApiEnabled,
+  onRotateOpenApiToken,
   onClose,
 }: MaintenanceImportModalProps): ReactElement {
+  const [activeTab, setActiveTab] = useState<MaintenanceImportModalTab>(initialTab);
   const [rawJson, setRawJson] = useState<string>('');
+  const [semanticDedup, setSemanticDedup] = useState<boolean>(true);
+  const [addToToday, setAddToToday] = useState<boolean>(false);
+  const [previewResult, setPreviewResult] = useState<
+    Extract<MaintenanceImportResult, { ok: true }> | null
+  >(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [tokenRevealed, setTokenRevealed] = useState<boolean>(false);
+  const [mcpConfigMode, setMcpConfigMode] = useState<'stdio' | 'http'>('stdio');
+  const [confirmRotateToken, setConfirmRotateToken] = useState<boolean>(false);
+
   const importMountedRef = useRef<boolean>(true);
   useEffect(() => {
     importMountedRef.current = true;
@@ -1384,6 +1442,15 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
       importMountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  // Reset preview whenever JSON or options change
+  useEffect(() => {
+    setPreviewResult(null);
+  }, [rawJson, semanticDedup, addToToday]);
 
   const handlePickFile = useCallback(async (): Promise<void> => {
     setErrorText(null);
@@ -1396,6 +1463,40 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
     }
   }, [onClose, onImportJsonFile, project.id]);
 
+  const buildImportOptions = useCallback(
+    (dryRun: boolean) => {
+      const dedupMode: MaintenanceImportDedupMode | undefined = semanticDedup
+        ? undefined
+        : 'fingerprint';
+      if (!dryRun && dedupMode === undefined && !addToToday) {
+        return undefined;
+      }
+      return {
+        ...(dedupMode !== undefined ? { dedupMode } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+        ...(addToToday ? { addToToday: true } : {}),
+      };
+    },
+    [addToToday, semanticDedup],
+  );
+
+  const handlePreviewPaste = useCallback(async (): Promise<void> => {
+    const trimmed = rawJson.trim();
+    if (!trimmed) {
+      setErrorText('请先粘贴要预览的 JSON 清单内容');
+      return;
+    }
+    setErrorText(null);
+    const res = await onImportJsonText(project.id, trimmed, buildImportOptions(true));
+    if (!importMountedRef.current) return;
+    if (res.ok) {
+      setPreviewResult(res);
+    } else {
+      setPreviewResult(null);
+      setErrorText(res.message);
+    }
+  }, [buildImportOptions, onImportJsonText, project.id, rawJson]);
+
   const handleImportPaste = useCallback(async (): Promise<void> => {
     const trimmed = rawJson.trim();
     if (!trimmed) {
@@ -1403,86 +1504,535 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
       return;
     }
     setErrorText(null);
-    const res = await onImportJsonText(project.id, trimmed);
+    const opts = buildImportOptions(false);
+    const res = opts
+      ? await onImportJsonText(project.id, trimmed, opts)
+      : await onImportJsonText(project.id, trimmed);
     if (!importMountedRef.current) return;
     if (res.ok) {
       onClose();
     } else {
       setErrorText(res.message);
     }
-  }, [onClose, onImportJsonText, project.id, rawJson]);
+  }, [buildImportOptions, onClose, onImportJsonText, project.id, rawJson]);
+
+  const handleRotateToken = useCallback(async (): Promise<void> => {
+    if (!onRotateOpenApiToken) return;
+    const ok = await onRotateOpenApiToken();
+    if (ok && importMountedRef.current) {
+      setConfirmRotateToken(false);
+    }
+  }, [onRotateOpenApiToken]);
+
+  const mcpSnippetDisplay =
+    mcpConfigMode === 'stdio'
+      ? buildMcpStdioConfigSnippet(openApiStatus?.mcpBridgeScriptPath ?? null)
+      : buildMcpHttpConfigSnippet(openApiStatus, false);
+
+  const mcpSnippetForCopy =
+    mcpConfigMode === 'stdio'
+      ? buildMcpStdioConfigSnippet(openApiStatus?.mcpBridgeScriptPath ?? null)
+      : buildMcpHttpConfigSnippet(openApiStatus, true);
+
+  const agyPrompt = buildAntigravitySyncPrompt(project, openApiStatus);
+  const curlSnippet = buildOpenApiCurlSnippet(project, openApiStatus);
 
   return (
     <SpacefoldModal
-      title={`导入维护清单 · ${project.name}`}
-      subtitle="支持选择本地 JSON 文件或直接粘贴 JSON 文本，按 fingerprint 智能去重且不覆盖已有进度"
-      busy={busy}
-      maxWidthClass="max-w-xl"
+      title={`导入与外部接入 · ${project.name}`}
+      subtitle={
+        activeTab === 'import'
+          ? '增量合并外部扫描结果：自动指纹 + 语义去重，绝不覆盖已完成、已忽略或已润色的早会口径'
+          : '本机 127.0.0.1 开放 REST API 与原生 MCP 服务，支持在 Antigravity / Claude / Codex 中一键同步问题'
+      }
+      busy={busy || openApiBusy}
+      maxWidthClass="max-w-2xl"
       onClose={onClose}
       footer={
-        <>
-          <SpacefoldButton variant="ghost" size="sm" disabled={busy} onClick={onClose}>
-            取消
+        activeTab === 'import' ? (
+          <>
+            <SpacefoldButton variant="ghost" size="sm" disabled={busy || previewBusy} onClick={onClose}>
+              取消
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="secondary"
+              size="sm"
+              loading={previewBusy}
+              disabled={busy || rawJson.trim().length === 0}
+              onClick={() => void handlePreviewPaste()}
+            >
+              预览变更
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="primary"
+              size="sm"
+              icon="fileUpload"
+              loading={busy}
+              disabled={previewBusy || rawJson.trim().length === 0}
+              onClick={() => void handleImportPaste()}
+            >
+              导入粘贴的 JSON
+            </SpacefoldButton>
+          </>
+        ) : (
+          <SpacefoldButton variant="primary" size="sm" onClick={onClose}>
+            完成
           </SpacefoldButton>
-          <SpacefoldButton
-            variant="primary"
-            size="sm"
-            icon="fileUpload"
-            loading={busy}
-            disabled={rawJson.trim().length === 0}
-            onClick={() => void handleImportPaste()}
-          >
-            导入粘贴的 JSON
-          </SpacefoldButton>
-        </>
+        )
       }
     >
-      <div className="space-y-4">
-        {errorText ? (
-          <div className="rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs text-sf-crimson">
-            {errorText}
-          </div>
-        ) : null}
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3">
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-sf-text">从本地文件导入</p>
-            <p className="mt-0.5 text-[11px] text-sf-muted">
-              打开系统文件选择器，读取任意 .json 维护清单文件
-            </p>
-          </div>
-          <SpacefoldButton
-            variant="secondary"
-            size="sm"
-            icon="stellarVault"
-            loading={busy}
-            onClick={() => void handlePickFile()}
-          >
-            选择本地 JSON 文件
-          </SpacefoldButton>
-        </div>
-
-        <div className="space-y-1.5">
-          <label htmlFor="maint-json-paste" className="block text-xs font-medium text-sf-text">
-            或直接粘贴 JSON 清单内容
-          </label>
-          <textarea
-            id="maint-json-paste"
-            rows={7}
-            value={rawJson}
-            onChange={(e) => setRawJson(e.target.value)}
-            placeholder={SAMPLE_SCHEMA_HINT}
-            className="sf-input w-full resize-y rounded-xl p-3 font-mono text-[11.5px] leading-relaxed"
+      <div
+        role="tablist"
+        aria-label="导入与开放接口分页"
+        className="mb-4 flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-1"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'import'}
+          onClick={() => setActiveTab('import')}
+          className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            activeTab === 'import'
+              ? 'bg-sf-elevated text-sf-text shadow-sm'
+              : 'text-sf-muted hover:text-sf-text'
+          }`}
+        >
+          增量导入 JSON
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'open_api'}
+          onClick={() => setActiveTab('open_api')}
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            activeTab === 'open_api'
+              ? 'bg-sf-elevated text-sf-text shadow-sm'
+              : 'text-sf-muted hover:text-sf-text'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              openApiStatus?.running ? 'bg-sf-emerald' : 'bg-sf-muted/60'
+            }`}
           />
-          <p className="flex items-center gap-1.5 text-[11px] text-sf-muted">
-            <CosmicIcon glyph="sparkle" size={12} className="shrink-0" />
-            <span>
-              支持数组或 {`{ "items": [...] }`}；必填 title，可选 summary / category / priority /
-              effort / files / externalIssueKey。
-            </span>
-          </p>
-        </div>
+          <span>开放接口 · Antigravity 接入</span>
+        </button>
       </div>
+
+      {activeTab === 'import' ? (
+        <div className="space-y-4">
+          {errorText ? (
+            <div className="rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs text-sf-crimson">
+              {errorText}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-sf-text">从本地文件导入 / 导出备份</p>
+              <p className="mt-0.5 text-[11px] text-sf-muted">
+                读取任意 .json 清单增量合并，或导出当前仓库开放任务 JSON
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="stellarVault"
+                loading={busy}
+                onClick={() => void handlePickFile()}
+              >
+                选择本地 JSON 文件
+              </SpacefoldButton>
+              {onExportJson ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  icon="holoCopy"
+                  loading={exportBusy}
+                  onClick={() => void onExportJson(project.id, false)}
+                >
+                  导出当前清单
+                </SpacefoldButton>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="maint-json-paste" className="block text-xs font-medium text-sf-text">
+                或直接粘贴 JSON 清单内容
+              </label>
+              {onCopyPlainText ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onCopyPlainText(
+                      buildAgentJsonFormatPrompt(),
+                      '已复制 Agent JSON 输出格式提示词',
+                    )
+                  }
+                  className="text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+                >
+                  复制 Agent 输出格式提示词
+                </button>
+              ) : null}
+            </div>
+            <textarea
+              id="maint-json-paste"
+              rows={7}
+              value={rawJson}
+              onChange={(e) => setRawJson(e.target.value)}
+              placeholder={SAMPLE_SCHEMA_HINT}
+              className="sf-input w-full resize-y rounded-xl p-3 font-mono text-[11.5px] leading-relaxed"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-sf-text">
+                  <input
+                    type="checkbox"
+                    checked={semanticDedup}
+                    onChange={(e) => setSemanticDedup(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-current"
+                  />
+                  <span>智能语义去重</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-sf-text">
+                  <input
+                    type="checkbox"
+                    checked={addToToday}
+                    onChange={(e) => setAddToToday(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-current"
+                  />
+                  <span>新增项直接加入今日</span>
+                </label>
+              </div>
+              <span className="text-[11px] text-sf-muted">
+                自动兼容 ```json 代码块、单条对象及 findings/issues 包装
+              </span>
+            </div>
+          </div>
+
+          {previewResult ? (
+            <div
+              data-testid="import-preview-panel"
+              className="rounded-xl border border-[var(--sf-border-strong)] bg-sf-recessed p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-sf-text">增量合并预览（尚未写入）</span>
+                <div className="flex items-center gap-2 text-[11px] sf-tabular">
+                  <span className="rounded-md bg-[var(--sf-emerald-soft)] px-2 py-0.5 font-medium text-sf-emerald">
+                    新增 +{previewResult.added}
+                  </span>
+                  <span className="rounded-md bg-sf-elevated px-2 py-0.5 text-sf-text">
+                    更新 {previewResult.updated}
+                  </span>
+                  <span className="rounded-md bg-sf-elevated px-2 py-0.5 text-sf-muted">
+                    跳过 {previewResult.skipped}
+                  </span>
+                </div>
+              </div>
+
+              {previewResult.previewItems && previewResult.previewItems.length > 0 ? (
+                <ul className="max-h-32 space-y-1 overflow-y-auto">
+                  {previewResult.previewItems.slice(0, 12).map((item, idx) => (
+                    <li
+                      key={`${item.title}-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-sf-elevated px-2.5 py-1.5 text-[11.5px]"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="font-mono text-[10px] font-semibold text-sf-muted">
+                          {item.priority}
+                        </span>
+                        <span className="truncate text-sf-text">{item.title}</span>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                          item.action === 'add'
+                            ? 'bg-[var(--sf-emerald-soft)] text-sf-emerald'
+                            : 'bg-sf-recessed text-sf-muted'
+                        }`}
+                      >
+                        {item.action === 'add' ? '新增' : '更新'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              {previewResult.skippedItems && previewResult.skippedItems.length > 0 ? (
+                <div className="space-y-1 border-t border-[var(--sf-border-subtle)] pt-2">
+                  <p className="text-[10.5px] font-medium text-sf-muted">
+                    已跳过（{previewResult.skippedItems.length}）
+                  </p>
+                  <ul className="max-h-24 space-y-1 overflow-y-auto">
+                    {previewResult.skippedItems.slice(0, 10).map((skip, idx) => (
+                      <li
+                        key={`${skip.title}-${idx}`}
+                        className="flex items-center justify-between gap-2 text-[11px] text-sf-muted"
+                      >
+                        <span className="truncate">{skip.title}</span>
+                        <span className="shrink-0 text-[10.5px]">
+                          {skippedReasonLabel(skip.reason)}
+                          {skip.matchedTitle ? ` · ${skip.matchedTitle.slice(0, 24)}` : ''}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {/* Local Open API Status & Security Controls */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-sf-text">本机开放接口 & MCP 服务</span>
+                  <StatusPill
+                    tone={openApiStatus?.running ? 'emerald' : openApiStatus?.error ? 'crimson' : 'neutral'}
+                    size="sm"
+                    indicator="dot"
+                  >
+                    {openApiStatus?.running
+                      ? `运行中 · 127.0.0.1:${openApiStatus.port}`
+                      : openApiStatus?.error
+                        ? '启动异常'
+                        : '已停用'}
+                  </StatusPill>
+                </div>
+                <p className="text-[11px] text-sf-muted">
+                  仅监听本机回环 127.0.0.1 · Bearer Token 鉴权 · 自动拒绝浏览器跨域与隧道转发头
+                </p>
+              </div>
+              {onSetOpenApiEnabled ? (
+                <SpacefoldButton
+                  variant={openApiStatus?.enabled ? 'secondary' : 'primary'}
+                  size="xs"
+                  loading={openApiBusy}
+                  onClick={() => void onSetOpenApiEnabled(!(openApiStatus?.enabled ?? false))}
+                >
+                  {openApiStatus?.enabled ? '停用接口' : '启用接口'}
+                </SpacefoldButton>
+              ) : null}
+            </div>
+
+            {openApiStatus?.error ? (
+              <p className="rounded-lg border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-2.5 py-1.5 text-[11px] text-sf-crimson">
+                {openApiStatus.error}
+              </p>
+            ) : null}
+
+            {/* Token + Discovery file row */}
+            <div className="space-y-2 border-t border-[var(--sf-border-subtle)] pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <span className="block text-[10.5px] font-medium text-sf-muted">
+                    Bearer Token（安全加密存储）
+                  </span>
+                  <code className="mt-0.5 block truncate font-mono text-[11.5px] text-sf-text">
+                    {tokenRevealed
+                      ? openApiStatus?.token ?? '尚未生成'
+                      : openApiStatus?.tokenMasked ?? '尚未生成'}
+                  </code>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <SpacefoldButton
+                    variant="ghost"
+                    size="xs"
+                    disabled={!openApiStatus?.token}
+                    onClick={() => setTokenRevealed((prev) => !prev)}
+                  >
+                    {tokenRevealed ? '隐藏' : '显示'}
+                  </SpacefoldButton>
+                  {onCopyPlainText && openApiStatus?.token ? (
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="xs"
+                      icon="holoCopy"
+                      onClick={() =>
+                        void onCopyPlainText(
+                          openApiStatus.token!,
+                          '已复制开放接口 Bearer Token',
+                        )
+                      }
+                    >
+                      复制 Token
+                    </SpacefoldButton>
+                  ) : null}
+                  {onRotateOpenApiToken ? (
+                    confirmRotateToken ? (
+                      <>
+                        <SpacefoldButton
+                          variant="danger"
+                          size="xs"
+                          loading={openApiBusy}
+                          onClick={() => void handleRotateToken()}
+                        >
+                          确认重置
+                        </SpacefoldButton>
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          disabled={openApiBusy}
+                          onClick={() => setConfirmRotateToken(false)}
+                        >
+                          取消
+                        </SpacefoldButton>
+                      </>
+                    ) : (
+                      <SpacefoldButton
+                        variant="ghost"
+                        size="xs"
+                        disabled={openApiBusy}
+                        onClick={() => setConfirmRotateToken(true)}
+                      >
+                        重置
+                      </SpacefoldButton>
+                    )
+                  ) : null}
+                </div>
+              </div>
+
+              {openApiStatus?.discoveryFilePath ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-sf-muted">
+                  <span className="truncate font-mono">
+                    发现文件：{openApiStatus.discoveryFilePath}（0600 仅本机当前用户可读）
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* 1. Native MCP Config (Stdio Auto-Discovery & HTTP Streamable) */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-sf-text">
+                  1. Antigravity / MCP 接入（原生工具直推与结项回写）
+                </p>
+                <p className="mt-0.5 text-[11px] text-sf-muted">
+                  暴露 6 个工具：查仓库、查已有条目、语义去重增量入库、更新进度/结项、取早会、触发同步
+                </p>
+              </div>
+              {onCopyPlainText ? (
+                <SpacefoldButton
+                  variant="primary"
+                  size="xs"
+                  icon="holoCopy"
+                  onClick={() =>
+                    void onCopyPlainText(
+                      mcpSnippetForCopy,
+                      mcpConfigMode === 'stdio'
+                        ? '已复制 Stdio MCP 配置（自动读取最新端口与 Token）'
+                        : '已复制 HTTP Streamable MCP 配置（含当前 Token）',
+                    )
+                  }
+                >
+                  复制 MCP 配置
+                </SpacefoldButton>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1.5" role="group" aria-label="MCP 接入方式">
+              <button
+                type="button"
+                aria-pressed={mcpConfigMode === 'stdio'}
+                onClick={() => setMcpConfigMode('stdio')}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
+                  mcpConfigMode === 'stdio'
+                    ? 'border-transparent bg-sf-accent font-medium text-sf-on-accent'
+                    : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                Stdio 自动发现（推荐）
+              </button>
+              <button
+                type="button"
+                aria-pressed={mcpConfigMode === 'http'}
+                onClick={() => setMcpConfigMode('http')}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
+                  mcpConfigMode === 'http'
+                    ? 'border-transparent bg-sf-accent font-medium text-sf-on-accent'
+                    : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                Streamable HTTP (/mcp)
+              </button>
+            </div>
+
+            <pre className="max-h-36 overflow-auto rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated p-2.5 font-mono text-[10.5px] leading-relaxed text-sf-text/90">
+              {mcpSnippetDisplay}
+            </pre>
+          </div>
+
+          {/* 2. One-click Antigravity Conversation Sync Prompt */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-sf-text">
+                  2. Antigravity 对话一键同步指令
+                </p>
+                <p className="mt-0.5 text-[11px] text-sf-muted">
+                  在 Antigravity 排查出问题后直接粘贴，自动匹配当前仓库并生成产品口径入库
+                </p>
+              </div>
+              {onCopyPlainText ? (
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="clipboard"
+                  onClick={() =>
+                    void onCopyPlainText(
+                      agyPrompt,
+                      `已复制「${project.name}」的 Antigravity 同步指令`,
+                    )
+                  }
+                >
+                  复制同步指令
+                </SpacefoldButton>
+              ) : null}
+            </div>
+            <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated p-2.5 font-sans text-[11px] leading-relaxed text-sf-text/85">
+              {agyPrompt}
+            </pre>
+          </div>
+
+          {/* 3. Terminal / Script REST API curl example */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-sf-text">
+                  3. REST 开放接口（脚本 / CI / Hook 推送）
+                </p>
+                <p className="mt-0.5 text-[11px] text-sf-muted">
+                  支持 <code className="font-mono">POST /api/v1/open/maintenance/ingest</code> 按{' '}
+                  <code className="font-mono">repoPath</code> 自动匹配仓库（含子目录）
+                </p>
+              </div>
+              {onCopyPlainText ? (
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="holoCopy"
+                  onClick={() =>
+                    void onCopyPlainText(curlSnippet, '已复制 REST API curl 推送示例')
+                  }
+                >
+                  复制 curl 示例
+                </SpacefoldButton>
+              ) : null}
+            </div>
+            <pre className="max-h-36 overflow-auto rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated p-2.5 font-mono text-[10.5px] leading-relaxed text-sf-text/85">
+              {curlSnippet}
+            </pre>
+          </div>
+        </div>
+      )}
     </SpacefoldModal>
   );
 });

@@ -385,7 +385,7 @@ export const MaintenanceSyncProgressModal = memo(function MaintenanceSyncProgres
                         ? 'border-[var(--sf-border-strong)] bg-sf-elevated font-semibold text-sf-text'
                         : isDone
                           ? 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald'
-                          : 'border-[var(--sf-border-subtle)] bg-sf-elevated/40 text-sf-muted'
+                          : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-muted'
                     }`}
                   >
                     <span className="sf-tabular">

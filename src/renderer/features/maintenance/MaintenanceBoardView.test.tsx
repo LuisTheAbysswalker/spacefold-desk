@@ -1336,4 +1336,249 @@ describe('MaintenanceBoardView', () => {
       expect(within(backlogPane).queryByTestId('backlog-item-item-raw-tech')).toBeNull();
     });
   });
+
+  it('exposes Open API / Antigravity MCP setup tab, dry-run import preview, and portable JSON export', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.maintenance.importJsonText).mockResolvedValue({
+      ok: true,
+      projectId: 'proj-alpha',
+      added: 1,
+      updated: 0,
+      skipped: 1,
+      dryRun: true,
+      previewItems: [
+        {
+          title: '补充重试退避保护',
+          standupLine: '提升请求重试稳定性',
+          priority: 'P1',
+          category: 'reliability',
+          effort: 'M',
+          action: 'add',
+        },
+      ],
+      skippedItems: [
+        {
+          title: 'Webhook 签名重复校验',
+          reason: 'semantic_duplicate',
+          matchedTitle: '加固 Webhook 签名校验',
+        },
+      ],
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    // 1. Open directly to Open API / Antigravity tab via topbar button
+    fireEvent.click(await screen.findByRole('button', { name: '开放接口' }));
+    expect(await screen.findByText(/本机开放接口 & MCP 服务/)).toBeTruthy();
+    expect(screen.getByText(/运行中 · 127\.0\.0\.1:19489/)).toBeTruthy();
+
+    // Token is masked by default, never leaking raw token into DOM text before reveal
+    expect(document.body.textContent).not.toContain('sfm_mock_token_1234567890abcdef');
+
+    // Copy MCP Stdio config and Antigravity sync prompt
+    fireEvent.click(screen.getByRole('button', { name: '复制 MCP 配置' }));
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('maintenance-mcp-bridge.mjs'),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '复制同步指令' }));
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('maintenance_ingest_issues'),
+      );
+    });
+
+    // Rotate token (with 2-step confirmation)
+    fireEvent.click(screen.getByRole('button', { name: '重置' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认重置' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.rotateOpenApiToken).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch to incremental import tab and run dry-run preview + export JSON
+    fireEvent.click(screen.getByRole('tab', { name: '增量导入 JSON' }));
+    const textarea = await screen.findByLabelText('或直接粘贴 JSON 清单内容');
+    fireEvent.change(textarea, {
+      target: { value: '[{"title":"补充重试退避保护"}]' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '预览变更' }));
+
+    const previewPanel = await screen.findByTestId('import-preview-panel');
+    expect(within(previewPanel).getByText('新增 +1')).toBeTruthy();
+    expect(within(previewPanel).getByText('跳过 1')).toBeTruthy();
+    expect(within(previewPanel).getByText(/与现有条目语义重复/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '导出当前清单' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.exportJson).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        includeClosed: false,
+      });
+    });
+  });
+
+  it('supports full Backlog curation (create, sort, inline edit, clear conflict, batch confirm suspected_fixed, reopen done) and Today preview + detail peek', async () => {
+    const harness = createMockDeskApi();
+    const suspected2 = makeItem({
+      id: 'item-suspected-2',
+      fingerprint: 'fp-suspected-2',
+      title: '修复缓存雪崩无锁回源',
+      status: 'backlog',
+      priority: 'P1',
+      resolutionHint: 'suspected_fixed',
+      resolutionCommit: 'abcdef0123456789',
+      conflictNote: null,
+      externalIssueKey: null,
+      externalIssueUrl: null,
+      prUrl: null,
+    });
+    const doneItem = makeItem({
+      id: 'item-done-1',
+      fingerprint: 'fp-done-1',
+      title: '已归档的历史优化任务',
+      status: 'done',
+      priority: 'P2',
+      conflictNote: null,
+      externalIssueKey: null,
+      externalIssueUrl: null,
+      prUrl: null,
+    });
+    const baseSnap = makeSnapshot();
+    const snap: MaintenanceBoardSnapshot = {
+      ...baseSnap,
+      items: [...baseSnap.items, suspected2, doneItem],
+    };
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.maintenance.patchItem).mockImplementation(async (input) => {
+      const existing = snap.items.find((i) => i.id === input.id)!;
+      return {
+        ok: true,
+        item: {
+          ...existing,
+          ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
+          ...(input.conflictNote !== undefined ? { conflictNote: input.conflictNote } : {}),
+        },
+      };
+    });
+    vi.mocked(harness.api.maintenance.createItem).mockImplementation(async (input) => ({
+      ok: true,
+      item: makeItem({
+        id: 'item-new-backlog',
+        title: input.title,
+        standupLine: input.standupLine ?? input.title,
+        status: input.status ?? 'backlog',
+        priority: input.priority ?? 'P1',
+      }),
+    }));
+
+    const onHandoff = vi.fn();
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={onHandoff}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const backlogPane = await screen.findByLabelText('发现池 Backlog');
+    const todayPane = screen.getByLabelText('今日安排 Today');
+
+    // 1. Create a new Backlog item directly in left pane
+    fireEvent.click(within(backlogPane).getByRole('button', { name: '新建任务' }));
+    fireEvent.change(within(backlogPane).getByLabelText('新建维护任务标题'), {
+      target: { value: '补齐导出接口流式限速保护' },
+    });
+    fireEvent.click(within(backlogPane).getByRole('button', { name: '保存到发现池' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.createItem).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: 'proj-alpha',
+          title: '补齐导出接口流式限速保护',
+          status: 'backlog',
+        }),
+      );
+    });
+
+    // 2. Expand backlog item, clear conflict note, change priority inline
+    const p0Row = within(backlogPane).getByTestId('backlog-item-item-p0');
+    fireEvent.click(within(p0Row).getByRole('button', { name: /加固 Webhook 签名校验/ }));
+    fireEvent.click(within(p0Row).getByRole('button', { name: '清除冲突标' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith({
+        id: 'item-p0',
+        conflictNote: null,
+      });
+    });
+
+    // 3. Batch confirm all suspected_fixed items
+    fireEvent.click(screen.getByRole('tab', { name: /疑似已解决/ }));
+    fireEvent.click(within(backlogPane).getByRole('button', { name: /全部确认已解决 \(2\)/ }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.batchPatchItems).toHaveBeenCalledWith({
+        itemIds: expect.arrayContaining(['item-suspected', 'item-suspected-2']),
+        patch: { status: 'done', resolutionHint: null },
+      });
+    });
+
+    // 4. Reopen a done item from 已完成 tab
+    fireEvent.click(screen.getByRole('tab', { name: /已完成/ }));
+    const doneRow = within(backlogPane).getByTestId('backlog-item-item-done-1');
+    fireEvent.click(within(doneRow).getByRole('button', { name: '重新打开' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith({
+        id: 'item-done-1',
+        status: 'backlog',
+        todayDate: null,
+        resolutionHint: null,
+      });
+    });
+
+    // 5. Today standup preview + Today card detail peek + closed-loop AI handoff prompt
+    fireEvent.click(within(todayPane).getByRole('button', { name: '预览' }));
+    const preview = await within(todayPane).findByTestId('today-standup-preview');
+    expect(preview.textContent).toContain('优化列表分页慢查询索引');
+
+    const todayCard = within(todayPane).getByTestId('today-item-item-today');
+    fireEvent.click(within(todayCard).getByRole('button', { name: '详情' }));
+    fireEvent.click(within(todayCard).getByRole('button', { name: 'src/db/migrations/004.sql' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.openRepoFile).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        filePath: 'src/db/migrations/004.sql',
+        reveal: false,
+      });
+    });
+
+    fireEvent.click(within(todayCard).getByRole('button', { name: '交给 AI 开干' }));
+    expect(onHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: expect.stringContaining('任务 ID：item-today'),
+      }),
+    );
+    expect(onHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: expect.stringContaining('maintenance_update_item'),
+      }),
+    );
+  });
 });

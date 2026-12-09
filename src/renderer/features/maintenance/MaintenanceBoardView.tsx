@@ -25,6 +25,7 @@ import {
   MaintenanceDeepAuditModal,
   MaintenanceImportModal,
   MaintenanceProjectModal,
+  type MaintenanceImportModalTab,
 } from './MaintenanceModals';
 import { MaintenanceSyncProgressModal } from './MaintenanceSyncProgressModal';
 import { MaintenanceTodayPane } from './MaintenanceTodayPane';
@@ -33,6 +34,7 @@ import {
   buildMaintenanceHandoffPrompt,
   getLocalIsoDate,
   sortBacklogItems,
+  type BacklogSortMode,
   type BacklogStatusFilter,
   type MaintenanceHandoffPayload,
 } from './maintenance-ui-utils';
@@ -103,11 +105,12 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   });
 
   const [statusFilter, setStatusFilter] = useState<BacklogStatusFilter>('open');
+  const [sortMode, setSortMode] = useState<BacklogSortMode>('priority');
   const [categoryFilter, setCategoryFilter] = useState<MaintenanceCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [projectModalMode, setProjectModalMode] = useState<'create' | 'edit' | null>(null);
-  const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
+  const [importModalTab, setImportModalTab] = useState<MaintenanceImportModalTab | null>(null);
   const [deepAuditModalOpen, setDeepAuditModalOpen] = useState<boolean>(false);
   const [progressModalOpen, setProgressModalOpen] = useState<boolean>(false);
   const [openImportAfterCreate, setOpenImportAfterCreate] = useState<boolean>(false);
@@ -121,13 +124,17 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
     triggerSync,
     cancelSync,
     loadSyncProgress,
+    loadOpenApiStatus,
     dismissErrorBanner,
     errorBanner,
     selectedProject,
+    openApiStatus,
   } = store;
 
   const selectedProjectRef = useRef(selectedProject);
   selectedProjectRef.current = selectedProject;
+  const openApiStatusRef = useRef(openApiStatus);
+  openApiStatusRef.current = openApiStatus;
 
   const projectItems = useMemo(() => {
     if (!store.snapshot || !store.selectedProject) {
@@ -237,8 +244,8 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       }
       return true;
     });
-    return sortBacklogItems(matched);
-  }, [categoryFilter, deferredSearchQuery, projectItems, statusFilter]);
+    return sortBacklogItems(matched, sortMode);
+  }, [categoryFilter, deferredSearchQuery, projectItems, sortMode, statusFilter]);
 
   const hasActiveFilter =
     statusFilter !== 'open' || categoryFilter !== null || searchQuery.trim().length > 0;
@@ -270,11 +277,17 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   }, []);
 
   const handleOpenImportModal = useCallback((): void => {
-    setImportModalOpen(true);
-  }, []);
+    void loadOpenApiStatus();
+    setImportModalTab('import');
+  }, [loadOpenApiStatus]);
+
+  const handleOpenOpenApiModal = useCallback((): void => {
+    void loadOpenApiStatus();
+    setImportModalTab('open_api');
+  }, [loadOpenApiStatus]);
 
   const handleCloseImportModal = useCallback((): void => {
-    setImportModalOpen(false);
+    setImportModalTab(null);
   }, []);
 
   const handleCreateProject = useCallback(
@@ -282,7 +295,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       const created = await createProject(input);
       if (created && openImportAfterCreate) {
         setOpenImportAfterCreate(false);
-        setImportModalOpen(true);
+        setImportModalTab('import');
       }
       return created;
     },
@@ -411,7 +424,11 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   const handleHandoffItemToAi = useCallback(
     (item: MaintenanceItem): void => {
       const currentProject = selectedProjectRef.current;
-      const prompt = buildMaintenanceHandoffPrompt(currentProject, item);
+      const apiStatus = openApiStatusRef.current;
+      const prompt = buildMaintenanceHandoffPrompt(currentProject, item, {
+        openApiRunning: apiStatus?.running ?? false,
+        discoveryFilePath: apiStatus?.discoveryFilePath,
+      });
       void onHandoffToAi({
         project: currentProject,
         item,
@@ -462,6 +479,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         syncing={store.isSelectedProjectSyncing}
         syncBusy={syncBusy}
         syncProgress={store.selectedProjectSyncProgress}
+        openApiRunning={openApiStatus?.running ?? false}
         onSelectProject={handleSelectProject}
         onSelectStatusFilter={setStatusFilter}
         onSelectCategoryFilter={setCategoryFilter}
@@ -471,6 +489,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         onCancelSync={handleCancelSync}
         onOpenSyncProgress={handleOpenSyncProgress}
         onOpenImportModal={handleOpenImportModal}
+        onOpenOpenApiModal={handleOpenOpenApiModal}
         onOpenAddProjectModal={handleOpenAddProjectModal}
         onOpenSettingsModal={handleOpenSettingsModal}
       />
@@ -578,17 +597,26 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       ) : selectedProject ? (
         <div className="flex flex-1 min-h-0 overflow-hidden">
           <MaintenanceBacklogPane
+            projectId={selectedProject.id}
             items={filteredBacklogItems}
             totalProjectItemsCount={projectItems.length}
             todayDate={todayDate}
             statusFilter={statusFilter}
+            sortMode={sortMode}
             hasActiveFilter={hasActiveFilter}
             busyKeys={store.busyKeys}
+            onChangeSortMode={setSortMode}
             onClearFilters={handleClearFilters}
+            onCreateItem={store.createQuickItem}
             onAddToToday={store.addToToday}
             onIgnoreItem={store.ignoreItem}
             onConfirmSuspectedFixed={store.confirmSuspectedFixed}
+            onBatchConfirmSuspectedFixed={store.batchConfirmSuspectedFixed}
+            onMarkItemDone={store.markItemDone}
+            onReopenItem={store.reopenItem}
+            onClearConflictNote={store.clearConflictNote}
             onUpdateStandupLine={store.updateItemStandupLine}
+            onUpdateItemDetails={store.updateItemDetails}
             onUpdateNotes={store.updateItemNotes}
             onDeleteItem={store.deleteItem}
             onOpenRepoFile={store.openRepoFile}
@@ -614,6 +642,8 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
             onCopyStandup={store.copyStandup}
             onCopyPlainText={store.copyPlainText}
             onUpdateStandupLine={store.updateItemStandupLine}
+            onOpenRepoFile={store.openRepoFile}
+            onOpenExternalUrl={onOpenExternalUrl}
             onHandoffToAi={handleHandoffItemToAi}
           />
         </div>
@@ -648,13 +678,24 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         />
       ) : null}
 
-      {/* JSON Import Modal */}
-      {importModalOpen && selectedProject ? (
+      {/* JSON Import & Open API Modal */}
+      {importModalTab && selectedProject ? (
         <MaintenanceImportModal
           project={selectedProject}
+          initialTab={importModalTab}
           busy={store.busyKeys.has('import:json')}
+          previewBusy={store.busyKeys.has('import:preview')}
+          exportBusy={store.busyKeys.has('export:json')}
+          openApiStatus={openApiStatus}
+          openApiBusy={
+            store.busyKeys.has('openapi:toggle') || store.busyKeys.has('openapi:rotate')
+          }
           onImportJsonFile={store.importJsonFile}
           onImportJsonText={store.importJsonText}
+          onExportJson={store.exportProjectJson}
+          onCopyPlainText={store.copyPlainText}
+          onSetOpenApiEnabled={store.setOpenApiEnabled}
+          onRotateOpenApiToken={store.rotateOpenApiToken}
           onClose={handleCloseImportModal}
         />
       ) : null}

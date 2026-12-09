@@ -1,5 +1,20 @@
-import { memo, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import type { MaintenanceItem } from '../../../shared/maintenance-types';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
+import type {
+  MaintenanceCategory,
+  MaintenanceCreateItemInput,
+  MaintenanceEffort,
+  MaintenanceItem,
+  MaintenancePatchItemBody,
+  MaintenancePriority,
+} from '../../../shared/maintenance-types';
 import {
   CosmicIcon,
   EmptyErrorState,
@@ -11,26 +26,55 @@ import {
   CATEGORY_LABEL_MAP,
   CATEGORY_TONE_MAP,
   EFFORT_LABELS,
+  MAINTENANCE_CATEGORIES,
   SOURCE_KIND_LABELS,
   resolveStandupDisplay,
+  type BacklogSortMode,
   type BacklogStatusFilter,
 } from './maintenance-ui-utils';
 
+const PRIORITIES: readonly MaintenancePriority[] = ['P0', 'P1', 'P2'];
+const EFFORTS: readonly MaintenanceEffort[] = ['S', 'M', 'L'];
+
+function parseFilePathsInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    ),
+  ).slice(0, 64);
+}
+
 export interface MaintenanceBacklogPaneProps {
+  readonly projectId: string;
   readonly items: readonly MaintenanceItem[];
   readonly totalProjectItemsCount: number;
   readonly todayDate: string;
   readonly statusFilter: BacklogStatusFilter;
+  readonly sortMode: BacklogSortMode;
   readonly hasActiveFilter: boolean;
   readonly busyKeys: ReadonlySet<string>;
+  readonly onChangeSortMode: (mode: BacklogSortMode) => void;
   readonly onClearFilters: () => void;
+  readonly onCreateItem: (input: MaintenanceCreateItemInput) => Promise<MaintenanceItem | null>;
   readonly onAddToToday: (item: MaintenanceItem) => Promise<boolean>;
   readonly onIgnoreItem: (item: MaintenanceItem) => Promise<boolean>;
   readonly onConfirmSuspectedFixed: (
     item: MaintenanceItem,
     resolved: boolean,
   ) => Promise<boolean>;
+  readonly onBatchConfirmSuspectedFixed: (items: readonly MaintenanceItem[]) => Promise<boolean>;
+  readonly onMarkItemDone: (item: MaintenanceItem) => Promise<boolean>;
+  readonly onReopenItem: (item: MaintenanceItem) => Promise<boolean>;
+  readonly onClearConflictNote: (item: MaintenanceItem) => Promise<boolean>;
   readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
+  readonly onUpdateItemDetails: (
+    item: MaintenanceItem,
+    patch: MaintenancePatchItemBody,
+    successToast?: string,
+  ) => Promise<boolean>;
   readonly onUpdateNotes: (item: MaintenanceItem, notes: string) => Promise<boolean>;
   readonly onDeleteItem: (item: MaintenanceItem) => Promise<boolean>;
   readonly onOpenRepoFile: (projectId: string, filePath: string) => void;
@@ -51,7 +95,15 @@ interface BacklogRowProps {
     item: MaintenanceItem,
     resolved: boolean,
   ) => Promise<boolean>;
+  readonly onMarkItemDone: (item: MaintenanceItem) => Promise<boolean>;
+  readonly onReopenItem: (item: MaintenanceItem) => Promise<boolean>;
+  readonly onClearConflictNote: (item: MaintenanceItem) => Promise<boolean>;
   readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
+  readonly onUpdateItemDetails: (
+    item: MaintenanceItem,
+    patch: MaintenancePatchItemBody,
+    successToast?: string,
+  ) => Promise<boolean>;
   readonly onUpdateNotes: (item: MaintenanceItem, notes: string) => Promise<boolean>;
   readonly onDeleteItem: (item: MaintenanceItem) => Promise<boolean>;
   readonly onOpenRepoFile: (projectId: string, filePath: string) => void;
@@ -79,7 +131,11 @@ const BacklogRow = memo(function BacklogRow({
   onAddToToday,
   onIgnoreItem,
   onConfirmSuspectedFixed,
+  onMarkItemDone,
+  onReopenItem,
+  onClearConflictNote,
   onUpdateStandupLine,
+  onUpdateItemDetails,
   onUpdateNotes,
   onDeleteItem,
   onOpenRepoFile,
@@ -91,6 +147,13 @@ const BacklogRow = memo(function BacklogRow({
     item.standupLine.trim() || item.title,
   );
   const [inlineEditingStandup, setInlineEditingStandup] = useState<boolean>(false);
+  const [editingDetails, setEditingDetails] = useState<boolean>(false);
+  const [titleDraft, setTitleDraft] = useState<string>(item.title);
+  const [summaryDraft, setSummaryDraft] = useState<string>(item.summary);
+  const [filesDraft, setFilesDraft] = useState<string>(item.files.join('\n'));
+  const [issueKeyDraft, setIssueKeyDraft] = useState<string>(item.externalIssueKey ?? '');
+  const [issueUrlDraft, setIssueUrlDraft] = useState<string>(item.externalIssueUrl ?? '');
+  const [prUrlDraft, setPrUrlDraft] = useState<string>(item.prUrl ?? '');
   const [confirmingDelete, setConfirmingDelete] = useState<boolean>(false);
   const expandedStandupInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -105,10 +168,33 @@ const BacklogRow = memo(function BacklogRow({
   useEffect(() => {
     if (!expanded) {
       setConfirmingDelete(false);
+      setEditingDetails(false);
     } else {
       setInlineEditingStandup(false);
     }
   }, [expanded]);
+
+  const handleToggleEditDetails = useCallback((): void => {
+    if (!editingDetails) {
+      setTitleDraft(item.title);
+      setSummaryDraft(item.summary);
+      setFilesDraft(item.files.join('\n'));
+      setIssueKeyDraft(item.externalIssueKey ?? '');
+      setIssueUrlDraft(item.externalIssueUrl ?? '');
+      setPrUrlDraft(item.prUrl ?? '');
+      setEditingDetails(true);
+    } else {
+      setEditingDetails(false);
+    }
+  }, [
+    editingDetails,
+    item.externalIssueKey,
+    item.externalIssueUrl,
+    item.files,
+    item.prUrl,
+    item.summary,
+    item.title,
+  ]);
 
   const standupInfo = resolveStandupDisplay(item);
   const notesDirty = notesDraft.trim() !== (item.notes ?? '').trim();
@@ -141,6 +227,35 @@ const BacklogRow = memo(function BacklogRow({
     setStandupDraft(item.standupLine.trim() || item.title);
     setInlineEditingStandup(false);
   }, [item.standupLine, item.title]);
+
+  const handleSaveDetails = useCallback(async (): Promise<void> => {
+    const trimmedTitle = titleDraft.trim();
+    if (!trimmedTitle) return;
+    const ok = await onUpdateItemDetails(
+      item,
+      {
+        title: trimmedTitle,
+        summary: summaryDraft.trim(),
+        files: parseFilePathsInput(filesDraft),
+        externalIssueKey: issueKeyDraft.trim() || null,
+        externalIssueUrl: issueUrlDraft.trim() || null,
+        prUrl: prUrlDraft.trim() || null,
+      },
+      '已更新任务详情',
+    );
+    if (ok) {
+      setEditingDetails(false);
+    }
+  }, [
+    filesDraft,
+    issueKeyDraft,
+    issueUrlDraft,
+    item,
+    onUpdateItemDetails,
+    prUrlDraft,
+    summaryDraft,
+    titleDraft,
+  ]);
 
   return (
     <article
@@ -202,6 +317,12 @@ const BacklogRow = memo(function BacklogRow({
               >
                 {item.effort}
               </span>
+
+              {item.sourceKind === 'external_api' ? (
+                <span className="rounded-md border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] font-medium text-sf-muted">
+                  外部接入
+                </span>
+              ) : null}
 
               {item.externalIssueKey ? (
                 <span className="rounded-md border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[10px] text-sf-text/85">
@@ -284,7 +405,17 @@ const BacklogRow = memo(function BacklogRow({
             </SpacefoldButton>
           ) : null}
 
-          {!isDone ? (
+          {isDone ? (
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => void onReopenItem(item)}
+              className="opacity-85 group-hover:opacity-100"
+            >
+              重新打开
+            </SpacefoldButton>
+          ) : (
             <SpacefoldButton
               variant="ghost"
               size="xs"
@@ -294,7 +425,7 @@ const BacklogRow = memo(function BacklogRow({
             >
               {isIgnored ? '恢复待选' : '忽略'}
             </SpacefoldButton>
-          ) : null}
+          )}
         </div>
       </div>
 
@@ -389,6 +520,201 @@ const BacklogRow = memo(function BacklogRow({
       {/* Expanded inline detail view */}
       {expanded ? (
         <div className="border-t border-[var(--sf-border-subtle)] bg-sf-recessed px-5 py-3.5 pl-12 space-y-3">
+          {/* Quick inline metadata editor (Priority / Effort / Category / Edit details toggle) */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5" role="group" aria-label="调整优先级">
+                {PRIORITIES.map((prio) => (
+                  <button
+                    key={prio}
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={item.priority === prio}
+                    onClick={() => {
+                      if (item.priority !== prio) {
+                        void onUpdateItemDetails(item, { priority: prio });
+                      }
+                    }}
+                    className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                      item.priority === prio
+                        ? prio === 'P0'
+                          ? 'bg-[var(--sf-crimson-soft)] text-sf-crimson'
+                          : 'bg-sf-accent text-sf-on-accent'
+                        : 'text-sf-muted hover:text-sf-text'
+                    }`}
+                  >
+                    {prio}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated p-0.5" role="group" aria-label="调整工作量">
+                {EFFORTS.map((eff) => (
+                  <button
+                    key={eff}
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={item.effort === eff}
+                    onClick={() => {
+                      if (item.effort !== eff) {
+                        void onUpdateItemDetails(item, { effort: eff });
+                      }
+                    }}
+                    className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                      item.effort === eff
+                        ? 'bg-sf-accent text-sf-on-accent'
+                        : 'text-sf-muted hover:text-sf-text'
+                    }`}
+                  >
+                    {eff}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                aria-label="调整任务分类"
+                disabled={busy}
+                value={item.category}
+                onChange={(e) => {
+                  const matched = MAINTENANCE_CATEGORIES.find((c) => c.id === e.target.value);
+                  if (matched && matched.id !== item.category) {
+                    void onUpdateItemDetails(item, { category: matched.id });
+                  }
+                }}
+                className="sf-input h-6 rounded-lg px-2 text-[11px]"
+              >
+                {MAINTENANCE_CATEGORIES.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              icon="stylusEdit"
+              disabled={busy}
+              onClick={handleToggleEditDetails}
+            >
+              {editingDetails ? '收起编辑' : '编辑详情'}
+            </SpacefoldButton>
+          </div>
+
+          {/* Full inline detail editor */}
+          {editingDetails ? (
+            <div className="rounded-xl border border-[var(--sf-border-strong)] bg-sf-elevated p-3 space-y-2.5">
+              <div className="space-y-1">
+                <label htmlFor={`edit-title-${item.id}`} className="block text-[11px] font-medium text-sf-text">
+                  技术标题
+                </label>
+                <input
+                  id={`edit-title-${item.id}`}
+                  type="text"
+                  value={titleDraft}
+                  disabled={busy}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  className="sf-input h-8 w-full rounded-lg px-2.5 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`edit-summary-${item.id}`} className="block text-[11px] font-medium text-sf-text">
+                  详细说明（支持 Markdown）
+                </label>
+                <textarea
+                  id={`edit-summary-${item.id}`}
+                  rows={3}
+                  value={summaryDraft}
+                  disabled={busy}
+                  onChange={(e) => setSummaryDraft(e.target.value)}
+                  className="sf-input w-full resize-y rounded-lg px-2.5 py-1.5 text-xs leading-relaxed"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label htmlFor={`edit-files-${item.id}`} className="block text-[11px] font-medium text-sf-text">
+                    关联文件（每行或逗号分隔）
+                  </label>
+                  <textarea
+                    id={`edit-files-${item.id}`}
+                    rows={2}
+                    value={filesDraft}
+                    disabled={busy}
+                    onChange={(e) => setFilesDraft(e.target.value)}
+                    placeholder="src/server/handler.ts"
+                    className="sf-input w-full resize-y rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div className="space-y-1">
+                      <label htmlFor={`edit-issue-key-${item.id}`} className="block text-[10.5px] text-sf-muted">
+                        工单号
+                      </label>
+                      <input
+                        id={`edit-issue-key-${item.id}`}
+                        type="text"
+                        value={issueKeyDraft}
+                        disabled={busy}
+                        onChange={(e) => setIssueKeyDraft(e.target.value)}
+                        placeholder="ENG-104"
+                        className="sf-input h-7 w-full rounded-lg px-2 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`edit-pr-url-${item.id}`} className="block text-[10.5px] text-sf-muted">
+                        PR 链接
+                      </label>
+                      <input
+                        id={`edit-pr-url-${item.id}`}
+                        type="url"
+                        value={prUrlDraft}
+                        disabled={busy}
+                        onChange={(e) => setPrUrlDraft(e.target.value)}
+                        placeholder="https://..."
+                        className="sf-input h-7 w-full rounded-lg px-2 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor={`edit-issue-url-${item.id}`} className="block text-[10.5px] text-sf-muted">
+                      外部工单链接
+                    </label>
+                    <input
+                      id={`edit-issue-url-${item.id}`}
+                      type="url"
+                      value={issueUrlDraft}
+                      disabled={busy}
+                      onChange={(e) => setIssueUrlDraft(e.target.value)}
+                      placeholder="https://..."
+                      className="sf-input h-7 w-full rounded-lg px-2 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-1.5 pt-1">
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => setEditingDetails(false)}
+                >
+                  取消
+                </SpacefoldButton>
+                <SpacefoldButton
+                  variant="primary"
+                  size="xs"
+                  loading={busy}
+                  disabled={titleDraft.trim().length === 0}
+                  onClick={() => void handleSaveDetails()}
+                >
+                  保存详情
+                </SpacefoldButton>
+              </div>
+            </div>
+          ) : null}
+
           {/* Product / standup subtitle editor */}
           <div className="rounded-xl border border-[var(--sf-border)] bg-sf-elevated px-3 py-2.5 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -456,9 +782,19 @@ const BacklogRow = memo(function BacklogRow({
           )}
 
           {item.conflictNote ? (
-            <div className="flex items-start gap-2 rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-text">
-              <CosmicIcon glyph="warning" size={14} className="mt-0.5 shrink-0 text-sf-amber" />
-              <span>{item.conflictNote}</span>
+            <div className="flex items-start justify-between gap-2 rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-text">
+              <div className="flex min-w-0 items-start gap-2">
+                <CosmicIcon glyph="warning" size={14} className="mt-0.5 shrink-0 text-sf-amber" />
+                <span>{item.conflictNote}</span>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onClearConflictNote(item)}
+                className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-amber transition-colors hover:bg-sf-elevated"
+              >
+                清除冲突标
+              </button>
             </div>
           ) : null}
 
@@ -552,7 +888,7 @@ const BacklogRow = memo(function BacklogRow({
 
           {/* Detail CTA bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <SpacefoldButton
                 variant="primary"
                 size="xs"
@@ -572,6 +908,26 @@ const BacklogRow = memo(function BacklogRow({
                   加入今日安排
                 </SpacefoldButton>
               ) : null}
+              {!isDone ? (
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="checkMark"
+                  disabled={busy}
+                  onClick={() => void onMarkItemDone(item)}
+                >
+                  标记已解决
+                </SpacefoldButton>
+              ) : (
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void onReopenItem(item)}
+                >
+                  重新打开
+                </SpacefoldButton>
+              )}
             </div>
 
             {confirmingDelete ? (
@@ -613,17 +969,26 @@ const BacklogRow = memo(function BacklogRow({
 });
 
 export const MaintenanceBacklogPane = memo(function MaintenanceBacklogPane({
+  projectId,
   items,
   totalProjectItemsCount,
   todayDate,
   statusFilter,
+  sortMode,
   hasActiveFilter,
   busyKeys,
+  onChangeSortMode,
   onClearFilters,
+  onCreateItem,
   onAddToToday,
   onIgnoreItem,
   onConfirmSuspectedFixed,
+  onBatchConfirmSuspectedFixed,
+  onMarkItemDone,
+  onReopenItem,
+  onClearConflictNote,
   onUpdateStandupLine,
+  onUpdateItemDetails,
   onUpdateNotes,
   onDeleteItem,
   onOpenRepoFile,
@@ -632,33 +997,270 @@ export const MaintenanceBacklogPane = memo(function MaintenanceBacklogPane({
   onOpenImportModal,
 }: MaintenanceBacklogPaneProps): ReactElement {
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState<boolean>(false);
+  const [newTitle, setNewTitle] = useState<string>('');
+  const [newStandupLine, setNewStandupLine] = useState<string>('');
+  const [newSummary, setNewSummary] = useState<string>('');
+  const [newFiles, setNewFiles] = useState<string>('');
+  const [newPriority, setNewPriority] = useState<MaintenancePriority>('P1');
+  const [newCategory, setNewCategory] = useState<MaintenanceCategory>('feature');
+  const [newEffort, setNewEffort] = useState<MaintenanceEffort>('M');
+  const [newAddToToday, setNewAddToToday] = useState<boolean>(false);
+
+  const creatingItem = busyKeys.has('create:item');
+  const batchBusy = busyKeys.has('batch:suspected_fixed');
 
   const handleToggleExpand = useCallback((itemId: string): void => {
     setExpandedItemId((prev) => (prev === itemId ? null : itemId));
   }, []);
+
+  const handleCreateSubmit = useCallback(
+    async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+      event.preventDefault();
+      const trimmedTitle = newTitle.trim();
+      if (!trimmedTitle || creatingItem) return;
+      const created = await onCreateItem({
+        projectId,
+        title: trimmedTitle,
+        standupLine: newStandupLine.trim() || undefined,
+        summary: newSummary.trim(),
+        category: newCategory,
+        priority: newPriority,
+        effort: newEffort,
+        status: newAddToToday ? 'today' : 'backlog',
+        todayDate: newAddToToday ? todayDate : null,
+        files: parseFilePathsInput(newFiles),
+        sourceKind: 'manual',
+      });
+      if (created) {
+        setNewTitle('');
+        setNewStandupLine('');
+        setNewSummary('');
+        setNewFiles('');
+        setNewAddToToday(false);
+        setCreateOpen(false);
+      }
+    },
+    [
+      creatingItem,
+      newAddToToday,
+      newCategory,
+      newEffort,
+      newFiles,
+      newPriority,
+      newStandupLine,
+      newSummary,
+      newTitle,
+      onCreateItem,
+      projectId,
+      todayDate,
+    ],
+  );
 
   return (
     <section
       aria-label="发现池 Backlog"
       className="flex min-w-0 flex-[62] flex-col overflow-hidden border-r border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)]"
     >
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--sf-border-subtle)] px-5 py-2.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-5 py-2.5">
         <div className="flex items-center gap-2">
           <h2 className="text-xs font-semibold tracking-tight text-sf-text">发现池 · Backlog</h2>
           <span className="rounded-full bg-sf-recessed px-2 py-0.5 text-[10.5px] font-medium text-sf-muted sf-tabular">
             {items.length}
           </span>
         </div>
-        {hasActiveFilter ? (
-          <button
-            type="button"
-            onClick={onClearFilters}
-            className="text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {statusFilter === 'suspected_fixed' && items.length >= 2 ? (
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="checkMark"
+              loading={batchBusy}
+              onClick={() => void onBatchConfirmSuspectedFixed(items)}
+            >
+              全部确认已解决 ({items.length})
+            </SpacefoldButton>
+          ) : null}
+
+          <div
+            role="group"
+            aria-label="发现池排序"
+            className="flex items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed p-0.5 text-[10.5px]"
           >
-            重置筛选
-          </button>
-        ) : null}
+            <button
+              type="button"
+              aria-pressed={sortMode === 'priority'}
+              onClick={() => onChangeSortMode('priority')}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                sortMode === 'priority'
+                  ? 'bg-sf-elevated font-medium text-sf-text shadow-sm'
+                  : 'text-sf-muted hover:text-sf-text'
+              }`}
+            >
+              优先级
+            </button>
+            <button
+              type="button"
+              aria-pressed={sortMode === 'recent'}
+              onClick={() => onChangeSortMode('recent')}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                sortMode === 'recent'
+                  ? 'bg-sf-elevated font-medium text-sf-text shadow-sm'
+                  : 'text-sf-muted hover:text-sf-text'
+              }`}
+            >
+              最新
+            </button>
+          </div>
+
+          <SpacefoldButton
+            variant={createOpen ? 'primary' : 'secondary'}
+            size="xs"
+            icon="plus"
+            onClick={() => setCreateOpen((prev) => !prev)}
+          >
+            新建任务
+          </SpacefoldButton>
+
+          {hasActiveFilter ? (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+            >
+              重置筛选
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {/* Inline Backlog Create Form */}
+      {createOpen ? (
+        <form
+          onSubmit={(e) => void handleCreateSubmit(e)}
+          className="shrink-0 border-b border-[var(--sf-border)] bg-sf-elevated px-5 py-3 space-y-2.5"
+        >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              autoFocus
+              value={newTitle}
+              disabled={creatingItem}
+              onChange={(e) => setNewTitle(e.target.value)}
+              placeholder="技术标题（必填），如：修复大文件下载超时连接未释放"
+              aria-label="新建维护任务标题"
+              className="sf-input h-8 w-full rounded-lg px-2.5 text-xs"
+            />
+            <input
+              type="text"
+              value={newStandupLine}
+              disabled={creatingItem}
+              onChange={(e) => setNewStandupLine(e.target.value)}
+              placeholder="早会/产品口径（可选，15~30字无代码细节）"
+              aria-label="新建任务早会口径"
+              className="sf-input h-8 w-full rounded-lg px-2.5 text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <textarea
+              rows={2}
+              value={newSummary}
+              disabled={creatingItem}
+              onChange={(e) => setNewSummary(e.target.value)}
+              placeholder="背景说明 / 建议方案（可选，支持 Markdown）"
+              aria-label="新建任务说明"
+              className="sf-input w-full resize-y rounded-lg px-2.5 py-1.5 text-xs"
+            />
+            <textarea
+              rows={2}
+              value={newFiles}
+              disabled={creatingItem}
+              onChange={(e) => setNewFiles(e.target.value)}
+              placeholder="关联文件相对路径（可选，每行或逗号分隔）"
+              aria-label="新建任务关联文件"
+              className="sf-input w-full resize-y rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                aria-label="新建任务优先级"
+                value={newPriority}
+                disabled={creatingItem}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'P0' || v === 'P1' || v === 'P2') setNewPriority(v);
+                }}
+                className="sf-input h-7 rounded-lg px-2 text-[11px]"
+              >
+                <option value="P0">P0</option>
+                <option value="P1">P1</option>
+                <option value="P2">P2</option>
+              </select>
+              <select
+                aria-label="新建任务分类"
+                value={newCategory}
+                disabled={creatingItem}
+                onChange={(e) => {
+                  const matched = MAINTENANCE_CATEGORIES.find((c) => c.id === e.target.value);
+                  if (matched) setNewCategory(matched.id);
+                }}
+                className="sf-input h-7 rounded-lg px-2 text-[11px]"
+              >
+                {MAINTENANCE_CATEGORIES.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="新建任务工作量"
+                value={newEffort}
+                disabled={creatingItem}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'S' || v === 'M' || v === 'L') setNewEffort(v);
+                }}
+                className="sf-input h-7 rounded-lg px-2 text-[11px]"
+              >
+                <option value="S">S</option>
+                <option value="M">M</option>
+                <option value="L">L</option>
+              </select>
+              <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-sf-text">
+                <input
+                  type="checkbox"
+                  checked={newAddToToday}
+                  disabled={creatingItem}
+                  onChange={(e) => setNewAddToToday(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-current"
+                />
+                <span>同时加入今日</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                disabled={creatingItem}
+                onClick={() => setCreateOpen(false)}
+              >
+                取消
+              </SpacefoldButton>
+              <SpacefoldButton
+                type="submit"
+                variant="primary"
+                size="xs"
+                loading={creatingItem}
+                disabled={newTitle.trim().length === 0}
+              >
+                保存到发现池
+              </SpacefoldButton>
+            </div>
+          </div>
+        </form>
+      ) : null}
 
       <div className="flex-1 overflow-y-auto">
         {items.length === 0 ? (
@@ -722,7 +1324,11 @@ export const MaintenanceBacklogPane = memo(function MaintenanceBacklogPane({
                   onAddToToday={onAddToToday}
                   onIgnoreItem={onIgnoreItem}
                   onConfirmSuspectedFixed={onConfirmSuspectedFixed}
+                  onMarkItemDone={onMarkItemDone}
+                  onReopenItem={onReopenItem}
+                  onClearConflictNote={onClearConflictNote}
                   onUpdateStandupLine={onUpdateStandupLine}
+                  onUpdateItemDetails={onUpdateItemDetails}
                   onUpdateNotes={onUpdateNotes}
                   onDeleteItem={onDeleteItem}
                   onOpenRepoFile={onOpenRepoFile}

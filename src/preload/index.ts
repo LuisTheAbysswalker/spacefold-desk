@@ -63,10 +63,14 @@ import {
   type MacKeepAwakeInput,
   type MacPrivacyPane,
   type MacSystemStatusResult,
+  type MaintenanceBatchPatchItemsInput,
+  type MaintenanceBatchPatchResult,
   type MaintenanceCarryoverInput,
   type MaintenanceCarryoverResult,
   type MaintenanceCreateItemInput,
   type MaintenanceCreateProjectInput,
+  type MaintenanceExportJsonInput,
+  type MaintenanceExportJsonResult,
   type MaintenanceHandoffAcpInput,
   type MaintenanceHandoffAcpResult,
   type MaintenanceImportJsonInput,
@@ -76,6 +80,7 @@ import {
   type MaintenanceLinearKeyStatusResult,
   type MaintenanceLinearTeamsResult,
   type MaintenanceListSyncRunsInput,
+  type MaintenanceOpenApiStatusResult,
   type MaintenanceOpenRepoFileInput,
   type MaintenancePatchItemInput,
   type MaintenancePickRepoResult,
@@ -83,6 +88,7 @@ import {
   type MaintenancePushEvent,
   type MaintenanceReorderTodayInput,
   type MaintenanceSetLinearKeyInput,
+  type MaintenanceSetOpenApiEnabledInput,
   type MaintenanceSnapshotInput,
   type MaintenanceSnapshotResult,
   type MaintenanceStandupInput,
@@ -712,10 +718,16 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_FILE, projectId),
     importJsonText: (input: MaintenanceImportJsonInput): Promise<MaintenanceImportResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_TEXT, input),
+    exportJson: (input: MaintenanceExportJsonInput): Promise<MaintenanceExportJsonResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_EXPORT_JSON, input),
     createItem: (input: MaintenanceCreateItemInput): Promise<MaintenanceItemResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CREATE_ITEM, input),
     patchItem: (input: MaintenancePatchItemInput): Promise<MaintenanceItemResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_PATCH_ITEM, input),
+    batchPatchItems: (
+      input: MaintenanceBatchPatchItemsInput,
+    ): Promise<MaintenanceBatchPatchResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_BATCH_PATCH_ITEMS, input),
     deleteItem: (itemId: string): Promise<ActionResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_DELETE_ITEM, itemId),
     reorderToday: (input: MaintenanceReorderTodayInput): Promise<ActionResult> =>
@@ -732,6 +744,14 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LIST_SYNC_RUNS, input),
     getSyncProgress: (projectId: string): Promise<MaintenanceSyncProgressResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_SYNC_PROGRESS, projectId),
+    getOpenApiStatus: (): Promise<MaintenanceOpenApiStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_OPEN_API_STATUS),
+    setOpenApiEnabled: (
+      input: MaintenanceSetOpenApiEnabledInput,
+    ): Promise<MaintenanceOpenApiStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SET_OPEN_API_ENABLED, input),
+    rotateOpenApiToken: (): Promise<MaintenanceOpenApiStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_ROTATE_OPEN_API_TOKEN),
     getLinearKeyStatus: (): Promise<MaintenanceLinearKeyStatusResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_LINEAR_KEY_STATUS),
     setLinearKey: (

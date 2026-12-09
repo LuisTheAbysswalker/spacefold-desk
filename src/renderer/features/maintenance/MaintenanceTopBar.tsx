@@ -30,6 +30,7 @@ export interface MaintenanceTopBarProps {
   readonly syncing: boolean;
   readonly syncBusy: boolean;
   readonly syncProgress: MaintenanceSyncProgress | null;
+  readonly openApiRunning?: boolean;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectStatusFilter: (filter: BacklogStatusFilter) => void;
   readonly onSelectCategoryFilter: (category: MaintenanceCategory | null) => void;
@@ -39,6 +40,7 @@ export interface MaintenanceTopBarProps {
   readonly onCancelSync: () => void;
   readonly onOpenSyncProgress: () => void;
   readonly onOpenImportModal: () => void;
+  readonly onOpenOpenApiModal: () => void;
   readonly onOpenAddProjectModal: () => void;
   readonly onOpenSettingsModal: () => void;
 }
@@ -53,6 +55,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
   syncing,
   syncBusy,
   syncProgress,
+  openApiRunning = false,
   onSelectProject,
   onSelectStatusFilter,
   onSelectCategoryFilter,
@@ -62,6 +65,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
   onCancelSync,
   onOpenSyncProgress,
   onOpenImportModal,
+  onOpenOpenApiModal,
   onOpenAddProjectModal,
   onOpenSettingsModal,
 }: MaintenanceTopBarProps): ReactElement {
@@ -211,14 +215,35 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
             )
           ) : null}
           {selectedProject ? (
-            <SpacefoldButton
-              variant="secondary"
-              size="xs"
-              icon="fileUpload"
-              onClick={onOpenImportModal}
-            >
-              导入清单
-            </SpacefoldButton>
+            <>
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="fileUpload"
+                title="增量导入本地 JSON 文件或粘贴 Agent 输出（支持语义去重与预览）"
+                onClick={onOpenImportModal}
+              >
+                导入清单
+              </SpacefoldButton>
+              <button
+                type="button"
+                onClick={onOpenOpenApiModal}
+                title={
+                  openApiRunning
+                    ? '本机开放接口与 MCP 运行中，点击查看 Antigravity 直连配置'
+                    : '配置本机开放接口与 MCP，方便从 Antigravity 一键同步发现的问题'
+                }
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-2.5 text-[11.5px] font-medium text-sf-text transition-colors hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft whitespace-nowrap"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    openApiRunning ? 'bg-sf-emerald' : 'bg-sf-muted/60'
+                  }`}
+                />
+                <span>开放接口</span>
+              </button>
+            </>
           ) : null}
           <SpacefoldButton
             variant="secondary"

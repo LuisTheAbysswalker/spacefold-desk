@@ -607,7 +607,7 @@ function sharesFileOrSameDir(aFiles: readonly string[], bFiles: readonly string[
   return false;
 }
 
-function isSemanticDuplicate(
+export function isSemanticDuplicate(
   candTitle: string,
   candFiles: readonly string[],
   refTitle: string,

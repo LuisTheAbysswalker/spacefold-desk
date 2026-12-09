@@ -13,6 +13,7 @@ import {
   MaintenanceDeepAuditLensSchema,
   MaintenanceEffortSchema,
   MaintenanceItemStatusSchema,
+  MaintenancePatchItemBodySchema,
   MaintenancePatchItemInputSchema,
   MaintenancePrioritySchema,
   MaintenanceResolutionHintSchema,
@@ -31,9 +32,14 @@ import {
   type MaintenanceCreateProjectInput,
   type MaintenanceDeepAuditLens,
   type MaintenanceEffort,
+  type MaintenanceImportDedupMode,
+  type MaintenanceImportPreviewItem,
+  type MaintenanceImportResult,
+  type MaintenanceImportSkippedItem,
   type MaintenanceItem,
   type MaintenanceItemStatus,
   type MaintenanceMobileSnapshot,
+  type MaintenancePatchItemBody,
   type MaintenancePatchItemInput,
   type MaintenancePriority,
   type MaintenanceProject,
@@ -51,6 +57,7 @@ import {
   type MaintenanceUpdateProjectInput,
   type ProjectSummary,
 } from '../../../shared/maintenance-types';
+import { isSemanticDuplicate } from './audit-intelligence';
 
 export const MAINTENANCE_DB_FILENAME = 'maintenance-board.sqlite';
 export const MAX_SYNC_RUNS_PER_PROJECT = 200;
@@ -192,46 +199,101 @@ const MaxOrderRowSchema = z.object({
   max_order: z.number().nullable(),
 });
 
-const RawImportItemSchema = z.object({
-  title: z.string().trim().min(1).max(240),
-  summary: z.string().max(4000).optional(),
-  description: z.string().max(4000).optional(),
-  standupLine: z.string().max(500).optional(),
-  standup: z.string().max(500).optional(),
-  category: z.string().optional(),
-  priority: z.string().optional(),
-  effort: z.string().optional(),
-  status: z.string().optional(),
-  files: z.union([z.array(z.string()), z.string()]).optional(),
-  tags: z.array(z.string()).optional(),
-  fingerprint: z.string().trim().min(1).max(128).optional(),
-  externalIssueKey: z.string().trim().max(64).nullable().optional(),
-  externalIssueUrl: z.string().trim().max(2048).nullable().optional(),
-  // Optional backward-compatible fields normalized into generic externalIssue* fields
-  linearIssueKey: z.string().trim().max(64).nullable().optional(),
-  linearIssueUrl: z.string().trim().max(2048).nullable().optional(),
-  linearUrl: z.string().trim().max(2048).nullable().optional(),
-  prUrl: z.string().trim().max(2048).nullable().optional(),
-  notes: z.string().max(4000).nullable().optional(),
-  sourceKind: z.string().optional(),
+const RawImportItemSchema = z
+  .object({
+    title: z.string().trim().min(1).max(240).optional(),
+    name: z.string().trim().min(1).max(240).optional(),
+    summary: z.string().max(4000).optional(),
+    description: z.string().max(4000).optional(),
+    detail: z.string().max(4000).optional(),
+    standupLine: z.string().max(500).optional(),
+    standup: z.string().max(500).optional(),
+    standup_line: z.string().max(500).optional(),
+    category: z.string().optional(),
+    priority: z.string().optional(),
+    effort: z.string().optional(),
+    status: z.string().optional(),
+    files: z.union([z.array(z.string()), z.string()]).optional(),
+    file: z.union([z.array(z.string()), z.string()]).optional(),
+    paths: z.union([z.array(z.string()), z.string()]).optional(),
+    tags: z.array(z.string()).optional(),
+    fingerprint: z.string().trim().min(1).max(128).optional(),
+    externalIssueKey: z.string().trim().max(64).nullable().optional(),
+    issueKey: z.string().trim().max(64).nullable().optional(),
+    externalIssueUrl: z.string().trim().max(2048).nullable().optional(),
+    issueUrl: z.string().trim().max(2048).nullable().optional(),
+    // Optional backward-compatible fields normalized into generic externalIssue* fields
+    linearIssueKey: z.string().trim().max(64).nullable().optional(),
+    linearIssueUrl: z.string().trim().max(2048).nullable().optional(),
+    linearUrl: z.string().trim().max(2048).nullable().optional(),
+    prUrl: z.string().trim().max(2048).nullable().optional(),
+    pr_url: z.string().trim().max(2048).nullable().optional(),
+    notes: z.string().max(4000).nullable().optional(),
+    sourceKind: z.string().optional(),
+  })
+  .refine(
+    (item) => (item.title ?? item.name ?? '').trim().length > 0,
+    '每条任务必须包含非空 title（或 name）字段',
+  );
+
+type RawImportItem = z.infer<typeof RawImportItemSchema>;
+
+const RawImportProjectMetaSchema = z.object({
+  trackerType: MaintenanceTrackerTypeSchema.optional(),
+  trackerTeamKey: z.string().trim().max(32).nullable().optional(),
+  linearTeamKey: z.string().trim().max(32).nullable().optional(),
 });
 
-const RawImportEnvelopeSchema = z.union([
-  z.array(RawImportItemSchema),
-  z.object({
-    items: z.array(RawImportItemSchema),
+const MAX_IMPORT_ITEMS = 500;
+
+const RawImportEnvelopeObjectSchema = z
+  .object({
+    items: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    findings: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    issues: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    item: RawImportItemSchema.optional(),
     trackerType: MaintenanceTrackerTypeSchema.optional(),
     trackerTeamKey: z.string().trim().max(32).nullable().optional(),
     linearTeamKey: z.string().trim().max(32).nullable().optional(),
-    project: z
-      .object({
-        trackerType: MaintenanceTrackerTypeSchema.optional(),
-        trackerTeamKey: z.string().trim().max(32).nullable().optional(),
-        linearTeamKey: z.string().trim().max(32).nullable().optional(),
-      })
-      .optional(),
-  }),
+    project: RawImportProjectMetaSchema.optional(),
+  })
+  .refine(
+    (env) =>
+      env.items !== undefined ||
+      env.findings !== undefined ||
+      env.issues !== undefined ||
+      env.item !== undefined,
+    '请提供任务数组、单条任务对象或 { items / findings / issues: [...] }',
+  );
+
+const RawImportEnvelopeSchema = z.union([
+  z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务'),
+  RawImportEnvelopeObjectSchema,
+  RawImportItemSchema,
 ]);
+
+export interface ImportJsonItemsOptions {
+  readonly dedupMode?: MaintenanceImportDedupMode;
+  readonly dryRun?: boolean;
+  readonly addToToday?: boolean;
+  readonly defaultSourceKind?: MaintenanceSourceKind;
+}
+
+export interface ProjectSelector {
+  readonly projectId?: string | null;
+  readonly projectSlug?: string | null;
+  readonly repoPath?: string | null;
+  readonly projectName?: string | null;
+}
+
+function unwrapMarkdownJsonFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenceMatch = /^```(?:json|jsonc)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+  if (fenceMatch && fenceMatch[1]) {
+    return fenceMatch[1].trim();
+  }
+  return trimmed;
+}
 
 export interface SyncedFindingCandidate {
   readonly title: string;
@@ -535,31 +597,111 @@ function normalizeHttpUrl(raw: string | null | undefined): string | null {
 function normalizeImportCategory(raw: string | undefined): MaintenanceCategory {
   const cleaned = raw?.trim().toLowerCase() ?? '';
   const parsed = MaintenanceCategorySchema.safeParse(cleaned);
-  return parsed.success ? parsed.data : 'feature';
+  if (parsed.success) return parsed.data;
+  switch (cleaned) {
+    case 'defect':
+    case 'fix':
+    case 'bugs':
+      return 'bug';
+    case 'sec':
+    case 'auth':
+    case 'authz':
+    case 'vulnerability':
+      return 'security';
+    case 'perf':
+    case 'latency':
+    case 'speed':
+      return 'performance';
+    case 'stability':
+    case 'resilience':
+    case 'ops':
+    case 'infra':
+    case 'observability':
+      return 'reliability';
+    case 'refactor':
+    case 'arch':
+    case 'architecture':
+    case 'debt':
+    case 'tech_debt':
+    case 'cleanup':
+      return 'structure';
+    case 'billing':
+    case 'finops':
+    case 'quota':
+      return 'cost';
+    case 'feat':
+    case 'ux':
+    case 'ui':
+    case 'enhancement':
+    case 'product':
+    default:
+      return 'feature';
+  }
 }
 
 function normalizeImportPriority(raw: string | undefined): MaintenancePriority {
   const cleaned = raw?.trim().toUpperCase() ?? '';
   const parsed = MaintenancePrioritySchema.safeParse(cleaned);
-  return parsed.success ? parsed.data : 'P1';
+  if (parsed.success) return parsed.data;
+  switch (cleaned) {
+    case 'CRITICAL':
+    case 'URGENT':
+    case 'BLOCKER':
+    case 'SEV0':
+    case 'SEV1':
+      return 'P0';
+    case 'HIGH':
+    case 'SEV2':
+      return 'P1';
+    case 'MEDIUM':
+    case 'MED':
+    case 'NORMAL':
+    case 'LOW':
+    case 'MINOR':
+    case 'P3':
+      return 'P2';
+    default:
+      return 'P1';
+  }
 }
 
 function normalizeImportEffort(raw: string | undefined): MaintenanceEffort {
   const cleaned = raw?.trim().toUpperCase() ?? '';
   const parsed = MaintenanceEffortSchema.safeParse(cleaned);
-  return parsed.success ? parsed.data : 'M';
+  if (parsed.success) return parsed.data;
+  switch (cleaned) {
+    case 'XS':
+    case 'SMALL':
+    case 'LOW':
+    case 'QUICK':
+      return 'S';
+    case 'LARGE':
+    case 'LG':
+    case 'XL':
+    case 'HIGH':
+    case 'BIG':
+      return 'L';
+    default:
+      return 'M';
+  }
 }
 
-function normalizeImportStatus(raw: string | undefined): MaintenanceItemStatus {
+function normalizeImportStatus(
+  raw: string | undefined,
+  fallback: MaintenanceItemStatus = 'backlog',
+): MaintenanceItemStatus {
   const cleaned = raw?.trim().toLowerCase() ?? '';
   const parsed = MaintenanceItemStatusSchema.safeParse(cleaned);
-  return parsed.success ? parsed.data : 'backlog';
+  return parsed.success ? parsed.data : fallback;
 }
 
-function normalizeImportSourceKind(raw: string | undefined): MaintenanceSourceKind {
+function normalizeImportSourceKind(
+  raw: string | undefined,
+  fallback: MaintenanceSourceKind = 'seed',
+): MaintenanceSourceKind {
   const cleaned = raw?.trim().toLowerCase() ?? '';
   const parsed = MaintenanceSourceKindSchema.safeParse(cleaned);
-  return parsed.success ? parsed.data : 'seed';
+  return parsed.success ? parsed.data : fallback;
 }
 
 function normalizeFileList(raw: readonly string[] | string | undefined): string[] {
@@ -765,6 +907,12 @@ export class MaintenanceStore {
 
       CREATE INDEX IF NOT EXISTS idx_maintenance_sync_runs_project_started
         ON maintenance_sync_runs(project_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS maintenance_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Idempotent column migration for existing databases created before multi-slot schedules
@@ -907,6 +1055,87 @@ export class MaintenanceStore {
       return null;
     }
     return rowToProject(parsed.data);
+  }
+
+  getSetting(key: string): string | null {
+    this.assertOpen();
+    const row = this.db
+      .prepare('SELECT value FROM maintenance_settings WHERE key = ?')
+      .get(key);
+    if (!row || typeof row !== 'object' || !('value' in row) || typeof row.value !== 'string') {
+      return null;
+    }
+    return row.value;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.assertOpen();
+    const now = this.nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO maintenance_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `)
+      .run(key, value, now);
+  }
+
+  /**
+   * Resolves a registered project flexibly by projectId, projectSlug, repoPath (exact or
+   * subdirectory inside a project's repoPath, choosing the longest matching prefix), or projectName.
+   */
+  resolveProjectBySelector(selector: ProjectSelector): MaintenanceProject | null {
+    this.assertOpen();
+    const id = selector.projectId?.trim();
+    if (id) {
+      return this.getProjectById(id);
+    }
+
+    const rows = this.db.prepare('SELECT * FROM maintenance_projects ORDER BY created_at ASC').all();
+    const projects: MaintenanceProject[] = [];
+    for (const raw of rows) {
+      const parsed = ProjectRowSchema.safeParse(raw);
+      if (parsed.success) {
+        projects.push(rowToProject(parsed.data));
+      }
+    }
+    if (projects.length === 0) return null;
+
+    const slug = selector.projectSlug?.trim().toLowerCase();
+    if (slug) {
+      return projects.find((p) => p.slug.toLowerCase() === slug) ?? null;
+    }
+
+    const rawRepoPath = selector.repoPath?.trim();
+    if (rawRepoPath) {
+      const normalizeDir = (p: string): string => {
+        const unix = p.replace(/\\/g, '/').replace(/\/+$/, '');
+        return unix.length === 0 ? '/' : unix;
+      };
+      const target = normalizeDir(rawRepoPath);
+      let bestMatch: MaintenanceProject | null = null;
+      let bestLen = -1;
+      for (const proj of projects) {
+        const root = normalizeDir(proj.repoPath);
+        if (target === root || (root !== '/' && target.startsWith(`${root}/`))) {
+          if (root.length > bestLen) {
+            bestLen = root.length;
+            bestMatch = proj;
+          }
+        }
+      }
+      if (bestMatch) return bestMatch;
+    }
+
+    const name = selector.projectName?.trim().toLowerCase();
+    if (name) {
+      const exactMatches = projects.filter((p) => p.name.toLowerCase() === name);
+      if (exactMatches.length === 1) {
+        return exactMatches[0] ?? null;
+      }
+    }
+
+    return null;
   }
 
   getProjectSummaryById(
@@ -1392,189 +1621,220 @@ export class MaintenanceStore {
     const input = MaintenancePatchItemInputSchema.parse(rawInput);
     const now = this.nowIso();
     const todayDateDefault = this.getTodayDate();
+    return this.runInTransaction(() => this.patchItemInActiveTx(input, now, todayDateDefault));
+  }
 
+  batchPatchItems(
+    itemIds: readonly string[],
+    rawPatch: MaintenancePatchItemBody,
+  ): { readonly updatedCount: number; readonly items: MaintenanceItem[] } {
+    this.assertOpen();
+    const patch = MaintenancePatchItemBodySchema.parse(rawPatch);
+    const uniqueIds = Array.from(
+      new Set(itemIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    ).slice(0, 200);
+    if (uniqueIds.length === 0) {
+      return { updatedCount: 0, items: [] };
+    }
+    const now = this.nowIso();
+    const todayDateDefault = this.getTodayDate();
     return this.runInTransaction(() => {
-      const existing = this.getItemById(input.id);
-      if (!existing) {
-        return null;
-      }
-
-      const nextStatus: MaintenanceItemStatus = input.status ?? existing.status;
-      const nextTitle = input.title ?? existing.title;
-      const nextSummary = input.summary ?? existing.summary;
-      const nextStandupLine =
-        input.standupLine !== undefined
-          ? input.standupLine.trim() || nextTitle
-          : existing.standupLine;
-      const nextCategory = input.category ?? existing.category;
-      const nextPriority = input.priority ?? existing.priority;
-      const nextEffort = input.effort ?? existing.effort;
-
-      let nextTodayDate: string | null =
-        input.todayDate !== undefined ? input.todayDate : existing.todayDate;
-      let nextTodayOrder: number =
-        input.todayOrder !== undefined ? input.todayOrder : existing.todayOrder;
-
-      if (nextStatus === 'today' || nextStatus === 'in_progress') {
-        if (nextTodayDate === null) {
-          nextTodayDate = todayDateDefault;
-        }
-        if (
-          input.todayOrder === undefined &&
-          (existing.todayDate !== nextTodayDate ||
-            existing.status === 'backlog' ||
-            existing.status === 'ignored')
-        ) {
-          nextTodayOrder = this.getNextTodayOrder(existing.projectId, nextTodayDate);
-        }
-      } else if (nextStatus === 'backlog' || nextStatus === 'ignored') {
-        if (input.todayDate === undefined) {
-          nextTodayDate = null;
-        }
-        if (input.todayOrder === undefined) {
-          nextTodayOrder = 0;
+      const updatedItems: MaintenanceItem[] = [];
+      for (const id of uniqueIds) {
+        const updated = this.patchItemInActiveTx({ id, ...patch }, now, todayDateDefault);
+        if (updated) {
+          updatedItems.push(updated);
         }
       }
+      return { updatedCount: updatedItems.length, items: updatedItems };
+    });
+  }
 
-      let nextResolutionHint: MaintenanceResolutionHint =
-        input.resolutionHint !== undefined ? input.resolutionHint : existing.resolutionHint;
-      let nextResolutionCommit: string | null =
-        input.resolutionCommit !== undefined ? input.resolutionCommit : existing.resolutionCommit;
-      let nextResolutionNote: string | null =
-        input.resolutionNote !== undefined ? input.resolutionNote : existing.resolutionNote;
+  private patchItemInActiveTx(
+    input: z.output<typeof MaintenancePatchItemInputSchema>,
+    now: string,
+    todayDateDefault: string,
+  ): MaintenanceItem | null {
+    const existing = this.getItemById(input.id);
+    if (!existing) {
+      return null;
+    }
 
-      const isExplicitDismissal =
-        existing.resolutionHint === 'suspected_fixed' &&
-        input.resolutionHint === null &&
-        nextStatus !== 'done' &&
-        nextStatus !== 'ignored';
+    const nextStatus: MaintenanceItemStatus = input.status ?? existing.status;
+    const nextTitle = input.title ?? existing.title;
+    const nextSummary = input.summary ?? existing.summary;
+    const nextStandupLine =
+      input.standupLine !== undefined
+        ? input.standupLine.trim() || nextTitle
+        : existing.standupLine;
+    const nextCategory = input.category ?? existing.category;
+    const nextPriority = input.priority ?? existing.priority;
+    const nextEffort = input.effort ?? existing.effort;
 
-      const existingDismissalRow = z
-        .object({
-          dismissed_resolution_commit: z.string().nullable().optional(),
-          dismissed_at_head: z.string().nullable().optional(),
-        })
-        .parse(
-          this.db
-            .prepare(
-              'SELECT dismissed_resolution_commit, dismissed_at_head FROM maintenance_items WHERE id = ?',
-            )
-            .get(existing.id),
-        );
-      let nextDismissedCommit: string | null =
-        existingDismissalRow.dismissed_resolution_commit ?? null;
-      let nextDismissedAtHead: string | null = existingDismissalRow.dismissed_at_head ?? null;
+    let nextTodayDate: string | null =
+      input.todayDate !== undefined ? input.todayDate : existing.todayDate;
+    let nextTodayOrder: number =
+      input.todayOrder !== undefined ? input.todayOrder : existing.todayOrder;
 
-      if (isExplicitDismissal) {
-        if (existing.resolutionCommit) {
-          nextDismissedCommit = existing.resolutionCommit;
-        }
-        const projectForDismiss = this.getProjectById(existing.projectId);
-        if (projectForDismiss?.lastSyncedCommit) {
-          nextDismissedAtHead = projectForDismiss.lastSyncedCommit;
-        }
-      } else if (input.resolutionHint === 'suspected_fixed') {
-        nextDismissedCommit = null;
-        nextDismissedAtHead = null;
+    if (nextStatus === 'today' || nextStatus === 'in_progress') {
+      if (nextTodayDate === null) {
+        nextTodayDate = todayDateDefault;
       }
-
-      if (nextResolutionHint === null && input.resolutionHint === null) {
-        if (input.resolutionCommit === undefined) nextResolutionCommit = null;
-        if (input.resolutionNote === undefined) nextResolutionNote = null;
+      if (
+        input.todayOrder === undefined &&
+        (existing.todayDate !== nextTodayDate ||
+          existing.status === 'backlog' ||
+          existing.status === 'ignored')
+      ) {
+        nextTodayOrder = this.getNextTodayOrder(existing.projectId, nextTodayDate);
       }
-
-      let nextCompletedAt: string | null = existing.completedAt;
-      if (nextStatus === 'done') {
-        if (existing.status !== 'done' || !existing.completedAt) {
-          nextCompletedAt = now;
-        }
-        if (input.resolutionHint === undefined) {
-          nextResolutionHint = null;
-        }
-      } else if (existing.status === 'done') {
-        nextCompletedAt = null;
+    } else if (nextStatus === 'backlog' || nextStatus === 'ignored') {
+      if (input.todayDate === undefined) {
+        nextTodayDate = null;
       }
+      if (input.todayOrder === undefined) {
+        nextTodayOrder = 0;
+      }
+    }
 
-      const nextFiles =
-        input.files !== undefined ? normalizeFileList(input.files) : existing.files;
-      const nextTags = input.tags !== undefined ? normalizeTagList(input.tags) : existing.tags;
-      const nextExternalIssueKey =
-        input.externalIssueKey !== undefined ? input.externalIssueKey : existing.externalIssueKey;
-      const nextExternalIssueUrl =
-        input.externalIssueUrl !== undefined ? input.externalIssueUrl : existing.externalIssueUrl;
-      const nextConflictNote =
-        input.conflictNote !== undefined ? input.conflictNote : existing.conflictNote;
-      const nextPrUrl = input.prUrl !== undefined ? input.prUrl : existing.prUrl;
-      const nextNotes = input.notes !== undefined ? input.notes : existing.notes;
+    let nextResolutionHint: MaintenanceResolutionHint =
+      input.resolutionHint !== undefined ? input.resolutionHint : existing.resolutionHint;
+    let nextResolutionCommit: string | null =
+      input.resolutionCommit !== undefined ? input.resolutionCommit : existing.resolutionCommit;
+    let nextResolutionNote: string | null =
+      input.resolutionNote !== undefined ? input.resolutionNote : existing.resolutionNote;
 
-      // Enforce single-active `in_progress` invariant per (project_id, today_date)
-      if (nextStatus === 'in_progress' && nextTodayDate !== null) {
+    const isExplicitDismissal =
+      existing.resolutionHint === 'suspected_fixed' &&
+      input.resolutionHint === null &&
+      nextStatus !== 'done' &&
+      nextStatus !== 'ignored';
+
+    const existingDismissalRow = z
+      .object({
+        dismissed_resolution_commit: z.string().nullable().optional(),
+        dismissed_at_head: z.string().nullable().optional(),
+      })
+      .parse(
         this.db
-          .prepare(`
-            UPDATE maintenance_items
-            SET status = 'today', updated_at = ?
-            WHERE project_id = ? AND today_date = ? AND status = 'in_progress' AND id <> ?
-          `)
-          .run(now, existing.projectId, nextTodayDate, existing.id);
-      }
+          .prepare(
+            'SELECT dismissed_resolution_commit, dismissed_at_head FROM maintenance_items WHERE id = ?',
+          )
+          .get(existing.id),
+      );
+    let nextDismissedCommit: string | null =
+      existingDismissalRow.dismissed_resolution_commit ?? null;
+    let nextDismissedAtHead: string | null = existingDismissalRow.dismissed_at_head ?? null;
 
+    if (isExplicitDismissal) {
+      if (existing.resolutionCommit) {
+        nextDismissedCommit = existing.resolutionCommit;
+      }
+      const projectForDismiss = this.getProjectById(existing.projectId);
+      if (projectForDismiss?.lastSyncedCommit) {
+        nextDismissedAtHead = projectForDismiss.lastSyncedCommit;
+      }
+    } else if (input.resolutionHint === 'suspected_fixed') {
+      nextDismissedCommit = null;
+      nextDismissedAtHead = null;
+    }
+
+    if (nextResolutionHint === null && input.resolutionHint === null) {
+      if (input.resolutionCommit === undefined) nextResolutionCommit = null;
+      if (input.resolutionNote === undefined) nextResolutionNote = null;
+    }
+
+    let nextCompletedAt: string | null = existing.completedAt;
+    if (nextStatus === 'done') {
+      if (existing.status !== 'done' || !existing.completedAt) {
+        nextCompletedAt = now;
+      }
+      if (input.resolutionHint === undefined) {
+        nextResolutionHint = null;
+      }
+    } else if (existing.status === 'done') {
+      nextCompletedAt = null;
+    }
+
+    const nextFiles =
+      input.files !== undefined ? normalizeFileList(input.files) : existing.files;
+    const nextTags = input.tags !== undefined ? normalizeTagList(input.tags) : existing.tags;
+    const nextExternalIssueKey =
+      input.externalIssueKey !== undefined ? input.externalIssueKey : existing.externalIssueKey;
+    const nextExternalIssueUrl =
+      input.externalIssueUrl !== undefined ? input.externalIssueUrl : existing.externalIssueUrl;
+    const nextConflictNote =
+      input.conflictNote !== undefined ? input.conflictNote : existing.conflictNote;
+    const nextPrUrl = input.prUrl !== undefined ? input.prUrl : existing.prUrl;
+    const nextNotes = input.notes !== undefined ? input.notes : existing.notes;
+
+    // Enforce single-active `in_progress` invariant per (project_id, today_date)
+    if (nextStatus === 'in_progress' && nextTodayDate !== null) {
       this.db
         .prepare(`
           UPDATE maintenance_items
-          SET title = ?,
-              summary = ?,
-              standup_line = ?,
-              category = ?,
-              priority = ?,
-              effort = ?,
-              status = ?,
-              resolution_hint = ?,
-              resolution_commit = ?,
-              resolution_note = ?,
-              dismissed_resolution_commit = ?,
-              dismissed_at_head = ?,
-              today_date = ?,
-              today_order = ?,
-              files_json = ?,
-              tags_json = ?,
-              external_issue_key = ?,
-              external_issue_url = ?,
-              conflict_note = ?,
-              pr_url = ?,
-              notes = ?,
-              updated_at = ?,
-              completed_at = ?
-          WHERE id = ?
+          SET status = 'today', updated_at = ?
+          WHERE project_id = ? AND today_date = ? AND status = 'in_progress' AND id <> ?
         `)
-        .run(
-          nextTitle,
-          nextSummary,
-          nextStandupLine,
-          nextCategory,
-          nextPriority,
-          nextEffort,
-          nextStatus,
-          nextResolutionHint,
-          nextResolutionCommit,
-          nextResolutionNote,
-          nextDismissedCommit,
-          nextDismissedAtHead,
-          nextTodayDate,
-          nextTodayOrder,
-          JSON.stringify(nextFiles),
-          JSON.stringify(nextTags),
-          nextExternalIssueKey,
-          nextExternalIssueUrl,
-          nextConflictNote,
-          nextPrUrl,
-          nextNotes,
-          now,
-          nextCompletedAt,
-          existing.id,
-        );
+        .run(now, existing.projectId, nextTodayDate, existing.id);
+    }
 
-      return this.getItemById(existing.id);
-    });
+    this.db
+      .prepare(`
+        UPDATE maintenance_items
+        SET title = ?,
+            summary = ?,
+            standup_line = ?,
+            category = ?,
+            priority = ?,
+            effort = ?,
+            status = ?,
+            resolution_hint = ?,
+            resolution_commit = ?,
+            resolution_note = ?,
+            dismissed_resolution_commit = ?,
+            dismissed_at_head = ?,
+            today_date = ?,
+            today_order = ?,
+            files_json = ?,
+            tags_json = ?,
+            external_issue_key = ?,
+            external_issue_url = ?,
+            conflict_note = ?,
+            pr_url = ?,
+            notes = ?,
+            updated_at = ?,
+            completed_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        nextTitle,
+        nextSummary,
+        nextStandupLine,
+        nextCategory,
+        nextPriority,
+        nextEffort,
+        nextStatus,
+        nextResolutionHint,
+        nextResolutionCommit,
+        nextResolutionNote,
+        nextDismissedCommit,
+        nextDismissedAtHead,
+        nextTodayDate,
+        nextTodayOrder,
+        JSON.stringify(nextFiles),
+        JSON.stringify(nextTags),
+        nextExternalIssueKey,
+        nextExternalIssueUrl,
+        nextConflictNote,
+        nextPrUrl,
+        nextNotes,
+        now,
+        nextCompletedAt,
+        existing.id,
+      );
+
+    return this.getItemById(existing.id);
   }
 
   deleteItem(itemId: string): { readonly deleted: boolean; readonly projectId: string | null } {
@@ -1666,28 +1926,24 @@ export class MaintenanceStore {
   }
 
   // -------------------------------------------------------------------------
-  // Generic JSON Import (with optional backward-compatible Linear key normalization)
+  // Generic Incremental JSON Import & Export (with Semantic Dedup & Dry-Run)
   // -------------------------------------------------------------------------
 
   importJsonItems(
     projectId: string,
     rawJson: string,
-  ): {
-    readonly ok: true;
-    readonly projectId: string;
-    readonly added: number;
-    readonly updated: number;
-    readonly skipped: number;
-  } | { readonly ok: false; readonly message: string } {
+    options: ImportJsonItemsOptions = {},
+  ): MaintenanceImportResult {
     this.assertOpen();
     const project = this.getProjectById(projectId);
     if (!project) {
       return { ok: false, message: '目标项目不存在' };
     }
 
+    const cleanedJson = unwrapMarkdownJsonFence(rawJson);
     let parsedJson: unknown;
     try {
-      parsedJson = JSON.parse(rawJson);
+      parsedJson = JSON.parse(cleanedJson);
     } catch {
       return { ok: false, message: 'JSON 格式解析失败，请检查语法是否正确' };
     }
@@ -1696,34 +1952,78 @@ export class MaintenanceStore {
     if (!validated.success) {
       return {
         ok: false,
-        message: `JSON 结构无效：${validated.error.issues[0]?.message ?? '请提供任务数组或 { items: [...] }'}`,
+        message: `JSON 结构无效：${validated.error.issues[0]?.message ?? '请提供任务数组、单条任务对象或 { items: [...] }'}`,
       };
     }
 
-    const rawItems = Array.isArray(validated.data) ? validated.data : validated.data.items;
-    const envelopeTrackerTeamKey = Array.isArray(validated.data)
-      ? null
-      : (validated.data.trackerTeamKey ??
-          validated.data.linearTeamKey ??
-          validated.data.project?.trackerTeamKey ??
-          validated.data.project?.linearTeamKey ??
-          null);
-    const envelopeTrackerType: MaintenanceTrackerType | undefined = Array.isArray(validated.data)
-      ? undefined
-      : (validated.data.trackerType ??
-          validated.data.project?.trackerType ??
-          (validated.data.linearTeamKey || validated.data.project?.linearTeamKey
-            ? 'linear'
-            : undefined));
+    let rawItems: RawImportItem[];
+    let envelopeTrackerTeamKey: string | null = null;
+    let envelopeTrackerType: MaintenanceTrackerType | undefined;
 
+    if (Array.isArray(validated.data)) {
+      rawItems = validated.data;
+    } else if (
+      'items' in validated.data ||
+      'findings' in validated.data ||
+      'issues' in validated.data ||
+      'item' in validated.data
+    ) {
+      const env = validated.data as z.infer<typeof RawImportEnvelopeObjectSchema>;
+      rawItems =
+        env.items ??
+        env.findings ??
+        env.issues ??
+        (env.item ? [env.item] : []);
+      envelopeTrackerTeamKey =
+        env.trackerTeamKey ??
+        env.linearTeamKey ??
+        env.project?.trackerTeamKey ??
+        env.project?.linearTeamKey ??
+        null;
+      envelopeTrackerType =
+        env.trackerType ??
+        env.project?.trackerType ??
+        (env.linearTeamKey || env.project?.linearTeamKey ? 'linear' : undefined);
+    } else {
+      rawItems = [validated.data as RawImportItem];
+    }
+
+    return this.ingestNormalizedItems(project, rawItems, {
+      ...options,
+      envelopeTrackerTeamKey,
+      envelopeTrackerType,
+    });
+  }
+
+  private ingestNormalizedItems(
+    project: MaintenanceProject,
+    rawItems: readonly RawImportItem[],
+    options: ImportJsonItemsOptions & {
+      readonly envelopeTrackerTeamKey?: string | null;
+      readonly envelopeTrackerType?: MaintenanceTrackerType;
+    },
+  ): MaintenanceImportResult {
+    const projectId = project.id;
+    const dedupMode: MaintenanceImportDedupMode = options.dedupMode ?? 'semantic';
+    const dryRun = options.dryRun === true;
+    const addToToday = options.addToToday === true;
+    const defaultSourceKind: MaintenanceSourceKind = options.defaultSourceKind ?? 'seed';
     const now = this.nowIso();
     const todayDate = this.getTodayDate();
 
-    const stats = this.runInTransaction(() => {
-      // Optional backward-compatible project metadata normalization when project has no tracker set
+    const execute = (): {
+      readonly added: number;
+      readonly updated: number;
+      readonly skipped: number;
+      readonly addedItems: MaintenanceItem[];
+      readonly updatedItems: MaintenanceItem[];
+      readonly skippedItems: MaintenanceImportSkippedItem[];
+      readonly previewItems: MaintenanceImportPreviewItem[];
+    } => {
       if (
-        envelopeTrackerTeamKey &&
-        envelopeTrackerTeamKey.trim().length > 0 &&
+        !dryRun &&
+        options.envelopeTrackerTeamKey &&
+        options.envelopeTrackerTeamKey.trim().length > 0 &&
         project.trackerType === 'none' &&
         project.trackerTeamKey === null
       ) {
@@ -1733,144 +2033,265 @@ export class MaintenanceStore {
             SET tracker_type = ?, tracker_team_key = ?, updated_at = ?
             WHERE id = ?
           `)
-          .run(envelopeTrackerType ?? 'linear', envelopeTrackerTeamKey.trim(), now, projectId);
+          .run(
+            options.envelopeTrackerType ?? 'linear',
+            options.envelopeTrackerTeamKey.trim(),
+            now,
+            projectId,
+          );
       }
 
-      const selectByFingerprintStmt = this.db.prepare(
-        'SELECT * FROM maintenance_items WHERE project_id = ? AND fingerprint = ?',
-      );
-      const updateExistingStmt = this.db.prepare(`
-        UPDATE maintenance_items
-        SET title = ?,
-            summary = ?,
-            standup_line = ?,
-            category = ?,
-            priority = ?,
-            effort = ?,
-            files_json = ?,
-            tags_json = ?,
-            external_issue_key = COALESCE(?, external_issue_key),
-            external_issue_url = COALESCE(?, external_issue_url),
-            pr_url = COALESCE(?, pr_url),
-            notes = COALESCE(notes, ?),
-            updated_at = ?
-        WHERE id = ?
-      `);
-      const demoteInProgressStmt = this.db.prepare(`
-        UPDATE maintenance_items
-        SET status = 'today', updated_at = ?
-        WHERE project_id = ? AND today_date = ? AND status = 'in_progress'
-      `);
-      const insertItemStmt = this.db.prepare(`
-        INSERT INTO maintenance_items (
-          id, project_id, fingerprint, title, summary, standup_line,
-          category, priority, effort, status,
-          resolution_hint, resolution_commit, resolution_note,
-          today_date, today_order, files_json, tags_json,
-          external_issue_key, external_issue_url, conflict_note, pr_url,
-          source_kind, notes, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-      `);
+      const existingItems = this.listItems({ projectId });
+      const existingByFingerprint = new Map<string, MaintenanceItem>();
+      for (const item of existingItems) {
+        existingByFingerprint.set(item.fingerprint, item);
+      }
+      const batchAccepted: Array<{
+        readonly fingerprint: string;
+        readonly title: string;
+        readonly files: readonly string[];
+      }> = [];
+
+      const updateExistingStmt = dryRun
+        ? null
+        : this.db.prepare(`
+            UPDATE maintenance_items
+            SET title = ?,
+                summary = ?,
+                standup_line = ?,
+                category = ?,
+                priority = ?,
+                effort = ?,
+                files_json = ?,
+                tags_json = ?,
+                external_issue_key = COALESCE(?, external_issue_key),
+                external_issue_url = COALESCE(?, external_issue_url),
+                pr_url = COALESCE(?, pr_url),
+                notes = COALESCE(notes, ?),
+                updated_at = ?
+            WHERE id = ?
+          `);
+      const demoteInProgressStmt = dryRun
+        ? null
+        : this.db.prepare(`
+            UPDATE maintenance_items
+            SET status = 'today', updated_at = ?
+            WHERE project_id = ? AND today_date = ? AND status = 'in_progress'
+          `);
+      const insertItemStmt = dryRun
+        ? null
+        : this.db.prepare(`
+            INSERT INTO maintenance_items (
+              id, project_id, fingerprint, title, summary, standup_line,
+              category, priority, effort, status,
+              resolution_hint, resolution_commit, resolution_note,
+              today_date, today_order, files_json, tags_json,
+              external_issue_key, external_issue_url, conflict_note, pr_url,
+              source_kind, notes, created_at, updated_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+          `);
 
       let added = 0;
       let updated = 0;
       let skipped = 0;
+      const addedItems: MaintenanceItem[] = [];
+      const updatedItems: MaintenanceItem[] = [];
+      const skippedItems: MaintenanceImportSkippedItem[] = [];
+      const previewItems: MaintenanceImportPreviewItem[] = [];
 
       for (const raw of rawItems) {
-        const files = normalizeFileList(raw.files);
+        const files = normalizeFileList(raw.files ?? raw.file ?? raw.paths);
         const tags = normalizeTagList(raw.tags);
-        const title = raw.title.trim();
-        const summary = (raw.summary ?? raw.description ?? '').trim();
-        const standupLine = (raw.standupLine ?? raw.standup ?? title).trim().slice(0, 500);
+        const title = (raw.title ?? raw.name ?? '').trim().slice(0, 240);
+        if (title.length === 0) {
+          skipped += 1;
+          skippedItems.push({ title: '(空标题)', reason: 'invalid' });
+          continue;
+        }
+        const summary = (raw.summary ?? raw.description ?? raw.detail ?? '').trim().slice(0, 4000);
+        const explicitStandup = (raw.standupLine ?? raw.standup ?? raw.standup_line ?? '').trim();
+        const standupLine = (explicitStandup || title).slice(0, 500);
         const category = normalizeImportCategory(raw.category);
         const priority = normalizeImportPriority(raw.priority);
         const effort = normalizeImportEffort(raw.effort);
-        const requestedStatus = normalizeImportStatus(raw.status);
-        const sourceKind = normalizeImportSourceKind(raw.sourceKind);
+        const defaultStatus: MaintenanceItemStatus = addToToday ? 'today' : 'backlog';
+        const requestedStatus = normalizeImportStatus(raw.status, defaultStatus);
+        const sourceKind = normalizeImportSourceKind(raw.sourceKind, defaultSourceKind);
         const externalIssueKey =
-          (raw.externalIssueKey ?? raw.linearIssueKey ?? null)?.trim() || null;
+          (raw.externalIssueKey ?? raw.issueKey ?? raw.linearIssueKey ?? null)?.trim() || null;
         const externalIssueUrl = normalizeHttpUrl(
-          raw.externalIssueUrl ?? raw.linearIssueUrl ?? raw.linearUrl ?? null,
+          raw.externalIssueUrl ?? raw.issueUrl ?? raw.linearIssueUrl ?? raw.linearUrl ?? null,
         );
-        const prUrl = normalizeHttpUrl(raw.prUrl ?? null);
+        const prUrl = normalizeHttpUrl(raw.prUrl ?? raw.pr_url ?? null);
         const notes = raw.notes?.trim() || null;
         const fingerprint = raw.fingerprint ?? computeItemFingerprint(title, files);
 
-        const existingRaw = selectByFingerprintStmt.get(projectId, fingerprint);
-
-        if (existingRaw) {
-          const parsedExisting = ItemRowSchema.safeParse(existingRaw);
-          if (!parsedExisting.success) {
-            warnInvalidDbRow('item', parsedExisting.error);
-            skipped += 1;
-            continue;
-          }
-          const existing = rowToItem(parsedExisting.data);
+        // 1. Exact fingerprint match against existing project items
+        const existing = existingByFingerprint.get(fingerprint);
+        if (existing) {
           if (PROTECTED_IMPORT_STATUSES.has(existing.status)) {
             skipped += 1;
+            skippedItems.push({
+              title,
+              reason: 'protected_status',
+              matchedItemId: existing.id,
+              matchedTitle: existing.title,
+              matchedStatus: existing.status,
+            });
             continue;
           }
 
-          updateExistingStmt.run(
+          // Preserve user-customized standupLine unless incoming explicitly provides a new one
+          const existingUncustomized =
+            existing.standupLine.trim().length === 0 ||
+            existing.standupLine.trim() === existing.title.trim();
+          const nextStandupLine =
+            explicitStandup.length > 0
+              ? explicitStandup.slice(0, 500)
+              : existingUncustomized
+                ? standupLine
+                : existing.standupLine;
+
+          if (!dryRun && updateExistingStmt) {
+            updateExistingStmt.run(
+              title,
+              summary || existing.summary,
+              nextStandupLine,
+              category,
+              priority,
+              effort,
+              JSON.stringify(files.length > 0 ? files : existing.files),
+              JSON.stringify(tags.length > 0 ? tags : existing.tags),
+              externalIssueKey,
+              externalIssueUrl,
+              prUrl,
+              notes,
+              now,
+              existing.id,
+            );
+            const refreshed = this.getItemById(existing.id);
+            if (refreshed) {
+              existingByFingerprint.set(fingerprint, refreshed);
+              updatedItems.push(refreshed);
+            }
+          }
+          previewItems.push({
             title,
-            summary || existing.summary,
-            standupLine || existing.standupLine,
-            category,
+            standupLine: nextStandupLine,
             priority,
+            category,
             effort,
-            JSON.stringify(files.length > 0 ? files : existing.files),
-            JSON.stringify(tags.length > 0 ? tags : existing.tags),
-            externalIssueKey,
-            externalIssueUrl,
-            prUrl,
-            notes,
-            now,
-            existing.id,
-          );
+            action: 'update',
+          });
           updated += 1;
           continue;
         }
 
-        const id = `item_${randomUUID().slice(0, 12)}`;
-        const isToday = requestedStatus === 'today' || requestedStatus === 'in_progress';
-        const resolvedTodayDate = isToday ? todayDate : null;
-        const resolvedOrder =
-          resolvedTodayDate !== null ? this.getNextTodayOrder(projectId, resolvedTodayDate) : 0;
-        const completedAt = requestedStatus === 'done' ? now : null;
-
-        if (requestedStatus === 'in_progress' && resolvedTodayDate !== null) {
-          demoteInProgressStmt.run(now, projectId, resolvedTodayDate);
+        // 2. Duplicate within the same incoming batch (exact fingerprint or semantic)
+        const batchDup = batchAccepted.find(
+          (prev) =>
+            prev.fingerprint === fingerprint ||
+            (dedupMode === 'semantic' &&
+              isSemanticDuplicate(title, files, prev.title, prev.files)),
+        );
+        if (batchDup) {
+          skipped += 1;
+          skippedItems.push({
+            title,
+            reason: 'batch_duplicate',
+            matchedTitle: batchDup.title,
+          });
+          continue;
         }
 
-        insertItemStmt.run(
-          id,
-          projectId,
-          fingerprint,
+        // 3. Semantic deduplication against all existing project items (active + done + ignored)
+        if (dedupMode === 'semantic') {
+          const semanticMatch = existingItems.find((item) =>
+            isSemanticDuplicate(title, files, item.title, item.files),
+          );
+          if (semanticMatch) {
+            skipped += 1;
+            skippedItems.push({
+              title,
+              reason: PROTECTED_IMPORT_STATUSES.has(semanticMatch.status)
+                ? 'protected_status'
+                : 'semantic_duplicate',
+              matchedItemId: semanticMatch.id,
+              matchedTitle: semanticMatch.title,
+              matchedStatus: semanticMatch.status,
+            });
+            continue;
+          }
+        }
+
+        batchAccepted.push({ fingerprint, title, files });
+        previewItems.push({
           title,
-          summary,
           standupLine,
-          category,
           priority,
+          category,
           effort,
-          requestedStatus,
-          resolvedTodayDate,
-          resolvedOrder,
-          JSON.stringify(files),
-          JSON.stringify(tags),
-          externalIssueKey,
-          externalIssueUrl,
-          prUrl,
-          sourceKind,
-          notes,
-          now,
-          now,
-          completedAt,
-        );
+          action: 'add',
+        });
+
+        if (!dryRun && insertItemStmt) {
+          const id = `item_${randomUUID().slice(0, 12)}`;
+          const isToday = requestedStatus === 'today' || requestedStatus === 'in_progress';
+          const resolvedTodayDate = isToday ? todayDate : null;
+          const resolvedOrder =
+            resolvedTodayDate !== null ? this.getNextTodayOrder(projectId, resolvedTodayDate) : 0;
+          const completedAt = requestedStatus === 'done' ? now : null;
+
+          if (requestedStatus === 'in_progress' && resolvedTodayDate !== null && demoteInProgressStmt) {
+            demoteInProgressStmt.run(now, projectId, resolvedTodayDate);
+          }
+
+          insertItemStmt.run(
+            id,
+            projectId,
+            fingerprint,
+            title,
+            summary,
+            standupLine,
+            category,
+            priority,
+            effort,
+            requestedStatus,
+            resolvedTodayDate,
+            resolvedOrder,
+            JSON.stringify(files),
+            JSON.stringify(tags),
+            externalIssueKey,
+            externalIssueUrl,
+            prUrl,
+            sourceKind,
+            notes,
+            now,
+            now,
+            completedAt,
+          );
+          const created = this.getItemById(id);
+          if (created) {
+            existingByFingerprint.set(fingerprint, created);
+            existingItems.push(created);
+            addedItems.push(created);
+          }
+        }
         added += 1;
       }
 
-      return { added, updated, skipped };
-    });
+      return {
+        added,
+        updated,
+        skipped,
+        addedItems,
+        updatedItems,
+        skippedItems,
+        previewItems,
+      };
+    };
+
+    const stats = dryRun ? execute() : this.runInTransaction(execute);
 
     return {
       ok: true,
@@ -1878,6 +2299,65 @@ export class MaintenanceStore {
       added: stats.added,
       updated: stats.updated,
       skipped: stats.skipped,
+      dryRun,
+      addedItems: stats.addedItems,
+      updatedItems: stats.updatedItems,
+      skippedItems: stats.skippedItems,
+      previewItems: stats.previewItems,
+    };
+  }
+
+  exportProjectItemsJson(
+    projectId: string,
+    includeClosed: boolean = false,
+  ):
+    | { readonly ok: true; readonly projectId: string; readonly json: string; readonly itemCount: number }
+    | { readonly ok: false; readonly message: string } {
+    this.assertOpen();
+    const project = this.getProjectById(projectId);
+    if (!project) {
+      return { ok: false, message: '目标项目不存在' };
+    }
+    const allItems = this.listItems({ projectId });
+    const filtered = includeClosed
+      ? allItems
+      : allItems.filter((item) => item.status !== 'done' && item.status !== 'ignored');
+
+    // Exclude local filesystem repoPath so exported JSON stays portable and privacy-safe
+    const payload = {
+      version: 1,
+      exportedAt: this.nowIso(),
+      project: {
+        name: project.name,
+        slug: project.slug,
+        defaultBranch: project.defaultBranch,
+        trackerType: project.trackerType,
+        trackerTeamKey: project.trackerTeamKey,
+      },
+      items: filtered.map((item) => ({
+        title: item.title,
+        standupLine: item.standupLine,
+        summary: item.summary,
+        category: item.category,
+        priority: item.priority,
+        effort: item.effort,
+        status: item.status,
+        files: item.files,
+        tags: item.tags,
+        fingerprint: item.fingerprint,
+        externalIssueKey: item.externalIssueKey,
+        externalIssueUrl: item.externalIssueUrl,
+        prUrl: item.prUrl,
+        notes: item.notes,
+        sourceKind: item.sourceKind,
+      })),
+    };
+
+    return {
+      ok: true,
+      projectId,
+      json: `${JSON.stringify(payload, null, 2)}\n`,
+      itemCount: filtered.length,
     };
   }
 

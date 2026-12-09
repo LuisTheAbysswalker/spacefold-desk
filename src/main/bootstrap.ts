@@ -41,10 +41,12 @@ import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
 import {
   LinearOAuthService,
+  MaintenanceOpenApiServer,
   MaintenanceSecretStore,
   MaintenanceStore,
   MaintenanceSyncService,
   defaultMaintenanceDbPath,
+  resolveMaintenanceMcpBridgeScriptPath,
 } from './services/maintenance';
 import {
   isTailnetIpv4,
@@ -210,6 +212,7 @@ export class MainServiceContainer {
   maintenanceSecretStore: MaintenanceSecretStore | null = null;
   maintenanceLinearOAuth: LinearOAuthService | null = null;
   maintenanceSyncService: MaintenanceSyncService | null = null;
+  maintenanceOpenApiServer: MaintenanceOpenApiServer | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -427,6 +430,7 @@ export class MainServiceContainer {
   startMaintenanceScheduler(): void {
     if (this.disposed) return;
     this.maintenanceSyncService?.startScheduler();
+    void this.maintenanceOpenApiServer?.startIfEnabled().catch(() => undefined);
   }
 
   registerLocalImMediaProtocol(): void {
@@ -753,6 +757,21 @@ export class MainServiceContainer {
     });
     try {
       const store = new MaintenanceStore(defaultMaintenanceDbPath(this.userDataPath));
+      const notifyP0Discovered = (
+        project: { readonly name: string },
+        p0Items: readonly { readonly title: string }[],
+      ): void => {
+        if (isWithinDndWindow(this.configuredSlackDndStart, this.configuredSlackDndEnd)) {
+          return;
+        }
+        const firstTitle = p0Items[0]?.title ?? '';
+        const body =
+          p0Items.length === 1
+            ? `${project.name}: ${firstTitle}`
+            : `${project.name} 发现 ${p0Items.length} 条 P0 维护项：${firstTitle}`;
+        this.windowTray.showBridgeNotice('维护看板发现 P0 风险', body);
+      };
+
       const syncService = new MaintenanceSyncService({
         store,
         loadLinearApiKey: () =>
@@ -761,20 +780,24 @@ export class MainServiceContainer {
         onEvent: (event) => {
           this.emitMaintenanceEvent(event);
         },
-        onP0Discovered: (project, p0Items) => {
-          if (isWithinDndWindow(this.configuredSlackDndStart, this.configuredSlackDndEnd)) {
-            return;
-          }
-          const firstTitle = p0Items[0]?.title ?? '';
-          const body =
-            p0Items.length === 1
-              ? `${project.name}: ${firstTitle}`
-              : `${project.name} 发现 ${p0Items.length} 条 P0 维护项：${firstTitle}`;
-          this.windowTray.showBridgeNotice('维护看板发现 P0 风险', body);
-        },
+        onP0Discovered: notifyP0Discovered,
       });
       this.maintenanceStore = store;
       this.maintenanceSyncService = syncService;
+      this.maintenanceOpenApiServer = new MaintenanceOpenApiServer({
+        store,
+        syncService,
+        userDataPath: this.userDataPath,
+        safeStorage,
+        mcpBridgeScriptPath: resolveMaintenanceMcpBridgeScriptPath(
+          this.appRoot,
+          this.resourcesPath,
+        ),
+        onMutation: (event) => {
+          this.emitMaintenanceEvent(event);
+        },
+        onP0Discovered: notifyP0Discovered,
+      });
     } catch (err: unknown) {
       console.error(
         '[spacefold-desk] Failed to initialize Maintenance Board store:',
@@ -782,6 +805,7 @@ export class MainServiceContainer {
       );
       this.maintenanceStore = null;
       this.maintenanceSyncService = null;
+      this.maintenanceOpenApiServer = null;
     }
 
     const requireMaintStore = (): MaintenanceStore => {
@@ -940,6 +964,9 @@ export class MainServiceContainer {
     ];
     if (this.maintenanceSyncService) {
       drainTasks.push(this.maintenanceSyncService.disposeAndDrain(3_000));
+    }
+    if (this.maintenanceOpenApiServer) {
+      drainTasks.push(this.maintenanceOpenApiServer.dispose());
     }
     if (this.maintenanceSecretStore) {
       drainTasks.push(this.maintenanceSecretStore.drainWrites());

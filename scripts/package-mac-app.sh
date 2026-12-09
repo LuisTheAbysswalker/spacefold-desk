@@ -69,7 +69,8 @@ for required_file in \
   "${PROJECT_ROOT}/dist-electron/main.cjs" \
   "${PROJECT_ROOT}/dist-electron/preload.cjs" \
   "${PROJECT_ROOT}/dist-renderer/index.html" \
-  "${PROJECT_ROOT}/scripts/pty_helper.py"; do
+  "${PROJECT_ROOT}/scripts/pty_helper.py" \
+  "${PROJECT_ROOT}/scripts/maintenance-mcp-bridge.mjs"; do
   if [ ! -f "${required_file}" ]; then
     echo "[package-mac-app] ERROR: Missing required build artifact: ${required_file}" >&2
     exit 1
@@ -126,6 +127,8 @@ ditto "${PROJECT_ROOT}/resources/icons/trayTemplate.png" "${RESOURCES_DIR}/icons
 ditto "${PROJECT_ROOT}/resources/icons/trayTemplate@2x.png" "${RESOURCES_DIR}/icons/trayTemplate@2x.png"
 ditto "${PROJECT_ROOT}/scripts/pty_helper.py" "${RESOURCES_DIR}/scripts/pty_helper.py"
 chmod 755 "${RESOURCES_DIR}/scripts/pty_helper.py"
+ditto "${PROJECT_ROOT}/scripts/maintenance-mcp-bridge.mjs" "${RESOURCES_DIR}/scripts/maintenance-mcp-bridge.mjs"
+chmod 755 "${RESOURCES_DIR}/scripts/maintenance-mcp-bridge.mjs"
 
 # Minimal production manifest for Electron boot
 node -e '
@@ -166,6 +169,7 @@ const hashFile = (label, filePath) => {
 };
 hashFile("tailscaled", path.join(root, "resources/bin/spacefold-tailscaled"));
 hashFile("pty_helper", path.join(root, "scripts/pty_helper.py"));
+hashFile("maintenance_mcp_bridge", path.join(root, "scripts/maintenance-mcp-bridge.mjs"));
 hashFile("icon_icns", path.join(root, "resources/icons/SpacefoldDesk.icns"));
 hashFile("icon_png", path.join(root, "resources/icons/app-icon.png"));
 hashFile("tray_1x", path.join(root, "resources/icons/trayTemplate.png"));

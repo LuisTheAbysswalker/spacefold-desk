@@ -6,10 +6,21 @@ export {
   getLocalTodayDate,
   type CreateSyncRunInput,
   type FinishSyncRunInput,
+  type ImportJsonItemsOptions,
   type MaintenanceStoreOptions,
+  type ProjectSelector,
   type SyncedFindingCandidate,
   type UpsertSyncedFindingsResult,
 } from './store';
+export {
+  MaintenanceOpenApiServer,
+  defaultOpenApiDiscoveryPath,
+  isAllowedOpenApiHostHeader,
+  maskOpenApiToken,
+  resolveMaintenanceMcpBridgeScriptPath,
+  type MaintenanceOpenApiServerOptions,
+  type MaintenanceOpenApiSyncTriggerLike,
+} from './open-api-server';
 export {
   GitHubGhTrackerAdapter,
   LinearGraphqlTrackerAdapter,
@@ -40,6 +51,7 @@ export {
   buildRecentEvolutionSummary,
   buildRepoArchitectureContext,
   buildTrackedHistorySummary,
+  isSemanticDuplicate,
   readLocalRepoManifestExcerpts,
   verifyAndDeduplicateAiFindings,
   type AuditCommitLike,
