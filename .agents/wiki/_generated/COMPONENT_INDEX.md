@@ -1,13 +1,13 @@
 # 组件、变体与可复用能力索引（自动生成）
 
-> 解析引擎：`TypeScript Compiler AST v5.9.3` | 扫描源码文件数：`164`
+> 解析引擎：`TypeScript Compiler AST v5.9.3` | 扫描源码文件数：`179`
 > **防造轮子铁律**：新增组件或 Hook 前，必须先核对下表；优先通过新增 `variant / size / mode / slot` Props 扩展既有组件！
 
-## 1. UI 组件与变体清单（共 73 个，按被复用频次排序）
+## 1. UI 组件与变体清单（共 79 个，按被复用频次排序）
 
 | 组件名 | 引用次数 | 现有变体 / 关键枚举与插槽 Props | 其他 Props | 文件路径 |
 | :--- | :---: | :--- | :--- | :--- |
-| **ImMarkdownContent** | 7 | — | `text`, `onOpenUrl?`, `onOpenFileChip?`, `onCopyCode?`, `className?` | `src/renderer/features/im/im-markdown.tsx` |
+| **ImMarkdownContent** | 8 | — | `text`, `onOpenUrl?`, `onOpenFileChip?`, `onCopyCode?`, `className?` | `src/renderer/features/im/im-markdown.tsx` |
 | **AGENT_MASCOT_SRC** | 6 | — | — | `src/renderer/features/im/ImAvatar.tsx` |
 | **ImAvatar** | 6 | `size?: ImAvatarSize` | `chat?`, `topic?`, `forceMascot?`, `glyphOverride?`, `isRunning?`, `hasPendingApproval?` (+1) | `src/renderer/features/im/ImAvatar.tsx` |
 | **ImAttachmentGallery** | 5 | — | `api`, `imageAttachments`, `fileAttachments`, `imageCacheRef`, `onOpenLightbox` | `src/renderer/features/im/ImAttachmentGallery.tsx` |
@@ -17,8 +17,8 @@
 | **SlackMessageContent** | 4 | — | `text`, `onOpenUrl?`, `className?` | `src/renderer/features/slack/slack-mrkdwn.tsx` |
 | **SpacefoldOrb** | 4 | `size?: number`, `tone?: StatusTone` | `ambient?`, `armed?`, `inverted?`, `className?` | `src/renderer/components/ui/SpacefoldOrb.tsx` |
 | **StatusPill** | 4 | `tone?: StatusTone`, `size?: StatusPillSize` | `indicator?`, `className?`, `onClick?`, `title?`, `children` | `src/renderer/components/ui/StatusPill.tsx` |
+| **AgyModelEffortPicker** | 3 | `variant: 'popover' \| 'cards'`, `align?: 'left' \| 'right'` | `model`, `effort`, `disabled?`, `saving?`, `onChange`, `onOpenSettings?` | `src/renderer/features/slack/AgyModelEffortPicker.tsx` |
 | **SlackAvatar** | 3 | — | `name`, `avatarUrl?`, `sizeClass?`, `radiusClass?` | `src/renderer/features/slack/SlackAvatar.tsx` |
-| **AgyModelEffortPicker** | 2 | `variant: 'popover' \| 'cards'`, `align?: 'left' \| 'right'` | `model`, `effort`, `disabled?`, `saving?`, `onChange`, `onOpenSettings?` | `src/renderer/features/slack/AgyModelEffortPicker.tsx` |
 | **DevicesView** | 2 | — | `tailscaleState`, `daemonInfo`, `rustDeskStatus`, `preferences`, `activeTunnels`, `pingMap` (+20) | `src/renderer/features/devices/DevicesView.tsx` |
 | **GlassCard** | 2 | `variant?: GlassCardVariant`, `header?: ReactNode`, `footer?: ReactNode` | `padding?`, `className?`, `bodyClassName?`, `children` | `src/renderer/components/ui/GlassCard.tsx` |
 | **ImChatHeaderActions** | 2 | `chat: Pick<LocalImChat, 'mutedUntil' \| 'pinnedRank'>`, `entityLabel?: '会话' \| '频道'` | `onToggleMute`, `onTogglePin` | `src/renderer/features/im/ImChatHeaderActions.tsx` |
@@ -55,7 +55,13 @@
 | **ImRecoveryBanner** | 1 | `status: LocalImStatus \| null` | `isDisconnected`, `errorBanner`, `reconnecting`, `onReconnect`, `onOpenSettings?`, `onRetryHydrate` (+1) | `src/renderer/features/im/ImRecoveryBanner.tsx` |
 | **ImSlashPalette** | 1 | — | `commands`, `activeIndex`, `optionRefs`, `onSelect` | `src/renderer/features/im/ImSlashPalette.tsx` |
 | **ImTraceAccordion** | 1 | `variant?: 'compact' \| 'default'` | `steps`, `isStreaming`, `expanded`, `onToggle` | `src/renderer/features/im/ImTraceAccordion.tsx` |
-| **LocalImView** | 1 | — | `api`, `isActive?`, `focusTarget`, `onClearFocusTarget`, `onUnreadTotalChange?`, `onOpenSettings?` (+2) | `src/renderer/features/im/LocalImView.tsx` |
+| **LocalImView** | 1 | — | `api`, `isActive?`, `focusTarget`, `onClearFocusTarget`, `handoffRequest?`, `onClearHandoffRequest?` (+4) | `src/renderer/features/im/LocalImView.tsx` |
+| **MaintenanceBacklogPane** | 1 | — | `items`, `totalProjectItemsCount`, `todayDate`, `statusFilter`, `hasActiveFilter`, `busyKeys` (+10) | `src/renderer/features/maintenance/MaintenanceBacklogPane.tsx` |
+| **MaintenanceBoardView** | 1 | — | `api`, `isActive?`, `onHandoffToAi`, `onOpenExternalUrl`, `onNotify`, `onBadgeCountChange?` | `src/renderer/features/maintenance/MaintenanceBoardView.tsx` |
+| **MaintenanceImportModal** | 1 | — | `project`, `busy`, `onImportJsonFile`, `onImportJsonText`, `onClose` | `src/renderer/features/maintenance/MaintenanceModals.tsx` |
+| **MaintenanceProjectModal** | 1 | `mode: 'create' \| 'edit'` | `api`, `project`, `hasLinearApiKey`, `busy`, `linearKeyBusy`, `syncBusy` (+7) | `src/renderer/features/maintenance/MaintenanceModals.tsx` |
+| **MaintenanceTodayPane** | 1 | `onReorderToday: (itemId: string, direction: 'up' \| 'down') => Promise<boolean>`, `onCarryover: ( action: 'carryover' \| 'return_to_backlog', itemIds?: string[], ) => Promise<b…` | `projectId`, `todayDate`, `todayItems`, `carryoverItems`, `busyKeys`, `onToggleDone` (+5) | `src/renderer/features/maintenance/MaintenanceTodayPane.tsx` |
+| **MaintenanceTopBar** | 1 | — | `projects`, `selectedProject`, `statusFilter`, `categoryFilter`, `searchQuery`, `counts` (+11) | `src/renderer/features/maintenance/MaintenanceTopBar.tsx` |
 | **MobileBridgePopover** | 1 | — | `api`, `companionStatus`, `sendClipboardShortcut?`, `onRefreshCompanionStatus`, `onOpenCompanionSettings`, `onNotify` | `src/renderer/features/bridge/MobileBridgePopover.tsx` |
 | **MobileCompanionSettingsSection** | 1 | — | `mobileCompanionStatus?`, `sendClipboardShortcut?`, `macSystemStatus?`, `macSystemError?`, `busyKeepAwake?`, `busyWakeDisplay?` (+9) | `src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx` |
 | **NetworkSettingsSection** | 1 | `tailscaleState: TailscaleState \| { readonly status: 'loading' }` | `daemonInfo`, `refreshing`, `busyDaemonAction`, `onRefresh`, `onInstallEmbeddedDaemon`, `onUninstallEmbeddedDaemon` (+2) | `src/renderer/features/settings/sections/NetworkSettingsSection.tsx` |
@@ -81,11 +87,11 @@
 | **SlackInboxView** | 0 | — | `api`, `isActive?`, `listenerState`, `preferences?`, `slackEnvPath?`, `slackSyncHours?` (+12) | `src/renderer/features/slack/SlackInboxView.tsx` |
 | **TerminalWorkspace** | 0 | — | `api`, `sessions`, `activeSessionId`, `onlinePeers`, `preferences`, `isViewVisible` (+7) | `src/renderer/features/terminal/TerminalWorkspace.tsx` |
 
-## 2. 自定义 Hooks 索引（共 18 处）
+## 2. 自定义 Hooks 索引（共 19 处）
 
 | Hooks | 引用次数 | 文件路径 |
 | :--- | :---: | :--- |
-| `useDismissableLayer` | 7 | `src/renderer/lib/useDismissableLayer.ts` |
+| `useDismissableLayer` | 8 | `src/renderer/lib/useDismissableLayer.ts` |
 | `useChannelFeed` | 6 | `src/renderer/features/im/channels/useChannelFeed.ts` |
 | `useLocalStorageFlag` | 5 | `src/renderer/lib/useLocalStorageFlag.ts` |
 | `useSlackComposer` | 3 | `src/renderer/features/slack/hooks/useSlackComposer.ts` |
@@ -101,34 +107,37 @@
 | `useImViewActions` | 1 | `src/renderer/features/im/useImViewActions.ts` |
 | `useLocalImStore` | 1 | `src/renderer/features/im/useLocalImStore.ts` |
 | `useSmoothStreamText` | 1 | `src/renderer/features/im/useSmoothStreamText.ts` |
+| `useMaintenanceStore` | 1 | `src/renderer/features/maintenance/useMaintenanceStore.ts` |
 | `useSshSessions` | 1 | `src/renderer/hooks/useSshSessions.ts` |
 | `useSystemEngines` | 1 | `src/renderer/hooks/useSystemEngines.ts` |
 
-## 3. 高频共享模块与工具（共 56 处）
+## 3. 高频共享模块与工具（共 63 处）
 
 | 导出符号（前 6 项） | 引用次数 | 文件路径 |
 | :--- | :---: | :--- |
-| `ThemeModeSchema`, `PeerCustomConfigSchema`, `PortPresetSchema`, `AGY_EFFORT_OPTIONS`, `AGY_EFFORT_VALUES`, `AGY_MODEL_OPTIONS` (+162) | 84 | `src/shared/types.ts` |
-| `CosmicIcon`, `CosmicGlyph`, `CosmicIconProps`, `SpacefoldAmbientCanvas`, `ABYSS_VOID_FRAG_SHADER`, `SpacefoldAmbientCanvasProps` (+33) | 57 | `src/renderer/components/ui/index.ts` |
-| `getBridgeState`, `getErrorMessage`, `formatEngineLabel`, `formatRustDeskEngineLabel`, `resolveDeviceGlyph`, `getPeerDisplayName` (+3) | 34 | `src/renderer/lib/bridge.ts` |
+| `NavTabSchema`, `ThemeModeSchema`, `PeerCustomConfigSchema`, `PortPresetSchema`, `AGY_EFFORT_OPTIONS`, `AGY_EFFORT_VALUES` (+163) | 90 | `src/shared/types.ts` |
+| `CosmicIcon`, `CosmicGlyph`, `CosmicIconProps`, `SpacefoldAmbientCanvas`, `ABYSS_VOID_FRAG_SHADER`, `SpacefoldAmbientCanvasProps` (+33) | 64 | `src/renderer/components/ui/index.ts` |
+| `getBridgeState`, `getErrorMessage`, `formatEngineLabel`, `formatRustDeskEngineLabel`, `resolveDeviceGlyph`, `getPeerDisplayName` (+3) | 36 | `src/renderer/lib/bridge.ts` |
 | `assertNever` | 25 | `src/renderer/lib/exhaustive.ts` |
-| `IM_FOLDERS`, `IM_EFFORT_LABELS`, `IM_BACKEND_LABELS`, `chatScopeKey`, `isChatProtected`, `isChatMuted` (+22) | 20 | `src/renderer/features/im/im-ui-utils.ts` |
-| `DEFAULT_SLACK_ENV_DISPLAY_PATH`, `SLACK_SYNC_HOUR_OPTIONS`, `DEFAULT_SLACK_SYNC_HOURS`, `formatSlackSyncHoursLabel`, `AGY_EFFORT_VALUES`, `AGY_EFFORT_OPTIONS` (+7) | 12 | `src/shared/constants.ts` |
-| `IPC_CHANNELS` | 12 | `src/shared/ipc-channels.ts` |
-| `configureTrustedIpcOrigin`, `parseTrustedDevServerOrigin`, `isTrustedIpcUrl`, `assertTrustedIpcEvent`, `handleTrustedIpc` | 11 | `src/main/ipc/origin-guard.ts` |
+| `IM_FOLDERS`, `IM_EFFORT_LABELS`, `IM_BACKEND_LABELS`, `chatScopeKey`, `isChatProtected`, `isChatMuted` (+22) | 21 | `src/renderer/features/im/im-ui-utils.ts` |
+| `DEFAULT_SLACK_ENV_DISPLAY_PATH`, `SLACK_SYNC_HOUR_OPTIONS`, `DEFAULT_SLACK_SYNC_HOURS`, `formatSlackSyncHoursLabel`, `AGY_EFFORT_VALUES`, `AGY_EFFORT_OPTIONS` (+7) | 13 | `src/shared/constants.ts` |
+| `IPC_CHANNELS` | 13 | `src/shared/ipc-channels.ts` |
+| `configureTrustedIpcOrigin`, `parseTrustedDevServerOrigin`, `isTrustedIpcUrl`, `assertTrustedIpcEvent`, `handleTrustedIpc` | 12 | `src/main/ipc/origin-guard.ts` |
+| `MaintenanceTrackerTypeSchema`, `MaintenanceAiRunnerSchema`, `MaintenanceSyncStatusSchema`, `MaintenanceSyncModeSchema`, `MaintenanceCategorySchema`, `MaintenancePrioritySchema` (+38) | 12 | `src/shared/maintenance-types.ts` |
 | `SOURCE_FILTER_OPTIONS`, `EMPTY_CONTEXT_MESSAGES`, `EMPTY_REACTION_LIST`, `FILTER_TABS`, `DEFAULT_REACTION_OPTIONS`, `SNOOZE_OPTIONS` (+8) | 11 | `src/renderer/features/slack/slack-ui-utils.ts` |
 | `DEFAULT_SLACK_ENV_PATH`, `DEFAULT_SLACK_INBOX_DB_PATH`, `redactSlackTokens`, `parseDotEnv`, `isValidAppToken`, `isValidUserToken` (+4) | 10 | `src/main/slack/env.ts` |
 | `SLACK_EMOJI_MAP`, `CURATED_SLACK_REACTIONS`, `stripEmojiSkinTone`, `canonicalReactionKey`, `resolveSlackEmojiGlyph`, `formatReactionAccessibleLabel` | 9 | `src/shared/slack-emoji.ts` |
 | `isValidIpAddress`, `formatIpForUrl`, `isValidSshUsername`, `normalizeHttpPath`, `validateExternalUrl`, `shellSingleQuote` (+1) | 8 | `src/main/services/net-validation.ts` |
+| `BACKLOG_STATUS_FILTERS`, `MAINTENANCE_CATEGORIES`, `CATEGORY_LABEL_MAP`, `CATEGORY_TONE_MAP`, `PRIORITY_ORDER`, `EFFORT_LABELS` (+12) | 7 | `src/renderer/features/maintenance/maintenance-ui-utils.ts` |
 | `classifyAllowedSlackFileUrl`, `extractSlackFilesFromRaw`, `isSafeSlackFileUrl`, `STRICT_PREVIEW_IMAGE_MIMES`, `StoredSlackFileAttachmentSchema`, `toPublicSlackFileAttachment` (+51) | 6 | `src/main/slack/api/schemas.ts` |
 | `escapeRegex`, `buildDirectMentionRegex`, `inferChannelType`, `parseSlackTsToMicros`, `parseSlackTsToMs`, `buildDmScopeKey` (+4) | 6 | `src/main/slack/filter.ts` |
 | `needsTodoDisplayBackfill`, `parseSnoozeUntil`, `enrichSlackMentionLabelsLocally` | 6 | `src/main/slack/store.ts` |
 | `MAX_PREVIEW_FILE_BYTES`, `MAX_PREVIEW_REDIRECTS` | 5 | `src/main/slack/api/http-client.ts` |
+| `DEFAULT_AGY_ASSIST_MODEL`, `DEFAULT_AGY_ASSIST_EFFORT`, `DEFAULT_AGY_TIMEOUT_MS`, `MAX_AGY_CLI_BUFFER_BYTES`, `resolveAgyBinaryPath`, `buildSlackAssistPrompt` (+1) | 4 | `src/main/services/agy-assist.ts` |
 | `LOCAL_IM_MEDIA_PROTOCOL_SCHEME`, `createLocalImMediaProtocolHandler`, `isUnsafeInlineAttachmentMime`, `LocalImAttachmentDownloadResult`, `LocalImAttachmentStreamResult`, `LocalImNotificationPayload` | 4 | `src/main/services/local-im-bridge.ts` |
 | `EMPTY_MESSAGES`, `MAX_SEEN_MESSAGE_IDS`, `MAX_BUFFERED_PTS_EVENTS`, `MAX_INACTIVE_MESSAGE_SCOPES`, `MAX_PENDING_REACTIONS`, `pruneInactiveMessageScopes` (+28) | 4 | `src/renderer/features/im/im-pts-reducer.ts` |
 | `formatShortcutLabel`, `isEditableKeyboardTarget` | 4 | `src/renderer/lib/shortcuts.ts` |
 | `normalizeSafeSlackLinkUrl`, `applySlackFormatCommand`, `applySlackLinkInsert`, `handleSlackRichEnter`, `handleSlackRichPaste`, `normalizeToSlackMrkdwn` (+2) | 4 | `src/shared/slack-rich-text.ts` |
-| `DEFAULT_AGY_ASSIST_MODEL`, `DEFAULT_AGY_ASSIST_EFFORT`, `DEFAULT_AGY_TIMEOUT_MS`, `MAX_AGY_CLI_BUFFER_BYTES`, `resolveAgyBinaryPath`, `buildSlackAssistPrompt` (+1) | 3 | `src/main/services/agy-assist.ts` |
 | `DEFAULT_REQUEST_TIMEOUT_MS`, `DEFAULT_UPLOAD_TIMEOUT_MS`, `DEFAULT_CHANNEL_ACTION_TIMEOUT_MS`, `MAX_JSON_RESPONSE_BYTES`, `isUnsafeInlineAttachmentMime`, `isSafeMediaProtocolImageMime` (+4) | 3 | `src/main/services/local-im/http-transport.ts` |
 | `MAX_DROP_ITEMS`, `MAX_DROP_FILE_BYTES`, `MAX_DROP_TEXT_BYTES`, `detectDropMime`, `isImageMime`, `isLikelyHttpUrl` (+4) | 3 | `src/main/services/mobile-drop-store.ts` |
 | `BoundedTtlCache`, `buildPresetReactionOptions`, `buildSlackPermalink`, `CACHE_MAX_ENTRIES`, `CACHE_TTL_MS`, `classifyAllowedSlackFileUrl` (+37) | 3 | `src/main/slack/api.ts` |
@@ -140,7 +149,9 @@
 | `buildEnrichedNodeEnv`, `extractCrashSummary`, `isCommandMatchingProject`, `redactLauncherSecrets`, `resolveNode22Binary`, `validateLocalImProjectDir` (+4) | 2 | `src/main/services/local-im-launcher.ts` |
 | `PMSET_PATH`, `CAFFEINATE_PATH`, `PMSET_TIMEOUT_MS`, `CAFFEINATE_WAKE_TIMEOUT_MS`, `parsePmsetBatteryOutput` | 2 | `src/main/services/mac-power-control.ts` |
 | `MAC_WINDOW_JXA_TIMEOUT_MS`, `LIST_APPS_JXA_SCRIPT`, `LIST_WINDOW_TITLES_JXA_SCRIPT`, `FOCUS_APP_JXA_SCRIPT`, `APPLY_WINDOW_LAYOUT_JXA_SCRIPT` | 2 | `src/main/services/mac-window-control.ts` |
-| `isAllowedCompanionHostHeader`, `isTailnetIpv4`, `isLoopbackIp`, `resolveMacComputerName`, `LocalImBridgeLike` | 2 | `src/main/services/mobile-companion.ts` |
+| `MAINTENANCE_DB_FILENAME`, `defaultMaintenanceDbPath`, `getLocalTodayDate`, `computeItemFingerprint` | 2 | `src/main/services/maintenance/store.ts` |
+| `createTrackerAdapter` | 2 | `src/main/services/maintenance/tracker-adapters.ts` |
+| `isAllowedCompanionHostHeader`, `isTailnetIpv4`, `isLoopbackIp`, `resolveMacComputerName`, `LocalImBridgeLike`, `MobileCompanionMaintenanceServiceLike` | 2 | `src/main/services/mobile-companion.ts` |
 | `resolveResourceSubdir` | 2 | `src/main/services/resource-paths.ts` |
 | `MAX_ENVELOPE_DEDUP`, `STABILITY_RESET_MS`, `FAST_RECONNECT_MS`, `BASE_BACKOFF_MS`, `MAX_BACKOFF_MS`, `WAKE_CHECK_INTERVAL_MS` (+7) | 2 | `src/main/slack/listener.ts` |
 | `WINDOW_BG_DARK`, `WINDOW_BG_LIGHT`, `isWithinDndWindow`, `resolveWindowTheme` | 2 | `src/main/window-tray.ts` |
@@ -153,7 +164,10 @@
 | `defaultProbeNodeVersion`, `buildEnrichedNodeEnv`, `resolveNode22Binary` | 1 | `src/main/services/local-im/node-resolver.ts` |
 | `MANAGED_PID_FILENAME`, `DESK_LAUNCH_LOG_FILENAME`, `ManagedProcessRecordSchema`, `redactLauncherSecrets`, `defaultReadProcessCommand`, `defaultReadProcessStartTime` (+5) | 1 | `src/main/services/local-im/process-manager.ts` |
 | `validateLocalImProjectDir`, `buildProjectLaunchArgs` | 1 | `src/main/services/local-im/project-validator.ts` |
+| `MAINTENANCE_DB_FILENAME`, `MaintenanceStore`, `computeItemFingerprint`, `defaultMaintenanceDbPath`, `getLocalTodayDate`, `CreateSyncRunInput` (+27) | 1 | `src/main/services/maintenance/index.ts` |
+| `buildAiRunnerArgs`, `parseGitLogWithFiles`, `matchSuspectedFixedCommit`, `matchTrackerConflict`, `buildMaintenanceReviewPrompt`, `extractAiFindingsFromStdout` | 1 | `src/main/services/maintenance/sync-service.ts` |
 | `formatImSseEventPayload`, `handleMobileCompanionImRequest` | 1 | `src/main/services/mobile-companion-im-proxy.ts` |
+| `formatMaintenanceSseEventPayload`, `handleMobileCompanionMaintenanceRequest` | 1 | `src/main/services/mobile-companion-maintenance-proxy.ts` |
 | `MobileUpdateManifestSchema`, `defaultMobileUpdatesDir`, `readLatestMobileUpdate` | 1 | `src/main/services/mobile-update-store.ts` |
 | `EMBEDDED_SUPPORT_DIR`, `EMBEDDED_HOST_APP`, `EMBEDDED_SERVICE_LABEL`, `EMBEDDED_SERVER_LABEL`, `EMBEDDED_SERVICE_PLIST_PATH`, `EMBEDDED_SERVER_PLIST_PATH` (+14) | 1 | `src/main/services/rustdesk.ts` |
 | `SSH_OUTPUT_FLUSH_INTERVAL_MS`, `SSH_OUTPUT_MAX_BUFFER_BYTES`, `MAX_TUNNEL_STDERR_BYTES`, `appendBoundedStderr`, `resolvePtyHelperPath` | 1 | `src/main/services/ssh-pty.ts` |

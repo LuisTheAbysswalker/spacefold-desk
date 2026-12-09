@@ -1,13 +1,14 @@
 {
-  "generatedAt": "2026-12-08T12:25:42.493Z",
+  "generatedAt": "2026-12-09T04:25:09.233Z",
   "parser": "typescript-5.9.3",
-  "totalFiles": 164,
+  "totalFiles": 179,
   "importedBy": {
     "src/shared/ipc-channels.ts": [
       "src/main/bootstrap.ts",
       "src/main/ipc/desktop-updater.ts",
       "src/main/ipc/local-im-files.ts",
       "src/main/ipc/local-im.ts",
+      "src/main/ipc/maintenance.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -23,6 +24,7 @@
       "src/main/ipc/desktop-updater.ts",
       "src/main/ipc/local-im-files.ts",
       "src/main/ipc/local-im.ts",
+      "src/main/ipc/maintenance.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -35,6 +37,7 @@
       "src/main/services/desktop-updater.ts",
       "src/main/services/mac-power-control.ts",
       "src/main/services/mac-window-control.ts",
+      "src/main/services/maintenance/sync-service.ts",
       "src/main/services/mobile-companion-im-proxy.ts",
       "src/main/services/mobile-companion.ts",
       "src/main/services/mobile-drop-store.ts",
@@ -73,6 +76,9 @@
       "src/renderer/features/im/useImServiceLifecycle.ts",
       "src/renderer/features/im/useImViewActions.ts",
       "src/renderer/features/im/useLocalImStore.ts",
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx",
+      "src/renderer/features/maintenance/MaintenanceModals.tsx",
+      "src/renderer/features/maintenance/useMaintenanceStore.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
@@ -101,7 +107,8 @@
       "src/renderer/hooks/useSystemEngines.ts",
       "src/renderer/lib/bridge.ts",
       "src/renderer/lib/shortcuts.ts",
-      "src/renderer/lib/slack-doctor-cache.ts"
+      "src/renderer/lib/slack-doctor-cache.ts",
+      "src/shared/maintenance-types.ts"
     ],
     "src/main/services/agy-acp-bridge.ts": [
       "src/main/bootstrap.ts",
@@ -110,6 +117,7 @@
     "src/main/services/agy-assist.ts": [
       "src/main/bootstrap.ts",
       "src/main/services/agy-acp-bridge.ts",
+      "src/main/services/maintenance/sync-service.ts",
       "src/main/slack/inbox-service.ts"
     ],
     "src/main/services/agy-desktop-history.ts": [
@@ -137,6 +145,9 @@
       "src/main/bootstrap.ts",
       "src/main/services/mobile-companion.ts"
     ],
+    "src/main/services/maintenance/index.ts": [
+      "src/main/bootstrap.ts"
+    ],
     "src/main/services/mobile-companion.ts": [
       "src/main/bootstrap.ts",
       "src/main/services/desktop-updater.ts"
@@ -147,7 +158,8 @@
       "src/main/services/mobile-companion.ts"
     ],
     "src/main/services/preferences.ts": [
-      "src/main/bootstrap.ts"
+      "src/main/bootstrap.ts",
+      "src/main/services/maintenance/tracker-adapters.ts"
     ],
     "src/main/services/resource-paths.ts": [
       "src/main/bootstrap.ts",
@@ -198,6 +210,7 @@
       "src/main/ipc/desktop-updater.ts",
       "src/main/ipc/local-im-files.ts",
       "src/main/ipc/local-im.ts",
+      "src/main/ipc/maintenance.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -211,6 +224,9 @@
     "src/main/ipc/local-im.ts": [
       "src/main/index.ts"
     ],
+    "src/main/ipc/maintenance.ts": [
+      "src/main/index.ts"
+    ],
     "src/main/ipc/mobile-companion.ts": [
       "src/main/index.ts"
     ],
@@ -219,6 +235,7 @@
       "src/main/ipc/desktop-updater.ts",
       "src/main/ipc/local-im-files.ts",
       "src/main/ipc/local-im.ts",
+      "src/main/ipc/maintenance.ts",
       "src/main/ipc/mobile-companion.ts",
       "src/main/ipc/preferences.ts",
       "src/main/ipc/rustdesk.ts",
@@ -322,7 +339,35 @@
     "src/main/services/local-im/project-validator.ts": [
       "src/main/services/local-im-launcher.ts"
     ],
+    "src/main/services/maintenance/store.ts": [
+      "src/main/services/maintenance/index.ts",
+      "src/main/services/maintenance/sync-service.ts"
+    ],
+    "src/main/services/maintenance/tracker-adapters.ts": [
+      "src/main/services/maintenance/index.ts",
+      "src/main/services/maintenance/sync-service.ts"
+    ],
+    "src/main/services/maintenance/sync-service.ts": [
+      "src/main/services/maintenance/index.ts"
+    ],
+    "src/shared/maintenance-types.ts": [
+      "src/main/services/maintenance/store.ts",
+      "src/main/services/maintenance/sync-service.ts",
+      "src/main/services/maintenance/tracker-adapters.ts",
+      "src/main/services/mobile-companion-maintenance-proxy.ts",
+      "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx",
+      "src/renderer/features/maintenance/MaintenanceModals.tsx",
+      "src/renderer/features/maintenance/MaintenanceTodayPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceTopBar.tsx",
+      "src/renderer/features/maintenance/maintenance-ui-utils.ts",
+      "src/renderer/features/maintenance/useMaintenanceStore.ts",
+      "src/shared/types.ts"
+    ],
     "src/main/services/mobile-companion-im-proxy.ts": [
+      "src/main/services/mobile-companion.ts"
+    ],
+    "src/main/services/mobile-companion-maintenance-proxy.ts": [
       "src/main/services/mobile-companion.ts"
     ],
     "src/main/services/mobile-update-store.ts": [
@@ -389,6 +434,7 @@
     "src/shared/constants.ts": [
       "src/main/slack/listener.ts",
       "src/renderer/App.tsx",
+      "src/renderer/features/maintenance/maintenance-ui-utils.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/SlackSettingsSection.tsx",
       "src/renderer/features/slack/AgyModelEffortPicker.tsx",
@@ -437,6 +483,13 @@
       "src/renderer/features/im/useImServiceLifecycle.ts",
       "src/renderer/features/im/useImViewActions.ts",
       "src/renderer/features/im/useLocalImStore.ts",
+      "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx",
+      "src/renderer/features/maintenance/MaintenanceModals.tsx",
+      "src/renderer/features/maintenance/MaintenanceTodayPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceTopBar.tsx",
+      "src/renderer/features/maintenance/maintenance-ui-utils.ts",
+      "src/renderer/features/maintenance/useMaintenanceStore.ts",
       "src/renderer/features/settings/SettingsView.tsx",
       "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
@@ -472,6 +525,9 @@
     "src/renderer/features/im/LocalImView.tsx": [
       "src/renderer/App.tsx"
     ],
+    "src/renderer/features/maintenance/index.ts": [
+      "src/renderer/App.tsx"
+    ],
     "src/renderer/features/settings/SettingsView.tsx": [
       "src/renderer/App.tsx"
     ],
@@ -502,6 +558,8 @@
       "src/renderer/features/im/useImSearch.ts",
       "src/renderer/features/im/useImServiceLifecycle.ts",
       "src/renderer/features/im/useImViewActions.ts",
+      "src/renderer/features/maintenance/maintenance-ui-utils.ts",
+      "src/renderer/features/maintenance/useMaintenanceStore.ts",
       "src/renderer/features/settings/sections/GeneralSettingsSection.tsx",
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx",
       "src/renderer/features/settings/sections/NetworkSettingsSection.tsx",
@@ -625,6 +683,7 @@
       "src/renderer/features/im/ImComposer.tsx",
       "src/renderer/features/im/ImContextHeader.tsx",
       "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/maintenance/MaintenanceTodayPane.tsx",
       "src/renderer/features/slack/SlackReactionBar.tsx",
       "src/renderer/features/slack/SlackReplyComposer.tsx"
     ],
@@ -645,6 +704,7 @@
       "src/renderer/features/im/ImInteractiveCards.tsx",
       "src/renderer/features/im/ImMessageBubble.tsx",
       "src/renderer/features/im/ImMessageStream.tsx",
+      "src/renderer/features/im/LocalImView.tsx",
       "src/renderer/features/im/channels/ImAlertsChannel.tsx",
       "src/renderer/features/im/channels/ImBriefingChannel.tsx",
       "src/renderer/features/im/channels/ImCronChannel.tsx",
@@ -694,7 +754,8 @@
       "src/renderer/features/im/channels/ImBriefingChannel.tsx",
       "src/renderer/features/im/channels/ImIntelChannel.tsx",
       "src/renderer/features/im/im-pts-reducer.ts",
-      "src/renderer/features/im/useLocalImStore.ts"
+      "src/renderer/features/im/useLocalImStore.ts",
+      "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx"
     ],
     "src/renderer/features/im/ImAttachMenu.tsx": [
       "src/renderer/features/im/ImComposer.tsx"
@@ -784,6 +845,38 @@
     "src/renderer/features/im/useImServiceLifecycle.ts": [
       "src/renderer/features/im/useLocalImStore.ts"
     ],
+    "src/renderer/features/maintenance/maintenance-ui-utils.ts": [
+      "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx",
+      "src/renderer/features/maintenance/MaintenanceModals.tsx",
+      "src/renderer/features/maintenance/MaintenanceTodayPane.tsx",
+      "src/renderer/features/maintenance/MaintenanceTopBar.tsx",
+      "src/renderer/features/maintenance/index.ts",
+      "src/renderer/features/maintenance/useMaintenanceStore.ts"
+    ],
+    "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx": [
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx"
+    ],
+    "src/renderer/features/maintenance/MaintenanceModals.tsx": [
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx"
+    ],
+    "src/renderer/features/maintenance/MaintenanceTodayPane.tsx": [
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx"
+    ],
+    "src/renderer/features/maintenance/MaintenanceTopBar.tsx": [
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx"
+    ],
+    "src/renderer/features/maintenance/useMaintenanceStore.ts": [
+      "src/renderer/features/maintenance/MaintenanceBoardView.tsx"
+    ],
+    "src/renderer/features/slack/AgyModelEffortPicker.tsx": [
+      "src/renderer/features/maintenance/MaintenanceModals.tsx",
+      "src/renderer/features/settings/sections/SlackSettingsSection.tsx",
+      "src/renderer/features/slack/SlackReplyComposer.tsx"
+    ],
+    "src/renderer/features/maintenance/MaintenanceBoardView.tsx": [
+      "src/renderer/features/maintenance/index.ts"
+    ],
     "src/renderer/features/settings/sections/GeneralSettingsSection.tsx": [
       "src/renderer/features/settings/SettingsView.tsx"
     ],
@@ -801,10 +894,6 @@
     ],
     "src/renderer/lib/qr-svg.ts": [
       "src/renderer/features/settings/sections/MobileCompanionSettingsSection.tsx"
-    ],
-    "src/renderer/features/slack/AgyModelEffortPicker.tsx": [
-      "src/renderer/features/settings/sections/SlackSettingsSection.tsx",
-      "src/renderer/features/slack/SlackReplyComposer.tsx"
     ],
     "src/renderer/features/slack/SlackDoctorPanel.tsx": [
       "src/renderer/features/settings/sections/SlackSettingsSection.tsx",
@@ -932,6 +1021,7 @@
         "src/main/services/local-im-launcher.ts",
         "src/main/services/mac-power-control.ts",
         "src/main/services/mac-window-control.ts",
+        "src/main/services/maintenance/index.ts",
         "src/main/services/mobile-companion.ts",
         "src/main/services/mobile-drop-store.ts",
         "src/main/services/preferences.ts",
@@ -956,6 +1046,7 @@
         "src/main/services/local-im-bridge.ts",
         "src/main/ipc/desktop-updater.ts",
         "src/main/ipc/local-im.ts",
+        "src/main/ipc/maintenance.ts",
         "src/main/ipc/mobile-companion.ts",
         "src/main/ipc/origin-guard.ts",
         "src/main/ipc/preferences.ts",
@@ -1014,6 +1105,21 @@
       "hooks": [],
       "exports": [
         "registerLocalImIpc"
+      ]
+    },
+    "src/main/ipc/maintenance.ts": {
+      "deps": [
+        "src/shared/ipc-channels.ts",
+        "src/shared/types.ts",
+        "src/main/bootstrap.ts",
+        "src/main/ipc/origin-guard.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "resolveRepoFileForOpen",
+        "detectGitRepoMetadata",
+        "registerMaintenanceIpc"
       ]
     },
     "src/main/ipc/mobile-companion.ts": {
@@ -1320,6 +1426,93 @@
         "APPLY_WINDOW_LAYOUT_JXA_SCRIPT"
       ]
     },
+    "src/main/services/maintenance/index.ts": {
+      "deps": [
+        "src/main/services/maintenance/store.ts",
+        "src/main/services/maintenance/tracker-adapters.ts",
+        "src/main/services/maintenance/sync-service.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "MAINTENANCE_DB_FILENAME",
+        "MaintenanceStore",
+        "computeItemFingerprint",
+        "defaultMaintenanceDbPath",
+        "getLocalTodayDate",
+        "CreateSyncRunInput",
+        "FinishSyncRunInput",
+        "MaintenanceStoreOptions",
+        "SyncedFindingCandidate",
+        "UpsertSyncedFindingsResult",
+        "GitHubGhTrackerAdapter",
+        "LinearGraphqlTrackerAdapter",
+        "MaintenanceSecretStore",
+        "NoopTrackerAdapter",
+        "createTrackerAdapter",
+        "FetchLike",
+        "IssueTrackerAdapter",
+        "RunGhCommandFn",
+        "TrackerConflictEntry",
+        "TrackerScanContext",
+        "TrackerScanResult",
+        "MaintenanceSyncService",
+        "buildAiRunnerArgs",
+        "buildMaintenanceReviewPrompt",
+        "extractAiFindingsFromStdout",
+        "matchSuspectedFixedCommit",
+        "matchTrackerConflict",
+        "parseGitLogWithFiles",
+        "MaintenanceSyncServiceDeps",
+        "ParsedGitCommit",
+        "RunAiCliFn",
+        "RunAiCliRequest",
+        "RunGitCommandFn"
+      ]
+    },
+    "src/main/services/maintenance/store.ts": {
+      "deps": [
+        "src/shared/maintenance-types.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "MAINTENANCE_DB_FILENAME",
+        "defaultMaintenanceDbPath",
+        "getLocalTodayDate",
+        "computeItemFingerprint"
+      ]
+    },
+    "src/main/services/maintenance/sync-service.ts": {
+      "deps": [
+        "src/shared/types.ts",
+        "src/shared/maintenance-types.ts",
+        "src/main/services/agy-assist.ts",
+        "src/main/services/maintenance/store.ts",
+        "src/main/services/maintenance/tracker-adapters.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "buildAiRunnerArgs",
+        "parseGitLogWithFiles",
+        "matchSuspectedFixedCommit",
+        "matchTrackerConflict",
+        "buildMaintenanceReviewPrompt",
+        "extractAiFindingsFromStdout"
+      ]
+    },
+    "src/main/services/maintenance/tracker-adapters.ts": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/main/services/preferences.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createTrackerAdapter"
+      ]
+    },
     "src/main/services/mobile-companion-im-proxy.ts": {
       "deps": [
         "src/shared/types.ts",
@@ -1333,6 +1526,17 @@
         "handleMobileCompanionImRequest"
       ]
     },
+    "src/main/services/mobile-companion-maintenance-proxy.ts": {
+      "deps": [
+        "src/shared/maintenance-types.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "formatMaintenanceSseEventPayload",
+        "handleMobileCompanionMaintenanceRequest"
+      ]
+    },
     "src/main/services/mobile-companion.ts": {
       "deps": [
         "src/shared/types.ts",
@@ -1340,6 +1544,7 @@
         "src/main/services/agy-acp-bridge.ts",
         "src/main/services/agy-desktop-history.ts",
         "src/main/services/mobile-companion-im-proxy.ts",
+        "src/main/services/mobile-companion-maintenance-proxy.ts",
         "src/main/services/mac-power-control.ts",
         "src/main/services/mac-window-control.ts",
         "src/main/services/mobile-drop-store.ts",
@@ -1353,7 +1558,8 @@
         "isTailnetIpv4",
         "isLoopbackIp",
         "resolveMacComputerName",
-        "LocalImBridgeLike"
+        "LocalImBridgeLike",
+        "MobileCompanionMaintenanceServiceLike"
       ]
     },
     "src/main/services/mobile-drop-store.ts": {
@@ -1830,6 +2036,7 @@
         "src/renderer/features/bridge/MobileBridgePopover.tsx",
         "src/renderer/features/devices/DevicesView.tsx",
         "src/renderer/features/im/LocalImView.tsx",
+        "src/renderer/features/maintenance/index.ts",
         "src/renderer/features/settings/SettingsView.tsx",
         "src/renderer/hooks/useSshSessions.ts",
         "src/renderer/hooks/useSystemEngines.ts",
@@ -3935,7 +4142,8 @@
         "src/renderer/features/im/ImOfflineWorkspace.tsx",
         "src/renderer/features/im/ImRecoveryBanner.tsx",
         "src/renderer/features/im/useImViewActions.ts",
-        "src/renderer/features/im/useLocalImStore.ts"
+        "src/renderer/features/im/useLocalImStore.ts",
+        "src/renderer/features/im/im-ui-utils.ts"
       ],
       "components": [
         {
@@ -3959,6 +4167,16 @@
             {
               "name": "onClearFocusTarget",
               "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "handoffRequest",
+              "optional": true,
+              "type": "ImHandoffRequest | null"
+            },
+            {
+              "name": "onClearHandoffRequest",
+              "optional": true,
               "type": "() => void"
             },
             {
@@ -4579,6 +4797,516 @@
       "exports": [
         "stabilizeStreamingMarkdown"
       ]
+    },
+    "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/im/im-markdown.tsx",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "MaintenanceBacklogPane",
+          "props": [
+            {
+              "name": "items",
+              "optional": false,
+              "type": "readonly MaintenanceItem[]"
+            },
+            {
+              "name": "totalProjectItemsCount",
+              "optional": false,
+              "type": "number"
+            },
+            {
+              "name": "todayDate",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "statusFilter",
+              "optional": false,
+              "type": "BacklogStatusFilter"
+            },
+            {
+              "name": "hasActiveFilter",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "busyKeys",
+              "optional": false,
+              "type": "ReadonlySet<string>"
+            },
+            {
+              "name": "onClearFilters",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onAddToToday",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onIgnoreItem",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onConfirmSuspectedFixed",
+              "optional": false,
+              "type": "( item: MaintenanceItem, resolved: boolean, ) => Promise<boolean>"
+            },
+            {
+              "name": "onUpdateNotes",
+              "optional": false,
+              "type": "(item: MaintenanceItem, notes: string) => Promise<boolean>"
+            },
+            {
+              "name": "onDeleteItem",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onOpenRepoFile",
+              "optional": false,
+              "type": "(projectId: string, filePath: string) => void"
+            },
+            {
+              "name": "onOpenExternalUrl",
+              "optional": false,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onHandoffToAi",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => void"
+            },
+            {
+              "name": "onOpenImportModal",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/maintenance/MaintenanceBoardView.tsx": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/maintenance/MaintenanceBacklogPane.tsx",
+        "src/renderer/features/maintenance/MaintenanceModals.tsx",
+        "src/renderer/features/maintenance/MaintenanceTodayPane.tsx",
+        "src/renderer/features/maintenance/MaintenanceTopBar.tsx",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts",
+        "src/renderer/features/maintenance/useMaintenanceStore.ts"
+      ],
+      "components": [
+        {
+          "name": "MaintenanceBoardView",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "isActive",
+              "optional": true,
+              "type": "boolean"
+            },
+            {
+              "name": "onHandoffToAi",
+              "optional": false,
+              "type": "(payload: MaintenanceHandoffPayload) => void | Promise<void>"
+            },
+            {
+              "name": "onOpenExternalUrl",
+              "optional": false,
+              "type": "(url: string) => void"
+            },
+            {
+              "name": "onNotify",
+              "optional": false,
+              "type": "(message: string, tone: StatusTone) => void"
+            },
+            {
+              "name": "onBadgeCountChange",
+              "optional": true,
+              "type": "(count: number) => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": [
+        "MaintenanceHandoffPayload"
+      ]
+    },
+    "src/renderer/features/maintenance/MaintenanceModals.tsx": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/slack/AgyModelEffortPicker.tsx",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "MaintenanceProjectModal",
+          "props": [
+            {
+              "name": "api",
+              "optional": false,
+              "type": "SpacefoldDeskApi"
+            },
+            {
+              "name": "mode",
+              "optional": false,
+              "type": "'create' | 'edit'"
+            },
+            {
+              "name": "project",
+              "optional": false,
+              "type": "ProjectSummary | null"
+            },
+            {
+              "name": "hasLinearApiKey",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "busy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "linearKeyBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "syncBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "onCreateProject",
+              "optional": false,
+              "type": "(input: MaintenanceCreateProjectInput) => Promise<ProjectSummary | null>"
+            },
+            {
+              "name": "onUpdateProject",
+              "optional": false,
+              "type": "(input: MaintenanceUpdateProjectInput) => Promise<ProjectSummary | null>"
+            },
+            {
+              "name": "onDeleteProject",
+              "optional": false,
+              "type": "(projectId: string, projectName: string) => Promise<boolean>"
+            },
+            {
+              "name": "onSetLinearKey",
+              "optional": false,
+              "type": "(apiKey: string | null) => Promise<boolean>"
+            },
+            {
+              "name": "onTriggerSync",
+              "optional": false,
+              "type": "(projectId: string, mode: MaintenanceSyncMode) => Promise<boolean>"
+            },
+            {
+              "name": "onLoadSyncRuns",
+              "optional": false,
+              "type": "(projectId: string) => Promise<readonly MaintenanceSyncRun[]>"
+            },
+            {
+              "name": "onClose",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        },
+        {
+          "name": "MaintenanceImportModal",
+          "props": [
+            {
+              "name": "project",
+              "optional": false,
+              "type": "ProjectSummary"
+            },
+            {
+              "name": "busy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "onImportJsonFile",
+              "optional": false,
+              "type": "(projectId: string) => Promise<MaintenanceImportResult>"
+            },
+            {
+              "name": "onImportJsonText",
+              "optional": false,
+              "type": "(projectId: string, rawJson: string) => Promise<MaintenanceImportResult>"
+            },
+            {
+              "name": "onClose",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/maintenance/MaintenanceTodayPane.tsx": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/useDismissableLayer.ts",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "MaintenanceTodayPane",
+          "props": [
+            {
+              "name": "projectId",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "todayDate",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "todayItems",
+              "optional": false,
+              "type": "readonly MaintenanceItem[]"
+            },
+            {
+              "name": "carryoverItems",
+              "optional": false,
+              "type": "readonly MaintenanceItem[]"
+            },
+            {
+              "name": "busyKeys",
+              "optional": false,
+              "type": "ReadonlySet<string>"
+            },
+            {
+              "name": "onToggleDone",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onToggleInProgress",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onReorderToday",
+              "optional": false,
+              "type": "(itemId: string, direction: 'up' | 'down') => Promise<boolean>"
+            },
+            {
+              "name": "onReturnToBacklog",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => Promise<boolean>"
+            },
+            {
+              "name": "onCarryover",
+              "optional": false,
+              "type": "( action: 'carryover' | 'return_to_backlog', itemIds?: string[], ) => Promise<b…"
+            },
+            {
+              "name": "onCreateQuickItem",
+              "optional": false,
+              "type": "(input: MaintenanceCreateItemInput) => Promise<MaintenanceItem | null>"
+            },
+            {
+              "name": "onCopyStandup",
+              "optional": false,
+              "type": "(format: MaintenanceStandupFormat) => Promise<boolean>"
+            },
+            {
+              "name": "onHandoffToAi",
+              "optional": false,
+              "type": "(item: MaintenanceItem) => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/maintenance/MaintenanceTopBar.tsx": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [
+        {
+          "name": "MaintenanceTopBar",
+          "props": [
+            {
+              "name": "projects",
+              "optional": false,
+              "type": "readonly ProjectSummary[]"
+            },
+            {
+              "name": "selectedProject",
+              "optional": false,
+              "type": "ProjectSummary | null"
+            },
+            {
+              "name": "statusFilter",
+              "optional": false,
+              "type": "BacklogStatusFilter"
+            },
+            {
+              "name": "categoryFilter",
+              "optional": false,
+              "type": "MaintenanceCategory | null"
+            },
+            {
+              "name": "searchQuery",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "counts",
+              "optional": false,
+              "type": "BacklogFilterCounts"
+            },
+            {
+              "name": "syncing",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "syncBusy",
+              "optional": false,
+              "type": "boolean"
+            },
+            {
+              "name": "onSelectProject",
+              "optional": false,
+              "type": "(projectId: string) => void"
+            },
+            {
+              "name": "onSelectStatusFilter",
+              "optional": false,
+              "type": "(filter: BacklogStatusFilter) => void"
+            },
+            {
+              "name": "onSelectCategoryFilter",
+              "optional": false,
+              "type": "(category: MaintenanceCategory | null) => void"
+            },
+            {
+              "name": "onChangeSearchQuery",
+              "optional": false,
+              "type": "(query: string) => void"
+            },
+            {
+              "name": "onTriggerSync",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onCancelSync",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenImportModal",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenAddProjectModal",
+              "optional": false,
+              "type": "() => void"
+            },
+            {
+              "name": "onOpenSettingsModal",
+              "optional": false,
+              "type": "() => void"
+            }
+          ]
+        }
+      ],
+      "hooks": [],
+      "exports": []
+    },
+    "src/renderer/features/maintenance/index.ts": {
+      "deps": [
+        "src/renderer/features/maintenance/MaintenanceBoardView.tsx",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "MaintenanceBoardView",
+        "MaintenanceBoardViewProps",
+        "MaintenanceHandoffPayload",
+        "buildMaintenanceHandoffPrompt"
+      ]
+    },
+    "src/renderer/features/maintenance/maintenance-ui-utils.ts": {
+      "deps": [
+        "src/shared/constants.ts",
+        "src/shared/maintenance-types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "BACKLOG_STATUS_FILTERS",
+        "MAINTENANCE_CATEGORIES",
+        "CATEGORY_LABEL_MAP",
+        "CATEGORY_TONE_MAP",
+        "PRIORITY_ORDER",
+        "EFFORT_LABELS",
+        "SOURCE_KIND_LABELS",
+        "STANDUP_PRESETS",
+        "AI_RUNNER_OPTIONS",
+        "TRACKER_OPTIONS",
+        "getLocalIsoDate",
+        "formatIsoRelativeTime",
+        "formatLocalizedTodayHeading",
+        "parseAgyModelAndEffort",
+        "encodeAgyModelAndEffort",
+        "buildMaintenanceHandoffPrompt",
+        "sortTodayItemsForDisplay",
+        "sortBacklogItems"
+      ]
+    },
+    "src/renderer/features/maintenance/useMaintenanceStore.ts": {
+      "deps": [
+        "src/shared/maintenance-types.ts",
+        "src/shared/types.ts",
+        "src/renderer/components/ui/index.ts",
+        "src/renderer/lib/bridge.ts",
+        "src/renderer/features/maintenance/maintenance-ui-utils.ts"
+      ],
+      "components": [],
+      "hooks": [
+        "useMaintenanceStore"
+      ],
+      "exports": []
     },
     "src/renderer/features/settings/SettingsView.tsx": {
       "deps": [
@@ -7113,6 +7841,59 @@
         "LocalImSearchResultItemSchema"
       ]
     },
+    "src/shared/maintenance-types.ts": {
+      "deps": [
+        "src/shared/types.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "MaintenanceTrackerTypeSchema",
+        "MaintenanceAiRunnerSchema",
+        "MaintenanceSyncStatusSchema",
+        "MaintenanceSyncModeSchema",
+        "MaintenanceCategorySchema",
+        "MaintenancePrioritySchema",
+        "MaintenanceEffortSchema",
+        "MaintenanceItemStatusSchema",
+        "MaintenanceResolutionHintSchema",
+        "MaintenanceSourceKindSchema",
+        "MaintenanceStandupFormatSchema",
+        "MaintenanceSyncRunStatusSchema",
+        "ISO_DATE_RE",
+        "CRON_HHMM_RE",
+        "MaintenanceIdSchema",
+        "MaintenanceCronTimeSchema",
+        "MaintenanceIsoDateSchema",
+        "MaintenanceSafePathSchema",
+        "MaintenanceBranchSchema",
+        "MaintenanceUrlOrNullSchema",
+        "MaintenanceProjectSchema",
+        "ProjectSummarySchema",
+        "MaintenanceItemSchema",
+        "MaintenanceSyncRunSchema",
+        "MaintenanceBoardSnapshotSchema",
+        "MaintenanceMobileSnapshotSchema",
+        "MaintenancePushEventKindSchema",
+        "MaintenancePushEventSchema",
+        "MaintenanceSnapshotInputSchema",
+        "MaintenanceCreateProjectInputSchema",
+        "MaintenanceUpdateProjectInputSchema",
+        "MaintenancePickRepoResultSchema",
+        "MaintenanceCreateItemInputSchema",
+        "MaintenancePatchItemBodySchema",
+        "MaintenancePatchItemInputSchema",
+        "MaintenanceReorderTodayInputSchema",
+        "MaintenanceCarryoverInputSchema",
+        "MaintenanceStandupInputSchema",
+        "MaintenanceImportJsonInputSchema",
+        "MaintenanceTriggerSyncInputSchema",
+        "MaintenanceListSyncRunsInputSchema",
+        "MaintenanceSetLinearKeyInputSchema",
+        "MaintenanceOpenRepoFileInputSchema",
+        "MaintenanceHandoffAcpInputSchema"
+      ]
+    },
     "src/shared/slack-emoji.ts": {
       "deps": [],
       "components": [],
@@ -7144,11 +7925,13 @@
     "src/shared/types.ts": {
       "deps": [
         "src/shared/constants.ts",
-        "src/shared/local-im-types.ts"
+        "src/shared/local-im-types.ts",
+        "src/shared/maintenance-types.ts"
       ],
       "components": [],
       "hooks": [],
       "exports": [
+        "NavTabSchema",
         "ThemeModeSchema",
         "PeerCustomConfigSchema",
         "PortPresetSchema",
