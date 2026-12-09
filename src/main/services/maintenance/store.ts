@@ -1898,6 +1898,7 @@ export class MaintenanceStore {
       const updateBacklogStmt = this.db.prepare(`
         UPDATE maintenance_items
         SET summary = ?,
+            standup_line = ?,
             files_json = ?,
             tags_json = ?,
             updated_at = ?
@@ -1945,10 +1946,17 @@ export class MaintenanceStore {
             skippedCount += 1;
             continue;
           }
-          // Existing backlog item: refresh summary/files softly without overwriting user notes or status
+          // Existing backlog item: refresh summary/files softly without overwriting user notes,
+          // status, or user-customized standupLine (only backfill standupLine when previously uncustomized).
           const existing = rowToItem(parsed.data);
+          const existingUncustomized =
+            existing.standupLine.trim().length === 0 ||
+            existing.standupLine.trim() === existing.title.trim();
+          const nextStandupLine =
+            existingUncustomized && standupLine !== title ? standupLine : existing.standupLine;
           updateBacklogStmt.run(
             summary || existing.summary,
+            nextStandupLine,
             JSON.stringify(files.length > 0 ? files : existing.files),
             JSON.stringify(tags.length > 0 ? tags : existing.tags),
             now,

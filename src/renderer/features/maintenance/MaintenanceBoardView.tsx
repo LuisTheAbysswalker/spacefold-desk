@@ -222,6 +222,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       if (query.length > 0) {
         const haystack = [
           item.title,
+          item.standupLine,
           item.summary,
           item.notes ?? '',
           item.externalIssueKey ?? '',
@@ -587,6 +588,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
             onAddToToday={store.addToToday}
             onIgnoreItem={store.ignoreItem}
             onConfirmSuspectedFixed={store.confirmSuspectedFixed}
+            onUpdateStandupLine={store.updateItemStandupLine}
             onUpdateNotes={store.updateItemNotes}
             onDeleteItem={store.deleteItem}
             onOpenRepoFile={store.openRepoFile}

@@ -2232,4 +2232,78 @@ describe('Maintenance Board Backend Core', () => {
     await syncSvc.disposeAndDrain(1_000);
     await freshSvc.disposeAndDrain(1_000);
   });
+
+  it('enforces product-oriented standupLine rules in review prompts and softly backfills uncustomized standupLine on resync without overwriting user edits', () => {
+    const project = store.createProject({
+      name: 'standup-polish-repo',
+      repoPath: tempRoot,
+      defaultBranch: 'main',
+      aiRunner: 'agy',
+    });
+
+    const prompt = buildMaintenanceReviewPrompt({
+      project: store.getProjectById(project.id)!,
+      mode: 'deep',
+      commits: [],
+      diffText: '',
+      fileTreeSummary: '',
+      existingTitles: [],
+    });
+    expect(prompt).toContain('STRICTLY FORBID raw code symbols in `standupLine`');
+    expect(prompt).toContain('NEVER copy-paste the technical `title` verbatim');
+
+    // Initial backlog item imported/created with raw technical title === standupLine
+    const first = store.upsertSyncedFindings(project.id, [
+      {
+        title: '修复 downloadStream 超期 0ms 销毁触发崩溃',
+        summary: '初始技术描述',
+        standupLine: '修复 downloadStream 超期 0ms 销毁触发崩溃',
+        category: 'reliability',
+        priority: 'P0',
+        effort: 'S',
+        files: ['src/gateway/download.ts'],
+        tags: ['stability'],
+        sourceKind: 'deep_audit',
+      },
+    ]);
+    expect(first.addedItems).toHaveLength(1);
+    const itemId = first.addedItems[0]!.id;
+
+    // Re-sync with a polished product-facing standupLine -> softly backfills because previous was uncustomized
+    store.upsertSyncedFindings(project.id, [
+      {
+        title: '修复 downloadStream 超期 0ms 销毁触发崩溃',
+        summary: '补充详细说明',
+        standupLine: '修复文件下载超时导致的服务中断，提升网关稳定性',
+        category: 'reliability',
+        priority: 'P0',
+        effort: 'S',
+        files: ['src/gateway/download.ts'],
+        tags: ['stability'],
+        sourceKind: 'deep_audit',
+      },
+    ]);
+    expect(store.getItemById(itemId)?.standupLine).toBe(
+      '修复文件下载超时导致的服务中断，提升网关稳定性',
+    );
+
+    // User manually customizes standupLine -> subsequent re-sync MUST preserve user's phrasing
+    store.patchItem({ id: itemId, standupLine: '解决大文件下载异常断连问题，保障线上稳定' });
+    store.upsertSyncedFindings(project.id, [
+      {
+        title: '修复 downloadStream 超期 0ms 销毁触发崩溃',
+        summary: '再次同步',
+        standupLine: '另一个自动生成的早会口径',
+        category: 'reliability',
+        priority: 'P0',
+        effort: 'S',
+        files: ['src/gateway/download.ts'],
+        tags: ['stability'],
+        sourceKind: 'deep_audit',
+      },
+    ]);
+    expect(store.getItemById(itemId)?.standupLine).toBe(
+      '解决大文件下载异常断连问题，保障线上稳定',
+    );
+  });
 });

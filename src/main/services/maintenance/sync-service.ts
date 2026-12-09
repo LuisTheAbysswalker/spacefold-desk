@@ -1168,11 +1168,19 @@ export function buildMaintenanceReviewPrompt(params: {
     [
       'Output format & writing quality:',
       '- Write `title`, `summary`, and `standupLine` in concise Simplified Chinese by default (unless `<run_focus>` or `<project_review_focus>` requests another language).',
+      '- `title` is for engineers & coding agents: be technically accurate and concise about the mechanism/module.',
       '- Format `summary` as scannable Markdown with 3 crisp bullets: **现状与证据**（具体模块/实现） / **缺口或风险**（业务或线上影响） / **建议方案**（可执行方向与预期收益）。',
-      '- Make `standupLine` a natural, outcome-oriented 1-line summary easy to read aloud in a team standup (highlight user/business impact rather than raw internal symbol dumps).',
+      '- `standupLine` is REQUIRED and MUST be a product/user-value oriented 1-line subtitle (15–30 Chinese characters) suitable for a cross-functional standup report:',
+      '  - Focus on product capability, user experience, service stability, security/risk elimination, or cost reduction.',
+      '  - STRICTLY FORBID raw code symbols in `standupLine`: no function/class/variable names, no camelCase/snake_case identifiers, no filenames/extensions (`.ts`, `.md`), no parameter flags, and no raw millisecond/protocol jargon.',
+      '  - Pattern: `[动作] + [面向产品/用户的能力或业务场景] + [带来的体验提升、风险消除或降本收益]`, and NEVER copy-paste the technical `title` verbatim.',
+      '  - Bad `standupLine`: "修复 downloadStream 超期 0ms 销毁触发未捕获异常导致 server.ts 崩溃"',
+      '  - Good `standupLine`: "修复文件下载超时导致的服务异常中断，提升网关稳定性"',
+      '  - Bad `standupLine`: "为 cacheAdapter.ts 增加 singleflight 锁与 TTL 抖动防止并发回源"',
+      '  - Good `standupLine`: "优化热点数据缓存策略，消除高峰期并发访问造成的响应波动"',
       '- Every entry in `files` MUST be an existing relative file or directory path verified in this workspace (even for `feature` enhancements, list the real existing entry/module files where the capability hooks in).',
       'Return ONLY a strict JSON array of objects (empty array `[]` if nothing noteworthy). Each object MUST match:',
-      '{"title":"concise title","summary":"- **现状与证据**：...\\n- **缺口或风险**：...\\n- **建议方案**：...","standupLine":"1-line standup summary","category":"security|cost|feature|performance|reliability|structure|bug","priority":"P0|P1|P2","effort":"S|M|L","files":["relative/path.ts"],"tags":["tag"]}',
+      '{"title":"concise engineering title","summary":"- **现状与证据**：...\\n- **缺口或风险**：...\\n- **建议方案**：...","standupLine":"product/user-value standup line with zero code symbols","category":"security|cost|feature|performance|reliability|structure|bug","priority":"P0|P1|P2","effort":"S|M|L","files":["relative/path.ts"],"tags":["tag"]}',
     ].join('\n'),
   ];
 

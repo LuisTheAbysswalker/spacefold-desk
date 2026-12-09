@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import type { MaintenanceItem } from '../../../shared/maintenance-types';
 import {
   CosmicIcon,
@@ -12,6 +12,7 @@ import {
   CATEGORY_TONE_MAP,
   EFFORT_LABELS,
   SOURCE_KIND_LABELS,
+  resolveStandupDisplay,
   type BacklogStatusFilter,
 } from './maintenance-ui-utils';
 
@@ -29,6 +30,7 @@ export interface MaintenanceBacklogPaneProps {
     item: MaintenanceItem,
     resolved: boolean,
   ) => Promise<boolean>;
+  readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
   readonly onUpdateNotes: (item: MaintenanceItem, notes: string) => Promise<boolean>;
   readonly onDeleteItem: (item: MaintenanceItem) => Promise<boolean>;
   readonly onOpenRepoFile: (projectId: string, filePath: string) => void;
@@ -49,6 +51,7 @@ interface BacklogRowProps {
     item: MaintenanceItem,
     resolved: boolean,
   ) => Promise<boolean>;
+  readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
   readonly onUpdateNotes: (item: MaintenanceItem, notes: string) => Promise<boolean>;
   readonly onDeleteItem: (item: MaintenanceItem) => Promise<boolean>;
   readonly onOpenRepoFile: (projectId: string, filePath: string) => void;
@@ -76,6 +79,7 @@ const BacklogRow = memo(function BacklogRow({
   onAddToToday,
   onIgnoreItem,
   onConfirmSuspectedFixed,
+  onUpdateStandupLine,
   onUpdateNotes,
   onDeleteItem,
   onOpenRepoFile,
@@ -83,25 +87,60 @@ const BacklogRow = memo(function BacklogRow({
   onHandoffToAi,
 }: BacklogRowProps): ReactElement {
   const [notesDraft, setNotesDraft] = useState<string>(item.notes ?? '');
+  const [standupDraft, setStandupDraft] = useState<string>(
+    item.standupLine.trim() || item.title,
+  );
+  const [inlineEditingStandup, setInlineEditingStandup] = useState<boolean>(false);
   const [confirmingDelete, setConfirmingDelete] = useState<boolean>(false);
+  const expandedStandupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setNotesDraft(item.notes ?? '');
   }, [item.id, item.notes]);
 
   useEffect(() => {
+    setStandupDraft(item.standupLine.trim() || item.title);
+  }, [item.id, item.standupLine, item.title]);
+
+  useEffect(() => {
     if (!expanded) {
       setConfirmingDelete(false);
+    } else {
+      setInlineEditingStandup(false);
     }
   }, [expanded]);
 
+  const standupInfo = resolveStandupDisplay(item);
   const notesDirty = notesDraft.trim() !== (item.notes ?? '').trim();
+  const standupDirty =
+    standupDraft.trim() !== (item.standupLine.trim() || item.title.trim());
   const isSuspectedFixed =
     item.resolutionHint === 'suspected_fixed' &&
     item.status !== 'done' &&
     item.status !== 'ignored';
   const isDone = item.status === 'done';
   const isIgnored = item.status === 'ignored';
+
+  const handleOpenStandupEditor = useCallback((): void => {
+    setStandupDraft(item.standupLine.trim() || item.title);
+    if (expanded) {
+      expandedStandupInputRef.current?.focus();
+      return;
+    }
+    setInlineEditingStandup((prev) => !prev);
+  }, [expanded, item.standupLine, item.title]);
+
+  const handleSaveStandup = useCallback(async (): Promise<void> => {
+    const ok = await onUpdateStandupLine(item, standupDraft);
+    if (ok) {
+      setInlineEditingStandup(false);
+    }
+  }, [item, onUpdateStandupLine, standupDraft]);
+
+  const handleCancelInlineStandup = useCallback((): void => {
+    setStandupDraft(item.standupLine.trim() || item.title);
+    setInlineEditingStandup(false);
+  }, [item.standupLine, item.title]);
 
   return (
     <article
@@ -194,8 +233,25 @@ const BacklogRow = memo(function BacklogRow({
               ) : null}
             </div>
 
+            {standupInfo.isCustomized && !expanded ? (
+              <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs leading-snug text-sf-text/85">
+                <span className="shrink-0 rounded border border-[var(--sf-border)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium leading-none text-sf-muted">
+                  早会
+                </span>
+                <span className="truncate">{standupInfo.text}</span>
+              </p>
+            ) : null}
+
             {item.summary.trim().length > 0 && !expanded ? (
-              <p className="mt-1 truncate text-xs text-sf-muted">{item.summary.trim()}</p>
+              <p
+                className={`mt-1 truncate ${
+                  standupInfo.isCustomized
+                    ? 'text-[11.5px] text-sf-muted/85'
+                    : 'text-xs text-sf-muted'
+                }`}
+              >
+                {item.summary.trim()}
+              </p>
             ) : null}
           </div>
         </button>
@@ -215,6 +271,19 @@ const BacklogRow = memo(function BacklogRow({
             </SpacefoldButton>
           ) : null}
 
+          {!isDone && !isIgnored ? (
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              title="润色为面向产品/早会的一句话副标题（保留技术标题）"
+              onClick={handleOpenStandupEditor}
+              className="opacity-75 group-hover:opacity-100"
+            >
+              {standupInfo.isCustomized ? '改口径' : '润色口径'}
+            </SpacefoldButton>
+          ) : null}
+
           {!isDone ? (
             <SpacefoldButton
               variant="ghost"
@@ -228,6 +297,57 @@ const BacklogRow = memo(function BacklogRow({
           ) : null}
         </div>
       </div>
+
+      {/* Inline quick standup-subtitle editor when collapsed */}
+      {!expanded && inlineEditingStandup ? (
+        <div className="mx-5 mb-3 rounded-xl border border-[var(--sf-border-strong)] bg-sf-recessed px-3 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-sf-text">
+              早会 / 产品副标题
+            </span>
+            <span className="text-[10.5px] text-sf-muted">
+              去代码细节，突出产品体验、业务价值或风险消除（不改原技术标题）
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              autoFocus
+              aria-label={`编辑早会口径：${item.title}`}
+              value={standupDraft}
+              disabled={busy}
+              onChange={(e) => setStandupDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSaveStandup();
+                } else if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleCancelInlineStandup();
+                }
+              }}
+              placeholder="例如：修复大文件下载超时导致的服务中断，提升网关稳定性"
+              className="sf-input h-8 flex-1 rounded-lg px-2.5 text-xs"
+            />
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              onClick={handleCancelInlineStandup}
+            >
+              取消
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="primary"
+              size="xs"
+              loading={busy}
+              onClick={() => void handleSaveStandup()}
+            >
+              保存口径
+            </SpacefoldButton>
+          </div>
+        </div>
+      ) : null}
 
       {/* Calm suspected-fixed resolution hint bar (always accessible for 2-choice confirm) */}
       {isSuspectedFixed ? (
@@ -269,6 +389,61 @@ const BacklogRow = memo(function BacklogRow({
       {/* Expanded inline detail view */}
       {expanded ? (
         <div className="border-t border-[var(--sf-border-subtle)] bg-sf-recessed px-5 py-3.5 pl-12 space-y-3">
+          {/* Product / standup subtitle editor */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-elevated px-3 py-2.5 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor={`standup-${item.id}`}
+                  className="text-[11px] font-medium text-sf-text"
+                >
+                  早会 / 产品口径
+                </label>
+                {standupInfo.isCustomized ? (
+                  <span className="rounded bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] text-sf-emerald">
+                    已润色
+                  </span>
+                ) : (
+                  <span className="rounded bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+                    沿用技术标题
+                  </span>
+                )}
+              </div>
+              <span className="text-[10.5px] text-sf-muted">
+                右栏「今日安排」与「一键复制早会」将默认使用此口径
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                ref={expandedStandupInputRef}
+                id={`standup-${item.id}`}
+                type="text"
+                aria-label={`编辑早会口径：${item.title}`}
+                value={standupDraft}
+                disabled={busy}
+                onChange={(e) => setStandupDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && standupDirty) {
+                    e.preventDefault();
+                    void handleSaveStandup();
+                  }
+                }}
+                placeholder="去代码细节，写一句面向产品/用户的早会汇报表达…"
+                className="sf-input h-8 flex-1 rounded-lg px-2.5 text-xs"
+              />
+              {standupDirty ? (
+                <SpacefoldButton
+                  variant="primary"
+                  size="xs"
+                  loading={busy}
+                  onClick={() => void handleSaveStandup()}
+                >
+                  保存口径
+                </SpacefoldButton>
+              ) : null}
+            </div>
+          </div>
+
           {item.summary.trim().length > 0 ? (
             <div className="text-xs leading-relaxed text-sf-text/90">
               <ImMarkdownContent
@@ -448,6 +623,7 @@ export const MaintenanceBacklogPane = memo(function MaintenanceBacklogPane({
   onAddToToday,
   onIgnoreItem,
   onConfirmSuspectedFixed,
+  onUpdateStandupLine,
   onUpdateNotes,
   onDeleteItem,
   onOpenRepoFile,
@@ -546,6 +722,7 @@ export const MaintenanceBacklogPane = memo(function MaintenanceBacklogPane({
                   onAddToToday={onAddToToday}
                   onIgnoreItem={onIgnoreItem}
                   onConfirmSuspectedFixed={onConfirmSuspectedFixed}
+                  onUpdateStandupLine={onUpdateStandupLine}
                   onUpdateNotes={onUpdateNotes}
                   onDeleteItem={onDeleteItem}
                   onOpenRepoFile={onOpenRepoFile}

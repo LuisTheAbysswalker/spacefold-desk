@@ -69,13 +69,14 @@ const SAMPLE_PROJECT_BETA: ProjectSummary = {
 };
 
 function makeItem(overrides: Partial<MaintenanceItem>): MaintenanceItem {
+  const resolvedTitle = overrides.title ?? '加固 Webhook 签名校验';
   return {
     id: 'item-1',
     projectId: 'proj-alpha',
     fingerprint: 'fp-1',
-    title: '加固 Webhook 签名校验',
+    title: resolvedTitle,
     summary: '在入口中间件增加恒定时间签名比对，防止重放攻击。',
-    standupLine: '加固 Webhook 签名校验',
+    standupLine: overrides.standupLine ?? resolvedTitle,
     category: 'security',
     priority: 'P0',
     effort: 'M',
@@ -1241,6 +1242,98 @@ describe('MaintenanceBoardView', () => {
         auditLens: 'enhancements',
         focusOverride: '本轮续挖策略：深挖本轮发现的底层风险与边界\n顺便看下批量写入的幂等边界',
       });
+    });
+  });
+
+  it('shows standup subtitle in Backlog, displays standup-first hierarchy in Today with tech title secondary, and supports inline Backlog standup refinement', async () => {
+    const harness = createMockDeskApi();
+    const polishedTodayItem = makeItem({
+      id: 'item-polished',
+      fingerprint: 'fp-polished',
+      title: '修复 downloadStream 超期 0ms 销毁流未捕获异常',
+      standupLine: '修复文件下载超时导致的服务中断，提升网关稳定性',
+      summary: '超时回调抢在流监听器绑定前触发 error 事件。',
+      status: 'today',
+      todayDate: '2026-12-09',
+    });
+    const rawBacklogItem = makeItem({
+      id: 'item-raw-tech',
+      fingerprint: 'fp-raw-tech',
+      title: '修复 cronNextRun 高频计算阻塞主线程',
+      standupLine: '修复 cronNextRun 高频计算阻塞主线程',
+      summary: '短周期定时表达式同步计算耗时过长。',
+      status: 'backlog',
+    });
+
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({
+        todayDate: '2026-12-09',
+        items: [polishedTodayItem, rawBacklogItem],
+        todayItems: [polishedTodayItem],
+      }),
+    });
+    vi.mocked(harness.api.maintenance.patchItem).mockResolvedValue({
+      ok: true,
+      item: {
+        ...rawBacklogItem,
+        standupLine: '优化高频定时任务调度性能，消除服务卡顿风险',
+      },
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const backlogPane = await screen.findByLabelText('发现池 Backlog');
+    const todayPane = screen.getByLabelText('今日安排 Today');
+
+    // Left pane (Backlog): technical title primary + standupLine subtitle directly underneath
+    const backlogPolishedCard = within(backlogPane).getByTestId('backlog-item-item-polished');
+    expect(
+      within(backlogPolishedCard).getByText('修复 downloadStream 超期 0ms 销毁流未捕获异常'),
+    ).toBeTruthy();
+    expect(within(backlogPolishedCard).getByText('早会')).toBeTruthy();
+    expect(
+      within(backlogPolishedCard).getByText('修复文件下载超时导致的服务中断，提升网关稳定性'),
+    ).toBeTruthy();
+
+    // Right pane (Today): standupLine primary + muted technical title underneath
+    const todayPolishedCard = within(todayPane).getByTestId('today-item-item-polished');
+    expect(
+      within(todayPolishedCard).getByText('修复文件下载超时导致的服务中断，提升网关稳定性'),
+    ).toBeTruthy();
+    expect(
+      within(todayPolishedCard).getByText('技术原标题：修复 downloadStream 超期 0ms 销毁流未捕获异常'),
+    ).toBeTruthy();
+
+    // Inline standup refinement directly inside Backlog row for uncustomized item
+    const rawCard = within(backlogPane).getByTestId('backlog-item-item-raw-tech');
+    fireEvent.click(within(rawCard).getByRole('button', { name: '润色口径' }));
+    const input = within(rawCard).getByLabelText(
+      '编辑早会口径：修复 cronNextRun 高频计算阻塞主线程',
+    );
+    fireEvent.change(input, { target: { value: '优化高频定时任务调度性能，消除服务卡顿风险' } });
+    fireEvent.click(within(rawCard).getByRole('button', { name: '保存口径' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith({
+        id: 'item-raw-tech',
+        standupLine: '优化高频定时任务调度性能，消除服务卡顿风险',
+      });
+    });
+
+    // Searching by product-facing standup wording filters Backlog accurately
+    const searchInput = screen.getByLabelText('搜索维护任务');
+    fireEvent.change(searchInput, { target: { value: '提升网关稳定性' } });
+    await waitFor(() => {
+      expect(within(backlogPane).queryByTestId('backlog-item-item-polished')).toBeTruthy();
+      expect(within(backlogPane).queryByTestId('backlog-item-item-raw-tech')).toBeNull();
     });
   });
 });

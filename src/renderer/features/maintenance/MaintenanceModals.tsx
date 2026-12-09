@@ -1358,6 +1358,7 @@ export interface MaintenanceImportModalProps {
 const SAMPLE_SCHEMA_HINT = `[
   {
     "title": "为 Webhook 入口补充幂等键去重",
+    "standupLine": "保障外部回调幂等处理，避免重试引发重复记账",
     "summary": "重复回调在并发重试下可能产生双写记录，建议增加幂等表约束。",
     "category": "reliability",
     "priority": "P1",

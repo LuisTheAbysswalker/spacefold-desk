@@ -14,7 +14,11 @@ import {
   SpacefoldProgressBar,
   StatusPill,
 } from '../../components/ui';
-import { CATEGORY_LABEL_MAP, CATEGORY_TONE_MAP } from './maintenance-ui-utils';
+import {
+  CATEGORY_LABEL_MAP,
+  CATEGORY_TONE_MAP,
+  resolveStandupDisplay,
+} from './maintenance-ui-utils';
 
 const CONTINUATION_LENSES: ReadonlyArray<{
   readonly id: MaintenanceDeepAuditLens;
@@ -524,6 +528,7 @@ export const MaintenanceSyncProgressModal = memo(function MaintenanceSyncProgres
                     (item.status === 'today' || item.status === 'in_progress');
                   const isIgnored = item.status === 'ignored';
                   const isDone = item.status === 'done';
+                  const standupInfo = resolveStandupDisplay(item);
                   return (
                     <li
                       key={item.id}
@@ -560,6 +565,11 @@ export const MaintenanceSyncProgressModal = memo(function MaintenanceSyncProgres
                             {item.title}
                           </span>
                         </div>
+                        {standupInfo.isCustomized ? (
+                          <p className="mt-0.5 truncate text-[11px] text-sf-text/80">
+                            早会：{standupInfo.text}
+                          </p>
+                        ) : null}
                         {item.files.length > 0 ? (
                           <p className="mt-0.5 truncate font-mono text-[10.5px] text-sf-muted">
                             {item.files.slice(0, 2).join(' · ')}

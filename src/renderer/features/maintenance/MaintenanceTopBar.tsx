@@ -324,7 +324,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
               type="search"
               value={searchQuery}
               onChange={(e) => onChangeSearchQuery(e.target.value)}
-              placeholder="搜索标题、文件、标签…"
+              placeholder="搜索标题、早会口径、文件、标签…"
               aria-label="搜索维护任务"
               className="sf-input h-7 w-full rounded-lg pl-7 pr-7 text-xs"
             />
@@ -343,7 +343,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
       ) : null}
 
       <SpacefoldProgressBar
-        active={syncing}
+        active={syncing || syncProgress?.status === 'running'}
         className="absolute inset-x-0 bottom-0 rounded-none"
       />
     </header>

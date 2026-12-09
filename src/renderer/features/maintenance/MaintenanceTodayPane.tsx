@@ -31,6 +31,7 @@ import {
   formatLocalizedTodayHeading,
   formatMultiDayStandupAuditMarkdown,
   groupScheduleHistoryByDate,
+  resolveStandupDisplay,
   sortTodayItemsForDisplay,
 } from './maintenance-ui-utils';
 
@@ -456,8 +457,9 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                   {!isCollapsed ? (
                     <ul className="divide-y divide-[var(--sf-border-subtle)]">
                       {day.items.map((item) => {
-                        const standup = item.standupLine.trim() || item.title;
-                        const isCustomized = standup !== item.title.trim();
+                        const standupInfo = resolveStandupDisplay(item);
+                        const standup = standupInfo.text;
+                        const isCustomized = standupInfo.isCustomized;
                         const isEditing = editingStandupItemId === item.id;
                         const itemBusy = busyKeys.has(`item:${item.id}`);
                         const statusLabel =
@@ -593,6 +595,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
           sortedItems.map((item) => {
             const isDone = item.status === 'done';
             const isInProgress = item.status === 'in_progress';
+            const standupInfo = resolveStandupDisplay(item);
             const activeIdx = activeIndexById.get(item.id) ?? -1;
             const canMoveUp = !isDone && activeIdx > 0;
             const canMoveDown = !isDone && activeIdx >= 0 && activeIdx < activeItems.length - 1;
@@ -643,18 +646,11 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                   </button>
 
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`text-[13px] font-medium leading-snug ${
-                          isDone ? 'text-sf-muted line-through' : 'text-sf-text'
-                        }`}
-                      >
-                        {item.title}
-                      </span>
-                    </div>
-
                     {editingStandupItemId === item.id ? (
-                      <div className="mt-1.5 space-y-1.5">
+                      <div className="space-y-1.5">
+                        <p className="text-[10.5px] leading-snug text-sf-muted">
+                          技术原标题：{item.title}
+                        </p>
                         <input
                           type="text"
                           autoFocus
@@ -671,7 +667,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                               handleCancelEditStandup();
                             }
                           }}
-                          placeholder="输入适合早会口头同步的简洁描述…"
+                          placeholder="从产品/用户视角写一句早会口径（去函数名、文件名等代码细节）…"
                           className="sf-input h-7 w-full rounded-lg px-2 text-xs"
                         />
                         <div className="flex items-center justify-end gap-1.5">
@@ -693,12 +689,33 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                           </SpacefoldButton>
                         </div>
                       </div>
-                    ) : item.standupLine.trim().length > 0 &&
-                      item.standupLine.trim() !== item.title.trim() ? (
-                      <p className="mt-1 rounded-md bg-sf-recessed px-2 py-1 text-[11px] leading-snug text-sf-muted">
-                        早会口径：{item.standupLine}
-                      </p>
-                    ) : null}
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`text-[13px] font-medium leading-snug ${
+                              isDone ? 'text-sf-muted line-through' : 'text-sf-text'
+                            }`}
+                          >
+                            {standupInfo.text}
+                          </span>
+                        </div>
+                        {standupInfo.isCustomized ? (
+                          <p className="mt-0.5 text-[11px] leading-snug text-sf-muted">
+                            技术原标题：{item.title}
+                          </p>
+                        ) : !isDone ? (
+                          <button
+                            type="button"
+                            disabled={itemBusy}
+                            onClick={() => handleStartEditStandup(item)}
+                            className="mt-1 inline-flex items-center rounded bg-sf-recessed px-1.5 py-0.5 text-[10.5px] text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
+                          >
+                            沿用技术标题 · 点此润色为产品口径
+                          </button>
+                        ) : null}
+                      </>
+                    )}
 
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       <span
@@ -757,7 +774,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                       onClick={() => handleStartEditStandup(item)}
                       className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text whitespace-nowrap"
                     >
-                      改口径
+                      {standupInfo.isCustomized ? '改口径' : '润色口径'}
                     </button>
                     <button
                       type="button"

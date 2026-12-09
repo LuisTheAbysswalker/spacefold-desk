@@ -388,6 +388,23 @@ export function formatDayStandupText(
   return lines.join('\n');
 }
 
+export interface StandupDisplayInfo {
+  readonly text: string;
+  readonly isCustomized: boolean;
+}
+
+export function resolveStandupDisplay(
+  item: Pick<MaintenanceItem, 'title' | 'standupLine'>,
+): StandupDisplayInfo {
+  const title = item.title.trim();
+  const standup = item.standupLine.trim();
+  const isCustomized = standup.length > 0 && standup !== title;
+  return {
+    text: isCustomized ? standup : title,
+    isCustomized,
+  };
+}
+
 export function formatMultiDayStandupAuditMarkdown(
   days: readonly ScheduleHistoryDayGroup[],
   projectName?: string | null,
@@ -412,10 +429,9 @@ export function formatMultiDayStandupAuditMarkdown(
           : item.status === 'in_progress'
             ? '进行中'
             : '计划中';
-      const standup = item.standupLine.trim() || item.title;
-      const customized = standup !== item.title.trim();
-      lines.push(`- [${badge}][${item.priority}] **早会口径**：${standup}`);
-      if (customized) {
+      const standupInfo = resolveStandupDisplay(item);
+      lines.push(`- [${badge}][${item.priority}] **早会口径**：${standupInfo.text}`);
+      if (standupInfo.isCustomized) {
         lines.push(`  - 技术原标题：${item.title}`);
       } else {
         lines.push(`  - （当前直接沿用技术标题，可考虑润色为结果导向的早会口径）`);
