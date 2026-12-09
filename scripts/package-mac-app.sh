@@ -215,10 +215,39 @@ set_plist_key "CFBundleVersion" "${APP_VERSION}"
 set_plist_key "LSApplicationCategoryType" "public.app-category.developer-tools"
 set_plist_key "NSHumanReadableCopyright" "Spacefold Desk"
 
-# Ad-hoc sign the outer bundle ONLY (never --deep!) so nested SpacefoldHost.app keeps its
+# Sign the outer bundle ONLY (never --deep!) so nested SpacefoldHost.app keeps its
 # original Apple Developer ID notarized signature and macOS TCC continuity.
-echo "[package-mac-app] Applying outer ad-hoc codesign (preserving nested SpacefoldHost.app signature)..."
-codesign --force --sign - "${STAGE_APP}"
+# Prefer a stable local Developer ID / Apple Development signing identity so macOS
+# Keychain ("Always Allow" for safeStorage) and TCC permissions persist across rebuilds.
+resolve_codesign_identity() {
+  if [ "${SPACEFOLD_CODESIGN_IDENTITY+x}" = "x" ] && [ -n "${SPACEFOLD_CODESIGN_IDENTITY}" ]; then
+    printf '%s' "${SPACEFOLD_CODESIGN_IDENTITY}"
+    return 0
+  fi
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  local sha
+  sha="$(printf '%s\n' "${identities}" | awk '/"Developer ID Application:/ { print $2; exit }')"
+  if [ -n "${sha}" ]; then
+    printf '%s' "${sha}"
+    return 0
+  fi
+  sha="$(printf '%s\n' "${identities}" | awk '/"Apple Development:/ { print $2; exit }')"
+  if [ -n "${sha}" ]; then
+    printf '%s' "${sha}"
+    return 0
+  fi
+  printf '%s' "-"
+}
+
+CODESIGN_IDENTITY="$(resolve_codesign_identity)"
+if [ "${CODESIGN_IDENTITY}" = "-" ]; then
+  echo "[package-mac-app] Applying outer ad-hoc codesign (preserving nested SpacefoldHost.app signature)..."
+  codesign --force --sign - "${STAGE_APP}"
+else
+  echo "[package-mac-app] Applying outer codesign with local certificate (${CODESIGN_IDENTITY:0:12}..., preserving nested SpacefoldHost.app signature)..."
+  codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp=none "${STAGE_APP}"
+fi
 
 rm -rf "${OUT_APP}"
 mv "${STAGE_APP}" "${OUT_APP}"
@@ -233,4 +262,5 @@ echo "[package-mac-app] Packaged successfully:"
 echo "  App:       ${OUT_APP}"
 echo "  Bundle ID: ${BUNDLE_ID}"
 echo "  Version:   ${APP_VERSION}"
+echo "  Signature: $([ "${CODESIGN_IDENTITY}" = "-" ] && echo "ad-hoc" || echo "certificate (${CODESIGN_IDENTITY:0:12}...)")"
 echo "  Size:      ${APP_SIZE}"
