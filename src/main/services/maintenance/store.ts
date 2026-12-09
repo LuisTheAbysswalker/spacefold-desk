@@ -2101,7 +2101,7 @@ export class MaintenanceStore {
     const items = this.listItems({ projectId: selectedProjectId });
     const todayItems = this.listTodayItems(selectedProjectId, todayDate);
     const carryoverItems = this.listCarryoverItems(selectedProjectId, todayDate);
-    const backlogPreview = this.listBacklogPreview(selectedProjectId, 40);
+    const backlogPreview = this.listBacklogPreview(selectedProjectId, 200);
 
     return {
       todayDate,
@@ -2134,7 +2134,7 @@ export class MaintenanceStore {
 
     const todayItems = this.listTodayItems(selectedProjectId, todayDate);
     const carryoverItems = this.listCarryoverItems(selectedProjectId, todayDate);
-    const backlogPreview = this.listBacklogPreview(selectedProjectId, 40);
+    const backlogPreview = this.listBacklogPreview(selectedProjectId, 200);
 
     return {
       todayDate,
