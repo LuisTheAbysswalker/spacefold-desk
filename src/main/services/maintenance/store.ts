@@ -141,6 +141,8 @@ const ItemRowSchema = z.object({
   resolution_hint: MaintenanceResolutionHintSchema,
   resolution_commit: z.string().nullable(),
   resolution_note: z.string().nullable(),
+  dismissed_resolution_commit: z.string().nullable().optional(),
+  dismissed_at_head: z.string().nullable().optional(),
   today_date: z.string().nullable(),
   today_order: z.number().int(),
   files_json: z.string(),
@@ -558,6 +560,11 @@ export interface MaintenanceStoreOptions {
   readonly now?: () => Date;
 }
 
+export interface ItemResolutionDismissal {
+  readonly dismissedCommit: string | null;
+  readonly dismissedAtHead: string | null;
+}
+
 export class MaintenanceStore {
   private readonly db: DatabaseSync;
   private readonly nowFn: () => Date;
@@ -658,6 +665,8 @@ export class MaintenanceStore {
         resolution_hint TEXT,
         resolution_commit TEXT,
         resolution_note TEXT,
+        dismissed_resolution_commit TEXT,
+        dismissed_at_head TEXT,
         today_date TEXT,
         today_order INTEGER NOT NULL DEFAULT 0,
         files_json TEXT NOT NULL DEFAULT '[]',
@@ -720,6 +729,24 @@ export class MaintenanceStore {
     );
     if (!hasDaysOfWeekCol) {
       this.db.exec('ALTER TABLE maintenance_projects ADD COLUMN sync_days_of_week_json TEXT');
+    }
+
+    const itemCols = this.db.prepare('PRAGMA table_info(maintenance_items)').all();
+    const hasDismissedCommitCol = itemCols.some(
+      (col) =>
+        typeof col === 'object' &&
+        col !== null &&
+        'name' in col &&
+        col.name === 'dismissed_resolution_commit',
+    );
+    if (!hasDismissedCommitCol) {
+      this.db.exec('ALTER TABLE maintenance_items ADD COLUMN dismissed_resolution_commit TEXT');
+    }
+    const hasDismissedAtHeadCol = itemCols.some(
+      (col) => typeof col === 'object' && col !== null && 'name' in col && col.name === 'dismissed_at_head',
+    );
+    if (!hasDismissedAtHeadCol) {
+      this.db.exec('ALTER TABLE maintenance_items ADD COLUMN dismissed_at_head TEXT');
     }
 
     // Recover orphaned syncing/running rows and demote any duplicate in_progress rows before creating partial unique index
@@ -1302,6 +1329,41 @@ export class MaintenanceStore {
       let nextResolutionNote: string | null =
         input.resolutionNote !== undefined ? input.resolutionNote : existing.resolutionNote;
 
+      const isExplicitDismissal =
+        existing.resolutionHint === 'suspected_fixed' &&
+        input.resolutionHint === null &&
+        nextStatus !== 'done' &&
+        nextStatus !== 'ignored';
+
+      const existingDismissalRow = z
+        .object({
+          dismissed_resolution_commit: z.string().nullable().optional(),
+          dismissed_at_head: z.string().nullable().optional(),
+        })
+        .parse(
+          this.db
+            .prepare(
+              'SELECT dismissed_resolution_commit, dismissed_at_head FROM maintenance_items WHERE id = ?',
+            )
+            .get(existing.id),
+        );
+      let nextDismissedCommit: string | null =
+        existingDismissalRow.dismissed_resolution_commit ?? null;
+      let nextDismissedAtHead: string | null = existingDismissalRow.dismissed_at_head ?? null;
+
+      if (isExplicitDismissal) {
+        if (existing.resolutionCommit) {
+          nextDismissedCommit = existing.resolutionCommit;
+        }
+        const projectForDismiss = this.getProjectById(existing.projectId);
+        if (projectForDismiss?.lastSyncedCommit) {
+          nextDismissedAtHead = projectForDismiss.lastSyncedCommit;
+        }
+      } else if (input.resolutionHint === 'suspected_fixed') {
+        nextDismissedCommit = null;
+        nextDismissedAtHead = null;
+      }
+
       if (nextResolutionHint === null && input.resolutionHint === null) {
         if (input.resolutionCommit === undefined) nextResolutionCommit = null;
         if (input.resolutionNote === undefined) nextResolutionNote = null;
@@ -1355,6 +1417,8 @@ export class MaintenanceStore {
               resolution_hint = ?,
               resolution_commit = ?,
               resolution_note = ?,
+              dismissed_resolution_commit = ?,
+              dismissed_at_head = ?,
               today_date = ?,
               today_order = ?,
               files_json = ?,
@@ -1379,6 +1443,8 @@ export class MaintenanceStore {
           nextResolutionHint,
           nextResolutionCommit,
           nextResolutionNote,
+          nextDismissedCommit,
+          nextDismissedAtHead,
           nextTodayDate,
           nextTodayOrder,
           JSON.stringify(nextFiles),
@@ -1808,6 +1874,33 @@ export class MaintenanceStore {
 
       return { addedItems, updatedCount, skippedCount };
     });
+  }
+
+  getActiveItemDismissals(projectId: string): Map<string, ItemResolutionDismissal> {
+    this.assertOpen();
+    const rows = this.db
+      .prepare(`
+        SELECT id, dismissed_resolution_commit, dismissed_at_head
+        FROM maintenance_items
+        WHERE project_id = ?
+          AND status IN ('backlog', 'today', 'in_progress')
+          AND (dismissed_resolution_commit IS NOT NULL OR dismissed_at_head IS NOT NULL)
+      `)
+      .all(projectId);
+    const map = new Map<string, ItemResolutionDismissal>();
+    const rowSchema = z.object({
+      id: z.string(),
+      dismissed_resolution_commit: z.string().nullable(),
+      dismissed_at_head: z.string().nullable(),
+    });
+    for (const raw of rows) {
+      const parsed = rowSchema.parse(raw);
+      map.set(parsed.id, {
+        dismissedCommit: parsed.dismissed_resolution_commit,
+        dismissedAtHead: parsed.dismissed_at_head,
+      });
+    }
+    return map;
   }
 
   markItemSuspectedFixed(

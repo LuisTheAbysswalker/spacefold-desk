@@ -39,7 +39,11 @@ import {
   buildAiRunnerArgs,
   defaultMaintenanceDbPath,
 } from './index';
-import { buildMaintenanceReviewPrompt, parseAiFindingsFromStdout } from './sync-service';
+import {
+  buildMaintenanceReviewPrompt,
+  matchSuspectedFixedCommit,
+  parseAiFindingsFromStdout,
+} from './sync-service';
 
 const execFileAsync = promisify(execFile);
 
@@ -1388,5 +1392,177 @@ describe('Maintenance Board Backend Core', () => {
       existingTitles: [],
     });
     expect(deepPrompt.match(/<\/repo_files>/g)).toHaveLength(1);
+  });
+
+  it('scores historical commits by identifier/file corroboration, avoids shared-file false positives, and respects issue-key boundaries', () => {
+    const project = store.createProject({
+      name: 'matcher-scoring-repo',
+      repoPath: join(tempRoot, 'matcher-scoring-repo'),
+    });
+
+    const statsItem = store.createItem({
+      projectId: project.id,
+      title: 'Database add index usage stats ($indexStats)',
+      summary: 'Expose per-index hit counts so unused indexes can be pruned safely.',
+      files: ['src/dbClient.ts', 'src/dbDiagnostics.ts'],
+      tags: ['database', 'diagnostics'],
+    });
+    const killOpItem = store.createItem({
+      projectId: project.id,
+      title: 'Database add approval-gated kill_op tool',
+      summary: 'Allow operators to terminate stalled queries after approval.',
+      files: ['src/dbClient.ts', 'src/dbDiagnostics.ts', 'src/dbFence.ts'],
+      tags: ['database', 'approval'],
+    });
+    const schemaItem = store.createItem({
+      projectId: project.id,
+      title: 'Database add collection field overview & fix 200KB pagination stall',
+      summary: 'Sample field names and BSON type distribution without loading huge docs.',
+      files: ['src/dbClient.ts'],
+      tags: ['database', 'ux'],
+    });
+    const unrelatedPoolItem = store.createItem({
+      projectId: project.id,
+      title: 'Harden database connection pool deadlock and half-open SOCKS5 dialer',
+      summary: 'Prevent 50-slot starvation and enforce dialer handshake timeout.',
+      files: ['src/dbClient.ts', 'src/dbDiagnostics.ts', 'src/dbFence.ts', 'src/dbDialer.ts'],
+      tags: ['database', 'security', 'reliability'],
+    });
+    const issueKeyItem = store.createItem({
+      projectId: project.id,
+      title: 'Fix retry jitter calculation',
+      externalIssueKey: 'ENG-1',
+      files: ['src/retry.ts'],
+    });
+
+    const commits = [
+      {
+        sha: 'aaaa111122223333444455556666777788889999',
+        subject: 'chore(db): tweak logging formatting in dbClient',
+        files: ['src/dbClient.ts'],
+      },
+      {
+        sha: 'bbbb111122223333444455556666777788889999',
+        subject: 'feat(db): add index_stats, schema_overview, and gated kill_op tools',
+        files: ['src/dbClient.ts', 'src/dbDiagnostics.ts', 'src/dbClientSchema.ts'],
+      },
+      {
+        sha: 'cccc111122223333444455556666777788889999',
+        subject: 'Add pure BSON schema and large-field overview analyzer',
+        files: ['src/dbClientSchema.ts', 'src/dbClientSchema.test.ts'],
+      },
+      {
+        sha: 'dddd111122223333444455556666777788889999',
+        subject: 'fix(auth): resolve ENG-10 redirect loop',
+        files: ['src/auth.ts'],
+      },
+    ] as const;
+
+    // 1. $indexStats matches index_stats (camelCase <-> snake_case) and beats newer unrelated dbClient chore commit
+    const statsHit = matchSuspectedFixedCommit(statsItem, commits, { mode: 'historical' });
+    expect(statsHit?.commit.sha).toBe(commits[1].sha);
+
+    // 2. kill_op matches gated kill_op commit
+    const killHit = matchSuspectedFixedCommit(killOpItem, commits, { mode: 'historical' });
+    expect(killHit?.commit.sha).toBe(commits[1].sha);
+
+    // 3. BSON overview matches sibling file src/dbClientSchema.ts + BSON acronym
+    const schemaHit = matchSuspectedFixedCommit(schemaItem, commits, { mode: 'historical' });
+    expect(schemaHit?.commit.sha).toBe(commits[2].sha);
+
+    // 4. Unrelated item sharing src/dbClient.ts & src/dbDiagnostics.ts must NOT false-positive
+    expect(
+      matchSuspectedFixedCommit(unrelatedPoolItem, commits, { mode: 'historical' }),
+    ).toBeNull();
+
+    // 5. Issue key ENG-1 must NOT false-match ENG-10
+    expect(matchSuspectedFixedCommit(issueKeyItem, commits, { mode: 'historical' })).toBeNull();
+  });
+
+  it('backfills suspected_fixed against recent history when remote HEAD is unchanged, skips AI review, and remembers dismissed hints', async () => {
+    const { workDir, peerDir } = await createTempBareAndWorkingRepo(tempRoot);
+
+    // Push a fix commit and then 2 unrelated commits on top so fix is buried in history
+    await writeFile(join(peerDir, 'src', 'dbClient.ts'), 'export function indexStats() { return []; }\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/dbClient.ts']);
+    await runGitInDir(peerDir, ['commit', '-m', 'feat(db): add index_stats diagnostic query']);
+    const fixSha = await runGitInDir(peerDir, ['rev-parse', 'HEAD']);
+
+    await writeFile(join(peerDir, 'src', 'other1.ts'), 'export const a = 1;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/other1.ts']);
+    await runGitInDir(peerDir, ['commit', '-m', 'chore: add unrelated helper 1']);
+
+    await writeFile(join(peerDir, 'src', 'other2.ts'), 'export const b = 2;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/other2.ts']);
+    await runGitInDir(peerDir, ['commit', '-m', 'chore: add unrelated helper 2']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+    const headSha = await runGitInDir(peerDir, ['rev-parse', 'HEAD']);
+
+    const project = store.createProject({
+      name: 'backfill-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      trackerType: 'none',
+      aiRunner: 'codex',
+    });
+
+    // Simulate project already synced at headSha BEFORE the item was imported/backfilled
+    store.setProjectSyncState(project.id, {
+      status: 'ok',
+      lastSyncedCommit: headSha,
+    });
+
+    const item = store.createItem({
+      projectId: project.id,
+      title: 'Add index usage statistics ($indexStats)',
+      summary: 'Query $indexStats on collection.',
+      files: ['src/dbClient.ts'],
+    });
+
+    let aiCalls = 0;
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      runAiCli: async () => {
+        aiCalls += 1;
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    // Sync #1 when remote HEAD === lastSyncedCommit: must backfill-detect fixSha and skip AI!
+    expect(syncSvc.triggerSync(project.id, 'incremental').ok).toBe(true);
+    const run1 = await syncSvc.waitForSync(project.id);
+    expect(run1?.status).toBe('ok');
+    expect(run1?.itemsSuspectedFixed).toBe(1);
+    expect(run1?.commitsScanned).toBeGreaterThanOrEqual(3);
+    expect(aiCalls).toBe(0);
+    expect(store.getItemById(item.id)?.resolutionHint).toBe('suspected_fixed');
+    expect(store.getItemById(item.id)?.resolutionCommit).toBe(fixSha.slice(0, 12));
+
+    // User clicks "仍需处理" (explicit dismissal) -> next sync at same HEAD must NOT re-flag!
+    store.patchItem({ id: item.id, resolutionHint: null });
+    expect(store.getItemById(item.id)?.resolutionHint).toBeNull();
+
+    expect(syncSvc.triggerSync(project.id, 'incremental').ok).toBe(true);
+    const run2 = await syncSvc.waitForSync(project.id);
+    expect(run2?.status).toBe('ok');
+    expect(run2?.itemsSuspectedFixed).toBe(0);
+    expect(store.getItemById(item.id)?.resolutionHint).toBeNull();
+
+    // A genuinely NEW commit pushed later MUST still be detected on the dismissed item!
+    await writeFile(join(peerDir, 'src', 'dbClient.ts'), 'export function indexStats() { return [1]; }\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/dbClient.ts']);
+    await runGitInDir(peerDir, ['commit', '-m', 'fix(db): finalize index_stats formatting']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+    const newerFixSha = await runGitInDir(peerDir, ['rev-parse', 'HEAD']);
+
+    expect(syncSvc.triggerSync(project.id, 'incremental').ok).toBe(true);
+    const run3 = await syncSvc.waitForSync(project.id);
+    expect(run3?.status).toBe('ok');
+    expect(run3?.itemsSuspectedFixed).toBe(1);
+    expect(store.getItemById(item.id)?.resolutionHint).toBe('suspected_fixed');
+    expect(store.getItemById(item.id)?.resolutionCommit).toBe(newerFixSha.slice(0, 12));
+
+    await syncSvc.disposeAndDrain(1_000);
   });
 });

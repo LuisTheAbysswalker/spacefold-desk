@@ -49,6 +49,10 @@ const AI_INCREMENTAL_TIMEOUT_MS = 90_000;
 const AI_DEEP_TIMEOUT_MS = 180_000;
 const MAX_CLI_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_CHARS_FOR_AI = 48_000;
+const INCREMENTAL_DELTA_MAX_COMMITS = 200;
+const FORCE_PUSH_FALLBACK_MAX_COMMITS = 50;
+const HISTORICAL_VERIFY_MAX_COMMITS = 150;
+const INITIAL_AI_COMMITS_CAP = 15;
 const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const GIT_DIFF_LOCKFILE_EXCLUDES = ['--', '.', ':(exclude)*lock*', ':(exclude)*.lock'] as const;
 const SCHEDULER_POLL_MS = 60_000;
@@ -479,22 +483,271 @@ const STOP_WORDS = new Set([
   'update',
   'add',
   'remove',
+  'delete',
+  'clean',
+  'cleanup',
   'src',
   'test',
+  'tests',
+  'unit',
+  'spec',
   'index',
   'main',
+  'docs',
+  'doc',
+  'packages',
+  'package',
+  'lib',
+  'app',
+  'use',
+  'used',
+  'using',
+  'not',
+  'are',
+  'was',
+  'has',
+  'have',
+  'its',
+  'one',
+  'two',
+  'all',
+  'can',
+  'only',
+  'also',
+  'into',
+  'over',
+  'after',
+  'before',
+  'when',
+  'where',
+  'what',
+  'why',
+  'how',
+  'more',
+  'less',
+  'new',
+  'old',
+  'bug',
+  'ux',
+  'dx',
+  'p0',
+  'p1',
+  'p2',
+  'p3',
+  'feature',
+  'security',
+  'reliability',
+  'perf',
+  'performance',
+  'tech',
+  'debt',
+  'check',
+  'make',
+  'keep',
+  'set',
+  'get',
+  'put',
+  'post',
+  'patch',
+  'head',
+  'run',
+  'runs',
+  'data',
+  'list',
+  'page',
+  'pages',
+  'card',
+  'link',
+  'links',
+  'note',
+  'notes',
+  'line',
+  'lines',
+  'word',
+  'words',
+  'text',
+  'file',
+  'files',
+  'code',
+  'type',
+  'types',
+  'value',
+  'values',
+  'key',
+  'keys',
+  'item',
+  'items',
+  'info',
+  'msg',
+  'message',
+  'name',
+  'url',
+  'urls',
+  'uri',
+  'http',
+  'https',
+  'api',
+  'json',
+  'yaml',
+  'yml',
+  'html',
+  'css',
+  'sql',
+  'env',
+  'dev',
+  'prod',
+  'cli',
+  'sdk',
+  'bot',
+  'job',
+  'jobs',
+  'agent',
+  'agents',
+  'user',
+  'users',
+  'team',
+  'teams',
+  'org',
+  'orgs',
+  'role',
+  'roles',
+  'step',
+  'steps',
+  'mode',
+  'state',
+  'status',
+  'error',
+  'errors',
+  'warn',
+  'warning',
+  'log',
+  'logs',
+  'time',
+  'date',
+  'day',
+  'days',
+  'hour',
+  'follow',
+  'ups',
+  'review',
+  'pr',
+  'merge',
+  'pull',
+  'request',
+  'branch',
+  'commit',
+  'change',
+  'left',
+  'right',
+  'open',
+  'close',
+  'closed',
+  'start',
+  'stop',
+  'end',
+  'own',
+  'same',
+  'other',
+  'each',
+  'every',
+  'first',
+  'last',
+  'next',
+  'prev',
+  'true',
+  'false',
+  'null',
+  'none',
+  'empty',
+  'allow',
+  'block',
+  'prevent',
+  'ensure',
+  'guard',
+  'handle',
+  'support',
+  'improve',
+  'format',
+  'read',
+  'write',
+  'writes',
+  'reads',
+  'send',
+  'sends',
+  'sent',
+  'show',
+  'hide',
+  'view',
+  'views',
 ]);
 
-function extractMatchTokens(text: string): Set<string> {
+const GENERIC_COMPOUND_SUFFIXES = new Set([
+  'db',
+  'js',
+  'ts',
+  'ui',
+  'io',
+  'os',
+  'id',
+  'ids',
+  'url',
+  'api',
+]);
+
+const NON_PROD_FILE_RE = /(?:\.(?:test|spec)\.[a-z0-9]+|\.md)$/i;
+
+interface ExtractedTokenSet {
+  readonly tokens: Set<string>;
+  readonly compounds: Set<string>;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitIdentifierParts(raw: string): string[] {
+  return raw
+    .split(/[_-]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
+    .map((p) => p.toLowerCase())
+    .filter((p) => p.length > 0);
+}
+
+function extractRichTokens(text: string): ExtractedTokenSet {
   const tokens = new Set<string>();
-  const lower = text.toLowerCase();
-  const asciiMatches = lower.match(/[a-z0-9_-]{3,}/g) ?? [];
-  for (const token of asciiMatches) {
-    if (!STOP_WORDS.has(token)) {
-      tokens.add(token);
+  const compounds = new Set<string>();
+  const rawMatches = text.match(/[A-Za-z][A-Za-z0-9_-]{1,}|[0-9]+[A-Za-z]{2,}/g) ?? [];
+
+  for (const raw of rawMatches) {
+    const compact = raw.replace(/[_-]+/g, '').toLowerCase();
+    const parts = splitIdentifierParts(raw);
+    const hasDelim = raw.includes('_') || raw.includes('-');
+    const hasCamel = parts.length >= 2 && /[A-Z]/.test(raw.slice(1));
+
+    if ((hasDelim || hasCamel) && compact.length >= 5 && !STOP_WORDS.has(compact)) {
+      const isSimpleBrand =
+        parts.length === 2 &&
+        parts[1] !== undefined &&
+        GENERIC_COMPOUND_SUFFIXES.has(parts[1]);
+      if (!isSimpleBrand) {
+        compounds.add(compact);
+        tokens.add(compact);
+      }
+    } else if (/^[A-Z0-9]{3,}$/.test(raw) && /[A-Z]/.test(raw) && !STOP_WORDS.has(compact)) {
+      compounds.add(compact);
+      tokens.add(compact);
+    } else if (/^[0-9]+[A-Za-z]{2,}$/.test(raw) && !STOP_WORDS.has(compact)) {
+      compounds.add(compact);
+      tokens.add(compact);
+    }
+
+    for (const part of parts) {
+      if (part.length >= 3 && !STOP_WORDS.has(part)) {
+        tokens.add(part);
+      }
     }
   }
-  const cjkRuns = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+
+  const cjkRuns = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
   for (const run of cjkRuns) {
     if (run.length <= 4) {
       tokens.add(run);
@@ -504,7 +757,12 @@ function extractMatchTokens(text: string): Set<string> {
       }
     }
   }
-  return tokens;
+
+  return { tokens, compounds };
+}
+
+function extractMatchTokens(text: string): Set<string> {
+  return extractRichTokens(text).tokens;
 }
 
 function normalizeRelFile(pathStr: string): string {
@@ -531,6 +789,87 @@ function filesOverlap(itemFiles: readonly string[], changedFiles: readonly strin
   return Array.from(new Set(matched));
 }
 
+function extractPathStemSets(files: readonly string[]): {
+  readonly stems: Set<string>;
+  readonly rawStems: Set<string>;
+} {
+  const stems = new Set<string>();
+  const rawStems = new Set<string>();
+  for (const file of files) {
+    const norm = normalizeRelFile(file);
+    for (const seg of norm.split('/')) {
+      const stem = seg.replace(/\.[^.]+$/, '');
+      if (stem.length === 0) continue;
+      const extracted = extractRichTokens(stem);
+      for (const tok of extracted.tokens) stems.add(tok);
+      for (const comp of extracted.compounds) stems.add(comp);
+      const lower = stem.toLowerCase();
+      if (lower.length >= 3) {
+        stems.add(lower);
+        rawStems.add(lower);
+      }
+    }
+  }
+  return { stems, rawStems };
+}
+
+function isPathDerivedToken(
+  token: string,
+  pathStems: ReadonlySet<string>,
+  rawStems: ReadonlySet<string>,
+): boolean {
+  if (pathStems.has(token)) return true;
+  if (token.length >= 4) {
+    for (const rawStem of rawStems) {
+      if (rawStem.startsWith(token) || token.startsWith(rawStem)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findSiblingModuleFiles(
+  itemFiles: readonly string[],
+  changedFiles: readonly string[],
+): string[] {
+  if (itemFiles.length === 0 || changedFiles.length === 0) return [];
+  const itemEntries: Array<{ readonly dir: string; readonly stem: string }> = [];
+  for (const raw of itemFiles) {
+    const norm = normalizeRelFile(raw);
+    const slashIdx = norm.lastIndexOf('/');
+    const dir = slashIdx === -1 ? '' : norm.slice(0, slashIdx);
+    const base = slashIdx === -1 ? norm : norm.slice(slashIdx + 1);
+    const stem = base.replace(/\.[^.]+$/, '').toLowerCase();
+    if (stem.length >= 4) {
+      itemEntries.push({ dir, stem });
+    }
+  }
+  if (itemEntries.length === 0) return [];
+
+  const siblings: string[] = [];
+  for (const rawChanged of changedFiles) {
+    const norm = normalizeRelFile(rawChanged);
+    if (norm.length === 0 || NON_PROD_FILE_RE.test(norm)) continue;
+    const slashIdx = norm.lastIndexOf('/');
+    const dir = slashIdx === -1 ? '' : norm.slice(0, slashIdx);
+    const base = slashIdx === -1 ? norm : norm.slice(slashIdx + 1);
+    const stem = base.replace(/\.[^.]+$/, '').toLowerCase();
+    if (stem.length < 4) continue;
+    for (const entry of itemEntries) {
+      if (
+        entry.dir === dir &&
+        stem !== entry.stem &&
+        (stem.startsWith(entry.stem) || entry.stem.startsWith(stem))
+      ) {
+        siblings.push(norm);
+        break;
+      }
+    }
+  }
+  return Array.from(new Set(siblings));
+}
+
 function hasStrongTextOverlap(a: string, b: string): boolean {
   const tokensA = extractMatchTokens(a);
   if (tokensA.size === 0) return false;
@@ -546,36 +885,141 @@ function hasStrongTextOverlap(a: string, b: string): boolean {
   return false;
 }
 
+export interface MatchSuspectedFixedOptions {
+  readonly mode?: 'incremental' | 'historical';
+  readonly dismissedCommit?: string | null;
+}
+
+function isCommitDismissed(commitSha: string, dismissedCommit: string | null | undefined): boolean {
+  const trimmed = dismissedCommit?.trim().toLowerCase() ?? '';
+  if (trimmed.length < 7) return false;
+  const shaLower = commitSha.toLowerCase();
+  return shaLower.startsWith(trimmed) || trimmed.startsWith(shaLower.slice(0, 12));
+}
+
 export function matchSuspectedFixedCommit(
   item: MaintenanceItem,
   commits: readonly ParsedGitCommit[],
+  options: MatchSuspectedFixedOptions = {},
 ): { readonly commit: ParsedGitCommit; readonly reason: string } | null {
-  const issueKeyLower = item.externalIssueKey?.trim().toLowerCase() ?? '';
+  if (commits.length === 0) return null;
+  const mode = options.mode ?? 'incremental';
+  const issueKeyTrimmed = item.externalIssueKey?.trim() ?? '';
+  const issueKeyRe =
+    issueKeyTrimmed.length >= 2
+      ? new RegExp(`(?<![a-z0-9])${escapeRegExp(issueKeyTrimmed)}(?![a-z0-9])`, 'i')
+      : null;
+
+  const itemContextText = `${item.title} ${item.summary} ${item.tags.join(' ')}`;
+  const itemRich = extractRichTokens(itemContextText);
+  const titleRich = extractRichTokens(item.title);
+  const { stems: itemPathStems, rawStems: itemRawStems } = extractPathStemSets(item.files);
+
+  let best: { readonly score: number; readonly commit: ParsedGitCommit; readonly reason: string } | null =
+    null;
 
   for (const commit of commits) {
-    const subjectLower = commit.subject.toLowerCase();
-    if (issueKeyLower.length >= 2 && subjectLower.includes(issueKeyLower)) {
+    if (isCommitDismissed(commit.sha, options.dismissedCommit)) {
+      continue;
+    }
+    const shortSha = commit.sha.slice(0, 8);
+
+    if (issueKeyRe && issueKeyRe.test(commit.subject)) {
       return {
         commit,
-        reason: `提交 ${commit.sha.slice(0, 8)} 提及 ${item.externalIssueKey}: ${commit.subject}`,
+        reason: `提交 ${shortSha} 提及 ${issueKeyTrimmed}: ${commit.subject}`,
       };
     }
+
+    const commitRich = extractRichTokens(commit.subject);
     const matchedFiles = filesOverlap(item.files, commit.files);
-    if (matchedFiles.length > 0) {
-      return {
-        commit,
-        reason: `提交 ${commit.sha.slice(0, 8)} 修改了关联文件 ${matchedFiles.slice(0, 2).join(', ')} (${commit.subject})`,
-      };
+    const siblingFiles =
+      matchedFiles.length === 0 ? findSiblingModuleFiles(item.files, commit.files) : [];
+
+    const sharedAll: string[] = [];
+    const sharedIndep: string[] = [];
+    for (const tok of itemRich.tokens) {
+      if (!commitRich.tokens.has(tok)) continue;
+      sharedAll.push(tok);
+      if (!isPathDerivedToken(tok, itemPathStems, itemRawStems)) {
+        sharedIndep.push(tok);
+      }
     }
-    if (hasStrongTextOverlap(item.title, commit.subject)) {
-      return {
-        commit,
-        reason: `提交 ${commit.sha.slice(0, 8)} 标题高度相关: ${commit.subject}`,
-      };
+
+    const sharedCompIndep = new Set<string>();
+    for (const comp of itemRich.compounds) {
+      if (
+        (commitRich.compounds.has(comp) || commitRich.tokens.has(comp)) &&
+        !isPathDerivedToken(comp, itemPathStems, itemRawStems)
+      ) {
+        sharedCompIndep.add(comp);
+      }
     }
+    for (const comp of commitRich.compounds) {
+      if (
+        itemRich.tokens.has(comp) &&
+        !isPathDerivedToken(comp, itemPathStems, itemRawStems)
+      ) {
+        sharedCompIndep.add(comp);
+      }
+    }
+
+    let sharedTitleIndepCount = 0;
+    for (const tok of titleRich.tokens) {
+      if (
+        commitRich.tokens.has(tok) &&
+        !isPathDerivedToken(tok, itemPathStems, itemRawStems)
+      ) {
+        sharedTitleIndepCount += 1;
+      }
+    }
+
+    const hasFileEvidence = matchedFiles.length > 0 || siblingFiles.length > 0;
+    const isCorroborated =
+      (hasFileEvidence &&
+        (sharedCompIndep.size >= 1 ||
+          sharedIndep.length >= 2 ||
+          (matchedFiles.length > 0 && sharedTitleIndepCount >= 1))) ||
+      (sharedCompIndep.size >= 1 && sharedAll.length >= 2) ||
+      sharedIndep.length >= 3;
+
+    let score = 0;
+    if (isCorroborated) {
+      if (matchedFiles.length > 0) {
+        const ratio = matchedFiles.length / Math.max(1, item.files.length);
+        score += 25 + (matchedFiles.length >= 2 && ratio >= 0.5 ? 15 : 0);
+      } else if (siblingFiles.length > 0) {
+        score += 18;
+      }
+      score += 40 * Math.min(2, sharedCompIndep.size);
+      score += 18 * Math.min(3, sharedIndep.length);
+      if (sharedTitleIndepCount > 0) {
+        score += 12;
+      }
+    } else if (mode === 'incremental' && matchedFiles.length > 0) {
+      const nonTestCommitFiles = commit.files.filter(
+        (file) => !NON_PROD_FILE_RE.test(normalizeRelFile(file)),
+      ).length;
+      const focusedCommit = nonTestCommitFiles <= 4 || matchedFiles.length >= 2;
+      if (focusedCommit) {
+        score = 20 + Math.min(10, matchedFiles.length * 5);
+      }
+    }
+
+    if (score <= 0) continue;
+    if (best !== null && score <= best.score) continue;
+
+    const reason =
+      matchedFiles.length > 0
+        ? `提交 ${shortSha} 修改了关联文件 ${matchedFiles.slice(0, 2).join(', ')} (${commit.subject})`
+        : siblingFiles.length > 0
+          ? `提交 ${shortSha} 修改了同模块文件 ${siblingFiles.slice(0, 2).join(', ')} (${commit.subject})`
+          : `提交 ${shortSha} 内容高度相关: ${commit.subject}`;
+
+    best = { score, commit, reason };
   }
 
-  return null;
+  return best ? { commit: best.commit, reason: best.reason } : null;
 }
 
 export function matchTrackerConflict(
@@ -1160,11 +1604,14 @@ export class MaintenanceSyncService {
         throw new Error(`无法解析远端分支 ${remoteRef} 的最新提交`);
       }
 
-      let commits: ParsedGitCommit[] = [];
+      let deltaCommits: ParsedGitCommit[] = [];
+      let historicalCommits: ParsedGitCommit[] | null = null;
       let diffText = '';
       let fileTreeSummary = '';
+      const hasMovedForward =
+        Boolean(project.lastSyncedCommit) && project.lastSyncedCommit !== toCommit;
 
-      if (project.lastSyncedCommit && project.lastSyncedCommit !== toCommit) {
+      if (hasMovedForward && project.lastSyncedCommit) {
         const range = `${project.lastSyncedCommit}..${toCommit}`;
         let diffRange: string = range;
         const isAncestor = await this.runGit(
@@ -1183,7 +1630,7 @@ export class MaintenanceSyncService {
                 project.repoPath,
                 'log',
                 '--no-merges',
-                '--max-count=100',
+                `--max-count=${INCREMENTAL_DELTA_MAX_COMMITS}`,
                 '--name-only',
                 '--format=COMMIT:%H%x1f%s',
                 range,
@@ -1196,17 +1643,17 @@ export class MaintenanceSyncService {
           : null;
 
         if (logRes) {
-          commits = parseGitLogWithFiles(logRes.stdout);
+          deltaCommits = parseGitLogWithFiles(logRes.stdout);
         } else {
           // Fallback if force-pushed history diverged from previous lastSyncedCommit
-          warnings.push('远端分支历史已变基，已回退扫描最近 20 条提交');
+          warnings.push(`远端分支历史已变基，已回退扫描最近 ${FORCE_PUSH_FALLBACK_MAX_COMMITS} 条提交`);
           const fallbackLog = await this.runGit(
             [
               '-C',
               project.repoPath,
               'log',
               '--no-merges',
-              '--max-count=20',
+              `--max-count=${FORCE_PUSH_FALLBACK_MAX_COMMITS}`,
               '--name-only',
               '--format=COMMIT:%H%x1f%s',
               remoteRef,
@@ -1214,9 +1661,9 @@ export class MaintenanceSyncService {
             { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
           );
           assertNotAborted();
-          commits = parseGitLogWithFiles(fallbackLog.stdout);
-          if (commits.length > 0) {
-            const parentSpec = `${remoteRef}~${commits.length}`;
+          deltaCommits = parseGitLogWithFiles(fallbackLog.stdout);
+          if (deltaCommits.length > 0) {
+            const parentSpec = `${remoteRef}~${deltaCommits.length}`;
             const hasParent = await this.runGit(
               ['-C', project.repoPath, 'rev-parse', '--verify', '--quiet', parentSpec],
               { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
@@ -1232,7 +1679,7 @@ export class MaintenanceSyncService {
           }
         }
 
-        if (mode !== 'verify_only' && project.aiRunner !== 'none' && commits.length > 0) {
+        if (mode !== 'verify_only' && project.aiRunner !== 'none' && deltaCommits.length > 0) {
           const diffRes = await this.readBoundedGitDiff(project.repoPath, diffRange, signal).catch(
             (err: unknown) => {
               if (signal.aborted || this.disposed) throw err;
@@ -1254,7 +1701,7 @@ export class MaintenanceSyncService {
             project.repoPath,
             'log',
             '--no-merges',
-            '--max-count=15',
+            `--max-count=${HISTORICAL_VERIFY_MAX_COMMITS}`,
             '--name-only',
             '--format=COMMIT:%H%x1f%s',
             remoteRef,
@@ -1264,7 +1711,8 @@ export class MaintenanceSyncService {
           if (signal.aborted || this.disposed) throw err;
           return { stdout: '', stderr: '' };
         });
-        commits = parseGitLogWithFiles(recentLog.stdout);
+        historicalCommits = parseGitLogWithFiles(recentLog.stdout);
+        deltaCommits = historicalCommits.slice(0, INITIAL_AI_COMMITS_CAP);
       }
 
       if (mode === 'deep' && project.aiRunner !== 'none') {
@@ -1279,27 +1727,93 @@ export class MaintenanceSyncService {
       }
 
       assertNotAborted();
-      commitsScanned = commits.length;
 
       // Stage 2: Check active items for suspected fixes (never delete or auto-close) + Tracker conflict scan
       const activeItems = this.store.listActiveProjectItems(project.id);
-      if (commits.length > 0 && activeItems.length > 0) {
+      const dismissals = this.store.getActiveItemDismissals(project.id);
+      const matchedInDelta = new Set<string>();
+
+      const recordSuspectedHit = (
+        item: MaintenanceItem,
+        hit: { readonly commit: ParsedGitCommit; readonly reason: string },
+      ): void => {
+        const shortSha = hit.commit.sha.slice(0, 12);
+        if (
+          item.resolutionHint === 'suspected_fixed' &&
+          item.resolutionCommit === shortSha
+        ) {
+          return;
+        }
+        if (this.store.markItemSuspectedFixed(item.id, shortSha, hit.reason)) {
+          itemsSuspectedFixed += 1;
+          itemsMutated = true;
+        }
+      };
+
+      if (hasMovedForward && deltaCommits.length > 0 && activeItems.length > 0) {
         for (const item of activeItems) {
-          const hit = matchSuspectedFixedCommit(item, commits);
+          const dismissedCommit = dismissals.get(item.id)?.dismissedCommit ?? null;
+          const hit = matchSuspectedFixedCommit(item, deltaCommits, {
+            mode: 'incremental',
+            dismissedCommit,
+          });
           if (!hit) continue;
-          const shortSha = hit.commit.sha.slice(0, 12);
-          if (
-            item.resolutionHint === 'suspected_fixed' &&
-            item.resolutionCommit === shortSha
-          ) {
-            continue;
-          }
-          if (this.store.markItemSuspectedFixed(item.id, shortSha, hit.reason)) {
-            itemsSuspectedFixed += 1;
-            itemsMutated = true;
+          matchedInDelta.add(item.id);
+          recordSuspectedHit(item, hit);
+        }
+      }
+
+      // Backfill verification against recent history when:
+      // - initial sync (!lastSyncedCommit), OR
+      // - remote HEAD unchanged (manual re-sync / verify_only), OR
+      // - active items remain unmatched and were never dismissed at a synced HEAD.
+      const historicalCandidates = activeItems.filter((item) => {
+        if (matchedInDelta.has(item.id)) return false;
+        if (item.resolutionHint === 'suspected_fixed') return false;
+        const dismissal = dismissals.get(item.id);
+        if (dismissal?.dismissedAtHead) return false;
+        return true;
+      });
+
+      if (historicalCandidates.length > 0) {
+        if (historicalCommits === null) {
+          const histLog = await this.runGit(
+            [
+              '-C',
+              project.repoPath,
+              'log',
+              '--no-merges',
+              `--max-count=${HISTORICAL_VERIFY_MAX_COMMITS}`,
+              '--name-only',
+              '--format=COMMIT:%H%x1f%s',
+              remoteRef,
+            ],
+            { timeoutMs: GIT_QUERY_TIMEOUT_MS, signal },
+          ).catch((err: unknown) => {
+            if (signal.aborted || this.disposed) throw err;
+            return { stdout: '', stderr: '' };
+          });
+          assertNotAborted();
+          historicalCommits = parseGitLogWithFiles(histLog.stdout);
+        }
+
+        if (historicalCommits.length > 0) {
+          for (const item of historicalCandidates) {
+            const dismissedCommit = dismissals.get(item.id)?.dismissedCommit ?? null;
+            const hit = matchSuspectedFixedCommit(item, historicalCommits, {
+              mode: 'historical',
+              dismissedCommit,
+            });
+            if (!hit) continue;
+            recordSuspectedHit(item, hit);
           }
         }
       }
+
+      commitsScanned =
+        historicalCommits !== null
+          ? Math.max(deltaCommits.length, historicalCommits.length)
+          : deltaCommits.length;
 
       assertNotAborted();
 
@@ -1344,7 +1858,7 @@ export class MaintenanceSyncService {
       const shouldRunAi =
         mode !== 'verify_only' &&
         project.aiRunner !== 'none' &&
-        (mode === 'deep' || commits.length > 0);
+        (mode === 'deep' || deltaCommits.length > 0);
 
       let newlyAddedItems: MaintenanceItem[] = [];
       if (shouldRunAi && project.aiRunner !== 'none') {
@@ -1352,7 +1866,7 @@ export class MaintenanceSyncService {
         const prompt = buildMaintenanceReviewPrompt({
           project,
           mode,
-          commits,
+          commits: deltaCommits,
           diffText,
           fileTreeSummary,
           existingTitles: activeItems.map((i) => i.title),
