@@ -14,7 +14,8 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
   DEFAULT_DESKTOP_RELEASES_PAGE_URL,
@@ -40,6 +41,181 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const PROGRESS_THROTTLE_MS = 120;
 const EXPECTED_APP_NAME = 'Spacefold Desk.app';
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+const LOOPBACK_IPV4_RE = /^127\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
+const ARCHIVE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export type NetworkInterfacesFn = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+
+function stripIpv6Brackets(hostname: string): string {
+  const lower = hostname.toLowerCase();
+  return lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+}
+
+function parseIpv4MappedIpv6(bareHost: string): string | null {
+  if (!bareHost.startsWith('::ffff:')) {
+    return null;
+  }
+  const tail = bareHost.slice('::ffff:'.length);
+  if (LOOPBACK_IPV4_RE.test(tail) || isTailnetIpv4(tail) || tail === '0.0.0.0') {
+    return tail;
+  }
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hexMatch?.[1] || !hexMatch[2]) {
+    return null;
+  }
+  const hi = Number.parseInt(hexMatch[1], 16);
+  const lo = Number.parseInt(hexMatch[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const bare = stripIpv6Brackets(hostname);
+  const mappedIpv4 = parseIpv4MappedIpv6(bare);
+  if (mappedIpv4 !== null) {
+    return mappedIpv4 === '127.0.0.1' || LOOPBACK_IPV4_RE.test(mappedIpv4) || mappedIpv4 === '0.0.0.0';
+  }
+  return (
+    bare === '127.0.0.1' ||
+    LOOPBACK_IPV4_RE.test(bare) ||
+    bare === '::1' ||
+    bare === '0.0.0.0' ||
+    bare === '::' ||
+    bare === 'localhost' ||
+    bare.endsWith('.localhost')
+  );
+}
+
+function isTailnetHost(hostname: string): boolean {
+  const bare = stripIpv6Brackets(hostname);
+  const mappedIpv4 = parseIpv4MappedIpv6(bare);
+  return isTailnetIpv4(mappedIpv4 ?? bare);
+}
+
+function isLocalOrTailnetHost(hostname: string): boolean {
+  return isLoopbackHost(hostname) || isTailnetHost(hostname);
+}
+
+/**
+ * Checks whether the current host has an active non-internal IPv4 network interface
+ * inside the Tailscale CGNAT range (`100.64.0.0/10`).
+ */
+export function hasLocalTailnetInterface(
+  getNetworkInterfaces: NetworkInterfacesFn = networkInterfaces,
+): boolean {
+  const ifaces = getNetworkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.internal) continue;
+      const family = String(info.family);
+      if ((family === 'IPv4' || family === '4') && isTailnetIpv4(info.address)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates raw archive entry listing (`tar -tzf` or `unzip -Z1`) BEFORE extraction.
+ * Rejects empty archives, absolute paths, `..` traversal segments, and control characters.
+ */
+export function validateArchiveEntryList(rawListing: string): void {
+  const rawLines = rawListing.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+  if (rawLines.length === 0) {
+    throw new Error('更新包为空或无法解析文件清单');
+  }
+  for (const entry of rawLines) {
+    if (entry.length === 0) {
+      throw new Error('更新包包含空路径条目');
+    }
+    if (ARCHIVE_CONTROL_CHAR_RE.test(entry)) {
+      throw new Error('更新包条目路径包含非法控制字符');
+    }
+    if (entry.startsWith('/') || entry.startsWith('\\')) {
+      throw new Error(`更新包包含非法绝对路径条目: ${entry}`);
+    }
+    const segments = entry.split(/[\\/]/);
+    if (segments.some((seg) => seg === '..')) {
+      throw new Error(`更新包包含路径穿越条目: ${entry}`);
+    }
+  }
+}
+
+/**
+ * Extracts a non-adhoc Apple TeamIdentifier from `codesign -dvv` output.
+ * Returns `null` when the signature is ad-hoc or `TeamIdentifier=not set`.
+ */
+export function parseCodesignTeamIdentifier(output: string): string | null {
+  const lines = output.split(/\r?\n/);
+  let isAdhoc = false;
+  let teamId: string | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^Signature=adhoc$/i.test(trimmed)) {
+      isAdhoc = true;
+    }
+    const match = /^TeamIdentifier=(.+)$/.exec(trimmed);
+    const captured = match?.[1]?.trim();
+    if (captured && captured.toLowerCase() !== 'not set') {
+      teamId = captured;
+    }
+  }
+  return isAdhoc ? null : teamId;
+}
+
+function readExecErrorStderr(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'stderr' in err) {
+    const raw: unknown = err.stderr;
+    if (typeof raw === 'string') return raw;
+    if (Buffer.isBuffer(raw)) return raw.toString('utf8');
+  }
+  return '';
+}
+
+async function readResponseBytesWithLimit(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+  limitErrorMessage: string,
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers.get('content-length');
+  const parsedLen = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+  if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(limitErrorMessage);
+  }
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        if (signal.aborted) {
+          throw new Error('已取消更新');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new Error(limitErrorMessage);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } catch (err: unknown) {
+      await reader.cancel().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  return Buffer.alloc(0);
+}
 
 export interface DesktopUpdateUrlValidation {
   readonly ok: boolean;
@@ -145,14 +321,14 @@ export function readEmbeddedRuntimeFingerprint(appBundlePath: string | null): st
   const fpPath = join(appBundlePath, 'Contents', 'Resources', 'runtime-fingerprint.json');
   try {
     if (!existsSync(fpPath)) return null;
-    const raw = JSON.parse(readFileSync(fpPath, 'utf8')) as unknown;
+    const raw: unknown = JSON.parse(readFileSync(fpPath, 'utf8'));
     if (
       typeof raw === 'object' &&
       raw !== null &&
       'runtimeFingerprint' in raw &&
-      typeof (raw as { runtimeFingerprint: unknown }).runtimeFingerprint === 'string'
+      typeof raw.runtimeFingerprint === 'string'
     ) {
-      const value = (raw as { runtimeFingerprint: string }).runtimeFingerprint.trim();
+      const value = raw.runtimeFingerprint.trim();
       return /^[0-9a-fA-F]{64}$/.test(value) ? value.toLowerCase() : null;
     }
   } catch {
@@ -195,7 +371,7 @@ export async function assertExtractedTreeContained(rootDir: string): Promise<voi
           ? resolve(linkTarget)
           : resolve(dir, linkTarget);
         const rel = relative(canonicalRoot, resolvedTarget);
-        if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
           throw new Error(`更新包包含越界符号链接: ${entry.name}`);
         }
         continue;
@@ -302,6 +478,8 @@ export interface DesktopUpdateServiceOptions {
   readonly fetchFn?: typeof fetch;
   readonly execFileFn?: ExecFileFn;
   readonly spawnDetachedFn?: SpawnDetachedHelperFn;
+  readonly networkInterfacesFn?: NetworkInterfacesFn;
+  readonly allowInsecurePatchForTest?: boolean;
   readonly requestQuitFn?: () => void;
   readonly onEvent?: (event: DesktopUpdatePushEvent) => void;
 }
@@ -314,6 +492,8 @@ export class DesktopUpdateService {
   private readonly fetchFn: typeof fetch;
   private readonly execFileFn: ExecFileFn;
   private readonly spawnDetachedFn: SpawnDetachedHelperFn;
+  private readonly networkInterfacesFn: NetworkInterfacesFn;
+  private readonly allowInsecurePatchForTest: boolean;
   private readonly requestQuitFn: () => void;
   private readonly onEvent?: (event: DesktopUpdatePushEvent) => void;
 
@@ -339,7 +519,7 @@ export class DesktopUpdateService {
     this.execFileFn =
       options.execFileFn ??
       (async (file, args) => {
-        const res = await execFileAsync(file, [...args], { maxBuffer: 4 * 1024 * 1024 });
+        const res = await execFileAsync(file, [...args], { maxBuffer: 16 * 1024 * 1024 });
         return { stdout: String(res.stdout), stderr: String(res.stderr) };
       });
     this.spawnDetachedFn =
@@ -351,6 +531,8 @@ export class DesktopUpdateService {
         });
         child.unref();
       });
+    this.networkInterfacesFn = options.networkInterfacesFn ?? networkInterfaces;
+    this.allowInsecurePatchForTest = options.allowInsecurePatchForTest === true;
     this.requestQuitFn = options.requestQuitFn ?? (() => undefined);
     this.onEvent = options.onEvent;
     this.customFeedUrl = (options.initialCustomFeedUrl ?? '').trim();
@@ -428,6 +610,44 @@ export class DesktopUpdateService {
     return { ok: true, status, normalizedUrl: this.customFeedUrl };
   }
 
+  private assertTailnetHttpAllowed(parsed: URL): void {
+    if (parsed.protocol === 'http:' && isTailnetHost(parsed.hostname)) {
+      if (!hasLocalTailnetInterface(this.networkInterfacesFn)) {
+        throw new Error(
+          '未检测到本机 Tailnet (100.64.0.0/10) 网络接口，拒绝通过明文 HTTP 访问 Tailnet 更新源',
+        );
+      }
+    }
+  }
+
+  private assertAppPatchTransportAllowed(patchUrl: string): void {
+    const validated = validateDesktopUpdateUrl(patchUrl);
+    if (!validated.ok || !validated.normalizedUrl) {
+      throw new Error(`增量包下载地址不安全: ${validated.reason ?? 'invalid url'}`);
+    }
+    const patchParsed = new URL(validated.normalizedUrl);
+    if (patchParsed.protocol === 'https:') {
+      return;
+    }
+    this.assertTailnetHttpAllowed(patchParsed);
+    if (this.allowInsecurePatchForTest) {
+      return;
+    }
+    if (this.customFeedUrl.length > 0) {
+      const feedValidation = validateDesktopUpdateUrl(this.customFeedUrl);
+      if (feedValidation.ok && feedValidation.normalizedUrl) {
+        const feedParsed = new URL(feedValidation.normalizedUrl);
+        if (feedParsed.protocol === 'http:' && isLocalOrTailnetHost(feedParsed.hostname)) {
+          this.assertTailnetHttpAllowed(feedParsed);
+          return;
+        }
+      }
+    }
+    throw new Error(
+      '增量更新包 (app_patch) 必须通过 HTTPS 下载（仅显式验证的本机/Tailnet 自定义更新源允许 HTTP）',
+    );
+  }
+
   private async fetchWithSafeRedirects(
     initialUrl: string,
     signal: AbortSignal,
@@ -445,12 +665,25 @@ export class DesktopUpdateService {
     }
     signal.addEventListener('abort', onExternalAbort, { once: true });
 
+    let startedFromPublicHost = false;
+    let seenHttps = false;
+
     try {
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const validation = validateDesktopUpdateUrl(currentUrl);
         if (!validation.ok || !validation.normalizedUrl) {
           throw new Error(validation.reason ?? '目标更新地址不安全');
         }
+        const currentParsed = new URL(validation.normalizedUrl);
+        this.assertTailnetHttpAllowed(currentParsed);
+
+        if (hop === 0) {
+          startedFromPublicHost = !isLocalOrTailnetHost(currentParsed.hostname);
+        }
+        if (currentParsed.protocol === 'https:') {
+          seenHttps = true;
+        }
+
         const res = await this.fetchFn(validation.normalizedUrl, {
           method: 'GET',
           redirect: 'manual',
@@ -463,13 +696,26 @@ export class DesktopUpdateService {
 
         if (res.status >= 300 && res.status < 400) {
           const location = res.headers.get('location');
+          await res.body?.cancel().catch(() => undefined);
           if (!location) {
             throw new Error(`重定向响应 (${res.status}) 缺少 Location 头`);
           }
           if (hop === MAX_REDIRECTS) {
             throw new Error('更新地址重定向次数过多');
           }
-          currentUrl = new URL(location, validation.normalizedUrl).toString();
+          let nextParsed: URL;
+          try {
+            nextParsed = new URL(location, validation.normalizedUrl);
+          } catch {
+            throw new Error('更新重定向目标 URL 格式无效');
+          }
+          if (seenHttps && nextParsed.protocol !== 'https:') {
+            throw new Error('拒绝不安全的更新重定向：禁止从 HTTPS 降级为非 HTTPS');
+          }
+          if (startedFromPublicHost && isLocalOrTailnetHost(nextParsed.hostname)) {
+            throw new Error('拒绝不安全的更新重定向：禁止从公网主机跳转至本机回环或 Tailnet 地址');
+          }
+          currentUrl = nextParsed.toString();
           continue;
         }
         return res;
@@ -524,6 +770,7 @@ export class DesktopUpdateService {
           MANIFEST_TIMEOUT_MS,
         );
         if (res.status === 404) {
+          await res.body?.cancel().catch(() => undefined);
           this.cachedManifest = null;
           return this.emitStatus({
             phase: 'up_to_date',
@@ -539,13 +786,16 @@ export class DesktopUpdateService {
           });
         }
         if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
           throw new Error(`检查更新失败（HTTP ${res.status}）`);
         }
 
-        const rawBuf = Buffer.from(await res.arrayBuffer());
-        if (rawBuf.length > MAX_MANIFEST_BYTES) {
-          throw new Error('更新清单体积超出安全上限');
-        }
+        const rawBuf = await readResponseBytesWithLimit(
+          res,
+          MAX_MANIFEST_BYTES,
+          abortController.signal,
+          '更新清单体积超出安全上限',
+        );
         let parsedJson: unknown;
         try {
           parsedJson = JSON.parse(rawBuf.toString('utf8'));
@@ -566,10 +816,7 @@ export class DesktopUpdateService {
           throw new Error(`完整包下载地址不安全: ${fullUrlCheck.reason}`);
         }
         if (manifest.appPatch) {
-          const patchUrlCheck = validateDesktopUpdateUrl(manifest.appPatch.url);
-          if (!patchUrlCheck.ok) {
-            throw new Error(`增量包下载地址不安全: ${patchUrlCheck.reason}`);
-          }
+          this.assertAppPatchTransportAllowed(manifest.appPatch.url);
         }
 
         const releasesPageUrl =
@@ -660,6 +907,7 @@ export class DesktopUpdateService {
   }): Promise<void> {
     const res = await this.fetchWithSafeRedirects(params.url, params.signal, DOWNLOAD_TIMEOUT_MS);
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       throw new Error(`下载更新包失败（HTTP ${res.status}）`);
     }
     if (!res.body) {
@@ -673,6 +921,7 @@ export class DesktopUpdateService {
         ? parsedHeaderLen
         : params.expectedSize;
     if (totalBytes > params.maxBytes) {
+      await res.body.cancel().catch(() => undefined);
       throw new Error('更新包大小超过安全上限');
     }
 
@@ -833,6 +1082,10 @@ export class DesktopUpdateService {
     });
 
     try {
+      if (chosen.mode === 'app_patch') {
+        this.assertAppPatchTransportAllowed(chosen.pkg.url);
+      }
+
       await mkdir(extractDir, { recursive: true, mode: 0o700 });
 
       await this.streamDownloadAndVerifySha256({
@@ -846,6 +1099,9 @@ export class DesktopUpdateService {
 
       let stagedPayloadPath: string;
       if (chosen.mode === 'app_patch') {
+        const tarList = await this.execFileFn('/usr/bin/tar', ['-tzf', archivePath]);
+        validateArchiveEntryList(tarList.stdout);
+
         await this.execFileFn('/usr/bin/tar', [
           '-xzf',
           archivePath,
@@ -870,10 +1126,13 @@ export class DesktopUpdateService {
             throw new Error(`增量更新包缺少关键文件: ${reqFile}`);
           }
         }
-        const stagedPkgRaw = JSON.parse(
+        const stagedPkgRaw: unknown = JSON.parse(
           await readFile(join(candidateAppDir, 'package.json'), 'utf8'),
-        ) as { version?: unknown };
+        );
         if (
+          typeof stagedPkgRaw === 'object' &&
+          stagedPkgRaw !== null &&
+          'version' in stagedPkgRaw &&
           typeof stagedPkgRaw.version === 'string' &&
           stagedPkgRaw.version.trim() !== manifest.version
         ) {
@@ -883,6 +1142,9 @@ export class DesktopUpdateService {
         }
         stagedPayloadPath = candidateAppDir;
       } else {
+        const zipList = await this.execFileFn('/usr/bin/unzip', ['-Z1', archivePath]);
+        validateArchiveEntryList(zipList.stdout);
+
         await this.execFileFn('/usr/bin/ditto', ['-xk', archivePath, extractDir]);
         await assertExtractedTreeContained(extractDir);
 
@@ -894,8 +1156,8 @@ export class DesktopUpdateService {
         ) {
           throw new Error(`完整更新包内未找到有效的 ${EXPECTED_APP_NAME}`);
         }
-        // Verify both outer bundle signature and nested notarized SpacefoldHost.app
-        await this.execFileFn('/usr/bin/codesign', ['--verify', candidateBundle]);
+        // Strictly verify full bundle signature (including nested code)
+        await this.execFileFn('/usr/bin/codesign', ['--verify', '--deep', '--strict', candidateBundle]);
         const nestedHost = join(
           candidateBundle,
           'Contents',
@@ -904,7 +1166,31 @@ export class DesktopUpdateService {
           'SpacefoldHost.app',
         );
         if (existsSync(nestedHost)) {
-          await this.execFileFn('/usr/bin/codesign', ['--verify', '--deep', nestedHost]);
+          await this.execFileFn('/usr/bin/codesign', ['--verify', '--deep', '--strict', nestedHost]);
+        }
+
+        // If the running app bundle has a non-adhoc TeamIdentifier, enforce exact TeamIdentifier match
+        let currentTeamId: string | null = null;
+        try {
+          const currentSig = await this.execFileFn('/usr/bin/codesign', ['-dvv', this.appBundlePath]);
+          currentTeamId = parseCodesignTeamIdentifier(`${currentSig.stdout}\n${currentSig.stderr}`);
+        } catch (err: unknown) {
+          const errText = `${err instanceof Error ? err.message : String(err)}\n${readExecErrorStderr(err)}`;
+          if (!/not signed at all/i.test(errText)) {
+            throw new Error(`无法校验当前应用签名信息: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          currentTeamId = null;
+        }
+        if (currentTeamId !== null) {
+          const candidateSig = await this.execFileFn('/usr/bin/codesign', ['-dvv', candidateBundle]);
+          const candidateTeamId = parseCodesignTeamIdentifier(
+            `${candidateSig.stdout}\n${candidateSig.stderr}`,
+          );
+          if (candidateTeamId !== currentTeamId) {
+            throw new Error(
+              `完整更新包签名团队标识不匹配（期望 ${currentTeamId}，实际 ${candidateTeamId ?? 'adhoc/未设置'}）`,
+            );
+          }
         }
         stagedPayloadPath = candidateBundle;
       }

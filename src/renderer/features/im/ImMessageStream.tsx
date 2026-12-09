@@ -8,8 +8,10 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactElement,
   type RefObject,
+  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type {
   LocalImBackend,
@@ -156,34 +158,124 @@ export const ImMessageStream = memo(function ImMessageStream({
   const lastTailTextLenRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   const prevScrollTopRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto'): void => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    if (behavior === 'smooth' && typeof el.scrollTo === 'function') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else {
-      el.scrollTop = el.scrollHeight;
+  const clearProgrammaticScrollFlag = useCallback((): void => {
+    programmaticScrollRef.current = false;
+    if (programmaticScrollTimerRef.current !== null) {
+      clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
     }
-    isNearBottomRef.current = true;
-    setShowScrollBottom(false);
-    setUnseenCount(0);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      clearProgrammaticScrollFlag();
+    };
+  }, [clearProgrammaticScrollFlag]);
+
+  const runProgrammaticScroll = useCallback(
+    (el: HTMLDivElement, perform: () => void, smooth = false): void => {
+      if (programmaticScrollTimerRef.current !== null) {
+        clearTimeout(programmaticScrollTimerRef.current);
+        programmaticScrollTimerRef.current = null;
+      }
+      programmaticScrollRef.current = true;
+      perform();
+      prevScrollHeightRef.current = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
+      programmaticScrollTimerRef.current = setTimeout(
+        () => {
+          programmaticScrollTimerRef.current = null;
+          programmaticScrollRef.current = false;
+        },
+        smooth ? 380 : 60,
+      );
+    },
+    [],
+  );
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = 'auto'): void => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const isSmooth = behavior === 'smooth' && typeof el.scrollTo === 'function';
+      runProgrammaticScroll(
+        el,
+        () => {
+          if (isSmooth) {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          } else {
+            el.scrollTop = el.scrollHeight;
+          }
+        },
+        isSmooth,
+      );
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
+      setUnseenCount(0);
+    },
+    [runProgrammaticScroll],
+  );
+
+  const handleWheel = useCallback(
+    (event: ReactWheelEvent<HTMLDivElement>): void => {
+      // Any user wheel interaction cancels programmatic scroll guard immediately
+      clearProgrammaticScrollFlag();
+      if (event.deltaY < 0) {
+        isNearBottomRef.current = false;
+        setShowScrollBottom(true);
+        setContextMenu(null);
+      }
+    },
+    [clearProgrammaticScrollFlag],
+  );
+
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>): void => {
+      // Primary button pointer-down (e.g. scrollbar drag / touch scroll) yields programmatic scroll control to user
+      if (event.button === 0) {
+        clearProgrammaticScrollFlag();
+      }
+    },
+    [clearProgrammaticScrollFlag],
+  );
 
   const handleScroll = useCallback((): void => {
-    setContextMenu(null);
     const el = scrollContainerRef.current;
     if (!el) return;
-    prevScrollHeightRef.current = el.scrollHeight;
-    prevScrollTopRef.current = el.scrollTop;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom < 120;
-    isNearBottomRef.current = nearBottom;
-    setShowScrollBottom(!nearBottom);
-    if (nearBottom) {
-      setUnseenCount(0);
+    const prevTop = prevScrollTopRef.current;
+    const currentTop = el.scrollTop;
+    const scrolledUp = currentTop < prevTop - 2;
+
+    if (programmaticScrollRef.current && !scrolledUp) {
+      prevScrollHeightRef.current = el.scrollHeight;
+      prevScrollTopRef.current = currentTop;
+      return;
     }
-  }, []);
+    if (scrolledUp) {
+      clearProgrammaticScrollFlag();
+    }
+    setContextMenu(null);
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    prevScrollHeightRef.current = el.scrollHeight;
+    prevScrollTopRef.current = currentTop;
+
+    if (scrolledUp) {
+      isNearBottomRef.current = false;
+      setShowScrollBottom(true);
+      return;
+    }
+    if (distanceFromBottom <= 28) {
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
+      setUnseenCount(0);
+    } else {
+      isNearBottomRef.current = false;
+      setShowScrollBottom(true);
+    }
+  }, [clearProgrammaticScrollFlag]);
 
   // Preserve scroll position on prepend; auto-scroll on scope change, optimistic user send, or tail growth near bottom
   useLayoutEffect(() => {
@@ -230,10 +322,12 @@ export const ImMessageStream = memo(function ImMessageStream({
       if (el) {
         const delta = el.scrollHeight - prevScrollHeightRef.current;
         if (delta > 0) {
-          el.scrollTop = prevScrollTopRef.current + delta;
+          runProgrammaticScroll(el, () => {
+            el.scrollTop = prevScrollTopRef.current + delta;
+          });
         }
         const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        isNearBottomRef.current = distanceFromBottom < 120;
+        isNearBottomRef.current = distanceFromBottom <= 28;
       }
     } else if (isNewOptimisticUserTail) {
       scrollToBottom('smooth');
@@ -250,7 +344,7 @@ export const ImMessageStream = memo(function ImMessageStream({
       prevScrollHeightRef.current = el.scrollHeight;
       prevScrollTopRef.current = el.scrollTop;
     }
-  }, [messages, scopeKey, scrollToBottom]);
+  }, [messages, runProgrammaticScroll, scopeKey, scrollToBottom]);
 
   // Precompute day dividers & bubble grouping so Date.parse doesn't run O(N) on unrelated renders
   const messageRows = useMemo(() => {
@@ -291,14 +385,17 @@ export const ImMessageStream = memo(function ImMessageStream({
       const scroller = scrollContainerRef.current;
       if (!scroller) return;
       if (isNearBottomRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
+        runProgrammaticScroll(scroller, () => {
+          scroller.scrollTop = scroller.scrollHeight;
+        });
+      } else {
+        prevScrollHeightRef.current = scroller.scrollHeight;
+        prevScrollTopRef.current = scroller.scrollTop;
       }
-      prevScrollHeightRef.current = scroller.scrollHeight;
-      prevScrollTopRef.current = scroller.scrollTop;
     });
     observer.observe(contentEl);
     return () => observer.disconnect();
-  }, [hasMessages]);
+  }, [hasMessages, runProgrammaticScroll]);
 
   // Scroll to highlighted message when jumped to via quote-reply, FTS5 search, or notification
   useEffect(() => {
@@ -371,6 +468,8 @@ export const ImMessageStream = memo(function ImMessageStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
+        onPointerDown={handlePointerDown}
         style={{ overflowAnchor: 'none' }}
         className="h-full overflow-y-auto px-6 py-5"
       >

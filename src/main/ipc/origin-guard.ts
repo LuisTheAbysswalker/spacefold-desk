@@ -1,7 +1,8 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPathInsideRoot } from '../services/safe-file-preview';
 
 export interface TrustedIpcUrlOptions {
   /** Application root containing `dist-renderer/index.html`. */
@@ -138,8 +139,7 @@ function isTrustedFileUrl(parsed: URL, distRendererDir: string): boolean {
   const expectedIndexPath = resolve(normalizedDistDir, 'index.html');
 
   const checkMatch = (cand: string, distDir: string, indexPath: string): boolean => {
-    const rel = relative(distDir, cand);
-    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    if (cand === distDir || !isPathInsideRoot(cand, distDir)) {
       return false;
     }
     return cand === indexPath;

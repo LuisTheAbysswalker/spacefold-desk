@@ -11,6 +11,9 @@ resources/runtime/
 *.sqlite
 *.sqlite-*
 *.db
+*.enc
+*.jks
+*.keystore
 *.pem
 *.p12
 *.key

@@ -11,8 +11,11 @@ import {
   assertExtractedTreeContained,
   compareSemver,
   DesktopUpdateService,
+  hasLocalTailnetInterface,
+  parseCodesignTeamIdentifier,
   resolvePackagedAppBundlePath,
   selectDesktopUpdateMode,
+  validateArchiveEntryList,
   validateDesktopUpdateUrl,
 } from './desktop-updater';
 
@@ -303,5 +306,377 @@ describe('DesktopUpdateService real loopback HTTP integration', () => {
     if (!res.ok) {
       expect(res.message).toContain('开发运行模式');
     }
+  });
+
+  it('rejects HTTPS -> HTTP downgrade redirects and cancels 3xx response bodies', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-downgrade-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    let bodyCanceled = false;
+    const fakeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('redirect body'));
+      },
+      cancel() {
+        bodyCanceled = true;
+      },
+    });
+    const fetchFn: typeof fetch = vi.fn(async () => {
+      return new Response(fakeStream, {
+        status: 302,
+        headers: { location: 'http://127.0.0.1:19488/latest-mac.json' },
+      });
+    });
+
+    const updater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(workDir, 'spacefold-desk'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      fetchFn,
+    });
+
+    const status = await updater.checkForUpdates();
+    expect(status.phase).toBe('error');
+    expect(status.error).toContain('HTTPS');
+    expect(bodyCanceled).toBe(true);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects public -> loopback and public -> Tailnet redirects even over HTTPS', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-ssrf-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    for (const target of [
+      'https://127.0.0.1:8443/secret.json',
+      'https://localhost:8443/secret.json',
+      'https://[::1]:8443/secret.json',
+      'https://[::ffff:127.0.0.1]:8443/secret.json',
+      'https://100.64.0.10:8443/secret.json',
+    ]) {
+      const fetchFn: typeof fetch = vi.fn(async () => {
+        return new Response(null, {
+          status: 302,
+          headers: { location: target },
+        });
+      });
+
+      const updater = new DesktopUpdateService({
+        currentVersion: '0.1.0',
+        appRoot: join(workDir, 'spacefold-desk'),
+        userDataPath: join(workDir, 'user-data'),
+        initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+        fetchFn,
+      });
+
+      const status = await updater.checkForUpdates();
+      expect(status.phase).toBe('error');
+      expect(status.error).toContain('禁止从公网主机跳转至本机回环或 Tailnet 地址');
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('requires an active local Tailnet 100.64.0.0/10 interface before allowing http://100.64.x.y feeds', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-tailnet-if-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    expect(hasLocalTailnetInterface(() => ({}))).toBe(false);
+    expect(
+      hasLocalTailnetInterface(() => ({
+        utun4: [
+          {
+            address: '100.64.12.34',
+            netmask: '255.192.0.0',
+            family: 'IPv4',
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: '100.64.12.34/10',
+          },
+        ],
+      })),
+    ).toBe(true);
+
+    const fetchFn: typeof fetch = vi.fn();
+    const updaterWithoutTailnet = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(workDir, 'spacefold-desk'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: 'http://100.64.0.10:19488/latest-mac.json',
+      networkInterfacesFn: () => ({}),
+      fetchFn,
+    });
+
+    const blocked = await updaterWithoutTailnet.checkForUpdates();
+    expect(blocked.phase).toBe('error');
+    expect(blocked.error).toContain('Tailnet');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('aborts streaming manifest immediately when chunks exceed MAX_MANIFEST_BYTES without buffering unbounded', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-oversize-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    let emittedChunks = 0;
+    let streamCanceled = false;
+    const chunk = new Uint8Array(32 * 1024).fill(0x61); // 32 KiB per chunk
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        emittedChunks += 1;
+        controller.enqueue(chunk);
+        // Never closes naturally — must be canceled once > 128 KiB
+      },
+      cancel() {
+        streamCanceled = true;
+      },
+    });
+
+    const fetchFn: typeof fetch = vi.fn(async () => new Response(hugeStream, { status: 200 }));
+    const updater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(workDir, 'spacefold-desk'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      fetchFn,
+    });
+
+    const status = await updater.checkForUpdates();
+    expect(status.phase).toBe('error');
+    expect(status.error).toContain('更新清单体积超出安全上限');
+    expect(streamCanceled).toBe(true);
+    // 5 chunks = 160 KiB > 128 KiB limit, must abort promptly (well under 10 chunks)
+    expect(emittedChunks).toBeLessThanOrEqual(7);
+  });
+
+  it('rejects malicious traversal/absolute/control-char entries BEFORE invoking archive extraction', async () => {
+    expect(() => validateArchiveEntryList('app/package.json\n../escape.txt\n')).toThrow('路径穿越');
+    expect(() => validateArchiveEntryList('/etc/passwd\n')).toThrow('绝对路径');
+    expect(() => validateArchiveEntryList('app/ok.txt\napp/bad\x07file.txt\n')).toThrow('控制字符');
+    expect(() => validateArchiveEntryList('')).toThrow('更新包为空');
+    expect(() => validateArchiveEntryList('app/package.json\napp/dist-electron/main.cjs\n')).not.toThrow();
+
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-precheck-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const installedApp = join(workDir, 'Spacefold Desk.app');
+    await mkdir(join(installedApp, 'Contents', 'Resources', 'app'), { recursive: true });
+
+    const payloadBytes = Buffer.from('fake-tar-gz-bytes');
+    const payloadSha = createHash('sha256').update(payloadBytes).digest('hex');
+    const fp = '2'.repeat(64);
+    const routes: Record<string, { status?: number; headers?: Record<string, string>; body: Buffer | string }> = {};
+    const { baseUrl } = await startFixtureServer(routes);
+    routes['/latest-mac.json'] = {
+      body: JSON.stringify({
+        version: '0.2.0',
+        runtimeFingerprint: fp,
+        fullPackage: {
+          url: `${baseUrl}/full.zip`,
+          sha256: '0'.repeat(64),
+          size: 100,
+          fileName: 'Spacefold-Desk-arm64.zip',
+        },
+        appPatch: {
+          url: `${baseUrl}/evil-patch.tar.gz`,
+          sha256: payloadSha,
+          size: payloadBytes.length,
+          fileName: 'spacefold-app-bundle.tar.gz',
+        },
+      }),
+    };
+    routes['/evil-patch.tar.gz'] = { body: payloadBytes };
+
+    const execCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const updater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(installedApp, 'Contents', 'Resources', 'app'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: `${baseUrl}/latest-mac.json`,
+      runtimeFingerprintOverride: fp,
+      execFileFn: async (file, args) => {
+        execCalls.push({ file, args });
+        if (file === '/usr/bin/tar' && args[0] === '-tzf') {
+          return { stdout: 'app/package.json\napp/../../pwned.txt\n', stderr: '' };
+        }
+        throw new Error(`Unexpected extraction call: ${file} ${args.join(' ')}`);
+      },
+      spawnDetachedFn: vi.fn(),
+      requestQuitFn: vi.fn(),
+    });
+
+    await updater.checkForUpdates();
+    const res = await updater.installUpdate();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.message).toContain('路径穿越');
+    }
+    // Only pre-extraction listing (`tar -tzf`) ran; `tar -xzf` was NEVER invoked!
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0]?.args[0]).toBe('-tzf');
+  });
+
+  it('rejects non-HTTPS app_patch URLs when configured feed is HTTPS and enforces TeamIdentifier match for full_bundle', async () => {
+    expect(parseCodesignTeamIdentifier('Signature=adhoc\nTeamIdentifier=not set\n')).toBeNull();
+    expect(parseCodesignTeamIdentifier('Authority=Developer ID\nTeamIdentifier=ABCDE12345\n')).toBe(
+      'ABCDE12345',
+    );
+
+    const workDir = await mkdtemp(join(tmpdir(), 'sf-updater-https-patch-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const fp = '3'.repeat(64);
+    const manifestBody = JSON.stringify({
+      version: '0.2.0',
+      runtimeFingerprint: fp,
+      fullPackage: {
+        url: 'https://releases.example.com/Spacefold-Desk-arm64.zip',
+        sha256: 'a'.repeat(64),
+        size: 1000,
+        fileName: 'Spacefold-Desk-arm64.zip',
+      },
+      appPatch: {
+        url: 'http://127.0.0.1:9999/patch.tar.gz',
+        sha256: 'b'.repeat(64),
+        size: 100,
+        fileName: 'spacefold-app-bundle.tar.gz',
+      },
+    });
+    const updater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(workDir, 'spacefold-desk'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      fetchFn: vi.fn(async () => new Response(manifestBody, { status: 200 })),
+    });
+
+    const status = await updater.checkForUpdates();
+    expect(status.phase).toBe('error');
+    expect(status.error).toContain('HTTPS');
+
+    // Full bundle codesign TeamIdentifier mismatch rejection
+    const installedApp = join(workDir, 'Spacefold Desk.app');
+    await mkdir(join(installedApp, 'Contents', 'Resources', 'app'), { recursive: true });
+
+    const zipBytes = Buffer.from('fake-zip-payload');
+    const zipSha = createHash('sha256').update(zipBytes).digest('hex');
+    const fullManifest = JSON.stringify({
+      version: '0.3.0',
+      runtimeFingerprint: '9'.repeat(64),
+      fullPackage: {
+        url: 'https://releases.example.com/Spacefold-Desk-arm64.zip',
+        sha256: zipSha,
+        size: zipBytes.length,
+        fileName: 'Spacefold-Desk-arm64.zip',
+      },
+    });
+
+    const fullUpdater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(installedApp, 'Contents', 'Resources', 'app'),
+      userDataPath: join(workDir, 'user-data'),
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      runtimeFingerprintOverride: '0'.repeat(64),
+      fetchFn: vi.fn(async (input) => {
+        const url = String(input);
+        if (url.endsWith('.json')) {
+          return new Response(fullManifest, { status: 200 });
+        }
+        return new Response(zipBytes, { status: 200 });
+      }),
+      execFileFn: async (file, args) => {
+        if (file === '/usr/bin/unzip' && args[0] === '-Z1') {
+          return { stdout: 'Spacefold Desk.app/Contents/Info.plist\n', stderr: '' };
+        }
+        if (file === '/usr/bin/ditto' && args[0] === '-xk') {
+          const extractTarget = args[2]!;
+          const bundleDir = join(extractTarget, 'Spacefold Desk.app');
+          await mkdir(join(bundleDir, 'Contents', 'Resources', 'app', 'dist-electron'), {
+            recursive: true,
+          });
+          await writeFile(join(bundleDir, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
+          await writeFile(
+            join(bundleDir, 'Contents', 'Resources', 'app', 'dist-electron', 'main.cjs'),
+            '// main',
+            'utf8',
+          );
+          return { stdout: '', stderr: '' };
+        }
+        if (file === '/usr/bin/codesign' && args[0] === '--verify') {
+          expect(args).toContain('--deep');
+          expect(args).toContain('--strict');
+          return { stdout: '', stderr: '' };
+        }
+        if (file === '/usr/bin/codesign' && args[0] === '-dvv') {
+          if (args[1] === installedApp) {
+            return { stdout: '', stderr: 'Authority=Developer ID\nTeamIdentifier=TEAM111111\n' };
+          }
+          return { stdout: '', stderr: 'Authority=Developer ID\nTeamIdentifier=EVIL999999\n' };
+        }
+        throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+      },
+      spawnDetachedFn: vi.fn(),
+      requestQuitFn: vi.fn(),
+    });
+
+    const fullChecked = await fullUpdater.checkForUpdates();
+    expect(fullChecked.phase).toBe('available');
+    expect(fullChecked.selectedMode).toBe('full_bundle');
+
+    const fullRes = await fullUpdater.installUpdate();
+    expect(fullRes.ok).toBe(false);
+    if (!fullRes.ok) {
+      expect(fullRes.message).toContain('团队标识不匹配');
+    }
+
+    // Ad-hoc signed local build succeeds when running app itself is ad-hoc signed
+    const adhocSpawn = vi.fn();
+    const adhocQuit = vi.fn();
+    const adhocUpdater = new DesktopUpdateService({
+      currentVersion: '0.1.0',
+      appRoot: join(installedApp, 'Contents', 'Resources', 'app'),
+      userDataPath: join(workDir, 'user-data-adhoc'),
+      initialCustomFeedUrl: 'https://releases.example.com/latest-mac.json',
+      runtimeFingerprintOverride: '0'.repeat(64),
+      fetchFn: vi.fn(async (input) => {
+        const url = String(input);
+        if (url.endsWith('.json')) {
+          return new Response(fullManifest, { status: 200 });
+        }
+        return new Response(zipBytes, { status: 200 });
+      }),
+      execFileFn: async (file, args) => {
+        if (file === '/usr/bin/unzip' && args[0] === '-Z1') {
+          return { stdout: 'Spacefold Desk.app/Contents/Info.plist\n', stderr: '' };
+        }
+        if (file === '/usr/bin/ditto' && args[0] === '-xk') {
+          const extractTarget = args[2]!;
+          const bundleDir = join(extractTarget, 'Spacefold Desk.app');
+          await mkdir(join(bundleDir, 'Contents', 'Resources', 'app', 'dist-electron'), {
+            recursive: true,
+          });
+          await writeFile(join(bundleDir, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
+          await writeFile(
+            join(bundleDir, 'Contents', 'Resources', 'app', 'dist-electron', 'main.cjs'),
+            '// main',
+            'utf8',
+          );
+          return { stdout: '', stderr: '' };
+        }
+        if (file === '/usr/bin/codesign' && args[0] === '--verify') {
+          return { stdout: '', stderr: '' };
+        }
+        if (file === '/usr/bin/codesign' && args[0] === '-dvv') {
+          return { stdout: '', stderr: 'Signature=adhoc\nTeamIdentifier=not set\n' };
+        }
+        throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+      },
+      spawnDetachedFn: adhocSpawn,
+      requestQuitFn: adhocQuit,
+    });
+
+    await adhocUpdater.checkForUpdates();
+    const adhocRes = await adhocUpdater.installUpdate();
+    expect(adhocRes.ok).toBe(true);
+    expect(adhocSpawn).toHaveBeenCalledTimes(1);
+    expect(adhocQuit).toHaveBeenCalledTimes(1);
   });
 });

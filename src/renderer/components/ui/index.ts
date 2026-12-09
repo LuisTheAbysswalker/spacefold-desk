@@ -52,3 +52,7 @@ export {
   type ToastNotifyOptions,
 } from './SpacefoldToast';
 export { SpacefoldModal, type SpacefoldModalProps } from './SpacefoldModal';
+export {
+  SpacefoldErrorBoundary,
+  type SpacefoldErrorBoundaryProps,
+} from './SpacefoldErrorBoundary';

@@ -15,15 +15,15 @@ describe('tailscale parsers', () => {
   it('parses Running status JSON, prefers IPv4, strips trailing DNS dot, and sorts peers online-first', () => {
     const sample = JSON.stringify({
       BackendState: 'Running',
-      MagicDNSSuffix: 'tailcc5785.ts.net.',
+      MagicDNSSuffix: 'tail-example.ts.net.',
       CurrentTailnet: {
         Name: 'lu-net',
-        MagicDNSSuffix: 'tailcc5785.ts.net.',
+        MagicDNSSuffix: 'tail-example.ts.net.',
       },
       Self: {
         ID: 'self-1',
         HostName: 'MacBook-Pro',
-        DNSName: 'macbook-pro.tailcc5785.ts.net.',
+        DNSName: 'macbook-pro.tail-example.ts.net.',
         OS: 'macOS',
         TailscaleIPs: ['fd7a::1', '100.64.0.10'],
         Online: true,
@@ -35,7 +35,7 @@ describe('tailscale parsers', () => {
         k1: {
           ID: 'p1',
           HostName: 'zeta-offline',
-          DNSName: 'zeta.tailcc5785.ts.net.',
+          DNSName: 'zeta.tail-example.ts.net.',
           OS: 'linux',
           TailscaleIPs: ['100.64.0.10'],
           Online: false,
@@ -44,7 +44,7 @@ describe('tailscale parsers', () => {
         k2: {
           ID: 'p2',
           HostName: 'beta-online',
-          DNSName: 'beta.tailcc5785.ts.net.',
+          DNSName: 'beta.tail-example.ts.net.',
           OS: 'macOS',
           TailscaleIPs: ['100.64.0.11'],
           Online: true,
@@ -53,7 +53,7 @@ describe('tailscale parsers', () => {
         k3: {
           ID: 'p3',
           HostName: 'alpha-active',
-          DNSName: 'alpha.tailcc5785.ts.net.',
+          DNSName: 'alpha.tail-example.ts.net.',
           OS: 'linux',
           TailscaleIPs: ['100.64.0.12'],
           Online: true,
@@ -69,9 +69,9 @@ describe('tailscale parsers', () => {
 
     expect(state.engine).toBe('embedded-daemon');
     expect(state.tailnetName).toBe('lu-net');
-    expect(state.magicDnsSuffix).toBe('tailcc5785.ts.net');
+    expect(state.magicDnsSuffix).toBe('tail-example.ts.net');
     expect(state.self?.ip).toBe('100.64.0.10');
-    expect(state.self?.dnsName).toBe('macbook-pro.tailcc5785.ts.net');
+    expect(state.self?.dnsName).toBe('macbook-pro.tail-example.ts.net');
     expect(state.peers.map((p) => p.hostName)).toEqual([
       'alpha-active',
       'beta-online',

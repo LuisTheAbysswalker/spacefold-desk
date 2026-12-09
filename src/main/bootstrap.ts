@@ -618,6 +618,7 @@ export class MainServiceContainer {
     this.agyAssistService = new AgyAssistService();
     this.agyDesktopHistory = new AgyDesktopHistoryService();
     this.agyAcpBridge = new AgyAcpBridgeService({
+      userDataDir: this.userDataPath,
       listDesktopWorkspaces: () =>
         this.agyDesktopHistory?.listRecentWorkspaces() ?? Promise.resolve([]),
       onEvent: (event) => {

@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactElement, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactElement, type ReactNode, type ReactPortal } from 'react';
+import { createPortal } from 'react-dom';
 import { SpacefoldButton } from './SpacefoldButton';
 
 export interface SpacefoldModalProps {
@@ -40,8 +41,9 @@ export function SpacefoldModal({
   footer,
   maxWidthClass = 'max-w-lg',
   children,
-}: SpacefoldModalProps): ReactElement {
+}: SpacefoldModalProps): ReactPortal | ReactElement {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const modalTokenRef = useRef<symbol | null>(null);
   if (modalTokenRef.current === null) {
     modalTokenRef.current = Symbol('SpacefoldModal');
@@ -63,9 +65,12 @@ export function SpacefoldModal({
 
     const panel = panelRef.current;
     if (panel && !panel.contains(document.activeElement)) {
-      const focusables = getFocusableElements(panel);
-      if (focusables.length > 0) {
-        focusables[0]!.focus();
+      const bodyFocusables = bodyRef.current ? getFocusableElements(bodyRef.current) : [];
+      const firstBodyFocusable = bodyFocusables.find(
+        (el) => el.getAttribute('aria-label') !== '关闭弹窗',
+      );
+      if (firstBodyFocusable) {
+        firstBodyFocusable.focus();
       } else {
         panel.focus();
       }
@@ -138,7 +143,7 @@ export function SpacefoldModal({
     };
   }, []);
 
-  return (
+  const modalContent = (
     <div
       role="dialog"
       aria-modal="true"
@@ -174,7 +179,9 @@ export function SpacefoldModal({
             }}
           />
         </div>
-        <div className="overflow-y-auto px-5 py-4 flex-1">{children}</div>
+        <div ref={bodyRef} className="overflow-y-auto px-5 py-4 flex-1">
+          {children}
+        </div>
         {footer ? (
           <div className="flex items-center justify-end gap-2 border-t border-[var(--sf-border-subtle)] px-5 py-3.5 bg-sf-recessed">
             {footer}
@@ -183,4 +190,6 @@ export function SpacefoldModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

@@ -1,7 +1,7 @@
 import { dialog, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
@@ -38,17 +38,13 @@ import {
   type ProjectSummary,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
+import { isPathInsideRoot } from '../services/safe-file-preview';
 import { handleTrustedIpc } from './origin-guard';
 
 const execFileAsync = promisify(execFile);
 
 const GIT_DETECT_TIMEOUT_MS = 5_000;
 const MAX_IMPORT_JSON_FILE_BYTES = 5 * 1024 * 1024;
-
-function isPathInsideRoot(candidate: string, root: string): boolean {
-  const rel = relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-}
 
 function stripLineFragment(rawFilePath: string): string {
   let cleaned = rawFilePath.trim();

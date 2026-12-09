@@ -1,8 +1,6 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
 import {
   DEFAULT_SLACK_AGY_EFFORT,
@@ -16,6 +14,7 @@ import {
   type SlackTodoItem,
 } from '../../shared/types';
 import { redactSlackTokens } from '../slack/env';
+import { spawnCliWithStdinAndTimeout } from './cli-process';
 
 export const DEFAULT_AGY_ASSIST_MODEL = DEFAULT_SLACK_AGY_MODEL;
 export const DEFAULT_AGY_ASSIST_EFFORT: AgyEffortLevel = DEFAULT_SLACK_AGY_EFFORT;
@@ -82,31 +81,6 @@ export interface AgyAssistServiceDeps {
   readonly now?: () => number;
 }
 
-class AgyCliExecError extends Error {
-  readonly code?: string | number | null;
-  readonly killed?: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
-
-  constructor(
-    message: string,
-    options: {
-      name?: string;
-      code?: string | number | null;
-      killed?: boolean;
-      stdout?: string;
-      stderr?: string;
-    } = {},
-  ) {
-    super(message);
-    this.name = options.name ?? 'AgyCliExecError';
-    this.code = options.code;
-    this.killed = options.killed;
-    this.stdout = options.stdout ?? '';
-    this.stderr = options.stderr ?? '';
-  }
-}
-
 interface ExecErrorLike {
   readonly name?: string;
   readonly message?: string;
@@ -120,202 +94,22 @@ function isExecErrorLike(err: unknown): err is ExecErrorLike {
 }
 
 function defaultRunCli(options: RunAgyCliOptions): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    if (options.signal.aborted) {
-      reject(new AgyCliExecError('Aborted', { name: 'AbortError' }));
-      return;
-    }
-
-    const child = spawn(options.binPath, [...options.args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    const stdoutDecoder = new StringDecoder('utf8');
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let pendingLine = '';
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-    let forceKillTimer: NodeJS.Timeout | null = null;
-
-    const killChild = (): void => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore if already exited
-      }
-      if (forceKillTimer === null) {
-        forceKillTimer = setTimeout(() => {
-          forceKillTimer = null;
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore if already exited
-          }
-        }, 500);
-        forceKillTimer.unref();
-      }
-    };
-
-    const cleanup = (): void => {
-      clearTimeout(timeoutTimer);
-      if (forceKillTimer !== null) {
-        clearTimeout(forceKillTimer);
-        forceKillTimer = null;
-      }
-      options.signal.removeEventListener('abort', onAbort);
-    };
-
-    const finishReject = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const finishResolve = (stdout: string, stderr: string): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ stdout, stderr });
-    };
-
-    const onAbort = (): void => {
-      aborted = true;
-      killChild();
-      finishReject(new AgyCliExecError('Aborted', { name: 'AbortError' }));
-    };
-
-    options.signal.addEventListener('abort', onAbort, { once: true });
-
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      killChild();
-      finishReject(
-        new AgyCliExecError(`Command timed out after ${options.timeoutMs}ms`, {
-          killed: true,
-          stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
-        }),
-      );
-    }, options.timeoutMs);
-    timeoutTimer.unref();
-
-    const emitLine = (rawLine: string): void => {
-      const trimmed = rawLine.trim();
-      if (trimmed.length === 0) return;
-      try {
-        options.onStdoutLine?.(trimmed);
-      } catch {
-        // Never allow stream callback failure to break CLI execution
-      }
-    };
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > MAX_AGY_CLI_BUFFER_BYTES) {
-        killChild();
-        finishReject(
-          new AgyCliExecError('AGY stdout exceeded 2 MB buffer limit', {
-            stdout: Buffer.concat(stdoutChunks, stdoutBytes - chunk.byteLength).toString('utf8'),
-            stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
-          }),
-        );
-        return;
-      }
-      stdoutChunks.push(chunk);
-
-      if (options.onStdoutLine) {
-        pendingLine += stdoutDecoder.write(chunk);
-        const lines = pendingLine.split(/\r?\n/);
-        pendingLine = lines.pop() ?? '';
-        for (const line of lines) {
-          emitLine(line);
-        }
-      }
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stderrBytes += chunk.byteLength;
-      if (stderrBytes > MAX_AGY_CLI_BUFFER_BYTES) {
-        killChild();
-        finishReject(
-          new AgyCliExecError('AGY stderr exceeded 2 MB buffer limit', {
-            stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
-            stderr: Buffer.concat(stderrChunks, stderrBytes - chunk.byteLength).toString('utf8'),
-          }),
-        );
-        return;
-      }
-      stderrChunks.push(chunk);
-    });
-
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finishReject(
-        new AgyCliExecError(err.message, {
-          name: err.name,
-          code: err.code,
-          stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks, stderrBytes).toString('utf8'),
-        }),
-      );
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      if (options.onStdoutLine) {
-        pendingLine += stdoutDecoder.end();
-        for (const line of pendingLine.split(/\r?\n/)) {
-          emitLine(line);
-        }
-        pendingLine = '';
-      }
-      const stdout = Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks, stderrBytes).toString('utf8');
-
-      if (aborted) {
-        finishReject(new AgyCliExecError('Aborted', { name: 'AbortError', stdout, stderr }));
-        return;
-      }
-      if (timedOut) {
-        finishReject(
-          new AgyCliExecError(`Command timed out after ${options.timeoutMs}ms`, {
-            killed: true,
-            stdout,
-            stderr,
-          }),
-        );
-        return;
-      }
-      if (code !== 0) {
-        finishReject(
-          new AgyCliExecError(`AGY CLI exited with code ${code ?? 'unknown'}`, {
-            code,
-            stdout,
-            stderr,
-          }),
-        );
-        return;
-      }
-      finishResolve(stdout, stderr);
-    });
-
-    if (child.stdin) {
-      // Ignore EPIPE if agy exits early before consuming stdin
-      child.stdin.on('error', () => undefined);
-      if (options.stdinText !== undefined && options.stdinText.length > 0) {
-        child.stdin.end(options.stdinText, 'utf8');
-      } else {
-        child.stdin.end();
-      }
-    }
+  return spawnCliWithStdinAndTimeout({
+    binPath: options.binPath,
+    args: options.args,
+    cwd: options.cwd,
+    env: options.env,
+    stdinText: options.stdinText,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    maxBufferBytes: MAX_AGY_CLI_BUFFER_BYTES,
+    onStdoutLine: options.onStdoutLine,
+    formatMessages: {
+      timeout: (ms) => `Command timed out after ${ms}ms`,
+      stdoutLimit: () => 'AGY stdout exceeded 2 MB buffer limit',
+      stderrLimit: () => 'AGY stderr exceeded 2 MB buffer limit',
+      nonZeroExit: (code) => `AGY CLI exited with code ${code ?? 'unknown'}`,
+    },
   });
 }
 

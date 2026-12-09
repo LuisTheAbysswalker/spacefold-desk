@@ -645,4 +645,30 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
       vi.useRealTimers();
     }
   });
+
+  it('suppresses global Cmd+1..6 tab shortcuts while an aria-modal dialog is open', async () => {
+    const harness = createMockDeskApi();
+    window.spacefoldDesk = harness.api;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
+    });
+
+    const fakeModal = document.createElement('div');
+    fakeModal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(fakeModal);
+    try {
+      fireEvent.keyDown(window, { key: '6', metaKey: true });
+      expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
+      expect(screen.queryByText('系统与核心守护设置')).not.toBeInTheDocument();
+    } finally {
+      fakeModal.remove();
+    }
+
+    fireEvent.keyDown(window, { key: '6', metaKey: true });
+    await waitFor(() => {
+      expect(screen.getByText('系统与核心守护设置')).toBeInTheDocument();
+    });
+  });
 });

@@ -1,7 +1,7 @@
-import { dialog, shell } from 'electron';
+import { app, dialog, shell } from 'electron';
 import { open, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
@@ -13,7 +13,13 @@ import {
   type LocalImPickAttachmentsResult,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
+import {
+  isPathInsideRoot,
+  isSensitiveLocalPath,
+} from '../services/safe-file-preview';
 import { handleTrustedIpc } from './origin-guard';
+
+export { isPathInsideRoot, isSensitiveLocalPath };
 
 const MAX_LOCAL_FILE_PREVIEW_BYTES = 256 * 1024;
 const MAX_PICKED_ATTACHMENTS = 10;
@@ -24,18 +30,6 @@ const FilePathInputSchema = z
   .min(1, '文件路径不能为空')
   .max(2048, '文件路径过长')
   .refine((v) => !/[\0\r\n]/.test(v), '文件路径包含非法控制字符');
-
-const SENSITIVE_DIR_SEGMENTS = new Set([
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  '.docker',
-  'keychains',
-]);
-
-const SENSITIVE_FILE_RE =
-  /(?:^\.env(?:\..+)?$|^\.netrc$|^\.npmrc$|^\.pypirc$|id_rsa|id_ed25519|id_ecdsa|credentials|secret|token|private.*key|\.(?:pem|key|p12|pfx|keystore|jks)$)/i;
 
 const EXT_TO_LANGUAGE: Readonly<Record<string, string>> = {
   ts: 'typescript',
@@ -82,22 +76,6 @@ const EXT_TO_MIME: Readonly<Record<string, string>> = {
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',
 };
-
-export function isPathInsideRoot(candidate: string, root: string): boolean {
-  const rel = relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-}
-
-export function isSensitiveLocalPath(homeReal: string, targetReal: string): boolean {
-  const rel = relative(homeReal, targetReal);
-  const segments = rel.split(sep).filter(Boolean);
-  for (const seg of segments) {
-    if (SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase())) {
-      return true;
-    }
-  }
-  return SENSITIVE_FILE_RE.test(basename(targetReal));
-}
 
 export function normalizeUserLocalFilePath(rawInput: string, homeReal: string): string | null {
   let candidate = rawInput.trim();
@@ -252,7 +230,12 @@ export function registerLocalImFileIpc(container: MainServiceContainer): void {
       if (!resolved.ok) {
         return resolved;
       }
-      if (isSensitiveLocalPath(resolved.homeReal, resolved.targetReal)) {
+      if (
+        isSensitiveLocalPath(resolved.targetReal, {
+          homeDir: resolved.homeReal,
+          userDataDir: typeof app?.getPath === 'function' ? app.getPath('userData') : undefined,
+        })
+      ) {
         return { ok: false, message: '出于安全策略，不支持预览密钥、环境变量或敏感凭证文件' };
       }
       let info;

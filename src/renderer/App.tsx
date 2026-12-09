@@ -32,6 +32,7 @@ import {
   EmptyErrorState,
   SpacefoldAmbientCanvas,
   SpacefoldButton,
+  SpacefoldErrorBoundary,
   SpacefoldOrb,
   SpacefoldPortalOverlay,
   SpacefoldProgressBar,
@@ -446,6 +447,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"]')) {
         return;
       }
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
@@ -1562,34 +1566,36 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
             />
 
             {activeTab === 'devices' ? (
-              <DevicesView
-                tailscaleState={engines.tailscaleState}
-                daemonInfo={engines.daemonInfo}
-                rustDeskStatus={engines.rustDeskStatus}
-                preferences={preferences}
-                activeTunnels={engines.activeTunnels}
-                pingMap={engines.pingMap}
-                refreshing={engines.refreshingDevices}
-                pingingAll={engines.pingingAll}
-                busyDaemonAction={engines.busyDaemonAction}
-                onRefresh={engines.refreshSystemStatus}
-                onPingPeer={engines.handlePingPeer}
-                onPingAll={engines.handlePingAll}
-                onCopyIp={handleCopyIp}
-                onLaunchRustDesk={handleLaunchRustDesk}
-                onOpenSsh={ssh.handleOpenPeerSsh}
-                onSavePeerConfig={handleSavePeerConfig}
-                onUpsertPortPreset={handleUpsertPortPreset}
-                onDeletePortPreset={handleDeletePortPreset}
-                onOpenPort={engines.handleOpenPort}
-                onCloseTunnel={engines.handleCloseTunnel}
-                onOpenExternalUrl={handleOpenExternalUrl}
-                onStartLogin={engines.handleStartTailscaleLogin}
-                onInstallEmbeddedDaemon={engines.handleInstallEmbeddedDaemon}
-                onConnectTailscale={handleConnectTailscale}
-                onOpenSettings={openNetworkSettings}
-                onNotify={notify}
-              />
+              <SpacefoldErrorBoundary title="设备星图视图渲染异常">
+                <DevicesView
+                  tailscaleState={engines.tailscaleState}
+                  daemonInfo={engines.daemonInfo}
+                  rustDeskStatus={engines.rustDeskStatus}
+                  preferences={preferences}
+                  activeTunnels={engines.activeTunnels}
+                  pingMap={engines.pingMap}
+                  refreshing={engines.refreshingDevices}
+                  pingingAll={engines.pingingAll}
+                  busyDaemonAction={engines.busyDaemonAction}
+                  onRefresh={engines.refreshSystemStatus}
+                  onPingPeer={engines.handlePingPeer}
+                  onPingAll={engines.handlePingAll}
+                  onCopyIp={handleCopyIp}
+                  onLaunchRustDesk={handleLaunchRustDesk}
+                  onOpenSsh={ssh.handleOpenPeerSsh}
+                  onSavePeerConfig={handleSavePeerConfig}
+                  onUpsertPortPreset={handleUpsertPortPreset}
+                  onDeletePortPreset={handleDeletePortPreset}
+                  onOpenPort={engines.handleOpenPort}
+                  onCloseTunnel={engines.handleCloseTunnel}
+                  onOpenExternalUrl={handleOpenExternalUrl}
+                  onStartLogin={engines.handleStartTailscaleLogin}
+                  onInstallEmbeddedDaemon={engines.handleInstallEmbeddedDaemon}
+                  onConnectTailscale={handleConnectTailscale}
+                  onOpenSettings={openNetworkSettings}
+                  onNotify={notify}
+                />
+              </SpacefoldErrorBoundary>
             ) : null}
 
             {/* Lazy-load TerminalWorkspace on first visit/session and keep mounted so active xterm PTY buffers survive tab switches */}
@@ -1599,34 +1605,36 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                 className={activeTab === 'terminal' ? 'h-full w-full' : 'hidden'}
                 aria-hidden={activeTab !== 'terminal' || undefined}
               >
-                <Suspense
-                  fallback={
-                    <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
-                      <EmptyErrorState
-                        kind="loading"
-                        variant="bare"
-                        title="正在加载 SSH 终端工作区…"
-                        description="正在按需初始化内嵌 PTY 终端模块。"
-                      />
-                    </div>
-                  }
-                >
-                  <LazyTerminalWorkspace
-                    api={api}
-                    sessions={ssh.sshSessions}
-                    activeSessionId={ssh.activeSshId}
-                    onlinePeers={engines.onlinePeers}
-                    preferences={preferences}
-                    isViewVisible={activeTab === 'terminal'}
-                    onSelectSession={ssh.selectSshSession}
-                    onOpenPeerSsh={ssh.handleOpenPeerSsh}
-                    onReconnectSession={ssh.handleReconnectSsh}
-                    onCloseSession={ssh.handleCloseSshSession}
-                    onSessionStateChange={ssh.handleSshStateChange}
-                    onChangeFontSize={handleChangeSshFontSize}
-                    onGoToDevices={goToDevicesTab}
-                  />
-                </Suspense>
+                <SpacefoldErrorBoundary title="SSH 终端工作区渲染异常">
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                        <EmptyErrorState
+                          kind="loading"
+                          variant="bare"
+                          title="正在加载 SSH 终端工作区…"
+                          description="正在按需初始化内嵌 PTY 终端模块。"
+                        />
+                      </div>
+                    }
+                  >
+                    <LazyTerminalWorkspace
+                      api={api}
+                      sessions={ssh.sshSessions}
+                      activeSessionId={ssh.activeSshId}
+                      onlinePeers={engines.onlinePeers}
+                      preferences={preferences}
+                      isViewVisible={activeTab === 'terminal'}
+                      onSelectSession={ssh.selectSshSession}
+                      onOpenPeerSsh={ssh.handleOpenPeerSsh}
+                      onReconnectSession={ssh.handleReconnectSsh}
+                      onCloseSession={ssh.handleCloseSshSession}
+                      onSessionStateChange={ssh.handleSshStateChange}
+                      onChangeFontSize={handleChangeSshFontSize}
+                      onGoToDevices={goToDevicesTab}
+                    />
+                  </Suspense>
+                </SpacefoldErrorBoundary>
               </div>
             ) : null}
 
@@ -1637,39 +1645,41 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                 className={activeTab === 'slack' ? 'h-full w-full' : 'hidden'}
                 aria-hidden={activeTab !== 'slack' || undefined}
               >
-                <Suspense
-                  fallback={
-                    <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
-                      <EmptyErrorState
-                        kind="loading"
-                        variant="bare"
-                        title="正在加载 Slack 待办收件箱…"
-                        description="正在按需初始化消息工作区模块。"
-                      />
-                    </div>
-                  }
-                >
-                  <LazySlackInboxView
-                    api={api}
-                    isActive={activeTab === 'slack'}
-                    listenerState={slackListenerState}
-                    preferences={preferences}
-                    slackEnvPath={preferences.slackEnvPath}
-                    slackSyncHours={preferences.slackSyncHours}
-                    slackAgyModel={preferences.slackAgyModel}
-                    slackAgyEffort={preferences.slackAgyEffort}
-                    focusTodoId={focusTodoId}
-                    onClearFocusTodo={handleClearFocusTodo}
-                    onCountsUpdated={setSlackCounts}
-                    onListenerStateUpdated={setSlackListenerState}
-                    onChangeSlackSyncHours={handleChangeSlackSyncHours}
-                    onChangeSlackAgyConfig={handleChangeSlackAgyConfig}
-                    onUpdateSlackSettings={handleUpdateSlackSettings}
-                    onDoctorReport={handleDoctorReportFromInbox}
-                    onNotify={pushToast}
-                    onOpenSettings={openSlackSettings}
-                  />
-                </Suspense>
+                <SpacefoldErrorBoundary title="Slack 待办收件箱渲染异常">
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                        <EmptyErrorState
+                          kind="loading"
+                          variant="bare"
+                          title="正在加载 Slack 待办收件箱…"
+                          description="正在按需初始化消息工作区模块。"
+                        />
+                      </div>
+                    }
+                  >
+                    <LazySlackInboxView
+                      api={api}
+                      isActive={activeTab === 'slack'}
+                      listenerState={slackListenerState}
+                      preferences={preferences}
+                      slackEnvPath={preferences.slackEnvPath}
+                      slackSyncHours={preferences.slackSyncHours}
+                      slackAgyModel={preferences.slackAgyModel}
+                      slackAgyEffort={preferences.slackAgyEffort}
+                      focusTodoId={focusTodoId}
+                      onClearFocusTodo={handleClearFocusTodo}
+                      onCountsUpdated={setSlackCounts}
+                      onListenerStateUpdated={setSlackListenerState}
+                      onChangeSlackSyncHours={handleChangeSlackSyncHours}
+                      onChangeSlackAgyConfig={handleChangeSlackAgyConfig}
+                      onUpdateSlackSettings={handleUpdateSlackSettings}
+                      onDoctorReport={handleDoctorReportFromInbox}
+                      onNotify={pushToast}
+                      onOpenSettings={openSlackSettings}
+                    />
+                  </Suspense>
+                </SpacefoldErrorBoundary>
               </div>
             ) : null}
 
@@ -1680,31 +1690,33 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                 className={activeTab === 'im' ? 'h-full w-full' : 'hidden'}
                 aria-hidden={activeTab !== 'im' || undefined}
               >
-                <Suspense
-                  fallback={
-                    <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
-                      <EmptyErrorState
-                        kind="loading"
-                        variant="bare"
-                        title="正在加载 Agent IM 协作中心…"
-                        description="正在按需初始化三栏实时消息工作区。"
-                      />
-                    </div>
-                  }
-                >
-                  <LazyLocalImView
-                    api={api}
-                    isActive={activeTab === 'im'}
-                    focusTarget={imFocusTarget}
-                    onClearFocusTarget={handleClearImFocusTarget}
-                    handoffRequest={imHandoffRequest}
-                    onClearHandoffRequest={handleClearImHandoffRequest}
-                    onUnreadTotalChange={setImUnreadTotal}
-                    onOpenSettings={openGeneralSettings}
-                    onOpenExternalUrl={handleOpenExternalUrl}
-                    onNotify={notify}
-                  />
-                </Suspense>
+                <SpacefoldErrorBoundary title="Agent IM 协作中心渲染异常">
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                        <EmptyErrorState
+                          kind="loading"
+                          variant="bare"
+                          title="正在加载 Agent IM 协作中心…"
+                          description="正在按需初始化三栏实时消息工作区。"
+                        />
+                      </div>
+                    }
+                  >
+                    <LazyLocalImView
+                      api={api}
+                      isActive={activeTab === 'im'}
+                      focusTarget={imFocusTarget}
+                      onClearFocusTarget={handleClearImFocusTarget}
+                      handoffRequest={imHandoffRequest}
+                      onClearHandoffRequest={handleClearImHandoffRequest}
+                      onUnreadTotalChange={setImUnreadTotal}
+                      onOpenSettings={openGeneralSettings}
+                      onOpenExternalUrl={handleOpenExternalUrl}
+                      onNotify={notify}
+                    />
+                  </Suspense>
+                </SpacefoldErrorBoundary>
               </div>
             ) : null}
 
@@ -1715,94 +1727,98 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                 className={activeTab === 'maintenance' ? 'h-full w-full' : 'hidden'}
                 aria-hidden={activeTab !== 'maintenance' || undefined}
               >
+                <SpacefoldErrorBoundary title="工程维护看板渲染异常">
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                        <EmptyErrorState
+                          kind="loading"
+                          variant="bare"
+                          title="正在加载工程维护看板…"
+                          description="正在按需初始化多仓库维护与今日安排工作区。"
+                        />
+                      </div>
+                    }
+                  >
+                    <LazyMaintenanceBoardView
+                      api={api}
+                      isActive={activeTab === 'maintenance'}
+                      onHandoffToAi={handleMaintenanceHandoffToAi}
+                      onOpenExternalUrl={handleOpenExternalUrl}
+                      onNotify={notify}
+                      onBadgeCountChange={setMaintenanceBadgeCount}
+                    />
+                  </Suspense>
+                </SpacefoldErrorBoundary>
+              </div>
+            ) : null}
+
+            {activeTab === 'settings' ? (
+              <SpacefoldErrorBoundary title="系统设置视图渲染异常">
                 <Suspense
                   fallback={
                     <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
                       <EmptyErrorState
                         kind="loading"
                         variant="bare"
-                        title="正在加载工程维护看板…"
-                        description="正在按需初始化多仓库维护与今日安排工作区。"
+                        title="正在加载系统设置…"
+                        description="正在按需初始化核心配置模块。"
                       />
                     </div>
                   }
                 >
-                  <LazyMaintenanceBoardView
-                    api={api}
-                    isActive={activeTab === 'maintenance'}
-                    onHandoffToAi={handleMaintenanceHandoffToAi}
+                  <LazySettingsView
+                    preferences={preferences}
+                    tailscaleState={engines.tailscaleState}
+                    daemonInfo={engines.daemonInfo}
+                    rustDeskStatus={engines.rustDeskStatus}
+                    slackListenerState={slackListenerState}
+                    slackDoctorState={slackDoctor.state}
+                    slackDoctorCheckedAt={slackDoctor.checkedAt}
+                    activeSection={settingsSection}
+                    onChangeSection={setSettingsSection}
+                    busyDaemonAction={engines.busyDaemonAction}
+                    busyRustDeskAction={engines.busyRustDeskAction}
+                    onChangeTheme={handleChangeTheme}
+                    onChangeSshFontSize={handleChangeSshFontSize}
+                    onRefreshAll={handleRefreshSettingsAll}
+                    onInstallEmbeddedDaemon={engines.handleInstallEmbeddedDaemon}
+                    onUninstallEmbeddedDaemon={engines.handleUninstallEmbeddedDaemon}
+                    onStartTailscaleLogin={engines.handleStartTailscaleLogin}
+                    onSetTailscaleConnected={engines.handleSetTailscaleConnected}
+                    onInstallEmbeddedRustDeskHost={engines.handleInstallEmbeddedRustDeskHost}
+                    onRestartRustDeskHost={engines.handleRestartRustDeskHost}
+                    onUninstallEmbeddedRustDeskHost={engines.handleUninstallEmbeddedRustDeskHost}
+                    onOpenMacPrivacySettings={engines.handleOpenMacPrivacySettings}
+                    onRevealRustDeskHostInFinder={engines.handleRevealRustDeskHostInFinder}
+                    onRunSlackDoctor={handleRunSlackDoctor}
+                    onSaveSlackEnvPath={handleSaveSlackEnvPath}
+                    onPickSlackEnvFile={handlePickSlackEnvFile}
+                    onChangeSlackSyncHours={handleChangeSlackSyncHours}
+                    onChangeSlackAgyConfig={handleChangeSlackAgyConfig}
+                    onUpdateSlackSettings={handleUpdateSlackSettings}
+                    mobileCompanionStatus={mobileCompanionStatus}
+                    macSystemStatus={macSystemStatus}
+                    macSystemError={macSystemError}
+                    busyKeepAwake={busyKeepAwake}
+                    busyWakeDisplay={busyWakeDisplay}
+                    onSetMobileCompanionEnabled={handleSetMobileCompanionEnabled}
+                    onCreateMobilePairingSession={handleCreateMobilePairingSession}
+                    onRevokeMobileDevice={handleRevokeMobileDevice}
+                    onRevokeAllMobileDevices={handleRevokeAllMobileDevices}
+                    onCopyMobilePairingCode={handleCopyMobilePairingCode}
+                    onSetMacKeepAwake={handleSetMacKeepAwake}
+                    onWakeMacDisplay={handleWakeMacDisplay}
+                    onRefreshMacSystemStatus={refreshMacSystemStatus}
+                    desktopUpdateStatus={desktopUpdateStatus}
+                    onCheckDesktopUpdates={handleCheckDesktopUpdates}
+                    onInstallDesktopUpdate={handleInstallDesktopUpdate}
+                    onCancelDesktopUpdate={handleCancelDesktopUpdate}
+                    onSetDesktopUpdateFeedUrl={handleSetDesktopUpdateFeedUrl}
                     onOpenExternalUrl={handleOpenExternalUrl}
-                    onNotify={notify}
-                    onBadgeCountChange={setMaintenanceBadgeCount}
                   />
                 </Suspense>
-              </div>
-            ) : null}
-
-            {activeTab === 'settings' ? (
-              <Suspense
-                fallback={
-                  <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
-                    <EmptyErrorState
-                      kind="loading"
-                      variant="bare"
-                      title="正在加载系统设置…"
-                      description="正在按需初始化核心配置模块。"
-                    />
-                  </div>
-                }
-              >
-                <LazySettingsView
-                  preferences={preferences}
-                  tailscaleState={engines.tailscaleState}
-                  daemonInfo={engines.daemonInfo}
-                  rustDeskStatus={engines.rustDeskStatus}
-                  slackListenerState={slackListenerState}
-                  slackDoctorState={slackDoctor.state}
-                  slackDoctorCheckedAt={slackDoctor.checkedAt}
-                  activeSection={settingsSection}
-                  onChangeSection={setSettingsSection}
-                  busyDaemonAction={engines.busyDaemonAction}
-                  busyRustDeskAction={engines.busyRustDeskAction}
-                  onChangeTheme={handleChangeTheme}
-                  onChangeSshFontSize={handleChangeSshFontSize}
-                  onRefreshAll={handleRefreshSettingsAll}
-                  onInstallEmbeddedDaemon={engines.handleInstallEmbeddedDaemon}
-                  onUninstallEmbeddedDaemon={engines.handleUninstallEmbeddedDaemon}
-                  onStartTailscaleLogin={engines.handleStartTailscaleLogin}
-                  onSetTailscaleConnected={engines.handleSetTailscaleConnected}
-                  onInstallEmbeddedRustDeskHost={engines.handleInstallEmbeddedRustDeskHost}
-                  onRestartRustDeskHost={engines.handleRestartRustDeskHost}
-                  onUninstallEmbeddedRustDeskHost={engines.handleUninstallEmbeddedRustDeskHost}
-                  onOpenMacPrivacySettings={engines.handleOpenMacPrivacySettings}
-                  onRevealRustDeskHostInFinder={engines.handleRevealRustDeskHostInFinder}
-                  onRunSlackDoctor={handleRunSlackDoctor}
-                  onSaveSlackEnvPath={handleSaveSlackEnvPath}
-                  onPickSlackEnvFile={handlePickSlackEnvFile}
-                  onChangeSlackSyncHours={handleChangeSlackSyncHours}
-                  onChangeSlackAgyConfig={handleChangeSlackAgyConfig}
-                  onUpdateSlackSettings={handleUpdateSlackSettings}
-                  mobileCompanionStatus={mobileCompanionStatus}
-                  macSystemStatus={macSystemStatus}
-                  macSystemError={macSystemError}
-                  busyKeepAwake={busyKeepAwake}
-                  busyWakeDisplay={busyWakeDisplay}
-                  onSetMobileCompanionEnabled={handleSetMobileCompanionEnabled}
-                  onCreateMobilePairingSession={handleCreateMobilePairingSession}
-                  onRevokeMobileDevice={handleRevokeMobileDevice}
-                  onRevokeAllMobileDevices={handleRevokeAllMobileDevices}
-                  onCopyMobilePairingCode={handleCopyMobilePairingCode}
-                  onSetMacKeepAwake={handleSetMacKeepAwake}
-                  onWakeMacDisplay={handleWakeMacDisplay}
-                  onRefreshMacSystemStatus={refreshMacSystemStatus}
-                  desktopUpdateStatus={desktopUpdateStatus}
-                  onCheckDesktopUpdates={handleCheckDesktopUpdates}
-                  onInstallDesktopUpdate={handleInstallDesktopUpdate}
-                  onCancelDesktopUpdate={handleCancelDesktopUpdate}
-                  onSetDesktopUpdateFeedUrl={handleSetDesktopUpdateFeedUrl}
-                  onOpenExternalUrl={handleOpenExternalUrl}
-                />
-              </Suspense>
+              </SpacefoldErrorBoundary>
             ) : null}
           </div>
         </div>

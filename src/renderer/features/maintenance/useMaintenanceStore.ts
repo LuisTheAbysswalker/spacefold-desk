@@ -306,7 +306,14 @@ export function useMaintenanceStore({
         return false;
       }
       const prevSnapshot = snapshotRef.current;
+      const affectedBefore = new Map<string, MaintenanceItem>();
+      affectedBefore.set(item.id, item);
+
       if (prevSnapshot) {
+        const prevById = new Map<string, MaintenanceItem>();
+        for (const existing of prevSnapshot.items) {
+          prevById.set(existing.id, existing);
+        }
         const nowIso = new Date().toISOString();
         const optimisticItem: MaintenanceItem = {
           ...item,
@@ -335,9 +342,26 @@ export function useMaintenanceStore({
         let nextItems = replaceItemInList(prevSnapshot.items, optimisticItem);
         if (opts?.extraOptimisticMap) {
           nextItems = opts.extraOptimisticMap(nextItems);
+          for (const candidate of nextItems) {
+            const orig = prevById.get(candidate.id);
+            if (orig && orig !== candidate && !affectedBefore.has(candidate.id)) {
+              affectedBefore.set(candidate.id, orig);
+            }
+          }
         }
         applySnapshot(recomputeSnapshotDerived(prevSnapshot, nextItems));
       }
+
+      const rollbackTargetItems = (): void => {
+        const cur = snapshotRef.current;
+        if (cur) {
+          const revertedItems = cur.items.map(
+            (existing) => affectedBefore.get(existing.id) ?? existing,
+          );
+          applySnapshot(recomputeSnapshotDerived(cur, revertedItems));
+        }
+        void refreshSnapshot({ silent: true });
+      };
 
       try {
         const res = await api.maintenance.patchItem({ id: item.id, ...patch });
@@ -346,7 +370,7 @@ export function useMaintenanceStore({
         }
         if (res.ok) {
           const cur = snapshotRef.current;
-          if (cur) {
+          if (cur && (cur.selectedProjectId === null || cur.selectedProjectId === res.item.projectId)) {
             applySnapshot(recomputeSnapshotDerived(cur, replaceItemInList(cur.items, res.item)));
           }
           if (opts?.successToast) {
@@ -354,16 +378,12 @@ export function useMaintenanceStore({
           }
           return true;
         }
-        if (prevSnapshot) {
-          applySnapshot(prevSnapshot);
-        }
+        rollbackTargetItems();
         onNotifyRef.current(res.message || opts?.errorFallback || '更新任务失败', 'crimson');
         return false;
       } catch (error: unknown) {
         if (mountedRef.current) {
-          if (prevSnapshot) {
-            applySnapshot(prevSnapshot);
-          }
+          rollbackTargetItems();
           onNotifyRef.current(
             getErrorMessage(error, opts?.errorFallback ?? '更新任务失败'),
             'crimson',
@@ -374,7 +394,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, applySnapshot, releaseLock],
+    [acquireLock, api.maintenance, applySnapshot, refreshSnapshot, releaseLock],
   );
 
   const resolveEffectiveProjectId = useCallback(
@@ -521,10 +541,28 @@ export function useMaintenanceStore({
         return false;
       }
       const prevSnapshot = snapshotRef.current;
+      const originalIndex = prevSnapshot
+        ? prevSnapshot.items.findIndex((i) => i.id === item.id)
+        : -1;
       if (prevSnapshot) {
         const nextItems = prevSnapshot.items.filter((i) => i.id !== item.id);
         applySnapshot(recomputeSnapshotDerived(prevSnapshot, nextItems));
       }
+      const rollbackDeletedItem = (): void => {
+        const cur = snapshotRef.current;
+        if (
+          cur &&
+          (cur.selectedProjectId === null || cur.selectedProjectId === item.projectId) &&
+          !cur.items.some((existing) => existing.id === item.id)
+        ) {
+          const restored = [...cur.items];
+          const insertIdx =
+            originalIndex >= 0 ? Math.min(originalIndex, restored.length) : 0;
+          restored.splice(insertIdx, 0, item);
+          applySnapshot(recomputeSnapshotDerived(cur, restored));
+        }
+        void refreshSnapshot({ silent: true });
+      };
       try {
         const res = await api.maintenance.deleteItem(item.id);
         if (!mountedRef.current) {
@@ -534,16 +572,12 @@ export function useMaintenanceStore({
           onNotifyRef.current('已删除任务', 'neutral');
           return true;
         }
-        if (prevSnapshot) {
-          applySnapshot(prevSnapshot);
-        }
+        rollbackDeletedItem();
         onNotifyRef.current(res.message || '删除任务失败', 'crimson');
         return false;
       } catch (error: unknown) {
         if (mountedRef.current) {
-          if (prevSnapshot) {
-            applySnapshot(prevSnapshot);
-          }
+          rollbackDeletedItem();
           onNotifyRef.current(getErrorMessage(error, '删除任务失败'), 'crimson');
         }
         return false;
@@ -551,7 +585,7 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, applySnapshot, refreshSnapshot, releaseLock],
   );
 
   const reorderToday = useCallback(
@@ -589,12 +623,29 @@ export function useMaintenanceStore({
       const orderMap = new Map<string, number>();
       nextFullIds.forEach((id, orderIdx) => orderMap.set(id, orderIdx));
 
-      const prevSnapshot = snap;
+      const prevOrders = new Map<string, number>();
+      for (const it of snap.items) {
+        if (orderMap.has(it.id)) {
+          prevOrders.set(it.id, it.todayOrder);
+        }
+      }
       const nextItems = snap.items.map((it) => {
         const ord = orderMap.get(it.id);
         return ord !== undefined ? { ...it, todayOrder: ord } : it;
       });
       applySnapshot(recomputeSnapshotDerived(snap, nextItems));
+
+      const rollbackReorder = (): void => {
+        const cur = snapshotRef.current;
+        if (cur) {
+          const revertedItems = cur.items.map((it) => {
+            const prevOrd = prevOrders.get(it.id);
+            return prevOrd !== undefined ? { ...it, todayOrder: prevOrd } : it;
+          });
+          applySnapshot(recomputeSnapshotDerived(cur, revertedItems));
+        }
+        void refreshSnapshot({ silent: true });
+      };
 
       try {
         const res = await api.maintenance.reorderToday({
@@ -606,14 +657,14 @@ export function useMaintenanceStore({
           return res.ok;
         }
         if (!res.ok) {
-          applySnapshot(prevSnapshot);
+          rollbackReorder();
           onNotifyRef.current(res.message || '调整排序失败', 'crimson');
           return false;
         }
         return true;
       } catch (error: unknown) {
         if (mountedRef.current) {
-          applySnapshot(prevSnapshot);
+          rollbackReorder();
           onNotifyRef.current(getErrorMessage(error, '调整排序失败'), 'crimson');
         }
         return false;
@@ -621,7 +672,14 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+    [
+      acquireLock,
+      api.maintenance,
+      applySnapshot,
+      refreshSnapshot,
+      releaseLock,
+      resolveEffectiveProjectId,
+    ],
   );
 
   const handleCarryover = useCallback(
@@ -682,7 +740,9 @@ export function useMaintenanceStore({
         if (res.ok) {
           const cur = snapshotRef.current;
           if (cur) {
-            applySnapshot(recomputeSnapshotDerived(cur, [res.item, ...cur.items]));
+            if (cur.selectedProjectId === null || cur.selectedProjectId === res.item.projectId) {
+              applySnapshot(recomputeSnapshotDerived(cur, replaceItemInList(cur.items, res.item)));
+            }
           } else {
             void refreshSnapshot({ silent: true });
           }

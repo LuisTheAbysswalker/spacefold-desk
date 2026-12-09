@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -23,6 +23,7 @@ import {
   type MaintenanceTriggerSyncResult,
 } from '../../../shared/maintenance-types';
 import { resolveAgyBinaryPath } from '../agy-assist';
+import { spawnCliWithStdinAndTimeout } from '../cli-process';
 import {
   getLocalTodayDate,
   type MaintenanceStore,
@@ -165,133 +166,26 @@ function spawnWithStdinAndTimeout(options: {
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
 }): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  return new Promise((resolve, reject) => {
-    if (options.signal.aborted) {
-      reject(new Error('Aborted'));
-      return;
-    }
-
-    const child = spawn(options.binPath, [...options.args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    // Attach permanent stdin error listener immediately ([node/stream-error-listener])
-    if (child.stdin) {
-      child.stdin.on('error', () => undefined);
-    }
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let settled = false;
-    let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const killChild = (): void => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore if already exited
-      }
-      if (forceKillTimer === null) {
-        forceKillTimer = setTimeout(() => {
-          forceKillTimer = null;
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore
-          }
-        }, 500);
-        forceKillTimer.unref();
-      }
-    };
-
-    const cleanup = (): void => {
-      clearTimeout(timeoutTimer);
-      if (forceKillTimer !== null) {
-        clearTimeout(forceKillTimer);
-        forceKillTimer = null;
-      }
-      options.signal.removeEventListener('abort', onAbort);
-    };
-
-    const finishReject = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const finishResolve = (stdout: string, stderr: string): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ stdout, stderr });
-    };
-
-    const onAbort = (): void => {
-      killChild();
-      finishReject(new Error('Aborted'));
-    };
-    options.signal.addEventListener('abort', onAbort, { once: true });
-
-    const timeoutTimer = setTimeout(() => {
-      killChild();
-      finishReject(new Error(`AI 审阅 CLI 超时 (${Math.round(options.timeoutMs / 1000)}s)`));
-    }, options.timeoutMs);
-    timeoutTimer.unref();
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > MAX_CLI_BUFFER_BYTES) {
-        killChild();
-        finishReject(new Error('AI 审阅输出超过 2 MB 上限'));
-        return;
-      }
-      stdoutChunks.push(chunk);
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stderrBytes += chunk.byteLength;
-      if (stderrBytes > MAX_CLI_BUFFER_BYTES) {
-        killChild();
-        finishReject(new Error('AI 审阅错误流超过 2 MB 上限'));
-        return;
-      }
-      stderrChunks.push(chunk);
-    });
-
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finishReject(
-        new Error(
-          err.code === 'ENOENT'
-            ? `未找到可执行文件：${options.binPath}`
-            : `启动 AI CLI 失败：${err.message}`,
-        ),
-      );
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      const stdout = Buffer.concat(stdoutChunks, stdoutBytes).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks, stderrBytes).toString('utf8');
-      if (code !== 0) {
-        finishReject(new Error(`AI CLI 退出码异常 (${code ?? 'unknown'})`));
-        return;
-      }
-      finishResolve(stdout, stderr);
-    });
-
-    if (child.stdin && child.stdin.writable && !child.stdin.destroyed && !child.stdin.writableEnded) {
-      const payload = options.stdinText.endsWith('\n')
-        ? options.stdinText
-        : `${options.stdinText}\n`;
-      child.stdin.end(payload, 'utf8');
-    }
+  return spawnCliWithStdinAndTimeout({
+    binPath: options.binPath,
+    args: options.args,
+    cwd: options.cwd,
+    env: options.env,
+    stdinText: options.stdinText,
+    appendTrailingNewline: true,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    maxBufferBytes: MAX_CLI_BUFFER_BYTES,
+    formatMessages: {
+      timeout: (ms) => `AI 审阅 CLI 超时 (${Math.round(ms / 1000)}s)`,
+      stdoutLimit: () => 'AI 审阅输出超过 2 MB 上限',
+      stderrLimit: () => 'AI 审阅错误流超过 2 MB 上限',
+      spawnError: (err, binPath) =>
+        err.code === 'ENOENT'
+          ? `未找到可执行文件：${binPath}`
+          : `启动 AI CLI 失败：${err.message}`,
+      nonZeroExit: (code) => `AI CLI 退出码异常 (${code ?? 'unknown'})`,
+    },
   });
 }
 

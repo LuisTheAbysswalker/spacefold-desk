@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -35,6 +35,11 @@ import {
   type AgyWorkspaceOption,
 } from '../../shared/types';
 import { resolveAgyBinaryPath } from './agy-assist';
+import {
+  isBrainArtifactPath,
+  isPathInsideRoot,
+  isSensitiveLocalPath,
+} from './safe-file-preview';
 
 const execFileAsync = promisify(execFile);
 
@@ -114,12 +119,6 @@ const HOME_NO_GIT_PROBE_DIRS = new Set([
   'Public',
 ]);
 
-function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
-  const rel = relative(rootPath, targetPath);
-  if (rel === '') return true;
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
 function isNoisyAutoWorkspace(dirPath: string): boolean {
   const normalized = resolve(dirPath);
   if (normalized === '/' || normalized === '/tmp' || normalized === '/private/tmp') {
@@ -133,104 +132,6 @@ function isNoisyAutoWorkspace(dirPath: string): boolean {
     base.startsWith('tmp-') ||
     base.startsWith('agy-')
   );
-}
-
-const SENSITIVE_PREVIEW_DIR_SEGMENTS = new Set([
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  '.docker',
-  '.password-store',
-  '.spacefold-desk',
-  'keychains',
-]);
-
-const SENSITIVE_PREVIEW_BASENAMES = new Set([
-  '.netrc',
-  '.npmrc',
-  '.pypirc',
-  '.git-credentials',
-  'authorized_keys',
-  'credentials',
-  'credentials.json',
-  'secrets.json',
-  'secrets.yaml',
-  'secrets.yml',
-  'mobile-companion-devices.json',
-  'spacefold_slack_companion.json',
-  'remotedesk_all_in_one.json',
-]);
-
-const SAFE_ENV_TEMPLATE_NAMES = new Set(['.env.example', '.env.sample', '.env.template']);
-
-function isBrainArtifactPath(homeReal: string, targetReal: string): boolean {
-  const relParts = relative(homeReal, targetReal)
-    .split(sep)
-    .filter((s) => s.length > 0);
-  return (
-    relParts.length >= 4 &&
-    relParts[0] === '.gemini' &&
-    relParts[1] === 'antigravity' &&
-    relParts[2] === 'brain'
-  );
-}
-
-function isSensitivePreviewPath(homeReal: string, targetReal: string): boolean {
-  const relParts = relative(homeReal, targetReal)
-    .split(sep)
-    .filter((s) => s.length > 0);
-  if (relParts.length === 0) return true;
-
-  // Inside ~/.gemini, ONLY allow read-only brain artifacts (block OAuth/config/tokens)
-  if (relParts[0] === '.gemini') {
-    if (!isBrainArtifactPath(homeReal, targetReal)) {
-      return true;
-    }
-    // Block internal logs/state inside brain/<id>/.system_generated
-    if (relParts.some((seg) => seg === '.system_generated')) {
-      return true;
-    }
-  }
-
-  for (const seg of relParts) {
-    const lower = seg.toLowerCase();
-    if (SENSITIVE_PREVIEW_DIR_SEGMENTS.has(lower)) {
-      return true;
-    }
-  }
-
-  const baseLower = (relParts[relParts.length - 1] ?? '').toLowerCase();
-  if (SENSITIVE_PREVIEW_BASENAMES.has(baseLower)) {
-    return true;
-  }
-  if (
-    (baseLower === '.env' || baseLower.startsWith('.env.')) &&
-    !SAFE_ENV_TEMPLATE_NAMES.has(baseLower)
-  ) {
-    return true;
-  }
-  if (
-    baseLower.startsWith('id_rsa') ||
-    baseLower.startsWith('id_ed25519') ||
-    baseLower.startsWith('id_ecdsa') ||
-    baseLower.startsWith('id_dsa')
-  ) {
-    return true;
-  }
-  const ext = extname(baseLower);
-  if (
-    ext === '.pem' ||
-    ext === '.key' ||
-    ext === '.p12' ||
-    ext === '.pfx' ||
-    ext === '.jks' ||
-    ext === '.keystore'
-  ) {
-    return true;
-  }
-
-  return false;
 }
 
 function inferPreviewLanguage(fileName: string): string {
@@ -303,6 +204,7 @@ const SAFE_APP_DATA_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export interface AgyAcpBridgeServiceOptions {
   readonly homeDir?: string;
+  readonly userDataDir?: string;
   readonly appDataDir?: string | null;
   readonly fileExists?: (filePath: string) => boolean;
   readonly spawnProcess?: (
@@ -758,6 +660,7 @@ function validateAndNormalizePromptImages(
  */
 export class AgyAcpBridgeService {
   private readonly homeDir: string;
+  private readonly userDataDir?: string;
   private readonly appDataDir: string | null;
   private readonly fileExists: (filePath: string) => boolean;
   private readonly hasCustomFileExists: boolean;
@@ -798,6 +701,7 @@ export class AgyAcpBridgeService {
 
   constructor(options: AgyAcpBridgeServiceOptions = {}) {
     this.homeDir = options.homeDir ?? homedir();
+    this.userDataDir = options.userDataDir;
     if (options.appDataDir === null || options.appDataDir === '') {
       this.appDataDir = null;
     } else {
@@ -2196,7 +2100,7 @@ export class AgyAcpBridgeService {
       };
     }
 
-    if (isSensitivePreviewPath(homeReal, targetReal)) {
+    if (isSensitiveLocalPath(targetReal, { homeDir: homeReal, userDataDir: this.userDataDir })) {
       return {
         ok: false,
         status: 403,

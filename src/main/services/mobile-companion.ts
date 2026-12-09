@@ -199,7 +199,7 @@ const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CLIPBOARD_POLL_MS = 1_000;
 const ALLOWED_CLIPBOARD_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_SSE_CLIENTS = 16;
-const MAX_SSE_WRITE_BUFFER_BYTES = 512 * 1024;
+const MAX_SSE_WRITE_BUFFER_BYTES = 2 * 1024 * 1024;
 const SSE_KEEPALIVE_INITIAL_DELAY_MS = 15_000;
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
 const DEFAULT_RETRY_INTERVAL_MS = 5_000;
@@ -3858,19 +3858,44 @@ export class MobileCompanionServer {
       return;
     }
 
+    const clientId = randomUUID();
+    let closedEarly = false;
+    const cleanup = (): void => {
+      closedEarly = true;
+      this.removeSseClient(clientId, false);
+    };
+
+    // Attach permanent 'error' listener BEFORE writeHead / write so early & teardown errors never go uncaught
+    res.on('error', cleanup);
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+
     req.socket.setTimeout(0);
     req.socket.setNoDelay(true);
     req.socket.setKeepAlive(true, SSE_KEEPALIVE_INITIAL_DELAY_MS);
 
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.write(': connected\n\n');
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(': connected\n\n');
+    } catch {
+      this.removeSseClient(clientId, false);
+      try {
+        res.destroy();
+      } catch {
+        // Ignore teardown errors
+      }
+      return;
+    }
 
-    const clientId = randomUUID();
+    if (closedEarly || res.destroyed || res.writableEnded) {
+      return;
+    }
+
     const entry: SseClientEntry = {
       id: clientId,
       deviceId,
@@ -3881,13 +3906,6 @@ export class MobileCompanionServer {
     this.syncSseHeartbeatTimer();
     this.syncClipboardPollTimer();
     this.emitCompanionStatusChanged();
-
-    const cleanup = (): void => {
-      this.removeSseClient(clientId, false);
-    };
-    req.once('close', cleanup);
-    res.once('close', cleanup);
-    res.once('error', cleanup);
   }
 
   private removeSseClient(clientId: string, terminateSocket: boolean): void {
@@ -3900,6 +3918,10 @@ export class MobileCompanionServer {
     this.syncClipboardPollTimer();
     this.emitCompanionStatusChanged();
     if (terminateSocket) {
+      // Ensure a no-op error listener stays attached during end()/destroy() so teardown errors never go uncaught
+      if (entry.res.listenerCount('error') === 0) {
+        entry.res.on('error', () => undefined);
+      }
       try {
         if (!entry.res.writableEnded) {
           entry.res.end();
@@ -4095,6 +4117,9 @@ export class MobileCompanionServer {
   }
 
   private sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+    if (res.writableEnded || res.destroyed || res.headersSent) {
+      return;
+    }
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     res.writeHead(statusCode, {
       'Content-Type': 'application/json; charset=utf-8',

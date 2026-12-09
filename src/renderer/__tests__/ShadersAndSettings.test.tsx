@@ -16,6 +16,7 @@ import {
   SPACEFOLD_ORB_FRAG_SHADER,
   SpacefoldAmbientCanvas,
   SpacefoldButton,
+  SpacefoldErrorBoundary,
   SpacefoldModal,
   SpacefoldOrb,
   SpacefoldPortalOverlay,
@@ -323,7 +324,7 @@ describe('WebGL2 Shaders, SpacefoldOrb & SpacefoldProgressBar', () => {
     document.body.appendChild(triggerBtn);
     triggerBtn.focus();
 
-    const { rerender, unmount } = render(
+    const { container, rerender, unmount } = render(
       <SpacefoldModal
         title="测试护栏弹窗"
         busy={false}
@@ -335,6 +336,11 @@ describe('WebGL2 Shaders, SpacefoldOrb & SpacefoldProgressBar', () => {
     );
 
     expect(document.documentElement.getAttribute('data-sf-modal-open')).toBe('true');
+    // Modal renders via createPortal into document.body (outside render container)
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    // Initial focus skips header close button and lands on first focusable body input
+    expect(document.activeElement).toBe(screen.getByLabelText('输入项'));
 
     // IME composing Escape must NOT close modal
     const imeEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
@@ -391,6 +397,35 @@ describe('WebGL2 Shaders, SpacefoldOrb & SpacefoldProgressBar', () => {
     expect(document.documentElement.getAttribute('data-sf-modal-open')).toBeNull();
     expect(document.activeElement).toBe(triggerBtn);
     triggerBtn.remove();
+  });
+
+  it('catches render errors in SpacefoldErrorBoundary and recovers on retry', () => {
+    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let shouldThrow = true;
+    function FlakyPanel() {
+      if (shouldThrow) {
+        throw new Error('simulated render crash');
+      }
+      return <div>恢复成功面板</div>;
+    }
+
+    try {
+      render(
+        <SpacefoldErrorBoundary title="面板崩溃兜底" resetLabel="立即重试">
+          <FlakyPanel />
+        </SpacefoldErrorBoundary>,
+      );
+
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      expect(screen.getByText('面板崩溃兜底')).toBeInTheDocument();
+      expect(screen.getByText(/simulated render crash/)).toBeInTheDocument();
+
+      shouldThrow = false;
+      fireEvent.click(screen.getByRole('button', { name: '立即重试' }));
+      expect(screen.getByText('恢复成功面板')).toBeInTheDocument();
+    } finally {
+      consoleErrSpy.mockRestore();
+    }
   });
 
   it('degrades SpacefoldAmbientCanvas & SpacefoldOrb gracefully when WebGL2 context is null (jsdom)', () => {
