@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
+  ALL_SYNC_DAYS_OF_WEEK,
+  DEFAULT_SYNC_DAYS_OF_WEEK,
   MaintenanceAiRunnerSchema,
   MaintenanceCategorySchema,
   MaintenanceCreateItemInputSchema,
@@ -108,6 +110,7 @@ const ProjectRowSchema = z.object({
   sync_cron_time: z.string(),
   sync_cron_times_json: z.string().nullable().optional(),
   sync_weekdays_only: z.number(),
+  sync_days_of_week_json: z.string().nullable().optional(),
   last_synced_at: z.string().nullable(),
   last_synced_commit: z.string().nullable(),
   last_sync_status: MaintenanceSyncStatusSchema,
@@ -307,8 +310,57 @@ function resolveCronTimesInput(
   return fallback.length > 0 ? [...fallback] : ['08:30'];
 }
 
+function isExactMonToFri(days: readonly number[]): boolean {
+  return (
+    days.length === 5 &&
+    days[0] === 1 &&
+    days[1] === 2 &&
+    days[2] === 3 &&
+    days[3] === 4 &&
+    days[4] === 5
+  );
+}
+
+function parseSyncDaysOfWeek(
+  jsonRaw: string | null | undefined,
+  legacyWeekdaysOnly: boolean,
+): number[] {
+  if (typeof jsonRaw === 'string' && jsonRaw.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(jsonRaw);
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter(
+          (d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6,
+        );
+        const uniqueSorted = Array.from(new Set(valid)).sort((a, b) => a - b);
+        if (uniqueSorted.length > 0) {
+          return uniqueSorted;
+        }
+      }
+    } catch {
+      // Fallback to legacy boolean column below
+    }
+  }
+  return legacyWeekdaysOnly ? [...DEFAULT_SYNC_DAYS_OF_WEEK] : [...ALL_SYNC_DAYS_OF_WEEK];
+}
+
+function resolveSyncDaysInput(
+  syncDaysOfWeek: readonly number[] | undefined,
+  syncWeekdaysOnly: boolean | undefined,
+  fallback: readonly number[],
+): number[] {
+  if (syncDaysOfWeek && syncDaysOfWeek.length > 0) {
+    return Array.from(new Set(syncDaysOfWeek)).sort((a, b) => a - b);
+  }
+  if (syncWeekdaysOnly !== undefined) {
+    return syncWeekdaysOnly ? [...DEFAULT_SYNC_DAYS_OF_WEEK] : [...ALL_SYNC_DAYS_OF_WEEK];
+  }
+  return fallback.length > 0 ? [...fallback] : [...DEFAULT_SYNC_DAYS_OF_WEEK];
+}
+
 function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject {
   const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
+  const syncDaysOfWeek = parseSyncDaysOfWeek(row.sync_days_of_week_json, row.sync_weekdays_only !== 0);
   return {
     id: row.id,
     slug: row.slug,
@@ -323,7 +375,8 @@ function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject
     syncEnabled: row.sync_enabled !== 0,
     syncCronTime: syncCronTimes[0] ?? '08:30',
     syncCronTimes,
-    syncWeekdaysOnly: row.sync_weekdays_only !== 0,
+    syncWeekdaysOnly: isExactMonToFri(syncDaysOfWeek),
+    syncDaysOfWeek,
     lastSyncedAt: row.last_synced_at,
     lastSyncedCommit: row.last_synced_commit,
     lastSyncStatus: row.last_sync_status,
@@ -335,6 +388,7 @@ function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject
 
 function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): ProjectSummary {
   const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
+  const syncDaysOfWeek = parseSyncDaysOfWeek(row.sync_days_of_week_json, row.sync_weekdays_only !== 0);
   return {
     id: row.id,
     slug: row.slug,
@@ -349,7 +403,8 @@ function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): Proj
     syncEnabled: row.sync_enabled !== 0,
     syncCronTime: syncCronTimes[0] ?? '08:30',
     syncCronTimes,
-    syncWeekdaysOnly: row.sync_weekdays_only !== 0,
+    syncWeekdaysOnly: isExactMonToFri(syncDaysOfWeek),
+    syncDaysOfWeek,
     lastSyncedAt: row.last_synced_at,
     lastSyncedCommit: row.last_synced_commit,
     lastSyncStatus: row.last_sync_status,
@@ -580,6 +635,7 @@ export class MaintenanceStore {
         sync_cron_time TEXT NOT NULL DEFAULT '08:30',
         sync_cron_times_json TEXT,
         sync_weekdays_only INTEGER NOT NULL DEFAULT 1,
+        sync_days_of_week_json TEXT,
         last_synced_at TEXT,
         last_synced_commit TEXT,
         last_sync_status TEXT NOT NULL DEFAULT 'idle',
@@ -658,6 +714,12 @@ export class MaintenanceStore {
     );
     if (!hasCronTimesCol) {
       this.db.exec('ALTER TABLE maintenance_projects ADD COLUMN sync_cron_times_json TEXT');
+    }
+    const hasDaysOfWeekCol = projectCols.some(
+      (col) => typeof col === 'object' && col !== null && 'name' in col && col.name === 'sync_days_of_week_json',
+    );
+    if (!hasDaysOfWeekCol) {
+      this.db.exec('ALTER TABLE maintenance_projects ADD COLUMN sync_days_of_week_json TEXT');
     }
 
     // Recover orphaned syncing/running rows and demote any duplicate in_progress rows before creating partial unique index
@@ -787,16 +849,21 @@ export class MaintenanceStore {
       ['08:30'],
     );
     const primaryCronTime = syncCronTimes[0] ?? '08:30';
+    const syncDaysOfWeek = resolveSyncDaysInput(
+      input.syncDaysOfWeek,
+      input.syncWeekdaysOnly,
+      DEFAULT_SYNC_DAYS_OF_WEEK,
+    );
 
     this.db
       .prepare(`
         INSERT INTO maintenance_projects (
           id, slug, name, repo_path, default_branch,
           tracker_type, tracker_team_key, ai_runner, ai_model, review_focus,
-          sync_enabled, sync_cron_time, sync_cron_times_json, sync_weekdays_only,
+          sync_enabled, sync_cron_time, sync_cron_times_json, sync_weekdays_only, sync_days_of_week_json,
           last_synced_at, last_synced_commit, last_sync_status, last_sync_error,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'idle', NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'idle', NULL, ?, ?)
       `)
       .run(
         id,
@@ -812,7 +879,8 @@ export class MaintenanceStore {
         input.syncEnabled ? 1 : 0,
         primaryCronTime,
         JSON.stringify(syncCronTimes),
-        input.syncWeekdaysOnly ? 1 : 0,
+        isExactMonToFri(syncDaysOfWeek) ? 1 : 0,
+        JSON.stringify(syncDaysOfWeek),
         now,
         now,
       );
@@ -849,7 +917,17 @@ export class MaintenanceStore {
       existing.syncCronTimes,
     );
     const nextSyncCronTime = nextSyncCronTimes[0] ?? '08:30';
-    const nextSyncWeekdaysOnly = input.syncWeekdaysOnly ?? existing.syncWeekdaysOnly;
+    const existingSyncDays =
+      existing.syncDaysOfWeek && existing.syncDaysOfWeek.length > 0
+        ? existing.syncDaysOfWeek
+        : existing.syncWeekdaysOnly
+          ? DEFAULT_SYNC_DAYS_OF_WEEK
+          : ALL_SYNC_DAYS_OF_WEEK;
+    const nextSyncDaysOfWeek = resolveSyncDaysInput(
+      input.syncDaysOfWeek,
+      input.syncWeekdaysOnly,
+      existingSyncDays,
+    );
 
     this.db
       .prepare(`
@@ -866,6 +944,7 @@ export class MaintenanceStore {
             sync_cron_time = ?,
             sync_cron_times_json = ?,
             sync_weekdays_only = ?,
+            sync_days_of_week_json = ?,
             updated_at = ?
         WHERE id = ?
       `)
@@ -881,7 +960,8 @@ export class MaintenanceStore {
         nextSyncEnabled ? 1 : 0,
         nextSyncCronTime,
         JSON.stringify(nextSyncCronTimes),
-        nextSyncWeekdaysOnly ? 1 : 0,
+        isExactMonToFri(nextSyncDaysOfWeek) ? 1 : 0,
+        JSON.stringify(nextSyncDaysOfWeek),
         now,
         input.projectId,
       );

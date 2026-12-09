@@ -620,7 +620,7 @@ describe('MaintenanceBoardView', () => {
     });
   });
 
-  it('supports adding, presetting, and removing multiple sync schedule times in Sync Settings modal', async () => {
+  it('supports freely adding, editing, removing trigger times and selecting custom sync days (e.g. Mon-Fri + Sun) without presets', async () => {
     const harness = createMockDeskApi();
     vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
       ok: true,
@@ -631,7 +631,9 @@ describe('MaintenanceBoardView', () => {
       project: {
         ...SAMPLE_PROJECT_ALPHA,
         syncCronTime: '08:30',
-        syncCronTimes: ['08:30', '13:30', '18:00'],
+        syncCronTimes: ['08:30', '21:15'],
+        syncWeekdaysOnly: false,
+        syncDaysOfWeek: [0, 1, 2, 3, 4, 5],
       },
     });
 
@@ -648,18 +650,23 @@ describe('MaintenanceBoardView', () => {
     fireEvent.click(screen.getByRole('button', { name: '同步设置' }));
 
     const dialog = await screen.findByRole('dialog');
-    // Apply 3-slot preset then add one more custom time and remove 13:30
-    fireEvent.click(within(dialog).getByRole('button', { name: '早中晚三次' }));
-    expect(within(dialog).getByText('13:30')).toBeTruthy();
-    expect(within(dialog).getByText('18:00')).toBeTruthy();
+    // Preset buttons removed for cleaner flexible editing
+    expect(within(dialog).queryByText('快捷方案：')).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: '早中晚三次' })).toBeNull();
 
-    const timeInput = within(dialog).getByLabelText('添加触发时间');
-    fireEvent.change(timeInput, { target: { value: '21:15' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: '添加' }));
-    expect(within(dialog).getByText('21:15')).toBeTruthy();
+    // Add two new slots, edit the 3rd slot to 21:15, and remove the 2nd slot (18:00)
+    fireEvent.click(within(dialog).getByRole('button', { name: '添加时间' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '添加时间' }));
+    const slot3 = within(dialog).getByLabelText('触发时间 3');
+    fireEvent.change(slot3, { target: { value: '21:15' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '移除定时 18:00' }));
 
-    fireEvent.click(within(dialog).getByRole('button', { name: '移除定时 13:30' }));
-    expect(within(dialog).queryByText('13:30')).toBeNull();
+    // Toggle Sunday ON so schedule covers Mon-Fri + Sun (preview Monday early!)
+    const sundayBtn = within(dialog).getByRole('button', { name: '周日' });
+    expect(sundayBtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(sundayBtn);
+    expect(sundayBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(within(dialog).getByText('周一至周五、周日')).toBeTruthy();
 
     fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
     await waitFor(() => {
@@ -667,7 +674,9 @@ describe('MaintenanceBoardView', () => {
         expect.objectContaining({
           projectId: 'proj-alpha',
           syncCronTime: '08:30',
-          syncCronTimes: ['08:30', '18:00', '21:15'],
+          syncCronTimes: ['08:30', '21:15'],
+          syncWeekdaysOnly: false,
+          syncDaysOfWeek: [0, 1, 2, 3, 4, 5],
         }),
       );
     });
@@ -759,7 +768,7 @@ describe('MaintenanceBoardView', () => {
     });
   });
 
-  it('auto-includes valid dirty draftCronTime on Save, warns on duplicate cron slot, sanitizes dotfile slug, and cancels pending Linear OAuth on modal close', async () => {
+  it('deduplicates duplicate inline cron slots on Save, enforces at least 1 sync day, sanitizes dotfile slug, and cancels pending Linear OAuth on modal close', async () => {
     const harness = createMockDeskApi();
     vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
       ok: true,
@@ -796,19 +805,20 @@ describe('MaintenanceBoardView', () => {
     fireEvent.click(screen.getByRole('button', { name: '同步设置' }));
     const dialog = await screen.findByRole('dialog');
 
-    // Clicking 添加 on an existing slot shows inline duplicate hint
-    const timeInput = within(dialog).getByLabelText('添加触发时间');
-    fireEvent.change(timeInput, { target: { value: '08:30' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: '添加' }));
-    expect(within(dialog).getByText('时间点 08:30 已在同步列表中，无需重复添加')).toBeTruthy();
+    // Adding a second slot and setting it to 08:30 shows inline duplicate notice
+    fireEvent.click(within(dialog).getByRole('button', { name: '添加时间' }));
+    const slot2 = within(dialog).getByLabelText('触发时间 2');
+    fireEvent.change(slot2, { target: { value: '08:30' } });
+    expect(within(dialog).getByText('存在重复时间点，保存时将自动合并去重')).toBeTruthy();
 
-    // Editing draftCronTime to a new valid time and clicking Save directly auto-includes it!
-    fireEvent.change(timeInput, { target: { value: '16:45' } });
+    // Changing slot 2 to 16:45 and saving persists both slots sorted cleanly
+    fireEvent.change(slot2, { target: { value: '16:45' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
     await waitFor(() => {
       expect(harness.api.maintenance.updateProject).toHaveBeenCalledWith(
         expect.objectContaining({
           syncCronTimes: ['08:30', '16:45'],
+          syncDaysOfWeek: [1, 2, 3, 4, 5],
         }),
       );
     });

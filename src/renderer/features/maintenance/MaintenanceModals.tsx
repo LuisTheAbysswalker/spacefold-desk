@@ -66,6 +66,76 @@ export interface MaintenanceProjectModalProps {
 
 type ProjectModalTab = 'settings' | 'history';
 
+const SUGGESTED_CRON_TIMES: readonly string[] = [
+  '08:30',
+  '18:00',
+  '13:30',
+  '21:00',
+  '10:30',
+  '15:30',
+  '20:00',
+  '07:30',
+  '12:00',
+  '16:30',
+  '22:00',
+  '09:30',
+];
+
+const WEEKDAY_OPTIONS = [
+  { day: 1, short: '一', full: '周一' },
+  { day: 2, short: '二', full: '周二' },
+  { day: 3, short: '三', full: '周三' },
+  { day: 4, short: '四', full: '周四' },
+  { day: 5, short: '五', full: '周五' },
+  { day: 6, short: '六', full: '周六' },
+  { day: 0, short: '日', full: '周日' },
+] as const;
+
+const DEFAULT_WORKDAYS: readonly number[] = [1, 2, 3, 4, 5];
+const ALL_WEEKDAYS: readonly number[] = [0, 1, 2, 3, 4, 5, 6];
+
+interface EditableCronSlot {
+  readonly id: number;
+  readonly value: string;
+}
+
+function pickNextCronSlotValue(existing: readonly string[]): string {
+  for (const candidate of SUGGESTED_CRON_TIMES) {
+    if (!existing.includes(candidate)) {
+      return candidate;
+    }
+  }
+  for (let h = 0; h < 24; h += 1) {
+    const candidate = `${String(h).padStart(2, '0')}:00`;
+    if (!existing.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return '09:00';
+}
+
+function isExactWorkdays(days: readonly number[]): boolean {
+  const unique = new Set(days);
+  return unique.size === 5 && [1, 2, 3, 4, 5].every((d) => unique.has(d));
+}
+
+function formatSyncDaysSummary(days: readonly number[]): string {
+  const set = new Set(days);
+  if (set.size === 7) return '每天';
+  if (isExactWorkdays(days)) return '工作日（周一至周五）';
+  if (set.size === 2 && set.has(0) && set.has(6)) return '仅周末（周六、周日）';
+  const hasMonToFri = [1, 2, 3, 4, 5].every((d) => set.has(d));
+  if (hasMonToFri) {
+    const extras: string[] = [];
+    if (set.has(6)) extras.push('周六');
+    if (set.has(0)) extras.push('周日');
+    return extras.length > 0 ? `周一至周五、${extras.join('、')}` : '工作日（周一至周五）';
+  }
+  return WEEKDAY_OPTIONS.filter((opt) => set.has(opt.day))
+    .map((opt) => opt.full)
+    .join('、');
+}
+
 function deriveSlug(name: string): string {
   return name
     .trim()
@@ -146,61 +216,68 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     isEdit ? project.defaultBranch : 'main',
   );
   const [syncEnabled, setSyncEnabled] = useState<boolean>(isEdit ? project.syncEnabled : true);
-  const [syncCronTimes, setSyncCronTimes] = useState<string[]>(() => {
-    if (isEdit) {
-      const list =
-        project.syncCronTimes.length > 0 ? project.syncCronTimes : [project.syncCronTime];
-      return Array.from(new Set(list)).sort();
-    }
-    return ['08:30'];
+  const nextSlotIdRef = useRef<number>(1);
+  const [cronSlots, setCronSlots] = useState<EditableCronSlot[]>(() => {
+    const initial = isEdit
+      ? Array.from(
+          new Set(
+            project.syncCronTimes.length > 0 ? project.syncCronTimes : [project.syncCronTime],
+          ),
+        ).sort()
+      : ['08:30'];
+    return initial.map((value) => ({ id: nextSlotIdRef.current++, value }));
   });
-  const [draftCronTime, setDraftCronTime] = useState<string>('18:00');
-  const [cronTimeDirty, setCronTimeDirty] = useState<boolean>(false);
-  const [cronDuplicateHint, setCronDuplicateHint] = useState<string | null>(null);
-  const [syncWeekdaysOnly, setSyncWeekdaysOnly] = useState<boolean>(
-    isEdit ? project.syncWeekdaysOnly : true,
-  );
+  const [syncDaysOfWeek, setSyncDaysOfWeek] = useState<number[]>(() => {
+    if (isEdit) {
+      if (project.syncDaysOfWeek && project.syncDaysOfWeek.length > 0) {
+        return Array.from(new Set(project.syncDaysOfWeek)).sort((a, b) => a - b);
+      }
+      return project.syncWeekdaysOnly ? [...DEFAULT_WORKDAYS] : [...ALL_WEEKDAYS];
+    }
+    return [...DEFAULT_WORKDAYS];
+  });
+  const [cronDayHint, setCronDayHint] = useState<string | null>(null);
 
-  const handleAddCronTime = useCallback(
-    (rawTime?: string): void => {
-      const candidate = (rawTime ?? draftCronTime).trim();
-      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(candidate)) {
-        setCronDuplicateHint(null);
-        setValidationError('定时同步时间格式须为 HH:MM（如 08:30）');
-        return;
-      }
-      if (syncCronTimes.includes(candidate)) {
-        setValidationError(null);
-        setCronDuplicateHint(`时间点 ${candidate} 已在同步列表中，无需重复添加`);
-        setCronTimeDirty(false);
-        return;
-      }
-      if (syncCronTimes.length >= 12) {
-        setCronDuplicateHint(null);
-        setValidationError('每个仓库最多配置 12 个定时触发时间');
-        return;
-      }
-      setValidationError(null);
-      setCronDuplicateHint(null);
-      setCronTimeDirty(false);
-      setSyncCronTimes((prev) => Array.from(new Set([...prev, candidate])).sort());
-    },
-    [draftCronTime, syncCronTimes],
-  );
+  const hasDuplicateCronSlots =
+    new Set(cronSlots.map((slot) => slot.value.trim())).size < cronSlots.length;
 
-  const handleRemoveCronTime = useCallback((target: string): void => {
-    setCronDuplicateHint(null);
-    setSyncCronTimes((prev) => {
-      if (prev.length <= 1) return prev;
-      return prev.filter((item) => item !== target);
+  const handleAddCronSlot = useCallback((): void => {
+    setValidationError(null);
+    setCronSlots((prev) => {
+      if (prev.length >= 12) return prev;
+      const nextVal = pickNextCronSlotValue(prev.map((slot) => slot.value));
+      return [...prev, { id: nextSlotIdRef.current++, value: nextVal }];
     });
   }, []);
 
-  const handleApplyCronPreset = useCallback((preset: readonly string[]): void => {
+  const handleChangeCronSlot = useCallback((slotId: number, nextValue: string): void => {
     setValidationError(null);
-    setCronDuplicateHint(null);
-    setCronTimeDirty(false);
-    setSyncCronTimes(Array.from(new Set(preset)).sort());
+    setCronSlots((prev) =>
+      prev.map((slot) => (slot.id === slotId ? { ...slot, value: nextValue } : slot)),
+    );
+  }, []);
+
+  const handleRemoveCronSlot = useCallback((slotId: number): void => {
+    setCronSlots((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((slot) => slot.id !== slotId);
+    });
+  }, []);
+
+  const handleToggleSyncDay = useCallback((day: number): void => {
+    setValidationError(null);
+    setSyncDaysOfWeek((prev) => {
+      if (prev.includes(day)) {
+        if (prev.length <= 1) {
+          setCronDayHint('至少保留 1 天；如需暂停请取消勾选「启用定时」');
+          return prev;
+        }
+        setCronDayHint(null);
+        return prev.filter((d) => d !== day);
+      }
+      setCronDayHint(null);
+      return [...prev, day].sort((a, b) => a - b);
+    });
   }, []);
   const [aiRunner, setAiRunner] = useState<MaintenanceAiRunner>(
     isEdit ? project.aiRunner : 'none',
@@ -436,27 +513,21 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
         setValidationError('请选择或填写本地 Git 仓库路径');
         return;
       }
-      const nextSlotList = [...syncCronTimes];
-      if (syncEnabled && cronTimeDirty) {
-        const candidateDraft = draftCronTime.trim();
-        if (
-          /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(candidateDraft) &&
-          !nextSlotList.includes(candidateDraft) &&
-          nextSlotList.length < 12
-        ) {
-          nextSlotList.push(candidateDraft);
-        }
-      }
+      const nextSlotList = cronSlots.map((slot) => slot.value.trim());
       if (
         nextSlotList.length === 0 ||
-        nextSlotList.some((slot) => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(slot.trim()))
+        nextSlotList.some((slot) => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(slot))
       ) {
         setValidationError('请至少配置一个 HH:MM 格式的定时同步时间（如 08:30）');
         return;
       }
-      const normalizedCronTimes = Array.from(
-        new Set(nextSlotList.map((slot) => slot.trim())),
-      ).sort();
+      if (syncDaysOfWeek.length === 0) {
+        setValidationError('请至少选择一个定时同步运行日期');
+        return;
+      }
+      const normalizedCronTimes = Array.from(new Set(nextSlotList)).sort();
+      const normalizedDaysOfWeek = Array.from(new Set(syncDaysOfWeek)).sort((a, b) => a - b);
+      const derivedWeekdaysOnly = isExactWorkdays(normalizedDaysOfWeek);
       setValidationError(null);
 
       const normalizedModel =
@@ -480,7 +551,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           syncEnabled,
           syncCronTime: normalizedCronTimes[0],
           syncCronTimes: normalizedCronTimes,
-          syncWeekdaysOnly,
+          syncWeekdaysOnly: derivedWeekdaysOnly,
+          syncDaysOfWeek: normalizedDaysOfWeek,
         });
         if (updated && modalMountedRef.current) {
           handleRequestClose();
@@ -500,7 +572,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           syncEnabled,
           syncCronTime: normalizedCronTimes[0],
           syncCronTimes: normalizedCronTimes,
-          syncWeekdaysOnly,
+          syncWeekdaysOnly: derivedWeekdaysOnly,
+          syncDaysOfWeek: normalizedDaysOfWeek,
         });
         if (created && modalMountedRef.current) {
           handleRequestClose();
@@ -510,9 +583,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     [
       aiModel,
       aiRunner,
-      cronTimeDirty,
+      cronSlots,
       defaultBranch,
-      draftCronTime,
       handleRequestClose,
       isEdit,
       name,
@@ -524,9 +596,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
       repoPath,
       reviewFocus,
       slug,
-      syncCronTimes,
+      syncDaysOfWeek,
       syncEnabled,
-      syncWeekdaysOnly,
       trackerTeamKey,
       trackerType,
     ],
@@ -779,9 +850,9 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <p className="text-xs font-semibold text-sf-text">每日定时增量同步</p>
+                <p className="text-xs font-semibold text-sf-text">定时增量同步</p>
                 <p className="mt-0.5 text-[11px] text-sf-muted">
-                  静默执行只读 git fetch、提交核销检测与可选工单冲突扫描
+                  按选定日期与时间点静默执行只读 git fetch、提交核销检测与可选工单冲突扫描
                 </p>
               </div>
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
@@ -795,104 +866,106 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
               </label>
             </div>
 
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {syncCronTimes.map((slot) => (
-                  <span
-                    key={slot}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-2.5 py-1 font-mono text-xs text-sf-text ${
-                      syncEnabled ? '' : 'opacity-50'
-                    }`}
+            <div className="space-y-3">
+              {/* Flexible editable trigger time slots */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-medium text-sf-text">触发时间</span>
+                    <span className="text-[10.5px] text-sf-muted">
+                      已设 {cronSlots.length}/12 个
+                    </span>
+                  </div>
+                  <SpacefoldButton
+                    variant="secondary"
+                    size="xs"
+                    icon="plus"
+                    disabled={!syncEnabled || cronSlots.length >= 12}
+                    onClick={handleAddCronSlot}
                   >
-                    <span>{slot}</span>
-                    {syncCronTimes.length > 1 ? (
-                      <button
-                        type="button"
-                        disabled={!syncEnabled}
-                        aria-label={`移除定时 ${slot}`}
-                        onClick={() => handleRemoveCronTime(slot)}
-                        className="rounded p-0.5 text-sf-muted transition-colors hover:text-sf-text disabled:cursor-not-allowed"
-                      >
-                        <CosmicIcon glyph="closeX" size={11} />
-                      </button>
-                    ) : null}
-                  </span>
-                ))}
-              </div>
+                    添加时间
+                  </SpacefoldButton>
+                </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <label htmlFor="maint-cron-time" className="text-xs text-sf-muted">
-                  添加触发时间
-                </label>
-                <input
-                  id="maint-cron-time"
-                  type="time"
-                  value={draftCronTime}
-                  disabled={!syncEnabled || syncCronTimes.length >= 12}
-                  onChange={(e) => {
-                    setDraftCronTime(e.target.value);
-                    setCronTimeDirty(true);
-                    setCronDuplicateHint(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddCronTime();
-                    }
-                  }}
-                  className="sf-input h-7 rounded-lg px-2 font-mono text-xs"
-                />
-                <SpacefoldButton
-                  variant="secondary"
-                  size="xs"
-                  icon="plus"
-                  disabled={!syncEnabled || syncCronTimes.length >= 12}
-                  onClick={() => handleAddCronTime()}
-                >
-                  添加
-                </SpacefoldButton>
-                <span className="text-[10.5px] text-sf-muted">
-                  已设 {syncCronTimes.length}/12 个时间点
-                </span>
-              </div>
-              {cronDuplicateHint ? (
-                <p role="status" className="text-[10.5px] text-sf-amber">
-                  {cronDuplicateHint}
-                </p>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10.5px] text-sf-muted">快捷方案：</span>
-                  {(
-                    [
-                      { label: '早间 08:30', times: ['08:30'] },
-                      { label: '早晚两次', times: ['08:30', '18:00'] },
-                      { label: '早中晚三次', times: ['08:30', '13:30', '18:00'] },
-                    ] as const
-                  ).map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      disabled={!syncEnabled}
-                      onClick={() => handleApplyCronPreset(preset.times)}
-                      className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-elevated px-2 py-0.5 text-[10.5px] text-sf-muted transition-colors hover:border-[var(--sf-border)] hover:text-sf-text disabled:cursor-not-allowed disabled:opacity-45"
+                <div className="flex flex-wrap items-center gap-2">
+                  {cronSlots.map((slot, index) => (
+                    <div
+                      key={slot.id}
+                      className={`inline-flex items-center gap-1 rounded-lg border border-[var(--sf-border)] bg-sf-elevated py-0.5 pl-2 pr-1 transition-colors focus-within:border-[var(--sf-border-strong)] ${
+                        syncEnabled ? '' : 'opacity-50'
+                      }`}
                     >
-                      {preset.label}
-                    </button>
+                      <input
+                        type="time"
+                        aria-label={`触发时间 ${index + 1}`}
+                        value={slot.value}
+                        disabled={!syncEnabled}
+                        onChange={(e) => handleChangeCronSlot(slot.id, e.target.value)}
+                        className="h-6 bg-transparent font-mono text-xs text-sf-text focus:outline-none disabled:cursor-not-allowed"
+                      />
+                      {cronSlots.length > 1 ? (
+                        <button
+                          type="button"
+                          disabled={!syncEnabled}
+                          aria-label={`移除定时 ${slot.value || index + 1}`}
+                          onClick={() => handleRemoveCronSlot(slot.id)}
+                          className="rounded p-1 text-sf-muted transition-colors hover:text-sf-text disabled:cursor-not-allowed"
+                        >
+                          <CosmicIcon glyph="closeX" size={11} />
+                        </button>
+                      ) : null}
+                    </div>
                   ))}
                 </div>
 
-                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
-                  <input
-                    type="checkbox"
-                    checked={syncWeekdaysOnly}
-                    disabled={!syncEnabled}
-                    onChange={(e) => setSyncWeekdaysOnly(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded accent-current"
-                  />
-                  <span>仅工作日运行（周一至周五）</span>
-                </label>
+                {hasDuplicateCronSlots ? (
+                  <p role="status" className="text-[10.5px] text-sf-amber">
+                    存在重复时间点，保存时将自动合并去重
+                  </p>
+                ) : null}
+              </div>
+
+              {/* Flexible day-of-week multi-select (Mon-Sun) */}
+              <div className="space-y-2 border-t border-[var(--sf-border-subtle)] pt-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-sf-text">运行日期</span>
+                  <span className="text-[10.5px] text-sf-muted">
+                    {formatSyncDaysSummary(syncDaysOfWeek)}
+                  </span>
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="定时运行日期"
+                  className="grid grid-cols-7 gap-1.5"
+                >
+                  {WEEKDAY_OPTIONS.map((opt) => {
+                    const selected = syncDaysOfWeek.includes(opt.day);
+                    return (
+                      <button
+                        key={opt.day}
+                        type="button"
+                        aria-label={opt.full}
+                        aria-pressed={selected}
+                        disabled={!syncEnabled}
+                        onClick={() => handleToggleSyncDay(opt.day)}
+                        className={`h-7 rounded-lg border text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          selected
+                            ? 'border-transparent bg-sf-accent font-semibold text-sf-on-accent shadow-sm'
+                            : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                        }`}
+                      >
+                        {opt.short}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {cronDayHint ? (
+                  <p role="status" className="text-[10.5px] text-sf-amber">
+                    {cronDayHint}
+                  </p>
+                ) : null}
               </div>
             </div>
           </div>

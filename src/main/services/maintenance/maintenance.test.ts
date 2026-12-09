@@ -808,6 +808,46 @@ describe('Maintenance Board Backend Core', () => {
     await syncSvc.disposeAndDrain(1_000);
   });
 
+  it('persists custom syncDaysOfWeek (e.g. Mon-Fri + Sun) and skips unselected Saturday while firing on Sunday', async () => {
+    const project = store.createProject({
+      name: 'Sunday Prep Repo',
+      repoPath: '/tmp/sunday-prep',
+      syncEnabled: true,
+      syncCronTimes: ['20:00'],
+      syncDaysOfWeek: [0, 1, 2, 3, 4, 5], // Mon-Fri + Sun, excluding Sat (6)
+    });
+    expect(project.syncDaysOfWeek).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(project.syncWeekdaysOnly).toBe(false);
+
+    let fakeNow = new Date(2026, 11, 12, 20, 2, 0); // Sat 2026-12-12 20:02 local (day=6)
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      now: () => fakeNow,
+      runGit: async (args) => {
+        if (args.includes('rev-parse')) return { stdout: 'abc1234567890\n', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    // Saturday (6) is NOT selected -> skipped
+    expect(syncSvc.checkScheduledSyncs()).toEqual([]);
+
+    // Sunday (0) IS selected -> fires cleanly!
+    fakeNow = new Date(2026, 11, 13, 20, 2, 0); // Sun 2026-12-13 20:02 local (day=0)
+    expect(syncSvc.checkScheduledSyncs()).toEqual([project.id]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Legacy syncWeekdaysOnly update still maps cleanly to [1..5]
+    const weekdaysReset = store.updateProject({
+      projectId: project.id,
+      syncWeekdaysOnly: true,
+    });
+    expect(weekdaysReset?.syncDaysOfWeek).toEqual([1, 2, 3, 4, 5]);
+    expect(weekdaysReset?.syncWeekdaysOnly).toBe(true);
+    await syncSvc.disposeAndDrain(1_000);
+  });
+
   it('builds enriched PATH and strips non-CLI secrets safely via buildEnrichedEnv', () => {
     const baseEnv: NodeJS.ProcessEnv = {
       PATH: '/usr/bin:/bin',

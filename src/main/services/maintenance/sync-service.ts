@@ -892,12 +892,12 @@ export class MaintenanceSyncService {
       {
         anchor: yesterdayAnchor,
         dateStr: yesterdayDate,
-        isWeekday: yesterdayAnchor.getDay() >= 1 && yesterdayAnchor.getDay() <= 5,
+        dayOfWeek: yesterdayAnchor.getDay(),
       },
       {
         anchor: todayAnchor,
         dateStr: todayDate,
-        isWeekday: todayAnchor.getDay() >= 1 && todayAnchor.getDay() <= 5,
+        dayOfWeek: todayAnchor.getDay(),
       },
     ] as const;
 
@@ -910,10 +910,16 @@ export class MaintenanceSyncService {
 
       const slots =
         summary.syncCronTimes.length > 0 ? summary.syncCronTimes : [summary.syncCronTime];
+      const allowedDays =
+        summary.syncDaysOfWeek && summary.syncDaysOfWeek.length > 0
+          ? summary.syncDaysOfWeek
+          : summary.syncWeekdaysOnly
+            ? [1, 2, 3, 4, 5]
+            : [0, 1, 2, 3, 4, 5, 6];
       const dueSlotKeys: string[] = [];
 
       for (const day of candidateDays) {
-        if (summary.syncWeekdaysOnly && !day.isWeekday) continue;
+        if (!allowedDays.includes(day.dayOfWeek)) continue;
         for (const slot of slots) {
           const parsedTime = parseHhMm(slot);
           if (!parsedTime) continue;

@@ -81,6 +81,18 @@ export const MaintenanceCronTimesSchema = z
   .max(12, '最多配置 12 个定时触发时间')
   .transform((times) => Array.from(new Set(times)).sort());
 
+/** JS Date.getDay() weekday index: 0 = Sunday, 1 = Monday, ..., 6 = Saturday. */
+export const MaintenanceDayOfWeekSchema = z.number().int().min(0).max(6);
+
+export const DEFAULT_SYNC_DAYS_OF_WEEK: readonly number[] = [1, 2, 3, 4, 5];
+export const ALL_SYNC_DAYS_OF_WEEK: readonly number[] = [0, 1, 2, 3, 4, 5, 6];
+
+export const MaintenanceDaysOfWeekSchema = z
+  .array(MaintenanceDayOfWeekSchema)
+  .min(1, '请至少选择一个定时运行日期')
+  .max(7, '最多选择 7 天')
+  .transform((days) => Array.from(new Set(days)).sort((a, b) => a - b));
+
 export const MaintenanceIsoDateSchema = z
   .string()
   .trim()
@@ -142,6 +154,7 @@ export const MaintenanceProjectSchema = z.object({
   syncCronTime: z.string(),
   syncCronTimes: z.array(MaintenanceCronTimeSchema).min(1),
   syncWeekdaysOnly: z.boolean(),
+  syncDaysOfWeek: z.array(MaintenanceDayOfWeekSchema).min(1).max(7).optional(),
   lastSyncedAt: z.string().nullable(),
   lastSyncedCommit: z.string().nullable(),
   lastSyncStatus: MaintenanceSyncStatusSchema,
@@ -166,6 +179,7 @@ export const ProjectSummarySchema = z.object({
   syncCronTime: z.string(),
   syncCronTimes: z.array(MaintenanceCronTimeSchema).min(1),
   syncWeekdaysOnly: z.boolean(),
+  syncDaysOfWeek: z.array(MaintenanceDayOfWeekSchema).min(1).max(7).optional(),
   lastSyncedAt: z.string().nullable(),
   lastSyncedCommit: z.string().nullable(),
   lastSyncStatus: MaintenanceSyncStatusSchema,
@@ -355,6 +369,7 @@ export const MaintenanceCreateProjectInputSchema = z.object({
   syncCronTime: MaintenanceCronTimeSchema.optional(),
   syncCronTimes: MaintenanceCronTimesSchema.optional(),
   syncWeekdaysOnly: z.boolean().default(true),
+  syncDaysOfWeek: MaintenanceDaysOfWeekSchema.optional(),
 });
 export type MaintenanceCreateProjectInput = z.input<typeof MaintenanceCreateProjectInputSchema>;
 
@@ -395,6 +410,7 @@ export const MaintenanceUpdateProjectInputSchema = z.object({
   syncCronTime: MaintenanceCronTimeSchema.optional(),
   syncCronTimes: MaintenanceCronTimesSchema.optional(),
   syncWeekdaysOnly: z.boolean().optional(),
+  syncDaysOfWeek: MaintenanceDaysOfWeekSchema.optional(),
 });
 export type MaintenanceUpdateProjectInput = z.input<typeof MaintenanceUpdateProjectInputSchema>;
 
