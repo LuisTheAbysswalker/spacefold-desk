@@ -75,6 +75,12 @@ export const MaintenanceCronTimeSchema = z
   .trim()
   .regex(CRON_HHMM_RE, '定时同步时间格式须为 HH:MM');
 
+export const MaintenanceCronTimesSchema = z
+  .array(MaintenanceCronTimeSchema)
+  .min(1, '至少保留一个定时触发时间')
+  .max(12, '最多配置 12 个定时触发时间')
+  .transform((times) => Array.from(new Set(times)).sort());
+
 export const MaintenanceIsoDateSchema = z
   .string()
   .trim()
@@ -134,6 +140,7 @@ export const MaintenanceProjectSchema = z.object({
   reviewFocus: z.string().nullable(),
   syncEnabled: z.boolean(),
   syncCronTime: z.string(),
+  syncCronTimes: z.array(MaintenanceCronTimeSchema).min(1),
   syncWeekdaysOnly: z.boolean(),
   lastSyncedAt: z.string().nullable(),
   lastSyncedCommit: z.string().nullable(),
@@ -157,6 +164,7 @@ export const ProjectSummarySchema = z.object({
   reviewFocus: z.string().nullable().optional(),
   syncEnabled: z.boolean(),
   syncCronTime: z.string(),
+  syncCronTimes: z.array(MaintenanceCronTimeSchema).min(1),
   syncWeekdaysOnly: z.boolean(),
   lastSyncedAt: z.string().nullable(),
   lastSyncedCommit: z.string().nullable(),
@@ -313,7 +321,8 @@ export const MaintenanceCreateProjectInputSchema = z.object({
       return trimmed && trimmed.length > 0 ? trimmed : null;
     }),
   syncEnabled: z.boolean().default(true),
-  syncCronTime: MaintenanceCronTimeSchema.default('08:30'),
+  syncCronTime: MaintenanceCronTimeSchema.optional(),
+  syncCronTimes: MaintenanceCronTimesSchema.optional(),
   syncWeekdaysOnly: z.boolean().default(true),
 });
 export type MaintenanceCreateProjectInput = z.input<typeof MaintenanceCreateProjectInputSchema>;
@@ -353,6 +362,7 @@ export const MaintenanceUpdateProjectInputSchema = z.object({
     }),
   syncEnabled: z.boolean().optional(),
   syncCronTime: MaintenanceCronTimeSchema.optional(),
+  syncCronTimes: MaintenanceCronTimesSchema.optional(),
   syncWeekdaysOnly: z.boolean().optional(),
 });
 export type MaintenanceUpdateProjectInput = z.input<typeof MaintenanceUpdateProjectInputSchema>;

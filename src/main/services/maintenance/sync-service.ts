@@ -673,7 +673,8 @@ export class MaintenanceSyncService {
   private readonly homeDir: string;
 
   private readonly activeSyncs = new Map<string, ActiveSyncEntry>();
-  private readonly lastScheduledTriggerDate = new Map<string, string>();
+  private readonly triggeredScheduleSlots = new Set<string>();
+  private lastScheduledCleanupDate: string | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
@@ -732,6 +733,11 @@ export class MaintenanceSyncService {
     const todayDate = getLocalTodayDate(now);
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
 
+    if (this.lastScheduledCleanupDate !== todayDate) {
+      this.triggeredScheduleSlots.clear();
+      this.lastScheduledCleanupDate = todayDate;
+    }
+
     const triggeredProjectIds: string[] = [];
     const projects = this.store.listProjects(todayDate);
 
@@ -739,13 +745,25 @@ export class MaintenanceSyncService {
       if (!summary.syncEnabled) continue;
       if (summary.syncWeekdaysOnly && !isWeekday) continue;
       if (this.activeSyncs.has(summary.id)) continue;
-      if (this.lastScheduledTriggerDate.get(summary.id) === todayDate) continue;
 
-      const targetMinutes = parseHhMmToMinutes(summary.syncCronTime);
-      if (targetMinutes === null) continue;
-      const diff = currentMinutes - targetMinutes;
-      if (diff >= 0 && diff <= SCHEDULER_CATCHUP_WINDOW_MINUTES) {
-        this.lastScheduledTriggerDate.set(summary.id, todayDate);
+      const slots =
+        summary.syncCronTimes.length > 0 ? summary.syncCronTimes : [summary.syncCronTime];
+      const dueSlotKeys: string[] = [];
+      for (const slot of slots) {
+        const slotKey = `${summary.id}|${todayDate}|${slot}`;
+        if (this.triggeredScheduleSlots.has(slotKey)) continue;
+        const targetMinutes = parseHhMmToMinutes(slot);
+        if (targetMinutes === null) continue;
+        const diff = currentMinutes - targetMinutes;
+        if (diff >= 0 && diff <= SCHEDULER_CATCHUP_WINDOW_MINUTES) {
+          dueSlotKeys.push(slotKey);
+        }
+      }
+
+      if (dueSlotKeys.length > 0) {
+        for (const slotKey of dueSlotKeys) {
+          this.triggeredScheduleSlots.add(slotKey);
+        }
         const res = this.triggerSync(summary.id, 'incremental');
         if (res.ok) {
           triggeredProjectIds.push(summary.id);
@@ -1119,6 +1137,21 @@ export class MaintenanceSyncService {
         : err instanceof Error
           ? err.message
           : '同步失败';
+
+      if (this.disposed) {
+        return {
+          ...run,
+          status: 'canceled',
+          toCommit,
+          commitsScanned,
+          itemsAdded,
+          itemsSuspectedFixed,
+          conflictsFound,
+          warnings: [...warnings],
+          errorMessage: errMessage,
+          finishedAt: this.nowFn().toISOString(),
+        };
+      }
 
       const nextProjectStatus = wasCanceled ? 'idle' : 'error';
       this.store.setProjectSyncState(project.id, {

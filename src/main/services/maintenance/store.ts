@@ -104,6 +104,7 @@ const ProjectRowSchema = z.object({
   review_focus: z.string().nullable(),
   sync_enabled: z.number(),
   sync_cron_time: z.string(),
+  sync_cron_times_json: z.string().nullable().optional(),
   sync_weekdays_only: z.number(),
   last_synced_at: z.string().nullable(),
   last_synced_commit: z.string().nullable(),
@@ -248,7 +249,48 @@ export interface FinishSyncRunInput {
   readonly errorMessage: string | null;
 }
 
+const CRON_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+function parseSyncCronTimes(
+  jsonRaw: string | null | undefined,
+  fallbackSingle: string,
+): string[] {
+  if (typeof jsonRaw === 'string' && jsonRaw.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(jsonRaw);
+      if (Array.isArray(parsed)) {
+        const valid = parsed
+          .filter((entry): entry is string => typeof entry === 'string' && CRON_TIME_RE.test(entry.trim()))
+          .map((entry) => entry.trim());
+        const uniqueSorted = Array.from(new Set(valid)).sort().slice(0, 12);
+        if (uniqueSorted.length > 0) {
+          return uniqueSorted;
+        }
+      }
+    } catch {
+      // Fallback to legacy single column below
+    }
+  }
+  const cleanFallback = fallbackSingle.trim();
+  return [CRON_TIME_RE.test(cleanFallback) ? cleanFallback : '08:30'];
+}
+
+function resolveCronTimesInput(
+  syncCronTimes: readonly string[] | undefined,
+  syncCronTime: string | undefined,
+  fallback: readonly string[],
+): string[] {
+  if (syncCronTimes && syncCronTimes.length > 0) {
+    return Array.from(new Set(syncCronTimes)).sort().slice(0, 12);
+  }
+  if (syncCronTime) {
+    return [syncCronTime];
+  }
+  return fallback.length > 0 ? [...fallback] : ['08:30'];
+}
+
 function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject {
+  const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
   return {
     id: row.id,
     slug: row.slug,
@@ -261,7 +303,8 @@ function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject
     aiModel: row.ai_model,
     reviewFocus: row.review_focus,
     syncEnabled: row.sync_enabled !== 0,
-    syncCronTime: row.sync_cron_time,
+    syncCronTime: syncCronTimes[0] ?? '08:30',
+    syncCronTimes,
     syncWeekdaysOnly: row.sync_weekdays_only !== 0,
     lastSyncedAt: row.last_synced_at,
     lastSyncedCommit: row.last_synced_commit,
@@ -273,6 +316,7 @@ function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject
 }
 
 function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): ProjectSummary {
+  const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
   return {
     id: row.id,
     slug: row.slug,
@@ -285,7 +329,8 @@ function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): Proj
     aiModel: row.ai_model,
     reviewFocus: row.review_focus,
     syncEnabled: row.sync_enabled !== 0,
-    syncCronTime: row.sync_cron_time,
+    syncCronTime: syncCronTimes[0] ?? '08:30',
+    syncCronTimes,
     syncWeekdaysOnly: row.sync_weekdays_only !== 0,
     lastSyncedAt: row.last_synced_at,
     lastSyncedCommit: row.last_synced_commit,
@@ -488,6 +533,7 @@ export class MaintenanceStore {
         review_focus TEXT,
         sync_enabled INTEGER NOT NULL DEFAULT 1,
         sync_cron_time TEXT NOT NULL DEFAULT '08:30',
+        sync_cron_times_json TEXT,
         sync_weekdays_only INTEGER NOT NULL DEFAULT 1,
         last_synced_at TEXT,
         last_synced_commit TEXT,
@@ -556,6 +602,15 @@ export class MaintenanceStore {
       CREATE INDEX IF NOT EXISTS idx_maintenance_sync_runs_project_started
         ON maintenance_sync_runs(project_id, started_at DESC);
     `);
+
+    // Idempotent column migration for existing databases created before multi-slot schedules
+    const projectCols = this.db.prepare('PRAGMA table_info(maintenance_projects)').all();
+    const hasCronTimesCol = projectCols.some(
+      (col) => typeof col === 'object' && col !== null && 'name' in col && col.name === 'sync_cron_times_json',
+    );
+    if (!hasCronTimesCol) {
+      this.db.exec('ALTER TABLE maintenance_projects ADD COLUMN sync_cron_times_json TEXT');
+    }
 
     // Recover orphaned syncing/running rows left behind by an unclean exit or restart
     const now = this.nowIso();
@@ -656,15 +711,22 @@ export class MaintenanceStore {
       slug = `${slug.slice(0, 50)}-${randomUUID().slice(0, 6)}`;
     }
 
+    const syncCronTimes = resolveCronTimesInput(
+      input.syncCronTimes,
+      input.syncCronTime,
+      ['08:30'],
+    );
+    const primaryCronTime = syncCronTimes[0] ?? '08:30';
+
     this.db
       .prepare(`
         INSERT INTO maintenance_projects (
           id, slug, name, repo_path, default_branch,
           tracker_type, tracker_team_key, ai_runner, ai_model, review_focus,
-          sync_enabled, sync_cron_time, sync_weekdays_only,
+          sync_enabled, sync_cron_time, sync_cron_times_json, sync_weekdays_only,
           last_synced_at, last_synced_commit, last_sync_status, last_sync_error,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'idle', NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'idle', NULL, ?, ?)
       `)
       .run(
         id,
@@ -678,7 +740,8 @@ export class MaintenanceStore {
         input.aiModel ?? null,
         input.reviewFocus ?? null,
         input.syncEnabled ? 1 : 0,
-        input.syncCronTime,
+        primaryCronTime,
+        JSON.stringify(syncCronTimes),
         input.syncWeekdaysOnly ? 1 : 0,
         now,
         now,
@@ -709,7 +772,12 @@ export class MaintenanceStore {
     const nextReviewFocus =
       input.reviewFocus !== undefined ? input.reviewFocus : existing.reviewFocus;
     const nextSyncEnabled = input.syncEnabled ?? existing.syncEnabled;
-    const nextSyncCronTime = input.syncCronTime ?? existing.syncCronTime;
+    const nextSyncCronTimes = resolveCronTimesInput(
+      input.syncCronTimes,
+      input.syncCronTime,
+      existing.syncCronTimes,
+    );
+    const nextSyncCronTime = nextSyncCronTimes[0] ?? '08:30';
     const nextSyncWeekdaysOnly = input.syncWeekdaysOnly ?? existing.syncWeekdaysOnly;
 
     this.db
@@ -725,6 +793,7 @@ export class MaintenanceStore {
             review_focus = ?,
             sync_enabled = ?,
             sync_cron_time = ?,
+            sync_cron_times_json = ?,
             sync_weekdays_only = ?,
             updated_at = ?
         WHERE id = ?
@@ -740,6 +809,7 @@ export class MaintenanceStore {
         nextReviewFocus,
         nextSyncEnabled ? 1 : 0,
         nextSyncCronTime,
+        JSON.stringify(nextSyncCronTimes),
         nextSyncWeekdaysOnly ? 1 : 0,
         now,
         input.projectId,

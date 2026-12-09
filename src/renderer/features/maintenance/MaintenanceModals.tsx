@@ -125,10 +125,51 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     isEdit ? project.defaultBranch : 'main',
   );
   const [syncEnabled, setSyncEnabled] = useState<boolean>(isEdit ? project.syncEnabled : true);
-  const [syncCronTime, setSyncCronTime] = useState<string>(isEdit ? project.syncCronTime : '08:30');
+  const [syncCronTimes, setSyncCronTimes] = useState<string[]>(() => {
+    if (isEdit) {
+      const list =
+        project.syncCronTimes.length > 0 ? project.syncCronTimes : [project.syncCronTime];
+      return Array.from(new Set(list)).sort();
+    }
+    return ['08:30'];
+  });
+  const [draftCronTime, setDraftCronTime] = useState<string>('18:00');
   const [syncWeekdaysOnly, setSyncWeekdaysOnly] = useState<boolean>(
     isEdit ? project.syncWeekdaysOnly : true,
   );
+
+  const handleAddCronTime = useCallback(
+    (rawTime?: string): void => {
+      const candidate = (rawTime ?? draftCronTime).trim();
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(candidate)) {
+        setValidationError('定时同步时间格式须为 HH:MM（如 08:30）');
+        return;
+      }
+      if (syncCronTimes.includes(candidate)) {
+        setValidationError(null);
+        return;
+      }
+      if (syncCronTimes.length >= 12) {
+        setValidationError('每个仓库最多配置 12 个定时触发时间');
+        return;
+      }
+      setValidationError(null);
+      setSyncCronTimes((prev) => Array.from(new Set([...prev, candidate])).sort());
+    },
+    [draftCronTime, syncCronTimes],
+  );
+
+  const handleRemoveCronTime = useCallback((target: string): void => {
+    setSyncCronTimes((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((item) => item !== target);
+    });
+  }, []);
+
+  const handleApplyCronPreset = useCallback((preset: readonly string[]): void => {
+    setValidationError(null);
+    setSyncCronTimes(Array.from(new Set(preset)).sort());
+  }, []);
   const [aiRunner, setAiRunner] = useState<MaintenanceAiRunner>(
     isEdit ? project.aiRunner : 'none',
   );
@@ -242,10 +283,16 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
         setValidationError('请选择或填写本地 Git 仓库路径');
         return;
       }
-      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(syncCronTime.trim())) {
-        setValidationError('定时同步时间格式须为 HH:MM（如 08:30）');
+      if (
+        syncCronTimes.length === 0 ||
+        syncCronTimes.some((slot) => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(slot.trim()))
+      ) {
+        setValidationError('请至少配置一个 HH:MM 格式的定时同步时间（如 08:30）');
         return;
       }
+      const normalizedCronTimes = Array.from(
+        new Set(syncCronTimes.map((slot) => slot.trim())),
+      ).sort();
       setValidationError(null);
 
       const normalizedModel =
@@ -267,7 +314,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           aiModel: normalizedModel,
           reviewFocus: reviewFocus.trim() || null,
           syncEnabled,
-          syncCronTime: syncCronTime.trim(),
+          syncCronTime: normalizedCronTimes[0],
+          syncCronTimes: normalizedCronTimes,
           syncWeekdaysOnly,
         });
         if (updated) {
@@ -286,7 +334,8 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
           aiModel: normalizedModel,
           reviewFocus: reviewFocus.trim() || null,
           syncEnabled,
-          syncCronTime: syncCronTime.trim(),
+          syncCronTime: normalizedCronTimes[0],
+          syncCronTimes: normalizedCronTimes,
           syncWeekdaysOnly,
         });
         if (created) {
@@ -309,7 +358,7 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
       repoPath,
       reviewFocus,
       slug,
-      syncCronTime,
+      syncCronTimes,
       syncEnabled,
       syncWeekdaysOnly,
       trackerTeamKey,
@@ -569,30 +618,96 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
               </label>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {syncCronTimes.map((slot) => (
+                  <span
+                    key={slot}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-2.5 py-1 font-mono text-xs text-sf-text ${
+                      syncEnabled ? '' : 'opacity-50'
+                    }`}
+                  >
+                    <span>{slot}</span>
+                    {syncCronTimes.length > 1 ? (
+                      <button
+                        type="button"
+                        disabled={!syncEnabled}
+                        aria-label={`移除定时 ${slot}`}
+                        onClick={() => handleRemoveCronTime(slot)}
+                        className="rounded p-0.5 text-sf-muted transition-colors hover:text-sf-text disabled:cursor-not-allowed"
+                      >
+                        <CosmicIcon glyph="closeX" size={11} />
+                      </button>
+                    ) : null}
+                  </span>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <label htmlFor="maint-cron-time" className="text-xs text-sf-muted">
-                  每日触发时间
+                  添加触发时间
                 </label>
                 <input
                   id="maint-cron-time"
                   type="time"
-                  value={syncCronTime}
-                  disabled={!syncEnabled}
-                  onChange={(e) => setSyncCronTime(e.target.value)}
+                  value={draftCronTime}
+                  disabled={!syncEnabled || syncCronTimes.length >= 12}
+                  onChange={(e) => setDraftCronTime(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddCronTime();
+                    }
+                  }}
                   className="sf-input h-7 rounded-lg px-2 font-mono text-xs"
                 />
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="plus"
+                  disabled={!syncEnabled || syncCronTimes.length >= 12}
+                  onClick={() => handleAddCronTime()}
+                >
+                  添加
+                </SpacefoldButton>
+                <span className="text-[10.5px] text-sf-muted">
+                  已设 {syncCronTimes.length}/12 个时间点
+                </span>
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
-                <input
-                  type="checkbox"
-                  checked={syncWeekdaysOnly}
-                  disabled={!syncEnabled}
-                  onChange={(e) => setSyncWeekdaysOnly(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded accent-current"
-                />
-                <span>仅工作日运行（周一至周五）</span>
-              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10.5px] text-sf-muted">快捷方案：</span>
+                  {(
+                    [
+                      { label: '早间 08:30', times: ['08:30'] },
+                      { label: '早晚两次', times: ['08:30', '18:00'] },
+                      { label: '早中晚三次', times: ['08:30', '13:30', '18:00'] },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      disabled={!syncEnabled}
+                      onClick={() => handleApplyCronPreset(preset.times)}
+                      className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-elevated px-2 py-0.5 text-[10.5px] text-sf-muted transition-colors hover:border-[var(--sf-border)] hover:text-sf-text disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
+                  <input
+                    type="checkbox"
+                    checked={syncWeekdaysOnly}
+                    disabled={!syncEnabled}
+                    onChange={(e) => setSyncWeekdaysOnly(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-current"
+                  />
+                  <span>仅工作日运行（周一至周五）</span>
+                </label>
+              </div>
             </div>
           </div>
 

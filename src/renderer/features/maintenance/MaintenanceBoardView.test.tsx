@@ -28,6 +28,7 @@ const SAMPLE_PROJECT_ALPHA: ProjectSummary = {
   reviewFocus: '关注接口幂等与权限边界',
   syncEnabled: true,
   syncCronTime: '08:30',
+  syncCronTimes: ['08:30'],
   syncWeekdaysOnly: true,
   lastSyncedAt: new Date(Date.now() - 120_000).toISOString(),
   lastSyncedCommit: 'abcdef1234567890',
@@ -52,6 +53,7 @@ const SAMPLE_PROJECT_BETA: ProjectSummary = {
   reviewFocus: null,
   syncEnabled: false,
   syncCronTime: '09:00',
+  syncCronTimes: ['09:00'],
   syncWeekdaysOnly: true,
   lastSyncedAt: null,
   lastSyncedCommit: null,
@@ -593,6 +595,59 @@ describe('MaintenanceBoardView', () => {
         format: 'compact',
         todayDate: '2026-12-09',
       });
+    });
+  });
+
+  it('supports adding, presetting, and removing multiple sync schedule times in Sync Settings modal', async () => {
+    const harness = createMockDeskApi();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot(),
+    });
+    vi.mocked(harness.api.maintenance.updateProject).mockResolvedValue({
+      ok: true,
+      project: {
+        ...SAMPLE_PROJECT_ALPHA,
+        syncCronTime: '08:30',
+        syncCronTimes: ['08:30', '13:30', '18:00'],
+      },
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await screen.findByText('加固 Webhook 签名校验');
+    fireEvent.click(screen.getByRole('button', { name: '同步设置' }));
+
+    const dialog = await screen.findByRole('dialog');
+    // Apply 3-slot preset then add one more custom time and remove 13:30
+    fireEvent.click(within(dialog).getByRole('button', { name: '早中晚三次' }));
+    expect(within(dialog).getByText('13:30')).toBeTruthy();
+    expect(within(dialog).getByText('18:00')).toBeTruthy();
+
+    const timeInput = within(dialog).getByLabelText('添加触发时间');
+    fireEvent.change(timeInput, { target: { value: '21:15' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '添加' }));
+    expect(within(dialog).getByText('21:15')).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '移除定时 13:30' }));
+    expect(within(dialog).queryByText('13:30')).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存设置' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.updateProject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: 'proj-alpha',
+          syncCronTime: '08:30',
+          syncCronTimes: ['08:30', '18:00', '21:15'],
+        }),
+      );
     });
   });
 });

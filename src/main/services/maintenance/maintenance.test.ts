@@ -730,4 +730,66 @@ describe('Maintenance Board Backend Core', () => {
     expect(recoveredRun?.finishedAt).toBe('2026-12-09T10:00:00.000Z');
     expect(recoveredRun?.errorMessage).toBeTruthy();
   });
+
+  it('persists deduplicated sorted multi-slot syncCronTimes and triggers each slot independently per day', async () => {
+    const project = store.createProject({
+      name: 'multi-cron-repo',
+      repoPath: join(tempRoot, 'multi-cron-repo'),
+      syncEnabled: true,
+      syncCronTimes: ['18:00', '08:30', '13:30', '08:30'],
+      syncWeekdaysOnly: true,
+    });
+    expect(project.syncCronTimes).toEqual(['08:30', '13:30', '18:00']);
+    expect(project.syncCronTime).toBe('08:30');
+
+    // Legacy single-time update still works cleanly
+    const updatedSingle = store.updateProject({
+      projectId: project.id,
+      syncCronTime: '09:15',
+    });
+    expect(updatedSingle?.syncCronTimes).toEqual(['09:15']);
+
+    // Multi-slot update persists sorted array
+    const updatedMulti = store.updateProject({
+      projectId: project.id,
+      syncCronTimes: ['18:00', '08:30', '13:30'],
+    });
+    expect(updatedMulti?.syncCronTimes).toEqual(['08:30', '13:30', '18:00']);
+
+    // Scheduler triggers at 08:32, skips duplicate poll at 08:35, triggers again at 13:31 and 18:00
+    let fakeNow = new Date(2026, 11, 9, 8, 32, 0); // Wed 2026-12-09 08:32 local
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      now: () => fakeNow,
+      runGit: async (args) => {
+        if (args.includes('rev-parse')) return { stdout: 'abc1234567890\n', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const first = syncSvc.checkScheduledSyncs();
+    expect(first).toEqual([project.id]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Same slot still within catchup window -> deduplicated
+    fakeNow = new Date(2026, 11, 9, 8, 35, 0);
+    expect(syncSvc.checkScheduledSyncs()).toEqual([]);
+
+    // Afternoon slot fires independently
+    fakeNow = new Date(2026, 11, 9, 13, 31, 0);
+    expect(syncSvc.checkScheduledSyncs()).toEqual([project.id]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Evening slot fires independently
+    fakeNow = new Date(2026, 11, 9, 18, 0, 0);
+    expect(syncSvc.checkScheduledSyncs()).toEqual([project.id]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Next day resets slots so 08:30 fires again
+    fakeNow = new Date(2026, 11, 10, 8, 30, 0); // Thu 2026-12-10 08:30 local
+    expect(syncSvc.checkScheduledSyncs()).toEqual([project.id]);
+    await new Promise((r) => setTimeout(r, 20));
+    syncSvc.dispose();
+  });
 });
