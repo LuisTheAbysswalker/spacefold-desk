@@ -32,6 +32,7 @@ import {
   createTrackerAdapter,
   type FetchLike,
   type IssueTrackerAdapter,
+  type LinearIssueFetcherLike,
   type RunGhCommandFn,
   type TrackerConflictEntry,
 } from './tracker-adapters';
@@ -74,6 +75,7 @@ export type RunAiCliFn = (
 export interface MaintenanceSyncServiceDeps {
   readonly store: MaintenanceStore;
   readonly loadLinearApiKey: () => Promise<string | null>;
+  readonly linearOAuthService?: LinearIssueFetcherLike;
   readonly onEvent?: (event: MaintenancePushEvent) => void;
   readonly onP0Discovered?: (
     project: MaintenanceProject,
@@ -659,6 +661,7 @@ interface ActiveSyncEntry {
 export class MaintenanceSyncService {
   private readonly store: MaintenanceStore;
   private readonly loadLinearApiKey: () => Promise<string | null>;
+  private readonly linearOAuthService?: LinearIssueFetcherLike;
   private readonly onEvent?: (event: MaintenancePushEvent) => void;
   private readonly onP0Discovered?: (
     project: MaintenanceProject,
@@ -681,6 +684,7 @@ export class MaintenanceSyncService {
   constructor(deps: MaintenanceSyncServiceDeps) {
     this.store = deps.store;
     this.loadLinearApiKey = deps.loadLinearApiKey;
+    this.linearOAuthService = deps.linearOAuthService;
     this.onEvent = deps.onEvent;
     this.onP0Discovered = deps.onP0Discovered;
     this.runGit = deps.runGit ?? defaultRunGit;
@@ -1003,6 +1007,7 @@ export class MaintenanceSyncService {
         ? this.createTrackerFn(project)
         : createTrackerAdapter(project.trackerType, {
             loadLinearApiKey: this.loadLinearApiKey,
+            linearOAuthService: this.linearOAuthService,
             runGh: this.runGh,
             fetchImpl: this.fetchImpl,
           });

@@ -471,10 +471,18 @@ export class LinearGraphqlTrackerAdapter implements IssueTrackerAdapter {
   }
 }
 
+export interface LinearIssueFetcherLike {
+  fetchActiveTeamIssues(
+    teamKey: string,
+    signal: AbortSignal,
+  ): Promise<TrackerScanResult>;
+}
+
 export function createTrackerAdapter(
   type: MaintenanceTrackerType,
   deps: {
     readonly loadLinearApiKey: () => Promise<string | null>;
+    readonly linearOAuthService?: LinearIssueFetcherLike;
     readonly runGh?: RunGhCommandFn;
     readonly fetchImpl?: FetchLike;
   },
@@ -483,6 +491,13 @@ export function createTrackerAdapter(
     case 'github':
       return new GitHubGhTrackerAdapter({ runGh: deps.runGh });
     case 'linear':
+      if (deps.linearOAuthService) {
+        const svc = deps.linearOAuthService;
+        return {
+          type: 'linear',
+          scanActiveWork: (ctx) => svc.fetchActiveTeamIssues(ctx.teamKey ?? '', ctx.signal),
+        };
+      }
       return new LinearGraphqlTrackerAdapter({
         loadApiKey: deps.loadLinearApiKey,
         fetchImpl: deps.fetchImpl,

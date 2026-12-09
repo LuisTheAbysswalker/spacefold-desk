@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useRef,
   useState,
   type FormEvent,
   type ReactElement,
@@ -10,6 +11,9 @@ import type {
   MaintenanceAiRunner,
   MaintenanceCreateProjectInput,
   MaintenanceImportResult,
+  MaintenanceLinearAuthResult,
+  MaintenanceLinearAuthStatus,
+  MaintenanceLinearTeam,
   MaintenanceSyncMode,
   MaintenanceSyncRun,
   MaintenanceTrackerType,
@@ -38,13 +42,23 @@ export interface MaintenanceProjectModalProps {
   readonly mode: 'create' | 'edit';
   readonly project: ProjectSummary | null;
   readonly hasLinearApiKey: boolean;
+  readonly linearAuthStatus: MaintenanceLinearAuthStatus;
   readonly busy: boolean;
   readonly linearKeyBusy: boolean;
+  readonly linearOAuthBusy: boolean;
   readonly syncBusy: boolean;
   readonly onCreateProject: (input: MaintenanceCreateProjectInput) => Promise<ProjectSummary | null>;
   readonly onUpdateProject: (input: MaintenanceUpdateProjectInput) => Promise<ProjectSummary | null>;
   readonly onDeleteProject: (projectId: string, projectName: string) => Promise<boolean>;
   readonly onSetLinearKey: (apiKey: string | null) => Promise<boolean>;
+  readonly onStartLinearOAuth: () => Promise<MaintenanceLinearAuthResult>;
+  readonly onCancelLinearOAuth: () => Promise<void>;
+  readonly onDisconnectLinear: () => Promise<boolean>;
+  readonly onListLinearTeams: () => Promise<{
+    readonly ok: boolean;
+    readonly teams: readonly MaintenanceLinearTeam[];
+    readonly message?: string;
+  }>;
   readonly onTriggerSync: (projectId: string, mode: MaintenanceSyncMode) => Promise<boolean>;
   readonly onLoadSyncRuns: (projectId: string) => Promise<readonly MaintenanceSyncRun[]>;
   readonly onClose: () => void;
@@ -105,13 +119,19 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
   mode,
   project,
   hasLinearApiKey,
+  linearAuthStatus,
   busy,
   linearKeyBusy,
+  linearOAuthBusy,
   syncBusy,
   onCreateProject,
   onUpdateProject,
   onDeleteProject,
   onSetLinearKey,
+  onStartLinearOAuth,
+  onCancelLinearOAuth,
+  onDisconnectLinear,
+  onListLinearTeams,
   onTriggerSync,
   onLoadSyncRuns,
   onClose,
@@ -193,6 +213,21 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     isEdit ? (project.trackerTeamKey ?? '') : '',
   );
   const [linearKeyInput, setLinearKeyInput] = useState<string>('');
+  const [showManualLinearKey, setShowManualLinearKey] = useState<boolean>(
+    linearAuthStatus.mode === 'api_key',
+  );
+  const [linearTeams, setLinearTeams] = useState<readonly MaintenanceLinearTeam[]>([]);
+  const [loadingLinearTeams, setLoadingLinearTeams] = useState<boolean>(false);
+  const [linearTeamsError, setLinearTeamsError] = useState<string | null>(null);
+  const skipNextAutoTeamFetchRef = useRef<boolean>(false);
+  const modalMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    modalMountedRef.current = true;
+    return () => {
+      modalMountedRef.current = false;
+    };
+  }, []);
+  const linearConnected = linearAuthStatus.connected || hasLinearApiKey;
   const [pickingDir, setPickingDir] = useState<boolean>(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
@@ -254,19 +289,88 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
     }));
   }, []);
 
+  const loadLinearTeamsList = useCallback(async (): Promise<void> => {
+    setLoadingLinearTeams(true);
+    setLinearTeamsError(null);
+    const res = await onListLinearTeams();
+    if (!modalMountedRef.current) return;
+    setLoadingLinearTeams(false);
+    if (res.ok) {
+      setLinearTeams(res.teams);
+      setLinearTeamsError(res.message ?? null);
+    } else {
+      setLinearTeamsError(res.message ?? '拉取 Linear 团队失败');
+    }
+  }, [onListLinearTeams]);
+
+  useEffect(() => {
+    if (trackerType !== 'linear' || !linearConnected) {
+      return;
+    }
+    if (skipNextAutoTeamFetchRef.current) {
+      skipNextAutoTeamFetchRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    setLoadingLinearTeams(true);
+    setLinearTeamsError(null);
+    void onListLinearTeams().then((res) => {
+      if (cancelled) return;
+      setLoadingLinearTeams(false);
+      if (res.ok) {
+        setLinearTeams(res.teams);
+        setLinearTeamsError(res.message ?? null);
+      } else {
+        setLinearTeamsError(res.message ?? '拉取 Linear 团队失败');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [linearConnected, onListLinearTeams, trackerType]);
+
+  const handleStartOAuthLogin = useCallback(async (): Promise<void> => {
+    setLinearTeamsError(null);
+    const res = await onStartLinearOAuth();
+    if (!modalMountedRef.current) return;
+    if (res.ok && res.teams && res.teams.length > 0) {
+      skipNextAutoTeamFetchRef.current = true;
+      setLinearTeams(res.teams);
+      if (!trackerTeamKey.trim() && res.teams.length === 1 && res.teams[0]) {
+        setTrackerTeamKey(res.teams[0].key);
+      }
+    }
+  }, [onStartLinearOAuth, trackerTeamKey]);
+
+  const handleDisconnectLinear = useCallback(async (): Promise<void> => {
+    const ok = await onDisconnectLinear();
+    if (ok) {
+      setLinearTeams([]);
+      setLinearTeamsError(null);
+      setLinearKeyInput('');
+    }
+  }, [onDisconnectLinear]);
+
   const handleSaveLinearKey = useCallback(async (): Promise<void> => {
     const trimmed = linearKeyInput.trim();
     if (!trimmed) {
       return;
     }
+    const wasConnected = linearConnected;
     const ok = await onSetLinearKey(trimmed);
+    if (!modalMountedRef.current) return;
     if (ok) {
       setLinearKeyInput('');
+      if (wasConnected) {
+        void loadLinearTeamsList();
+      }
     }
-  }, [linearKeyInput, onSetLinearKey]);
+  }, [linearConnected, linearKeyInput, loadLinearTeamsList, onSetLinearKey]);
 
   const handleClearLinearKey = useCallback(async (): Promise<void> => {
     await onSetLinearKey(null);
+    setLinearTeams([]);
+    setLinearTeamsError(null);
   }, [onSetLinearKey]);
 
   const handleSubmit = useCallback(
@@ -819,71 +923,194 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
 
             {trackerType === 'linear' ? (
               <div className="space-y-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated p-3">
-                <div className="space-y-1">
-                  <label
-                    htmlFor="maint-linear-team"
-                    className="block text-[11px] font-medium text-sf-text"
-                  >
-                    Linear Team Key
-                  </label>
-                  <input
-                    id="maint-linear-team"
-                    type="text"
-                    value={trackerTeamKey}
-                    onChange={(e) => setTrackerTeamKey(e.target.value)}
-                    placeholder="例如 ENG 或 CORE"
-                    className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
-                  />
+                {/* Primary OAuth 2.1 DCR + PKCE Login */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-sf-text">Linear 账号授权</span>
+                      <StatusPill
+                        tone={linearConnected ? 'emerald' : 'neutral'}
+                        size="sm"
+                        indicator="dot"
+                      >
+                        {linearConnected
+                          ? linearAuthStatus.mode === 'oauth'
+                            ? '已授权 · OAuth'
+                            : '已配置 · API Key'
+                          : '未连接'}
+                      </StatusPill>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-sf-muted">
+                      {linearConnected
+                        ? [linearAuthStatus.workspaceName, linearAuthStatus.accountLabel]
+                            .filter(Boolean)
+                            .join(' · ') || '令牌经系统 safeStorage 加密保存，仅请求只读权限'
+                        : '点击通过系统浏览器一键授权（OAuth 2.1 + PKCE，仅只读权限，无需手动复制 Key）'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {linearOAuthBusy ? (
+                      <>
+                        <SpacefoldButton
+                          variant="secondary"
+                          size="xs"
+                          loading
+                          disabled
+                        >
+                          等待浏览器授权…
+                        </SpacefoldButton>
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void onCancelLinearOAuth()}
+                        >
+                          取消
+                        </SpacefoldButton>
+                      </>
+                    ) : linearConnected ? (
+                      <>
+                        <SpacefoldButton
+                          variant="secondary"
+                          size="xs"
+                          icon="orbitalSync"
+                          loading={loadingLinearTeams}
+                          disabled={linearKeyBusy}
+                          onClick={() => void loadLinearTeamsList()}
+                        >
+                          刷新团队
+                        </SpacefoldButton>
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          disabled={linearKeyBusy}
+                          onClick={() => void handleDisconnectLinear()}
+                        >
+                          断开连接
+                        </SpacefoldButton>
+                      </>
+                    ) : (
+                      <SpacefoldButton
+                        variant="primary"
+                        size="xs"
+                        icon="externalLink"
+                        disabled={linearKeyBusy}
+                        onClick={() => void handleStartOAuthLogin()}
+                      >
+                        使用浏览器登录 Linear
+                      </SpacefoldButton>
+                    )}
+                  </div>
                 </div>
 
-                <div className="space-y-1.5">
+                {/* Team Selector (dropdown when teams fetched + manual fallback) */}
+                <div className="space-y-1.5 border-t border-[var(--sf-border-subtle)] pt-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <label
-                      htmlFor="maint-linear-key"
-                      className="text-[11px] font-medium text-sf-text"
+                      htmlFor="maint-linear-team"
+                      className="block text-[11px] font-medium text-sf-text"
                     >
-                      Linear API Key（经系统 safeStorage 加密保存，绝不回显明文）
+                      Linear 团队（Team Key）
                     </label>
-                    <StatusPill
-                      tone={hasLinearApiKey ? 'emerald' : 'neutral'}
-                      size="sm"
-                      indicator="dot"
-                    >
-                      {hasLinearApiKey ? '已加密配置' : '未配置'}
-                    </StatusPill>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="maint-linear-key"
-                      type="password"
-                      autoComplete="off"
-                      value={linearKeyInput}
-                      onChange={(e) => setLinearKeyInput(e.target.value)}
-                      placeholder={
-                        hasLinearApiKey ? '输入新 Key 以覆盖保存…' : '输入 lin_api_... 个人密钥'
-                      }
-                      className="sf-input h-8 flex-1 rounded-xl px-3 font-mono text-xs"
-                    />
-                    <SpacefoldButton
-                      variant="secondary"
-                      size="xs"
-                      loading={linearKeyBusy}
-                      disabled={linearKeyInput.trim().length === 0}
-                      onClick={() => void handleSaveLinearKey()}
-                    >
-                      保存密钥
-                    </SpacefoldButton>
-                    {hasLinearApiKey ? (
-                      <SpacefoldButton
-                        variant="ghost"
-                        size="xs"
-                        disabled={linearKeyBusy}
-                        onClick={() => void handleClearLinearKey()}
-                      >
-                        清除
-                      </SpacefoldButton>
+                    {loadingLinearTeams ? (
+                      <span className="text-[10.5px] text-sf-muted">正在加载团队列表…</span>
+                    ) : linearTeams.length > 0 ? (
+                      <span className="text-[10.5px] text-sf-muted">
+                        已获取 {linearTeams.length} 个团队
+                      </span>
                     ) : null}
                   </div>
+
+                  {linearTeams.length > 0 ? (
+                    <select
+                      id="maint-linear-team"
+                      value={trackerTeamKey}
+                      onChange={(e) => setTrackerTeamKey(e.target.value)}
+                      className="sf-input h-8 w-full rounded-xl px-3 text-xs"
+                    >
+                      <option value="">请选择要关联的 Linear 团队…</option>
+                      {trackerTeamKey &&
+                      !linearTeams.some((team) => team.key === trackerTeamKey) ? (
+                        <option value={trackerTeamKey}>{trackerTeamKey}（当前已填）</option>
+                      ) : null}
+                      {linearTeams.map((team) => (
+                        <option key={team.id} value={team.key}>
+                          {team.key} — {team.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="maint-linear-team"
+                      type="text"
+                      value={trackerTeamKey}
+                      onChange={(e) => setTrackerTeamKey(e.target.value)}
+                      placeholder={
+                        linearConnected
+                          ? '例如 ENG 或 CORE（也可点右上角刷新团队）'
+                          : '登录后自动下拉选择，或手动输入如 ENG'
+                      }
+                      className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
+                    />
+                  )}
+                  {linearTeamsError ? (
+                    <p className="text-[10.5px] text-sf-amber">{linearTeamsError}</p>
+                  ) : null}
+                </div>
+
+                {/* Collapsible Advanced Fallback: Personal API Key */}
+                <div className="border-t border-[var(--sf-border-subtle)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowManualLinearKey((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+                  >
+                    <span>{showManualLinearKey ? '▾' : '▸'}</span>
+                    <span>高级：改用 Personal API Key（无浏览器环境兜底）</span>
+                  </button>
+
+                  {showManualLinearKey ? (
+                    <div className="mt-2 space-y-1.5">
+                      <label
+                        htmlFor="maint-linear-key"
+                        className="block text-[10.5px] text-sf-muted"
+                      >
+                        Linear API Key（经系统 safeStorage 加密保存，绝不回显明文）
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="maint-linear-key"
+                          type="password"
+                          autoComplete="off"
+                          value={linearKeyInput}
+                          onChange={(e) => setLinearKeyInput(e.target.value)}
+                          placeholder={
+                            linearConnected ? '输入新 Key 以切换覆盖…' : '输入 lin_api_... 个人密钥'
+                          }
+                          className="sf-input h-8 flex-1 rounded-xl px-3 font-mono text-xs"
+                        />
+                        <SpacefoldButton
+                          variant="secondary"
+                          size="xs"
+                          loading={linearKeyBusy}
+                          disabled={linearKeyInput.trim().length === 0 || linearOAuthBusy}
+                          onClick={() => void handleSaveLinearKey()}
+                        >
+                          保存密钥
+                        </SpacefoldButton>
+                        {linearConnected ? (
+                          <SpacefoldButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={linearKeyBusy || linearOAuthBusy}
+                            onClick={() => void handleClearLinearKey()}
+                          >
+                            清除
+                          </SpacefoldButton>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}

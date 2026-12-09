@@ -6,6 +6,9 @@ import type {
   MaintenanceImportResult,
   MaintenanceItem,
   MaintenanceItemStatus,
+  MaintenanceLinearAuthResult,
+  MaintenanceLinearAuthStatus,
+  MaintenanceLinearTeam,
   MaintenancePatchItemBody,
   MaintenancePushEvent,
   MaintenanceStandupFormat,
@@ -992,10 +995,14 @@ export function useMaintenanceStore({
         if (res.ok) {
           const cur = snapshotRef.current;
           if (cur) {
-            applySnapshot({ ...cur, hasLinearApiKey: res.hasLinearApiKey });
+            applySnapshot({
+              ...cur,
+              hasLinearApiKey: res.hasLinearApiKey,
+              ...(res.status ? { linearAuthStatus: res.status } : {}),
+            });
           }
           onNotifyRef.current(
-            res.hasLinearApiKey ? 'Linear API Key 已通过 safeStorage 加密保存' : '已清除 Linear API Key',
+            res.hasLinearApiKey ? 'Linear API Key 已通过 safeStorage 加密保存' : '已清除 Linear 授权凭证',
             res.hasLinearApiKey ? 'emerald' : 'neutral',
           );
           return true;
@@ -1011,8 +1018,133 @@ export function useMaintenanceStore({
         releaseLock(lockKey);
       }
     },
-    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+    [acquireLock, api.maintenance, applySnapshot, releaseLock],
   );
+
+  const startLinearOAuth = useCallback(async (): Promise<MaintenanceLinearAuthResult> => {
+    const lockKey = 'linear:oauth';
+    if (!acquireLock(lockKey)) {
+      return { ok: false, message: '已有 Linear 登录流程正在进行中' };
+    }
+    try {
+      const res = await api.maintenance.startLinearOAuth();
+      if (!mountedRef.current) {
+        return res;
+      }
+      if (res.ok) {
+        const cur = snapshotRef.current;
+        if (cur) {
+          applySnapshot({
+            ...cur,
+            hasLinearApiKey: res.status.connected,
+            linearAuthStatus: res.status,
+          });
+        }
+        const label = res.status.workspaceName || res.status.accountLabel;
+        onNotifyRef.current(
+          label ? `已授权连接 Linear（${label}）` : '已授权连接 Linear',
+          'emerald',
+        );
+        return res;
+      }
+      if (!res.canceled) {
+        onNotifyRef.current(res.message || 'Linear 授权失败', 'crimson');
+      } else {
+        onNotifyRef.current(res.message || '已取消 Linear 授权', 'neutral');
+      }
+      return res;
+    } catch (error: unknown) {
+      const msg = getErrorMessage(error, 'Linear 浏览器登录失败');
+      if (mountedRef.current) {
+        onNotifyRef.current(msg, 'crimson');
+      }
+      return { ok: false, message: msg };
+    } finally {
+      releaseLock(lockKey);
+    }
+  }, [acquireLock, api.maintenance, applySnapshot, releaseLock]);
+
+  const cancelLinearOAuth = useCallback(async (): Promise<void> => {
+    try {
+      await api.maintenance.cancelLinearOAuth();
+    } catch {
+      // Best-effort cancel
+    }
+  }, [api.maintenance]);
+
+  const disconnectLinear = useCallback(async (): Promise<boolean> => {
+    const lockKey = 'linear:key';
+    if (!acquireLock(lockKey)) {
+      return false;
+    }
+    try {
+      const res = await api.maintenance.disconnectLinear();
+      if (!mountedRef.current) {
+        return res.ok;
+      }
+      if (res.ok) {
+        const cur = snapshotRef.current;
+        if (cur) {
+          applySnapshot({
+            ...cur,
+            hasLinearApiKey: res.status.connected,
+            linearAuthStatus: res.status,
+          });
+        }
+        onNotifyRef.current('已断开 Linear 授权连接', 'neutral');
+        return true;
+      }
+      onNotifyRef.current(res.message || '断开 Linear 连接失败', 'crimson');
+      return false;
+    } catch (error: unknown) {
+      if (mountedRef.current) {
+        onNotifyRef.current(getErrorMessage(error, '断开 Linear 连接失败'), 'crimson');
+      }
+      return false;
+    } finally {
+      releaseLock(lockKey);
+    }
+  }, [acquireLock, api.maintenance, applySnapshot, releaseLock]);
+
+  const listLinearTeams = useCallback(async (): Promise<{
+    readonly ok: boolean;
+    readonly teams: readonly MaintenanceLinearTeam[];
+    readonly message?: string;
+  }> => {
+    try {
+      const res = await api.maintenance.listLinearTeams();
+      if (res.ok) {
+        return { ok: true, teams: res.teams, ...(res.warning ? { message: res.warning } : {}) };
+      }
+      return { ok: false, teams: [], message: res.message };
+    } catch (error: unknown) {
+      return { ok: false, teams: [], message: getErrorMessage(error, '拉取 Linear 团队失败') };
+    }
+  }, [api.maintenance]);
+
+  const linearAuthStatus: MaintenanceLinearAuthStatus = useMemo(() => {
+    if (snapshot?.linearAuthStatus) {
+      return snapshot.linearAuthStatus;
+    }
+    if (snapshot?.hasLinearApiKey) {
+      return {
+        connected: true,
+        mode: 'api_key',
+        accountLabel: 'Personal API Key',
+        workspaceName: null,
+        expiresAt: null,
+        pendingOAuth: false,
+      };
+    }
+    return {
+      connected: false,
+      mode: 'none',
+      accountLabel: null,
+      workspaceName: null,
+      expiresAt: null,
+      pendingOAuth: false,
+    };
+  }, [snapshot]);
 
   const openRepoFile = useCallback(
     async (projectId: string, filePath: string, reveal = false): Promise<void> => {
@@ -1098,6 +1230,11 @@ export function useMaintenanceStore({
     importJsonFile,
     importJsonText,
     setLinearKey,
+    linearAuthStatus,
+    startLinearOAuth,
+    cancelLinearOAuth,
+    disconnectLinear,
+    listLinearTeams,
     openRepoFile,
     loadSyncRuns,
   };

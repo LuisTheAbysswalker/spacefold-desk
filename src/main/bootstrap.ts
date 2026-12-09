@@ -40,6 +40,7 @@ import { LocalImLauncherService } from './services/local-im-launcher';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
 import {
+  LinearOAuthService,
   MaintenanceSecretStore,
   MaintenanceStore,
   MaintenanceSyncService,
@@ -207,6 +208,7 @@ export class MainServiceContainer {
   localImLauncher: LocalImLauncherService | null = null;
   maintenanceStore: MaintenanceStore | null = null;
   maintenanceSecretStore: MaintenanceSecretStore | null = null;
+  maintenanceLinearOAuth: LinearOAuthService | null = null;
   maintenanceSyncService: MaintenanceSyncService | null = null;
 
   configuredSlackEnvPath = '';
@@ -701,12 +703,19 @@ export class MainServiceContainer {
     });
 
     this.maintenanceSecretStore = new MaintenanceSecretStore(this.userDataPath, { safeStorage });
+    this.maintenanceLinearOAuth = new LinearOAuthService({
+      baseDir: this.userDataPath,
+      secretStore: this.maintenanceSecretStore,
+      safeStorage,
+      openExternalUrl: (url) => shell.openExternal(url),
+    });
     try {
       const store = new MaintenanceStore(defaultMaintenanceDbPath(this.userDataPath));
       const syncService = new MaintenanceSyncService({
         store,
         loadLinearApiKey: () =>
           this.maintenanceSecretStore?.getLinearApiKey() ?? Promise.resolve(null),
+        linearOAuthService: this.maintenanceLinearOAuth,
         onEvent: (event) => {
           this.emitMaintenanceEvent(event);
         },
@@ -861,6 +870,10 @@ export class MainServiceContainer {
     ];
     if (this.maintenanceSecretStore) {
       drainTasks.push(this.maintenanceSecretStore.drainWrites());
+    }
+    if (this.maintenanceLinearOAuth) {
+      this.maintenanceLinearOAuth.dispose();
+      drainTasks.push(this.maintenanceLinearOAuth.drainWrites());
     }
     if (this.mobileCompanionServer) {
       drainTasks.push(this.mobileCompanionServer.dispose());

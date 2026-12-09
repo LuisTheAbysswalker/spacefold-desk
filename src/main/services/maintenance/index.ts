@@ -18,11 +18,18 @@ export {
   createTrackerAdapter,
   type FetchLike,
   type IssueTrackerAdapter,
+  type LinearIssueFetcherLike,
   type RunGhCommandFn,
   type TrackerConflictEntry,
   type TrackerScanContext,
   type TrackerScanResult,
 } from './tracker-adapters';
+export {
+  LinearOAuthService,
+  generatePkcePair,
+  isTrustedLinearHttpsUrl,
+  type LinearOAuthServiceDeps,
+} from './linear-oauth';
 export {
   MaintenanceSyncService,
   buildAiRunnerArgs,

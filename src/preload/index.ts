@@ -72,7 +72,9 @@ import {
   type MaintenanceImportJsonInput,
   type MaintenanceImportResult,
   type MaintenanceItemResult,
+  type MaintenanceLinearAuthResult,
   type MaintenanceLinearKeyStatusResult,
+  type MaintenanceLinearTeamsResult,
   type MaintenanceListSyncRunsInput,
   type MaintenanceOpenRepoFileInput,
   type MaintenancePatchItemInput,
@@ -733,6 +735,16 @@ const api: SpacefoldDeskApi = {
       input: MaintenanceSetLinearKeyInput,
     ): Promise<MaintenanceLinearKeyStatusResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SET_LINEAR_KEY, input),
+    getLinearAuthStatus: (): Promise<MaintenanceLinearAuthResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_AUTH_STATUS),
+    startLinearOAuth: (): Promise<MaintenanceLinearAuthResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_START),
+    cancelLinearOAuth: (): Promise<ActionResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_CANCEL),
+    disconnectLinear: (): Promise<MaintenanceLinearAuthResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_DISCONNECT),
+    listLinearTeams: (): Promise<MaintenanceLinearTeamsResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_LIST_TEAMS),
     openRepoFile: (input: MaintenanceOpenRepoFileInput): Promise<ActionResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_OPEN_REPO_FILE, input),
     handoffToAcp: (input: MaintenanceHandoffAcpInput): Promise<MaintenanceHandoffAcpResult> =>

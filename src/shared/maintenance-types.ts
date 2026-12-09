@@ -226,6 +226,35 @@ export const MaintenanceSyncRunSchema = z.object({
 });
 export type MaintenanceSyncRun = z.infer<typeof MaintenanceSyncRunSchema>;
 
+export const MaintenanceLinearAuthModeSchema = z.enum(['none', 'oauth', 'api_key']);
+export type MaintenanceLinearAuthMode = z.infer<typeof MaintenanceLinearAuthModeSchema>;
+
+export const MaintenanceLinearTeamSchema = z.object({
+  id: z.string().min(1),
+  key: z.string().min(1),
+  name: z.string().min(1),
+});
+export type MaintenanceLinearTeam = z.infer<typeof MaintenanceLinearTeamSchema>;
+
+export const MaintenanceLinearAuthStatusSchema = z.object({
+  connected: z.boolean(),
+  mode: MaintenanceLinearAuthModeSchema,
+  accountLabel: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  pendingOAuth: z.boolean(),
+});
+export type MaintenanceLinearAuthStatus = z.infer<typeof MaintenanceLinearAuthStatusSchema>;
+
+export const DEFAULT_DISCONNECTED_LINEAR_AUTH_STATUS: MaintenanceLinearAuthStatus = {
+  connected: false,
+  mode: 'none',
+  accountLabel: null,
+  workspaceName: null,
+  expiresAt: null,
+  pendingOAuth: false,
+};
+
 export const MaintenanceBoardSnapshotSchema = z.object({
   todayDate: MaintenanceIsoDateSchema,
   projects: z.array(ProjectSummarySchema),
@@ -236,6 +265,7 @@ export const MaintenanceBoardSnapshotSchema = z.object({
   backlogPreview: z.array(MaintenanceItemSchema),
   syncActiveProjectIds: z.array(z.string()),
   hasLinearApiKey: z.boolean(),
+  linearAuthStatus: MaintenanceLinearAuthStatusSchema.optional(),
 });
 export type MaintenanceBoardSnapshot = z.infer<typeof MaintenanceBoardSnapshotSchema>;
 
@@ -570,7 +600,28 @@ export type MaintenanceSyncRunsResult =
   | { readonly ok: false; readonly message: string };
 
 export type MaintenanceLinearKeyStatusResult =
-  | { readonly ok: true; readonly hasLinearApiKey: boolean }
+  | {
+      readonly ok: true;
+      readonly hasLinearApiKey: boolean;
+      readonly status?: MaintenanceLinearAuthStatus;
+    }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceLinearAuthResult =
+  | {
+      readonly ok: true;
+      readonly status: MaintenanceLinearAuthStatus;
+      readonly teams?: readonly MaintenanceLinearTeam[];
+      readonly warning?: string;
+    }
+  | { readonly ok: false; readonly canceled?: boolean; readonly message: string };
+
+export type MaintenanceLinearTeamsResult =
+  | {
+      readonly ok: true;
+      readonly teams: readonly MaintenanceLinearTeam[];
+      readonly warning?: string;
+    }
   | { readonly ok: false; readonly message: string };
 
 export type MaintenanceHandoffAcpResult =
@@ -605,6 +656,11 @@ export interface SpacefoldDeskMaintenanceApi {
   listSyncRuns: (input: MaintenanceListSyncRunsInput) => Promise<MaintenanceSyncRunsResult>;
   getLinearKeyStatus: () => Promise<MaintenanceLinearKeyStatusResult>;
   setLinearKey: (input: MaintenanceSetLinearKeyInput) => Promise<MaintenanceLinearKeyStatusResult>;
+  getLinearAuthStatus: () => Promise<MaintenanceLinearAuthResult>;
+  startLinearOAuth: () => Promise<MaintenanceLinearAuthResult>;
+  cancelLinearOAuth: () => Promise<ActionResult>;
+  disconnectLinear: () => Promise<MaintenanceLinearAuthResult>;
+  listLinearTeams: () => Promise<MaintenanceLinearTeamsResult>;
   openRepoFile: (input: MaintenanceOpenRepoFileInput) => Promise<ActionResult>;
   handoffToAcp: (input: MaintenanceHandoffAcpInput) => Promise<MaintenanceHandoffAcpResult>;
   onEvent: (listener: (event: MaintenancePushEvent) => void) => () => void;

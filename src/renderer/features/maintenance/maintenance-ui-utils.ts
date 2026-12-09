@@ -123,7 +123,7 @@ export const TRACKER_OPTIONS: readonly {
 }[] = [
   { id: 'none', label: '不连接外部工单', desc: '仅维护本地看板，不执行外部工单探测' },
   { id: 'github', label: 'GitHub PR（零配置 gh）', desc: '复用本机 gh CLI 探测开放 PR 冲突' },
-  { id: 'linear', label: 'Linear（自定义 Team）', desc: '使用 safeStorage 加密 Key 查询团队活跃工单' },
+  { id: 'linear', label: 'Linear（一键授权 / Key）', desc: '浏览器 OAuth 一键登录或 API Key，探测团队活跃工单' },
 ];
 
 export function getLocalIsoDate(now: Date = new Date()): string {

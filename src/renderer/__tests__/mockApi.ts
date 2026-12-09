@@ -1012,10 +1012,71 @@ export function createMockDeskApi(
       })),
       cancelSync: vi.fn(async () => ({ ok: true as const })),
       listSyncRuns: vi.fn(async () => ({ ok: true as const, runs: [] })),
-      getLinearKeyStatus: vi.fn(async () => ({ ok: true as const, hasLinearApiKey: false })),
-      setLinearKey: vi.fn(async (input) => ({
+      getLinearKeyStatus: vi.fn(async () => ({
         ok: true as const,
-        hasLinearApiKey: Boolean(input.apiKey && input.apiKey.trim().length > 0),
+        hasLinearApiKey: false,
+        status: {
+          connected: false,
+          mode: 'none' as const,
+          accountLabel: null,
+          workspaceName: null,
+          expiresAt: null,
+          pendingOAuth: false,
+        },
+      })),
+      setLinearKey: vi.fn(async (input) => {
+        const connected = Boolean(input.apiKey && input.apiKey.trim().length > 0);
+        return {
+          ok: true as const,
+          hasLinearApiKey: connected,
+          status: {
+            connected,
+            mode: connected ? ('api_key' as const) : ('none' as const),
+            accountLabel: connected ? 'Personal API Key' : null,
+            workspaceName: null,
+            expiresAt: null,
+            pendingOAuth: false,
+          },
+        };
+      }),
+      getLinearAuthStatus: vi.fn(async () => ({
+        ok: true as const,
+        status: {
+          connected: false,
+          mode: 'none' as const,
+          accountLabel: null,
+          workspaceName: null,
+          expiresAt: null,
+          pendingOAuth: false,
+        },
+      })),
+      startLinearOAuth: vi.fn(async () => ({
+        ok: true as const,
+        status: {
+          connected: true,
+          mode: 'oauth' as const,
+          accountLabel: 'Demo Engineer',
+          workspaceName: 'Acme Workspace',
+          expiresAt: null,
+          pendingOAuth: false,
+        },
+        teams: [{ id: 'team-1', key: 'ENG', name: 'Engineering' }],
+      })),
+      cancelLinearOAuth: vi.fn(async () => ({ ok: true as const })),
+      disconnectLinear: vi.fn(async () => ({
+        ok: true as const,
+        status: {
+          connected: false,
+          mode: 'none' as const,
+          accountLabel: null,
+          workspaceName: null,
+          expiresAt: null,
+          pendingOAuth: false,
+        },
+      })),
+      listLinearTeams: vi.fn(async () => ({
+        ok: true as const,
+        teams: [],
       })),
       openRepoFile: vi.fn(async () => ({ ok: true as const })),
       handoffToAcp: vi.fn(async () => ({

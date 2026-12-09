@@ -378,12 +378,19 @@ describe('MaintenanceBoardView', () => {
     });
   });
 
-  it('saves Linear API key securely without displaying or leaking plaintext key', async () => {
+  it('supports 1-click Linear browser OAuth login with team dropdown and collapsible manual API key fallback', async () => {
     const harness = createMockDeskApi();
     const snap = makeSnapshot({ hasLinearApiKey: false });
     vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
       ok: true,
       ...snap,
+    });
+    vi.mocked(harness.api.maintenance.listLinearTeams).mockResolvedValue({
+      ok: true,
+      teams: [
+        { id: 't-eng', key: 'ENG', name: 'Engineering' },
+        { id: 't-core', key: 'CORE', name: 'Core Platform' },
+      ],
     });
 
     render(
@@ -396,8 +403,22 @@ describe('MaintenanceBoardView', () => {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: '同步设置' }));
-    fireEvent.click(await screen.findByRole('button', { name: /Linear（自定义 Team）/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Linear/ }));
 
+    // 1. Primary 1-click OAuth browser login hydrates status + team dropdown
+    fireEvent.click(screen.getByRole('button', { name: '使用浏览器登录 Linear' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.startLinearOAuth).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('已授权 · OAuth')).toBeTruthy();
+      expect(screen.getByText(/Acme Workspace · Demo Engineer/)).toBeTruthy();
+    });
+
+    const teamSelect = await screen.findByLabelText<HTMLSelectElement>(/Linear 团队/);
+    expect(teamSelect.tagName).toBe('SELECT');
+    expect(within(teamSelect).getByText('ENG — Engineering')).toBeTruthy();
+
+    // 2. Collapsible manual API Key fallback stays write-only and never leaks plaintext
+    fireEvent.click(screen.getByRole('button', { name: /高级：改用 Personal API Key/ }));
     const keyInput = screen.getByLabelText<HTMLInputElement>(/Linear API Key/);
     expect(keyInput.type).toBe('password');
     expect(keyInput.value).toBe('');
@@ -409,9 +430,8 @@ describe('MaintenanceBoardView', () => {
       expect(harness.api.maintenance.setLinearKey).toHaveBeenCalledWith({
         apiKey: 'lin_api_test_secret_token',
       });
-      // Input cleared after encrypted save; only status pill shows configured state
       expect(keyInput.value).toBe('');
-      expect(screen.getByText('已加密配置')).toBeTruthy();
+      expect(screen.getByText('已配置 · API Key')).toBeTruthy();
     });
     expect(document.body.textContent).not.toContain('lin_api_test_secret_token');
   });

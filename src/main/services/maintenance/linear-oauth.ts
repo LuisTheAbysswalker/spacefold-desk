@@ -1,0 +1,1565 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { dirname, join } from 'node:path';
+import { z } from 'zod';
+import {
+  DEFAULT_DISCONNECTED_LINEAR_AUTH_STATUS,
+  type MaintenanceLinearAuthStatus,
+  type MaintenanceLinearTeam,
+} from '../../../shared/maintenance-types';
+import type { SafeStorageLike } from '../preferences';
+import type { FetchLike, MaintenanceSecretStore, TrackerConflictEntry } from './tracker-adapters';
+
+const LINEAR_OAUTH_FILE = 'maintenance-linear-oauth.enc';
+const DEFAULT_LINEAR_DISCOVERY_URL = 'https://mcp.linear.app/.well-known/oauth-authorization-server';
+const DEFAULT_LINEAR_AUTH_ENDPOINT = 'https://mcp.linear.app/authorize';
+const DEFAULT_LINEAR_TOKEN_ENDPOINT = 'https://mcp.linear.app/token';
+const DEFAULT_LINEAR_REGISTER_ENDPOINT = 'https://mcp.linear.app/register';
+const DEFAULT_LINEAR_MCP_RESOURCE = 'https://mcp.linear.app/mcp';
+const DEFAULT_LINEAR_MCP_READONLY_URL = 'https://mcp.linear.app/mcp/readonly';
+const DEFAULT_LINEAR_GRAPHQL_URL = 'https://api.linear.app/graphql';
+const DEFAULT_OAUTH_TIMEOUT_MS = 180_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 12_000;
+const TOKEN_REFRESH_SKEW_MS = 120_000;
+
+const StoredEncryptedEnvelopeSchema = z.object({
+  version: z.literal(1),
+  mode: z.enum(['safeStorage', 'plain-fallback']),
+  data: z.string().min(1),
+});
+
+const StoredOAuthCredentialSchema = z.object({
+  version: z.literal(1),
+  accessToken: z.string().min(1),
+  refreshToken: z.string().nullable().default(null),
+  expiresAtMs: z.number().int().positive().nullable().default(null),
+  clientId: z.string().min(1),
+  tokenEndpoint: z.string().url(),
+  revocationEndpoint: z.string().url().nullable().default(null),
+  scope: z.string().default('read'),
+  transportHint: z.enum(['graphql', 'mcp']).nullable().default(null),
+  accountLabel: z.string().nullable().default(null),
+  workspaceName: z.string().nullable().default(null),
+  updatedAtMs: z.number().int().nonnegative(),
+});
+
+type StoredOAuthCredential = z.infer<typeof StoredOAuthCredentialSchema>;
+
+const OAuthDiscoverySchema = z.object({
+  authorization_endpoint: z.string().url(),
+  token_endpoint: z.string().url(),
+  registration_endpoint: z.string().url().optional(),
+  revocation_endpoint: z.string().url().optional(),
+  resource: z.string().url().optional(),
+});
+
+const DynamicClientRegistrationResponseSchema = z.object({
+  client_id: z.string().min(1),
+});
+
+const TokenResponseSchema = z.object({
+  access_token: z.string().min(1),
+  token_type: z.string().optional(),
+  refresh_token: z.string().min(1).optional(),
+  expires_in: z.number().positive().optional(),
+  scope: z.string().optional(),
+});
+
+const LinearViewerAndTeamsGraphqlSchema = z.object({
+  data: z
+    .object({
+      viewer: z
+        .object({
+          name: z.string().nullable().optional(),
+          email: z.string().nullable().optional(),
+        })
+        .nullable()
+        .optional(),
+      organization: z
+        .object({
+          name: z.string().nullable().optional(),
+        })
+        .nullable()
+        .optional(),
+      teams: z
+        .object({
+          nodes: z.array(
+            z.object({
+              id: z.string(),
+              key: z.string(),
+              name: z.string(),
+            }),
+          ),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+  errors: z.array(z.object({ message: z.string() })).optional(),
+});
+
+const LinearIssuesGraphqlSchema = z.object({
+  data: z
+    .object({
+      issues: z
+        .object({
+          nodes: z.array(
+            z.object({
+              identifier: z.string(),
+              title: z.string(),
+              url: z.string().nullable().optional(),
+              state: z
+                .object({
+                  name: z.string(),
+                  type: z.string().optional(),
+                })
+                .nullable()
+                .optional(),
+            }),
+          ),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+  errors: z.array(z.object({ message: z.string() })).optional(),
+});
+
+const VIEWER_AND_TEAMS_QUERY = `
+  query SpacefoldViewerAndTeams {
+    viewer {
+      name
+      email
+    }
+    organization {
+      name
+    }
+    teams(first: 50) {
+      nodes {
+        id
+        key
+        name
+      }
+    }
+  }
+`;
+
+const ACTIVE_TEAM_ISSUES_QUERY = `
+  query ActiveTeamIssues($teamKey: String!) {
+    issues(
+      first: 50
+      filter: {
+        team: { key: { eq: $teamKey } }
+        state: { type: { in: ["started", "unstarted"] } }
+      }
+    ) {
+      nodes {
+        identifier
+        title
+        url
+        state {
+          name
+          type
+        }
+      }
+    }
+  }
+`;
+
+function isNodeErrno(err: unknown): err is NodeJS.ErrnoException {
+  return typeof err === 'object' && err !== null && 'code' in err;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function isTrustedLinearHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'linear.app' || host.endsWith('.linear.app');
+  } catch {
+    return false;
+  }
+}
+
+export function generatePkcePair(): { readonly verifier: string; readonly challenge: string } {
+  const verifier = randomBytes(48).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function renderOAuthCallbackHtml(options: {
+  readonly ok: boolean;
+  readonly heading: string;
+  readonly detail: string;
+}): string {
+  const badgeColor = options.ok ? '#34d399' : '#f43f5e';
+  const badgeText = options.ok ? '授权成功' : '授权未完成';
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Spacefold Desk · Linear</title>
+  <style>
+    :root { color-scheme: dark light; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      background: #0a0a0f; color: #f4f4f7;
+    }
+    @media (prefers-color-scheme: light) {
+      body { background: #fafafc; color: #14141b; }
+      .card { background: #ffffff; border-color: #e3e3eb; }
+      .detail { color: #686876; }
+    }
+    .card {
+      max-width: 420px; width: calc(100% - 48px); padding: 28px;
+      border-radius: 16px; border: 1px solid #2b2b36; background: #14141b;
+    }
+    .badge {
+      display: inline-block; font-size: 12px; font-weight: 600;
+      padding: 3px 10px; border-radius: 999px; margin-bottom: 14px;
+      color: ${badgeColor}; border: 1px solid ${badgeColor};
+    }
+    h1 { margin: 0 0 8px; font-size: 18px; line-height: 1.35; }
+    .detail { margin: 0; font-size: 13.5px; line-height: 1.55; color: #9c9cae; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${badgeText}</div>
+    <h1>${escapeHtml(options.heading)}</h1>
+    <p class="detail">${escapeHtml(options.detail)}</p>
+  </div>
+</body>
+</html>`;
+}
+
+interface ExtractedMcpResult {
+  readonly ok: true;
+  readonly payloads: readonly unknown[];
+}
+
+interface ExtractedMcpError {
+  readonly ok: false;
+  readonly message: string;
+}
+
+function extractMcpToolResult(rawBody: string): ExtractedMcpResult | ExtractedMcpError {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return { ok: true, payloads: [] };
+
+  const envelopes: unknown[] = [];
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      envelopes.push(JSON.parse(trimmed));
+    } catch {
+      // Fall through to SSE line parser
+    }
+  } else {
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (!line.startsWith('data:')) continue;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') continue;
+      try {
+        envelopes.push(JSON.parse(dataStr));
+      } catch {
+        // Ignore malformed SSE event line
+      }
+    }
+  }
+
+  const extracted: unknown[] = [];
+  for (const env of envelopes) {
+    if (typeof env !== 'object' || env === null) continue;
+    const rec = env as Record<string, unknown>;
+    const rpcErr = rec['error'];
+    if (typeof rpcErr === 'object' && rpcErr !== null) {
+      const msg = (rpcErr as Record<string, unknown>)['message'];
+      return {
+        ok: false,
+        message: typeof msg === 'string' && msg.trim().length > 0 ? msg.trim() : 'Linear MCP 返回错误',
+      };
+    }
+    const result = rec['result'];
+    if (typeof result !== 'object' || result === null) continue;
+    const resRec = result as Record<string, unknown>;
+    if (resRec['isError'] === true) {
+      const content = resRec['content'];
+      let errText = 'Linear MCP 工具调用失败';
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (typeof block === 'object' && block !== null) {
+            const textVal = (block as Record<string, unknown>)['text'];
+            if (typeof textVal === 'string' && textVal.trim().length > 0) {
+              errText = textVal.trim();
+              break;
+            }
+          }
+        }
+      }
+      return { ok: false, message: errText };
+    }
+    if ('structuredContent' in resRec && resRec['structuredContent'] !== undefined) {
+      extracted.push(resRec['structuredContent']);
+    }
+    const content = resRec['content'];
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (typeof block !== 'object' || block === null) continue;
+        const textVal = (block as Record<string, unknown>)['text'];
+        if (typeof textVal === 'string' && textVal.trim().length > 0) {
+          try {
+            extracted.push(JSON.parse(textVal));
+          } catch {
+            // Keep raw text only if JSON parse fails
+            extracted.push(textVal);
+          }
+        }
+      }
+    }
+  }
+  return { ok: true, payloads: extracted };
+}
+
+function parseTeamsFromUnknown(payloads: readonly unknown[]): MaintenanceLinearTeam[] {
+  const out: MaintenanceLinearTeam[] = [];
+  const seen = new Set<string>();
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node !== 'object' || node === null) return;
+    const rec = node as Record<string, unknown>;
+    const key = typeof rec['key'] === 'string' ? rec['key'].trim() : '';
+    const name = typeof rec['name'] === 'string' ? rec['name'].trim() : '';
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim() : key;
+    if (key.length > 0 && name.length > 0 && /^[A-Za-z0-9_-]{1,32}$/.test(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push({ id: id || key, key, name });
+    }
+    for (const containerKey of ['teams', 'nodes', 'items', 'data']) {
+      if (containerKey in rec) {
+        visit(rec[containerKey]);
+      }
+    }
+  };
+  for (const p of payloads) visit(p);
+  return out;
+}
+
+function parseIssuesFromUnknown(
+  payloads: readonly unknown[],
+  teamKey: string,
+): TrackerConflictEntry[] {
+  const out: TrackerConflictEntry[] = [];
+  const seen = new Set<string>();
+  const prefix = `${teamKey.toUpperCase()}-`;
+
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node !== 'object' || node === null) return;
+    const rec = node as Record<string, unknown>;
+    const rawId = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+    const identifier =
+      typeof rec['identifier'] === 'string' && rec['identifier'].trim().length > 0
+        ? rec['identifier'].trim()
+        : typeof rec['key'] === 'string' && rec['key'].trim().length > 0
+          ? rec['key'].trim()
+          : /^[A-Za-z0-9_]+-\d+$/.test(rawId)
+            ? rawId
+            : '';
+    const title = typeof rec['title'] === 'string' ? rec['title'].trim() : '';
+    if (identifier.length > 0 && title.length > 0 && !seen.has(identifier)) {
+      // If teamKey filter is present and identifier looks like TEAM-123, enforce match
+      if (!teamKey || !identifier.includes('-') || identifier.toUpperCase().startsWith(prefix)) {
+        const stateObj =
+          typeof rec['state'] === 'object' && rec['state'] !== null
+            ? (rec['state'] as Record<string, unknown>)
+            : null;
+        const statusStr =
+          typeof rec['status'] === 'string'
+            ? rec['status'].trim()
+            : typeof stateObj?.['name'] === 'string'
+              ? stateObj['name'].trim()
+              : 'Active';
+        const stateType =
+          typeof rec['statusType'] === 'string'
+            ? rec['statusType'].toLowerCase()
+            : typeof stateObj?.['type'] === 'string'
+              ? stateObj['type'].toLowerCase()
+              : '';
+        const lowerStatus = statusStr.toLowerCase();
+        const isTerminal =
+          stateType === 'completed' ||
+          stateType === 'canceled' ||
+          lowerStatus === 'done' ||
+          lowerStatus === 'completed' ||
+          lowerStatus === 'canceled' ||
+          lowerStatus === 'cancelled' ||
+          lowerStatus === 'duplicate';
+        if (!isTerminal) {
+          seen.add(identifier);
+          out.push({
+            key: identifier,
+            title,
+            status: statusStr || 'Active',
+            url: typeof rec['url'] === 'string' && rec['url'].trim().length > 0 ? rec['url'].trim() : null,
+            files: [],
+            kind: 'issue',
+          });
+        }
+      }
+    }
+    for (const containerKey of ['issues', 'nodes', 'items', 'data']) {
+      if (containerKey in rec) {
+        visit(rec[containerKey]);
+      }
+    }
+  };
+  for (const p of payloads) visit(p);
+  return out;
+}
+
+export interface LinearOAuthServiceDeps {
+  readonly baseDir: string;
+  readonly secretStore: MaintenanceSecretStore;
+  readonly safeStorage?: SafeStorageLike;
+  readonly fetchImpl?: FetchLike;
+  readonly openExternalUrl: (url: string) => Promise<void> | void;
+  readonly discoveryUrl?: string;
+  readonly graphqlEndpoint?: string;
+  readonly mcpEndpoint?: string;
+  readonly allowCustomEndpointsForTests?: boolean;
+  readonly oauthTimeoutMs?: number;
+  readonly httpTimeoutMs?: number;
+  readonly now?: () => number;
+}
+
+interface PendingOAuthLogin {
+  readonly id: symbol;
+  readonly cancel: (reason?: string) => void;
+}
+
+interface ResolvedLinearCredential {
+  readonly mode: 'oauth' | 'api_key';
+  readonly token: string;
+  readonly oauthRecord?: StoredOAuthCredential;
+}
+
+/**
+ * Open-source zero-secret Linear OAuth 2.1 (RFC 7591 Dynamic Client Registration + PKCE S256)
+ * authentication & dual-transport read client (GraphQL primary + MCP readonly fallback).
+ *
+ * Credentials are stored atomically at 0o600 encrypted via `safeStorage`.
+ */
+export class LinearOAuthService {
+  private readonly oauthFilePath: string;
+  private readonly secretStore: MaintenanceSecretStore;
+  private readonly safeStorage?: SafeStorageLike;
+  private readonly fetchImpl: FetchLike;
+  private readonly openExternalUrl: (url: string) => Promise<void> | void;
+  private readonly discoveryUrl: string;
+  private readonly graphqlEndpoint: string;
+  private readonly mcpEndpoint: string;
+  private readonly allowCustomEndpointsForTests: boolean;
+  private readonly oauthTimeoutMs: number;
+  private readonly httpTimeoutMs: number;
+  private readonly nowFn: () => number;
+
+  private writeQueue: Promise<void> = Promise.resolve();
+  private pendingLogin: PendingOAuthLogin | null = null;
+  private refreshInFlight: Promise<StoredOAuthCredential | null> | null = null;
+
+  constructor(deps: LinearOAuthServiceDeps) {
+    this.oauthFilePath = join(deps.baseDir, LINEAR_OAUTH_FILE);
+    this.secretStore = deps.secretStore;
+    this.safeStorage = deps.safeStorage;
+    this.fetchImpl = deps.fetchImpl ?? fetch;
+    this.openExternalUrl = deps.openExternalUrl;
+    this.discoveryUrl = deps.discoveryUrl ?? DEFAULT_LINEAR_DISCOVERY_URL;
+    this.graphqlEndpoint = deps.graphqlEndpoint ?? DEFAULT_LINEAR_GRAPHQL_URL;
+    this.mcpEndpoint = deps.mcpEndpoint ?? DEFAULT_LINEAR_MCP_READONLY_URL;
+    this.allowCustomEndpointsForTests = deps.allowCustomEndpointsForTests ?? false;
+    this.oauthTimeoutMs = deps.oauthTimeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS;
+    this.httpTimeoutMs = deps.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    this.nowFn = deps.now ?? (() => Date.now());
+  }
+
+  async drainWrites(): Promise<void> {
+    await this.writeQueue.catch(() => undefined);
+  }
+
+  dispose(): void {
+    this.cancelPendingOAuth('应用正在退出');
+  }
+
+  cancelPendingOAuth(reason = '已取消 Linear 浏览器登录'): boolean {
+    if (!this.pendingLogin) return false;
+    const current = this.pendingLogin;
+    this.pendingLogin = null;
+    current.cancel(reason);
+    return true;
+  }
+
+  private assertTrustedEndpoint(rawUrl: string, label: string): string {
+    if (this.allowCustomEndpointsForTests) {
+      return rawUrl;
+    }
+    if (!isTrustedLinearHttpsUrl(rawUrl)) {
+      throw new Error(`拒绝访问非 Linear 官方 HTTPS 端点（${label}）`);
+    }
+    return rawUrl;
+  }
+
+  private async readStoredOAuth(): Promise<StoredOAuthCredential | null> {
+    let raw: string;
+    try {
+      raw = await readFile(this.oauthFilePath, 'utf8');
+    } catch {
+      return null;
+    }
+    let parsedEnvelope: unknown;
+    try {
+      parsedEnvelope = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const envCheck = StoredEncryptedEnvelopeSchema.safeParse(parsedEnvelope);
+    if (!envCheck.success) return null;
+
+    const buf = Buffer.from(envCheck.data.data, 'base64');
+    if (buf.length === 0) return null;
+
+    let decodedJsonText: string;
+    try {
+      if (envCheck.data.mode === 'safeStorage') {
+        if (!this.safeStorage || !this.safeStorage.isEncryptionAvailable()) {
+          return null;
+        }
+        decodedJsonText = this.safeStorage.decryptString(buf);
+      } else {
+        decodedJsonText = buf.toString('utf8');
+      }
+    } catch {
+      return null;
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(decodedJsonText);
+    } catch {
+      return null;
+    }
+    const check = StoredOAuthCredentialSchema.safeParse(payload);
+    return check.success ? check.data : null;
+  }
+
+  private async writeStoredOAuth(record: StoredOAuthCredential | null): Promise<void> {
+    const run = this.writeQueue.then(async () => {
+      if (record === null) {
+        await unlink(this.oauthFilePath).catch((err: unknown) => {
+          if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+            throw err;
+          }
+        });
+        return;
+      }
+
+      const plaintext = JSON.stringify(record);
+      let encoded:
+        | { version: 1; mode: 'safeStorage'; data: string }
+        | { version: 1; mode: 'plain-fallback'; data: string };
+
+      if (this.safeStorage !== undefined) {
+        if (!this.safeStorage.isEncryptionAvailable()) {
+          throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝以明文保存 Linear 授权凭证');
+        }
+        encoded = {
+          version: 1,
+          mode: 'safeStorage',
+          data: this.safeStorage.encryptString(plaintext).toString('base64'),
+        };
+      } else {
+        encoded = {
+          version: 1,
+          mode: 'plain-fallback',
+          data: Buffer.from(plaintext, 'utf8').toString('base64'),
+        };
+      }
+
+      await mkdir(dirname(this.oauthFilePath), { recursive: true });
+      const tmpPath = `${this.oauthFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      try {
+        await writeFile(tmpPath, `${JSON.stringify(encoded)}\n`, { encoding: 'utf8', mode: 0o600 });
+        await chmod(tmpPath, 0o600);
+        await rename(tmpPath, this.oauthFilePath);
+      } catch (err: unknown) {
+        await unlink(tmpPath).catch(() => undefined);
+        throw err;
+      }
+    });
+
+    this.writeQueue = run.catch(() => undefined);
+    await run;
+  }
+
+  async getAuthStatus(): Promise<MaintenanceLinearAuthStatus> {
+    const pendingOAuth = this.pendingLogin !== null;
+    const oauth = await this.readStoredOAuth();
+    if (oauth) {
+      return {
+        connected: true,
+        mode: 'oauth',
+        accountLabel: oauth.accountLabel,
+        workspaceName: oauth.workspaceName,
+        expiresAt: oauth.expiresAtMs ? new Date(oauth.expiresAtMs).toISOString() : null,
+        pendingOAuth,
+      };
+    }
+
+    const hasApiKey = await this.secretStore.hasLinearApiKey();
+    if (hasApiKey) {
+      return {
+        connected: true,
+        mode: 'api_key',
+        accountLabel: 'Personal API Key',
+        workspaceName: null,
+        expiresAt: null,
+        pendingOAuth,
+      };
+    }
+
+    return {
+      ...DEFAULT_DISCONNECTED_LINEAR_AUTH_STATUS,
+      pendingOAuth,
+    };
+  }
+
+  async hasAnyCredential(): Promise<boolean> {
+    const status = await this.getAuthStatus();
+    return status.connected;
+  }
+
+  async clearOAuthTokenOnly(): Promise<void> {
+    this.cancelPendingOAuth('已切换 Linear 认证方式');
+    await this.writeStoredOAuth(null);
+  }
+
+  async disconnect(): Promise<MaintenanceLinearAuthStatus> {
+    this.cancelPendingOAuth('已断开 Linear 连接');
+    await this.writeStoredOAuth(null);
+    await this.secretStore.setLinearApiKey(null);
+    return this.getAuthStatus();
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    parentSignal?: AbortSignal,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.httpTimeoutMs);
+    timer.unref();
+    const onAbort = (): void => controller.abort();
+    if (parentSignal?.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else if (parentSignal) {
+      parentSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private async discoverEndpoints(signal?: AbortSignal): Promise<{
+    readonly authorizationEndpoint: string;
+    readonly tokenEndpoint: string;
+    readonly registrationEndpoint: string;
+    readonly revocationEndpoint: string | null;
+    readonly resource: string;
+  }> {
+    try {
+      const res = await this.fetchWithTimeout(
+        this.discoveryUrl,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        signal,
+      );
+      if (res.ok) {
+        const json: unknown = await res.json();
+        const parsed = OAuthDiscoverySchema.safeParse(json);
+        if (parsed.success) {
+          const authEp = this.assertTrustedEndpoint(
+            parsed.data.authorization_endpoint,
+            'authorization_endpoint',
+          );
+          const tokenEp = this.assertTrustedEndpoint(parsed.data.token_endpoint, 'token_endpoint');
+          const regEp = this.assertTrustedEndpoint(
+            parsed.data.registration_endpoint ?? DEFAULT_LINEAR_REGISTER_ENDPOINT,
+            'registration_endpoint',
+          );
+          const revEp = parsed.data.revocation_endpoint
+            ? this.assertTrustedEndpoint(parsed.data.revocation_endpoint, 'revocation_endpoint')
+            : null;
+          const resource = parsed.data.resource
+            ? this.assertTrustedEndpoint(parsed.data.resource, 'resource')
+            : DEFAULT_LINEAR_MCP_RESOURCE;
+          return {
+            authorizationEndpoint: authEp,
+            tokenEndpoint: tokenEp,
+            registrationEndpoint: regEp,
+            revocationEndpoint: revEp,
+            resource,
+          };
+        }
+      }
+    } catch {
+      // Fallback to verified official endpoints if discovery fails transiently
+    }
+
+    return {
+      authorizationEndpoint: this.assertTrustedEndpoint(
+        DEFAULT_LINEAR_AUTH_ENDPOINT,
+        'authorization_endpoint',
+      ),
+      tokenEndpoint: this.assertTrustedEndpoint(DEFAULT_LINEAR_TOKEN_ENDPOINT, 'token_endpoint'),
+      registrationEndpoint: this.assertTrustedEndpoint(
+        DEFAULT_LINEAR_REGISTER_ENDPOINT,
+        'registration_endpoint',
+      ),
+      revocationEndpoint: null,
+      resource: DEFAULT_LINEAR_MCP_RESOURCE,
+    };
+  }
+
+  /**
+   * Executes full OAuth 2.1 Dynamic Client Registration (RFC 7591) + PKCE S256 via a temporary
+   * loopback callback server on `127.0.0.1:0` and opens the system browser for user consent.
+   */
+  async startOAuthLogin(): Promise<{
+    readonly ok: true;
+    readonly status: MaintenanceLinearAuthStatus;
+    readonly teams: readonly MaintenanceLinearTeam[];
+    readonly warning?: string;
+  } | {
+    readonly ok: false;
+    readonly canceled?: boolean;
+    readonly message: string;
+  }> {
+    // Cancel any stale pending login before starting a fresh one
+    this.cancelPendingOAuth('已启动新的 Linear 登录请求');
+
+    const flowId = Symbol('linear-oauth-flow');
+    const loginAbortController = new AbortController();
+    let cancelReason = '已取消 Linear 浏览器登录';
+    let server: Server | null = null;
+    let settled = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+    let settleCallback!: (result: {
+      readonly ok: true;
+      readonly code: string;
+    } | {
+      readonly ok: false;
+      readonly canceled?: boolean;
+      readonly message: string;
+    }) => void;
+
+    const callbackPromise = new Promise<
+      | { readonly ok: true; readonly code: string }
+      | { readonly ok: false; readonly canceled?: boolean; readonly message: string }
+    >((resolve) => {
+      settleCallback = resolve;
+    });
+
+    const finalizeServer = (
+      result:
+        | { readonly ok: true; readonly code: string }
+        | { readonly ok: false; readonly canceled?: boolean; readonly message: string },
+    ): void => {
+      if (settled) return;
+      settled = true;
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+      if (this.pendingLogin?.id === flowId) {
+        this.pendingLogin = null;
+      }
+      if (server) {
+        const s = server;
+        server = null;
+        s.close();
+      }
+      settleCallback(result);
+    };
+
+    this.pendingLogin = {
+      id: flowId,
+      cancel: (reason) => {
+        cancelReason = reason ?? '已取消 Linear 浏览器登录';
+        loginAbortController.abort();
+        finalizeServer({
+          ok: false,
+          canceled: true,
+          message: cancelReason,
+        });
+      },
+    };
+
+    const endpoints = await this.discoverEndpoints(loginAbortController.signal);
+    if (settled || loginAbortController.signal.aborted) {
+      finalizeServer({ ok: false, canceled: true, message: cancelReason });
+      return { ok: false, canceled: true, message: cancelReason };
+    }
+    const { verifier, challenge } = generatePkcePair();
+    const state = randomBytes(24).toString('base64url');
+    let redirectUri: string;
+
+    const handleHttpRequest = (req: IncomingMessage, res: ServerResponse): void => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (reqUrl.pathname !== '/callback') {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+
+      const sendHtml = (statusCode: number, html: string): void => {
+        res.writeHead(statusCode, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        });
+        res.end(html);
+      };
+
+      const errParam = reqUrl.searchParams.get('error');
+      const errDesc = reqUrl.searchParams.get('error_description');
+      if (errParam) {
+        const isDenied = errParam === 'access_denied';
+        const message = isDenied
+          ? '你在浏览器中拒绝了 Linear 授权请求'
+          : `Linear 授权失败：${errDesc || errParam}`;
+        sendHtml(
+          400,
+          renderOAuthCallbackHtml({
+            ok: false,
+            heading: isDenied ? '已取消授权' : '授权失败',
+            detail: message,
+          }),
+        );
+        finalizeServer({ ok: false, canceled: isDenied, message });
+        return;
+      }
+
+      const returnedState = reqUrl.searchParams.get('state') ?? '';
+      const code = reqUrl.searchParams.get('code') ?? '';
+      if (!returnedState || !safeEqualStrings(returnedState, state)) {
+        sendHtml(
+          400,
+          renderOAuthCallbackHtml({
+            ok: false,
+            heading: '安全校验未通过',
+            detail: 'OAuth state 参数不匹配，请回到 Spacefold Desk 重新发起登录。',
+          }),
+        );
+        finalizeServer({ ok: false, message: 'Linear OAuth state 校验失败' });
+        return;
+      }
+
+      if (!code) {
+        sendHtml(
+          400,
+          renderOAuthCallbackHtml({
+            ok: false,
+            heading: '缺少授权码',
+            detail: 'Linear 回调未返回有效 code，请重试。',
+          }),
+        );
+        finalizeServer({ ok: false, message: 'Linear 回调未返回授权码' });
+        return;
+      }
+
+      sendHtml(
+        200,
+        renderOAuthCallbackHtml({
+          ok: true,
+          heading: 'Linear 账号已授权',
+          detail: '你可以关闭此标签页并返回 Spacefold Desk 选择要同步的团队。',
+        }),
+      );
+      finalizeServer({ ok: true, code });
+    };
+
+    try {
+      const boundServer = createServer(handleHttpRequest);
+      server = boundServer;
+      await new Promise<void>((resolve, reject) => {
+        boundServer.once('error', reject);
+        boundServer.listen(0, '127.0.0.1', () => {
+          boundServer.removeListener('error', reject);
+          resolve();
+        });
+      });
+      if (settled || loginAbortController.signal.aborted) {
+        finalizeServer({ ok: false, canceled: true, message: cancelReason });
+        return { ok: false, canceled: true, message: cancelReason };
+      }
+      const addr = boundServer.address();
+      if (!addr || typeof addr === 'string') {
+        finalizeServer({ ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' });
+        return { ok: false, message: '无法在 127.0.0.1 分配本地 OAuth 回调端口' };
+      }
+      redirectUri = `http://127.0.0.1:${addr.port}/callback`;
+    } catch (err: unknown) {
+      const msg = `启动本地 OAuth 回调监听失败：${err instanceof Error ? err.message : String(err)}`;
+      finalizeServer({ ok: false, message: msg });
+      return { ok: false, message: msg };
+    }
+
+    timeoutHandle = setTimeout(() => {
+      loginAbortController.abort();
+      finalizeServer({
+        ok: false,
+        canceled: true,
+        message: '等待浏览器完成 Linear 授权超时（3 分钟），请重试',
+      });
+    }, this.oauthTimeoutMs);
+    timeoutHandle.unref();
+
+    // Dynamic Client Registration (RFC 7591, public client without client_secret)
+    let clientId: string;
+    try {
+      const regRes = await this.fetchWithTimeout(
+        endpoints.registrationEndpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            client_name: 'Spacefold Desk',
+            redirect_uris: [redirectUri],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'none',
+            scope: 'read',
+          }),
+        },
+        loginAbortController.signal,
+      );
+      if (settled || loginAbortController.signal.aborted) {
+        finalizeServer({ ok: false, canceled: true, message: cancelReason });
+        return { ok: false, canceled: true, message: cancelReason };
+      }
+      if (!regRes.ok) {
+        finalizeServer({
+          ok: false,
+          message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})`,
+        });
+        return { ok: false, message: `Linear 动态客户端注册失败 (HTTP ${regRes.status})` };
+      }
+      const regJson: unknown = await regRes.json();
+      const parsedReg = DynamicClientRegistrationResponseSchema.safeParse(regJson);
+      if (!parsedReg.success) {
+        finalizeServer({ ok: false, message: 'Linear 动态注册响应缺少 client_id' });
+        return { ok: false, message: 'Linear 动态注册响应缺少 client_id' };
+      }
+      clientId = parsedReg.data.client_id;
+    } catch (err: unknown) {
+      if (settled || loginAbortController.signal.aborted) {
+        finalizeServer({ ok: false, canceled: true, message: cancelReason });
+        return { ok: false, canceled: true, message: cancelReason };
+      }
+      const msg = `Linear 动态注册请求异常：${err instanceof Error ? err.message : String(err)}`;
+      finalizeServer({ ok: false, message: msg });
+      return { ok: false, message: msg };
+    }
+
+    if (settled || loginAbortController.signal.aborted) {
+      finalizeServer({ ok: false, canceled: true, message: cancelReason });
+      return { ok: false, canceled: true, message: cancelReason };
+    }
+
+    // Build authorization URL and open system browser
+    const authUrl = new URL(endpoints.authorizationEndpoint);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('scope', 'read');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('code_challenge', challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    authUrl.searchParams.set('resource', endpoints.resource);
+
+    try {
+      await this.openExternalUrl(authUrl.toString());
+    } catch (err: unknown) {
+      const msg = `无法拉起系统浏览器进行 Linear 登录：${err instanceof Error ? err.message : String(err)}`;
+      finalizeServer({ ok: false, message: msg });
+      return { ok: false, message: msg };
+    }
+
+    const cbResult = await callbackPromise;
+    if (!cbResult.ok) {
+      return cbResult;
+    }
+
+    // Exchange authorization code + PKCE verifier (no client_secret)
+    let tokenPayload: z.infer<typeof TokenResponseSchema>;
+    try {
+      const form = new URLSearchParams();
+      form.set('grant_type', 'authorization_code');
+      form.set('client_id', clientId);
+      form.set('code', cbResult.code);
+      form.set('redirect_uri', redirectUri);
+      form.set('code_verifier', verifier);
+      form.set('resource', endpoints.resource);
+
+      const tokenRes = await this.fetchWithTimeout(
+        endpoints.tokenEndpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: form.toString(),
+        },
+        loginAbortController.signal,
+      );
+      if (!tokenRes.ok) {
+        return {
+          ok: false,
+          message: `Linear 换取访问令牌失败 (HTTP ${tokenRes.status})`,
+        };
+      }
+      const tokenJson: unknown = await tokenRes.json();
+      const parsedToken = TokenResponseSchema.safeParse(tokenJson);
+      if (!parsedToken.success) {
+        return { ok: false, message: 'Linear 令牌响应格式异常' };
+      }
+      tokenPayload = parsedToken.data;
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        message: `Linear 换取令牌网络异常：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const nowMs = this.nowFn();
+    const record: StoredOAuthCredential = {
+      version: 1,
+      accessToken: tokenPayload.access_token,
+      refreshToken: tokenPayload.refresh_token ?? null,
+      expiresAtMs:
+        typeof tokenPayload.expires_in === 'number'
+          ? nowMs + Math.round(tokenPayload.expires_in * 1000)
+          : null,
+      clientId,
+      tokenEndpoint: endpoints.tokenEndpoint,
+      revocationEndpoint: endpoints.revocationEndpoint,
+      scope: tokenPayload.scope ?? 'read',
+      transportHint: null,
+      accountLabel: null,
+      workspaceName: null,
+      updatedAtMs: nowMs,
+    };
+
+    try {
+      await this.writeStoredOAuth(record);
+      // Clear any stale legacy API key so OAuth is the single active auth source
+      await this.secretStore.setLinearApiKey(null).catch(() => undefined);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : '加密保存 Linear 授权凭证失败',
+      };
+    }
+
+    // Best-effort profile + teams hydration immediately after login
+    const hydration = await this.hydrateProfileAndTeams();
+    const status = await this.getAuthStatus();
+    return {
+      ok: true,
+      status,
+      teams: hydration.teams,
+      ...(hydration.warning ? { warning: hydration.warning } : {}),
+    };
+  }
+
+  private async refreshOAuthIfNeeded(
+    record: StoredOAuthCredential,
+  ): Promise<StoredOAuthCredential | null> {
+    if (record.expiresAtMs === null) {
+      return record;
+    }
+    if (this.nowFn() < record.expiresAtMs - TOKEN_REFRESH_SKEW_MS) {
+      return record;
+    }
+    if (!record.refreshToken) {
+      return record;
+    }
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
+    }
+
+    const isStillUsable =
+      record.expiresAtMs !== null && this.nowFn() < record.expiresAtMs - 5_000;
+
+    const run = (async (): Promise<StoredOAuthCredential | null> => {
+      try {
+        const tokenEndpoint = this.assertTrustedEndpoint(record.tokenEndpoint, 'token_endpoint');
+        const form = new URLSearchParams();
+        form.set('grant_type', 'refresh_token');
+        form.set('client_id', record.clientId);
+        form.set('refresh_token', record.refreshToken!);
+
+        const res = await this.fetchWithTimeout(tokenEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: form.toString(),
+        });
+        if (!res.ok) {
+          // Permanent auth revocation (400/401) fails closed; transient 5xx falls back if token is still unexpired
+          if (res.status >= 500 && isStillUsable) {
+            return record;
+          }
+          return null;
+        }
+        const json: unknown = await res.json();
+        const parsed = TokenResponseSchema.safeParse(json);
+        if (!parsed.success) {
+          return isStillUsable ? record : null;
+        }
+        const nowMs = this.nowFn();
+        const rotated: StoredOAuthCredential = {
+          ...record,
+          accessToken: parsed.data.access_token,
+          refreshToken: parsed.data.refresh_token ?? record.refreshToken,
+          expiresAtMs:
+            typeof parsed.data.expires_in === 'number'
+              ? nowMs + Math.round(parsed.data.expires_in * 1000)
+              : record.expiresAtMs,
+          updatedAtMs: nowMs,
+        };
+        await this.writeStoredOAuth(rotated);
+        return rotated;
+      } catch {
+        return isStillUsable ? record : null;
+      } finally {
+        this.refreshInFlight = null;
+      }
+    })();
+
+    this.refreshInFlight = run;
+    return run;
+  }
+
+  private async resolveActiveCredential(): Promise<ResolvedLinearCredential | null> {
+    const oauth = await this.readStoredOAuth();
+    if (oauth) {
+      const fresh = await this.refreshOAuthIfNeeded(oauth);
+      if (!fresh) {
+        return null;
+      }
+      return { mode: 'oauth', token: fresh.accessToken, oauthRecord: fresh };
+    }
+    const apiKey = await this.secretStore.getLinearApiKey();
+    if (apiKey) {
+      return { mode: 'api_key', token: apiKey };
+    }
+    return null;
+  }
+
+  private buildAuthHeader(cred: ResolvedLinearCredential): string {
+    return cred.mode === 'oauth' ? `Bearer ${cred.token}` : cred.token;
+  }
+
+  private async updateStoredOAuthMeta(
+    record: StoredOAuthCredential,
+    patch: Partial<Pick<StoredOAuthCredential, 'transportHint' | 'accountLabel' | 'workspaceName'>>,
+  ): Promise<void> {
+    const changed =
+      (patch.transportHint !== undefined && patch.transportHint !== record.transportHint) ||
+      (patch.accountLabel !== undefined && patch.accountLabel !== record.accountLabel) ||
+      (patch.workspaceName !== undefined && patch.workspaceName !== record.workspaceName);
+    if (!changed) return;
+    await this.writeStoredOAuth({
+      ...record,
+      ...patch,
+      updatedAtMs: this.nowFn(),
+    }).catch(() => undefined);
+  }
+
+  private async callMcpTool(
+    accessToken: string,
+    toolName: string,
+    toolArgs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ readonly ok: true; readonly payloads: readonly unknown[] } | {
+    readonly ok: false;
+    readonly status: number;
+    readonly message: string;
+  }> {
+    const endpoint = this.assertTrustedEndpoint(this.mcpEndpoint, 'mcp_endpoint');
+    const commonHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${accessToken}`,
+    };
+
+    const initRes = await this.fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: commonHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'spacefold-desk', version: '0.2.0' },
+          },
+        }),
+      },
+      signal,
+    );
+    if (!initRes.ok) {
+      return { ok: false, status: initRes.status, message: `Linear MCP 初始化失败 (HTTP ${initRes.status})` };
+    }
+    const sessionId = initRes.headers.get('mcp-session-id');
+    // Consume init body cleanly
+    await initRes.text().catch(() => '');
+
+    const callHeaders: Record<string, string> = {
+      ...commonHeaders,
+      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+    };
+
+    const toolRes = await this.fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: callHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: toolName,
+            arguments: toolArgs,
+          },
+        }),
+      },
+      signal,
+    );
+    if (!toolRes.ok) {
+      return { ok: false, status: toolRes.status, message: `Linear MCP 调用失败 (HTTP ${toolRes.status})` };
+    }
+    const bodyText = await toolRes.text();
+    const extracted = extractMcpToolResult(bodyText);
+    if (!extracted.ok) {
+      return { ok: false, status: 400, message: extracted.message };
+    }
+    return { ok: true, payloads: extracted.payloads };
+  }
+
+  private async hydrateProfileAndTeams(signal?: AbortSignal): Promise<{
+    readonly ok: boolean;
+    readonly teams: readonly MaintenanceLinearTeam[];
+    readonly warning?: string;
+  }> {
+    const cred = await this.resolveActiveCredential();
+    if (!cred) {
+      return { ok: false, teams: [], warning: 'Linear 尚未授权或令牌已过期，请重新登录' };
+    }
+
+    const preferMcp = cred.mode === 'oauth' && cred.oauthRecord?.transportHint === 'mcp';
+
+    if (!preferMcp) {
+      try {
+        const res = await this.fetchWithTimeout(
+          this.assertTrustedEndpoint(this.graphqlEndpoint, 'graphql_endpoint'),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: this.buildAuthHeader(cred),
+            },
+            body: JSON.stringify({ query: VIEWER_AND_TEAMS_QUERY }),
+          },
+          signal,
+        );
+        if (res.ok) {
+          const raw: unknown = await res.json();
+          const parsed = LinearViewerAndTeamsGraphqlSchema.safeParse(raw);
+          if (parsed.success && (!parsed.data.errors || parsed.data.errors.length === 0)) {
+            const viewer = parsed.data.data?.viewer;
+            const org = parsed.data.data?.organization;
+            const teams = (parsed.data.data?.teams?.nodes ?? []).map((t) => ({
+              id: t.id,
+              key: t.key,
+              name: t.name,
+            }));
+            if (cred.oauthRecord) {
+              const label = viewer?.name?.trim() || viewer?.email?.trim() || null;
+              const wsName = org?.name?.trim() || null;
+              await this.updateStoredOAuthMeta(cred.oauthRecord, {
+                transportHint: 'graphql',
+                accountLabel: label,
+                workspaceName: wsName,
+              });
+            }
+            return { ok: true, teams };
+          }
+        } else if (cred.mode === 'api_key') {
+          return {
+            ok: false,
+            teams: [],
+            warning:
+              res.status === 401 || res.status === 403
+                ? 'Linear API Key 认证失败，请检查密钥是否有效'
+                : `拉取 Linear 团队失败 (HTTP ${res.status})`,
+          };
+        }
+      } catch {
+        if (cred.mode === 'api_key') {
+          return { ok: false, teams: [], warning: '拉取 Linear 团队网络异常' };
+        }
+      }
+    }
+
+    // Dual-transport MCP readonly fallback for OAuth tokens
+    if (cred.mode === 'oauth') {
+      try {
+        const mcpRes = await this.callMcpTool(cred.token, 'list_teams', {}, signal);
+        if (mcpRes.ok) {
+          const teams = parseTeamsFromUnknown(mcpRes.payloads);
+          if (cred.oauthRecord) {
+            await this.updateStoredOAuthMeta(cred.oauthRecord, {
+              transportHint: 'mcp',
+              accountLabel: cred.oauthRecord.accountLabel ?? 'Linear OAuth',
+            });
+          }
+          return { ok: true, teams };
+        }
+        return {
+          ok: false,
+          teams: [],
+          warning:
+            mcpRes.status === 401 || mcpRes.status === 403
+              ? 'Linear 授权令牌已失效，请重新登录'
+              : mcpRes.message,
+        };
+      } catch {
+        return { ok: false, teams: [], warning: '连接 Linear MCP 服务超时或网络异常' };
+      }
+    }
+
+    return { ok: false, teams: [], warning: '无法获取 Linear 团队列表' };
+  }
+
+  async listTeams(signal?: AbortSignal): Promise<{
+    readonly ok: true;
+    readonly teams: readonly MaintenanceLinearTeam[];
+    readonly warning?: string;
+  } | {
+    readonly ok: false;
+    readonly message: string;
+  }> {
+    const res = await this.hydrateProfileAndTeams(signal);
+    if (!res.ok) {
+      return { ok: false, message: res.warning ?? '获取 Linear 团队失败' };
+    }
+    return {
+      ok: true,
+      teams: res.teams,
+      ...(res.warning ? { warning: res.warning } : {}),
+    };
+  }
+
+  async fetchActiveTeamIssues(
+    teamKey: string,
+    signal: AbortSignal,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly activeEntries: readonly TrackerConflictEntry[];
+    readonly warning?: string;
+  }> {
+    const cleanTeam = teamKey.trim();
+    if (!cleanTeam) {
+      return {
+        ok: true,
+        activeEntries: [],
+        warning: '项目未设置 Linear Team Key，已跳过 Linear 工单冲突检测',
+      };
+    }
+
+    const cred = await this.resolveActiveCredential();
+    if (!cred) {
+      return {
+        ok: true,
+        activeEntries: [],
+        warning: '尚未授权登录 Linear（或令牌已过期），已跳过 Linear 工单冲突检测',
+      };
+    }
+
+    if (signal.aborted) {
+      return { ok: false, activeEntries: [], warning: 'Linear 冲突检测已取消' };
+    }
+
+    const preferMcp = cred.mode === 'oauth' && cred.oauthRecord?.transportHint === 'mcp';
+
+    if (!preferMcp) {
+      try {
+        const res = await this.fetchWithTimeout(
+          this.assertTrustedEndpoint(this.graphqlEndpoint, 'graphql_endpoint'),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: this.buildAuthHeader(cred),
+            },
+            body: JSON.stringify({
+              query: ACTIVE_TEAM_ISSUES_QUERY,
+              variables: { teamKey: cleanTeam },
+            }),
+          },
+          signal,
+        );
+
+        if (res.ok) {
+          const rawJson: unknown = await res.json();
+          const parsed = LinearIssuesGraphqlSchema.safeParse(rawJson);
+          if (parsed.success && (!parsed.data.errors || parsed.data.errors.length === 0)) {
+            if (cred.oauthRecord && cred.oauthRecord.transportHint !== 'graphql') {
+              await this.updateStoredOAuthMeta(cred.oauthRecord, { transportHint: 'graphql' });
+            }
+            const nodes = parsed.data.data?.issues?.nodes ?? [];
+            const activeEntries: TrackerConflictEntry[] = nodes.map((node) => ({
+              key: node.identifier.trim(),
+              title: node.title.trim(),
+              status: node.state?.name?.trim() || 'Active',
+              url: node.url?.trim() || null,
+              files: [],
+              kind: 'issue',
+            }));
+            return { ok: true, activeEntries };
+          }
+          if (cred.mode === 'api_key') {
+            return {
+              ok: false,
+              activeEntries: [],
+              warning: !parsed.success
+                ? 'Linear GraphQL 响应格式无效，已跳过工单冲突检测'
+                : 'Linear GraphQL 返回错误，已跳过工单冲突检测',
+            };
+          }
+          // For OAuth tokens, GraphQL 200+errors (e.g. audience/scope error) falls through to MCP readonly
+        } else if (cred.mode === 'api_key' || (res.status !== 400 && res.status !== 401 && res.status !== 403)) {
+          return {
+            ok: false,
+            activeEntries: [],
+            warning:
+              res.status === 401 || res.status === 403
+                ? 'Linear 认证失败，请重新登录或检查 API Key'
+                : `Linear API 请求失败 (HTTP ${res.status})，已跳过工单冲突检测`,
+          };
+        }
+      } catch {
+        if (signal.aborted) {
+          return {
+            ok: false,
+            activeEntries: [],
+            warning: 'Linear 冲突检测已取消',
+          };
+        }
+        if (cred.mode === 'api_key') {
+          return {
+            ok: false,
+            activeEntries: [],
+            warning: 'Linear API 查询超时或网络异常，已跳过工单冲突检测',
+          };
+        }
+      }
+    }
+
+    // Fallback to official Linear MCP readonly server for OAuth tokens
+    if (cred.mode === 'oauth') {
+      try {
+        const mcpRes = await this.callMcpTool(
+          cred.token,
+          'list_issues',
+          {
+            team: cleanTeam,
+            limit: 50,
+            fields: ['id', 'title', 'url', 'status', 'statusType'],
+          },
+          signal,
+        );
+        if (mcpRes.ok) {
+          if (cred.oauthRecord && cred.oauthRecord.transportHint !== 'mcp') {
+            await this.updateStoredOAuthMeta(cred.oauthRecord, { transportHint: 'mcp' });
+          }
+          const activeEntries = parseIssuesFromUnknown(mcpRes.payloads, cleanTeam);
+          return { ok: true, activeEntries };
+        }
+        return {
+          ok: false,
+          activeEntries: [],
+          warning:
+            mcpRes.status === 401 || mcpRes.status === 403
+              ? 'Linear OAuth 授权已失效，请在同步设置中重新登录'
+              : `${mcpRes.message}，已跳过工单冲突检测`,
+        };
+      } catch {
+        return {
+          ok: false,
+          activeEntries: [],
+          warning: signal.aborted
+            ? 'Linear 冲突检测已取消'
+            : 'Linear MCP 查询超时或网络异常，已跳过工单冲突检测',
+        };
+      }
+    }
+
+    return { ok: false, activeEntries: [], warning: 'Linear 工单查询失败，已跳过冲突检测' };
+  }
+}

@@ -25,7 +25,9 @@ import {
   type MaintenanceHandoffAcpResult,
   type MaintenanceImportResult,
   type MaintenanceItemResult,
+  type MaintenanceLinearAuthResult,
   type MaintenanceLinearKeyStatusResult,
+  type MaintenanceLinearTeamsResult,
   type MaintenancePickRepoResult,
   type MaintenanceProjectResult,
   type MaintenanceSnapshotResult,
@@ -184,6 +186,7 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
   const getStore = () => container.maintenanceStore;
   const getSync = () => container.maintenanceSyncService;
   const getSecrets = () => container.maintenanceSecretStore;
+  const getLinearOAuth = () => container.maintenanceLinearOAuth;
 
   handleTrustedIpc(
     IPC_CHANNELS.MAINTENANCE_GET_SNAPSHOT,
@@ -199,14 +202,22 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
           message: parsed.error.issues[0]?.message ?? '快照查询参数无效',
         };
       }
-      const hasLinearApiKey = (await getSecrets()?.hasLinearApiKey()) ?? false;
+      const linearAuthStatus = getLinearOAuth()
+        ? await getLinearOAuth()!.getAuthStatus()
+        : undefined;
+      const hasLinearApiKey =
+        linearAuthStatus?.connected ?? (await getSecrets()?.hasLinearApiKey()) ?? false;
       const snapshot = store.getBoardSnapshot({
         projectId: parsed.data?.projectId ?? null,
         todayDate: parsed.data?.todayDate,
         syncActiveProjectIds: getSync()?.getActiveSyncProjectIds() ?? [],
         hasLinearApiKey,
       });
-      return { ok: true, ...snapshot };
+      return {
+        ok: true,
+        ...snapshot,
+        ...(linearAuthStatus ? { linearAuthStatus } : {}),
+      };
     },
   );
 
@@ -641,6 +652,11 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
   handleTrustedIpc(
     IPC_CHANNELS.MAINTENANCE_GET_LINEAR_KEY_STATUS,
     async (): Promise<MaintenanceLinearKeyStatusResult> => {
+      const oauth = getLinearOAuth();
+      if (oauth) {
+        const status = await oauth.getAuthStatus();
+        return { ok: true, hasLinearApiKey: status.connected, status };
+      }
       const secrets = getSecrets();
       if (!secrets) {
         return { ok: false, message: '密钥存储服务尚未初始化' };
@@ -665,19 +681,121 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
         };
       }
       try {
+        const oauth = getLinearOAuth();
+        if (parsed.data.apiKey === null) {
+          if (oauth) {
+            const status = await oauth.disconnect();
+            container.emitMaintenanceEvent({
+              kind: 'projects_changed',
+              projectId: null,
+              updatedAt: Date.now(),
+            });
+            return { ok: true, hasLinearApiKey: status.connected, status };
+          }
+          const hasLinearApiKey = await secrets.setLinearApiKey(null);
+          container.emitMaintenanceEvent({
+            kind: 'projects_changed',
+            projectId: null,
+            updatedAt: Date.now(),
+          });
+          return { ok: true, hasLinearApiKey };
+        }
+        // Persist the new API key first so a storage failure never destroys an existing OAuth session
         const hasLinearApiKey = await secrets.setLinearApiKey(parsed.data.apiKey);
+        if (oauth) {
+          await oauth.clearOAuthTokenOnly();
+        }
+        const status = oauth ? await oauth.getAuthStatus() : undefined;
         container.emitMaintenanceEvent({
           kind: 'projects_changed',
           projectId: null,
           updatedAt: Date.now(),
         });
-        return { ok: true, hasLinearApiKey };
+        return { ok: true, hasLinearApiKey: status?.connected ?? hasLinearApiKey, status };
       } catch (err: unknown) {
         return {
           ok: false,
           message: err instanceof Error ? err.message : '保存 Linear API Key 失败',
         };
       }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_LINEAR_AUTH_STATUS,
+    async (): Promise<MaintenanceLinearAuthResult> => {
+      const oauth = getLinearOAuth();
+      if (!oauth) {
+        return { ok: false, message: 'Linear 授权服务尚未初始化' };
+      }
+      const status = await oauth.getAuthStatus();
+      return { ok: true, status };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_START,
+    async (): Promise<MaintenanceLinearAuthResult> => {
+      const oauth = getLinearOAuth();
+      if (!oauth) {
+        return { ok: false, message: 'Linear 授权服务尚未初始化' };
+      }
+      const result = await oauth.startOAuthLogin();
+      if (result.ok) {
+        container.emitMaintenanceEvent({
+          kind: 'projects_changed',
+          projectId: null,
+          updatedAt: Date.now(),
+        });
+      }
+      return result;
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_CANCEL,
+    async (): Promise<ActionResult> => {
+      const oauth = getLinearOAuth();
+      if (!oauth) {
+        return { ok: false, message: 'Linear 授权服务尚未初始化' };
+      }
+      oauth.cancelPendingOAuth();
+      return { ok: true };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_LINEAR_DISCONNECT,
+    async (): Promise<MaintenanceLinearAuthResult> => {
+      const oauth = getLinearOAuth();
+      if (!oauth) {
+        return { ok: false, message: 'Linear 授权服务尚未初始化' };
+      }
+      try {
+        const status = await oauth.disconnect();
+        container.emitMaintenanceEvent({
+          kind: 'projects_changed',
+          projectId: null,
+          updatedAt: Date.now(),
+        });
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '断开 Linear 授权失败',
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_LINEAR_LIST_TEAMS,
+    async (): Promise<MaintenanceLinearTeamsResult> => {
+      const oauth = getLinearOAuth();
+      if (!oauth) {
+        return { ok: false, message: 'Linear 授权服务尚未初始化' };
+      }
+      return oauth.listTeams();
     },
   );
 

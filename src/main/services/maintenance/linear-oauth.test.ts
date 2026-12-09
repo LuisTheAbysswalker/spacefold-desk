@@ -1,0 +1,402 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  LinearOAuthService,
+  MaintenanceSecretStore,
+  isTrustedLinearHttpsUrl,
+  type FetchLike,
+} from './index';
+import type { SafeStorageLike } from '../preferences';
+
+function createFakeSafeStorage(available = true): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (plain: string) => Buffer.from(`enc:${plain}`, 'utf8'),
+    decryptString: (buf: Buffer) => {
+      const str = buf.toString('utf8');
+      if (!str.startsWith('enc:')) {
+        throw new Error('corrupt ciphertext');
+      }
+      return str.slice(4);
+    },
+  };
+}
+
+function makeJsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...(headers ?? {}) },
+  });
+}
+
+describe('LinearOAuthService (OAuth 2.1 DCR + PKCE & Dual-Transport GraphQL/MCP)', () => {
+  let tempDir: string;
+  let secretStore: MaintenanceSecretStore;
+  let safeStorage: SafeStorageLike;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'spacefold-linear-oauth-'));
+    safeStorage = createFakeSafeStorage(true);
+    secretStore = new MaintenanceSecretStore(tempDir, { safeStorage });
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('enforces strict https://*.linear.app endpoint allowlist (SSRF guard)', () => {
+    expect(isTrustedLinearHttpsUrl('https://mcp.linear.app/authorize')).toBe(true);
+    expect(isTrustedLinearHttpsUrl('https://api.linear.app/graphql')).toBe(true);
+    expect(isTrustedLinearHttpsUrl('https://linear.app/oauth/authorize')).toBe(true);
+    expect(isTrustedLinearHttpsUrl('http://mcp.linear.app/authorize')).toBe(false);
+    expect(isTrustedLinearHttpsUrl('https://evil-linear.app/token')).toBe(false);
+    expect(isTrustedLinearHttpsUrl('https://linear.app.attacker.test/token')).toBe(false);
+    expect(isTrustedLinearHttpsUrl('not-a-url')).toBe(false);
+  });
+
+  it('completes real loopback OAuth 2.1 DCR + PKCE S256 roundtrip, encrypts at 0o600, and hydrates GraphQL teams', async () => {
+    let capturedAuthUrl: URL | null = null;
+    let capturedTokenForm: URLSearchParams | null = null;
+    let capturedRegBody: Record<string, unknown> | null = null;
+
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://mcp.linear.app/.well-known/oauth-authorization-server') {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+          resource: 'https://mcp.linear.app/mcp',
+        });
+      }
+      if (url === 'https://mcp.linear.app/register') {
+        capturedRegBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return makeJsonResponse(201, {
+          client_id: 'dcr_client_123',
+          token_endpoint_auth_method: 'none',
+        });
+      }
+      if (url === 'https://mcp.linear.app/token') {
+        capturedTokenForm = new URLSearchParams(String(init?.body ?? ''));
+        return makeJsonResponse(200, {
+          access_token: 'lin_oauth_access_abc',
+          refresh_token: 'lin_oauth_refresh_xyz',
+          expires_in: 3600,
+          scope: 'read',
+        });
+      }
+      if (url === 'https://api.linear.app/graphql') {
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer lin_oauth_access_abc');
+        return makeJsonResponse(200, {
+          data: {
+            viewer: { name: 'Alex Engineer', email: 'alex@example.com' },
+            organization: { name: 'Acme Corp' },
+            teams: {
+              nodes: [
+                { id: 't1', key: 'ENG', name: 'Engineering' },
+                { id: 't2', key: 'CORE', name: 'Core Platform' },
+              ],
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const callbackFetches: Array<Promise<Response>> = [];
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      openExternalUrl: (authUrl) => {
+        capturedAuthUrl = new URL(authUrl);
+        const redirectUri = capturedAuthUrl.searchParams.get('redirect_uri')!;
+        const state = capturedAuthUrl.searchParams.get('state')!;
+        callbackFetches.push(fetch(`${redirectUri}?code=auth_code_999&state=${encodeURIComponent(state)}`));
+      },
+    });
+
+    const result = await service.startOAuthLogin();
+    const callbackRes = await callbackFetches[0];
+    expect(callbackRes?.status).toBe(200);
+    await callbackRes?.text();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    // Verify DCR requested zero-secret public client with read-only scope
+    expect(capturedRegBody).not.toBeNull();
+    expect(capturedRegBody!['token_endpoint_auth_method']).toBe('none');
+    expect(capturedRegBody!['scope']).toBe('read');
+
+    // Verify PKCE S256 cryptographic match & zero client_secret sent
+    expect(capturedAuthUrl).not.toBeNull();
+    expect(capturedTokenForm).not.toBeNull();
+    const verifier = capturedTokenForm!.get('code_verifier')!;
+    const expectedChallenge = createHash('sha256').update(verifier).digest('base64url');
+    expect(capturedAuthUrl!.searchParams.get('code_challenge')).toBe(expectedChallenge);
+    expect(capturedAuthUrl!.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(capturedTokenForm!.get('client_secret')).toBeNull();
+
+    // Verify hydrated status & teams
+    expect(result.status.connected).toBe(true);
+    expect(result.status.mode).toBe('oauth');
+    expect(result.status.accountLabel).toBe('Alex Engineer');
+    expect(result.status.workspaceName).toBe('Acme Corp');
+    expect(result.teams).toEqual([
+      { id: 't1', key: 'ENG', name: 'Engineering' },
+      { id: 't2', key: 'CORE', name: 'Core Platform' },
+    ]);
+
+    // Verify encrypted 0o600 file does NOT contain raw access/refresh token plaintext
+    const oauthPath = join(tempDir, 'maintenance-linear-oauth.enc');
+    const mode = statSync(oauthPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+    const rawDisk = readFileSync(oauthPath, 'utf8');
+    expect(rawDisk).not.toContain('lin_oauth_access_abc');
+    expect(rawDisk).not.toContain('lin_oauth_refresh_xyz');
+
+    // Disconnect wipes credentials cleanly
+    const afterDisconnect = await service.disconnect();
+    expect(afterDisconnect.connected).toBe(false);
+    expect(afterDisconnect.mode).toBe('none');
+  });
+
+  it('rejects OAuth callback with mismatched CSRF state parameter', async () => {
+    const callbackFetches: Array<Promise<Response>> = [];
+    const mockFetch: FetchLike = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('oauth-authorization-server')) {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+        });
+      }
+      if (url.endsWith('/register')) {
+        return makeJsonResponse(201, { client_id: 'dcr_state_test' });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      openExternalUrl: (authUrl) => {
+        const redirectUri = new URL(authUrl).searchParams.get('redirect_uri')!;
+        callbackFetches.push(fetch(`${redirectUri}?code=stolen_code&state=wrong_state`));
+      },
+    });
+
+    const result = await service.startOAuthLogin();
+    const callbackRes = await callbackFetches[0];
+    expect(result.ok).toBe(false);
+    expect(callbackRes?.status).toBe(400);
+    await callbackRes?.text();
+    expect((await service.getAuthStatus()).connected).toBe(false);
+  });
+
+  it('auto-refreshes expiring OAuth token and falls back to Linear MCP readonly when GraphQL returns 401', async () => {
+    let nowMs = 1_750_000_000_000;
+    let refreshCalls = 0;
+    let graphqlCalls = 0;
+    let mcpCalls = 0;
+
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('oauth-authorization-server')) {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+        });
+      }
+      if (url.endsWith('/register')) {
+        return makeJsonResponse(201, { client_id: 'dcr_mcp_client' });
+      }
+      if (url.endsWith('/token')) {
+        const form = new URLSearchParams(String(init?.body ?? ''));
+        if (form.get('grant_type') === 'authorization_code') {
+          return makeJsonResponse(200, {
+            access_token: 'mcp_token_v1',
+            refresh_token: 'mcp_refresh_v1',
+            expires_in: 300,
+          });
+        }
+        refreshCalls += 1;
+        expect(form.get('grant_type')).toBe('refresh_token');
+        expect(form.get('refresh_token')).toBe('mcp_refresh_v1');
+        return makeJsonResponse(200, {
+          access_token: 'mcp_token_v2',
+          refresh_token: 'mcp_refresh_v2',
+          expires_in: 3600,
+        });
+      }
+      if (url === 'https://api.linear.app/graphql') {
+        graphqlCalls += 1;
+        // Simulate audience-bound MCP token rejected by GraphQL
+        return makeJsonResponse(401, { error: 'invalid_token_audience' });
+      }
+      if (url === 'https://mcp.linear.app/mcp/readonly') {
+        mcpCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          method?: string;
+          params?: { name?: string };
+        };
+        if (body.method === 'initialize') {
+          return makeJsonResponse(
+            200,
+            { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } },
+            { 'Mcp-Session-Id': 'sess_42' },
+          );
+        }
+        if (body.params?.name === 'list_teams') {
+          // Simulate SSE framed MCP tool response
+          const sse = `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify([{ id: 't_ops', key: 'OPS', name: 'Operations' }]),
+                },
+              ],
+            },
+          })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        if (body.params?.name === 'list_issues') {
+          return makeJsonResponse(200, {
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify([
+                    {
+                      id: 'OPS-77',
+                      title: 'Harden webhook signature check',
+                      status: 'In Progress',
+                      statusType: 'started',
+                      url: 'https://linear.app/acme/issue/OPS-77',
+                    },
+                    {
+                      id: 'OPS-78',
+                      title: 'Completed task should be filtered out',
+                      status: 'Shipped',
+                      statusType: 'completed',
+                    },
+                  ]),
+                },
+              ],
+            },
+          });
+        }
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const callbackFetches: Array<Promise<Response>> = [];
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+      openExternalUrl: (authUrl) => {
+        const parsed = new URL(authUrl);
+        callbackFetches.push(
+          fetch(
+            `${parsed.searchParams.get('redirect_uri')}?code=mcp_code&state=${encodeURIComponent(
+              parsed.searchParams.get('state')!,
+            )}`,
+          ),
+        );
+      },
+    });
+
+    const loginRes = await service.startOAuthLogin();
+    const callbackRes = await callbackFetches[0];
+    expect(callbackRes?.status).toBe(200);
+    await callbackRes?.text();
+    expect(loginRes.ok).toBe(true);
+    if (!loginRes.ok) return;
+    expect(loginRes.teams).toEqual([{ id: 't_ops', key: 'OPS', name: 'Operations' }]);
+    expect(graphqlCalls).toBe(1);
+
+    // Advance clock into refresh skew window -> triggers refresh_token and uses cached MCP transport directly (no extra GraphQL 401!)
+    nowMs += 250_000;
+    const issuesRes = await service.fetchActiveTeamIssues('OPS', new AbortController().signal);
+    expect(refreshCalls).toBe(1);
+    expect(graphqlCalls).toBe(1); // Skipped GraphQL because transportHint='mcp' was cached!
+    expect(mcpCalls).toBeGreaterThanOrEqual(4);
+    expect(issuesRes.ok).toBe(true);
+    expect(issuesRes.activeEntries).toEqual([
+      {
+        key: 'OPS-77',
+        title: 'Harden webhook signature check',
+        status: 'In Progress',
+        url: 'https://linear.app/acme/issue/OPS-77',
+        files: [],
+        kind: 'issue',
+      },
+    ]);
+  });
+
+  it('aborts in-flight DCR login when canceled and never opens system browser', async () => {
+    let browserOpened = false;
+    let releaseRegister!: () => void;
+    const registerStarted = new Promise<void>((resolve) => {
+      releaseRegister = resolve;
+    });
+
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('oauth-authorization-server')) {
+        return makeJsonResponse(200, {
+          authorization_endpoint: 'https://mcp.linear.app/authorize',
+          token_endpoint: 'https://mcp.linear.app/token',
+          registration_endpoint: 'https://mcp.linear.app/register',
+        });
+      }
+      if (url.endsWith('/register')) {
+        releaseRegister();
+        await new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const service = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore,
+      safeStorage,
+      fetchImpl: mockFetch,
+      openExternalUrl: () => {
+        browserOpened = true;
+      },
+    });
+
+    const loginPromise = service.startOAuthLogin();
+    await registerStarted;
+    expect(service.cancelPendingOAuth('用户手动取消')).toBe(true);
+    const result = await loginPromise;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.canceled).toBe(true);
+    }
+    expect(browserOpened).toBe(false);
+  });
+});
