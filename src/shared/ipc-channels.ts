@@ -140,6 +140,7 @@ export const IPC_CHANNELS = {
   MAINTENANCE_TRIGGER_SYNC: 'spacefold:maintenance:trigger-sync',
   MAINTENANCE_CANCEL_SYNC: 'spacefold:maintenance:cancel-sync',
   MAINTENANCE_LIST_SYNC_RUNS: 'spacefold:maintenance:list-sync-runs',
+  MAINTENANCE_GET_SYNC_PROGRESS: 'spacefold:maintenance:get-sync-progress',
   MAINTENANCE_GET_LINEAR_KEY_STATUS: 'spacefold:maintenance:get-linear-key-status',
   MAINTENANCE_SET_LINEAR_KEY: 'spacefold:maintenance:set-linear-key',
   MAINTENANCE_LINEAR_AUTH_STATUS: 'spacefold:maintenance:linear-auth-status',

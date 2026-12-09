@@ -20,6 +20,44 @@ export type MaintenanceSyncMode = z.infer<typeof MaintenanceSyncModeSchema>;
 export const MaintenanceDeepAuditLensSchema = z.enum(['balanced', 'defects', 'enhancements']);
 export type MaintenanceDeepAuditLens = z.infer<typeof MaintenanceDeepAuditLensSchema>;
 
+export const MaintenanceSyncStageSchema = z.enum([
+  'queued',
+  'git_fetch',
+  'verify_history',
+  'tracker_scan',
+  'repo_architecture',
+  'ai_review',
+  'quality_gate',
+  'done',
+  'error',
+  'canceled',
+]);
+export type MaintenanceSyncStage = z.infer<typeof MaintenanceSyncStageSchema>;
+
+export const MaintenanceSyncActivityKindSchema = z.enum([
+  'stage',
+  'thought',
+  'tool',
+  'writing',
+  'info',
+  'warning',
+  'error',
+]);
+export type MaintenanceSyncActivityKind = z.infer<typeof MaintenanceSyncActivityKindSchema>;
+
+export const MaintenanceSyncActivityEventSchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.number().int().nonnegative(),
+  stage: MaintenanceSyncStageSchema,
+  kind: MaintenanceSyncActivityKindSchema,
+  state: z.enum(['active', 'done', 'error']).optional(),
+  summary: z.string(),
+  detail: z.string().optional(),
+  toolName: z.string().optional(),
+  durationSec: z.number().nonnegative().optional(),
+});
+export type MaintenanceSyncActivityEvent = z.infer<typeof MaintenanceSyncActivityEventSchema>;
+
 export const MaintenanceCategorySchema = z.enum([
   'security',
   'cost',
@@ -241,8 +279,54 @@ export const MaintenanceSyncRunSchema = z.object({
   errorMessage: z.string().nullable(),
   startedAt: z.string(),
   finishedAt: z.string().nullable(),
+  auditLens: MaintenanceDeepAuditLensSchema.nullable().optional(),
+  focusOverride: z.string().nullable().optional(),
+  parentRunId: z.string().nullable().optional(),
+  roundNumber: z.number().int().min(1).optional(),
+  aiRunner: MaintenanceAiRunnerSchema.nullable().optional(),
+  aiModel: z.string().nullable().optional(),
+  agentSessionId: z.string().nullable().optional(),
+  addedItemIds: z.array(z.string()).optional(),
+  activityLog: z.array(MaintenanceSyncActivityEventSchema).optional(),
 });
 export type MaintenanceSyncRun = z.infer<typeof MaintenanceSyncRunSchema>;
+
+export const MaintenanceSyncProgressStatsSchema = z.object({
+  commitsScanned: z.number().int().nonnegative(),
+  itemsAdded: z.number().int().nonnegative(),
+  itemsSuspectedFixed: z.number().int().nonnegative(),
+  conflictsFound: z.number().int().nonnegative(),
+  droppedFabricated: z.number().int().nonnegative().default(0),
+  deduplicated: z.number().int().nonnegative().default(0),
+});
+export type MaintenanceSyncProgressStats = z.infer<typeof MaintenanceSyncProgressStatsSchema>;
+
+export const MaintenanceSyncProgressSchema = z.object({
+  runId: z.string().min(1),
+  projectId: z.string().min(1),
+  mode: MaintenanceSyncModeSchema,
+  status: MaintenanceSyncRunStatusSchema,
+  auditLens: MaintenanceDeepAuditLensSchema.nullable(),
+  focusOverride: z.string().nullable(),
+  parentRunId: z.string().nullable(),
+  roundNumber: z.number().int().min(1),
+  runner: MaintenanceAiRunnerSchema,
+  model: z.string().nullable(),
+  agentSessionId: z.string().nullable(),
+  resumedNativeSession: z.boolean().default(false),
+  stage: MaintenanceSyncStageSchema,
+  stageLabel: z.string(),
+  currentAction: z.string(),
+  startedAt: z.string(),
+  updatedAt: z.number().int().nonnegative(),
+  finishedAt: z.string().nullable(),
+  stats: MaintenanceSyncProgressStatsSchema,
+  events: z.array(MaintenanceSyncActivityEventSchema),
+  addedItemIds: z.array(z.string()),
+  warnings: z.array(z.string()),
+  errorMessage: z.string().nullable(),
+});
+export type MaintenanceSyncProgress = z.infer<typeof MaintenanceSyncProgressSchema>;
 
 export const MaintenanceLinearAuthModeSchema = z.enum(['none', 'oauth', 'api_key']);
 export type MaintenanceLinearAuthMode = z.infer<typeof MaintenanceLinearAuthModeSchema>;
@@ -307,6 +391,7 @@ export const MaintenancePushEventKindSchema = z.enum([
   'items_changed',
   'projects_changed',
   'sync_state',
+  'sync_progress',
 ]);
 export type MaintenancePushEventKind = z.infer<typeof MaintenancePushEventKindSchema>;
 
@@ -314,6 +399,7 @@ export const MaintenancePushEventSchema = z.object({
   kind: MaintenancePushEventKindSchema,
   projectId: z.string().nullable(),
   syncStatus: MaintenanceSyncStatusSchema.optional(),
+  progress: MaintenanceSyncProgressSchema.optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type MaintenancePushEvent = z.infer<typeof MaintenancePushEventSchema>;
@@ -543,6 +629,7 @@ export const MaintenanceTriggerSyncInputSchema = z.object({
   mode: MaintenanceSyncModeSchema.default('incremental'),
   focusOverride: z.string().trim().max(2000).optional(),
   auditLens: MaintenanceDeepAuditLensSchema.optional(),
+  continueFromRunId: MaintenanceIdSchema.optional(),
 });
 export type MaintenanceTriggerSyncInput = z.input<typeof MaintenanceTriggerSyncInputSchema>;
 
@@ -650,6 +737,10 @@ export type MaintenanceHandoffAcpResult =
   | { readonly ok: true; readonly sessionId: string; readonly promptSent: boolean }
   | { readonly ok: false; readonly message: string };
 
+export type MaintenanceSyncProgressResult =
+  | { readonly ok: true; readonly progress: MaintenanceSyncProgress | null }
+  | { readonly ok: false; readonly message: string };
+
 export type MaintenanceSnapshotResult =
   | ({ readonly ok: true } & MaintenanceBoardSnapshot)
   | { readonly ok: false; readonly message: string };
@@ -676,6 +767,7 @@ export interface SpacefoldDeskMaintenanceApi {
   triggerSync: (input: MaintenanceTriggerSyncInput) => Promise<MaintenanceTriggerSyncResult>;
   cancelSync: (projectId: string) => Promise<ActionResult>;
   listSyncRuns: (input: MaintenanceListSyncRunsInput) => Promise<MaintenanceSyncRunsResult>;
+  getSyncProgress: (projectId: string) => Promise<MaintenanceSyncProgressResult>;
   getLinearKeyStatus: () => Promise<MaintenanceLinearKeyStatusResult>;
   setLinearKey: (input: MaintenanceSetLinearKeyInput) => Promise<MaintenanceLinearKeyStatusResult>;
   getLinearAuthStatus: () => Promise<MaintenanceLinearAuthResult>;

@@ -365,7 +365,9 @@ export class MainServiceContainer {
 
   emitMaintenanceEvent(event: MaintenancePushEvent): void {
     this.windowTray.sendToRenderer(IPC_CHANNELS.MAINTENANCE_EVENT, event);
-    this.mobileCompanionServer?.broadcastMaintenanceEvent(event);
+    if (event.kind !== 'sync_progress') {
+      this.mobileCompanionServer?.broadcastMaintenanceEvent(event);
+    }
   }
 
   async updateSlackAgyConfig(input: SlackAgyConfigInput): Promise<DeskPreferences> {

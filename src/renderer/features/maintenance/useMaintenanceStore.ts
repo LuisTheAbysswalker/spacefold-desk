@@ -14,6 +14,7 @@ import type {
   MaintenancePushEvent,
   MaintenanceStandupFormat,
   MaintenanceSyncMode,
+  MaintenanceSyncProgress,
   MaintenanceSyncRun,
   MaintenanceUpdateProjectInput,
   ProjectSummary,
@@ -137,6 +138,9 @@ export function useMaintenanceStore({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [syncProgressByProject, setSyncProgressByProject] = useState<
+    Readonly<Record<string, MaintenanceSyncProgress | null>>
+  >({});
 
   // Parent-owned persistent refs (strictly complies with PITFALLS.md)
   const mountedRef = useRef<boolean>(true);
@@ -254,6 +258,15 @@ export function useMaintenanceStore({
   useEffect(() => {
     const unsubscribe = api.maintenance.onEvent((event: MaintenancePushEvent) => {
       if (!mountedRef.current) {
+        return;
+      }
+      if (event.kind === 'sync_progress' && event.projectId && event.progress) {
+        const pid = event.projectId;
+        const nextProgress = event.progress;
+        setSyncProgressByProject((prev) => ({
+          ...prev,
+          [pid]: nextProgress,
+        }));
         return;
       }
       if (event.kind === 'sync_state' && event.projectId && snapshotRef.current) {
@@ -863,6 +876,28 @@ export function useMaintenanceStore({
     [api],
   );
 
+  const loadSyncProgress = useCallback(
+    async (projectId: string): Promise<MaintenanceSyncProgress | null> => {
+      if (typeof api.maintenance.getSyncProgress !== 'function') {
+        return null;
+      }
+      try {
+        const res = await api.maintenance.getSyncProgress(projectId);
+        if (!mountedRef.current || !res.ok) {
+          return null;
+        }
+        setSyncProgressByProject((prev) => ({
+          ...prev,
+          [projectId]: res.progress,
+        }));
+        return res.progress;
+      } catch {
+        return null;
+      }
+    },
+    [api.maintenance],
+  );
+
   const triggerSync = useCallback(
     async (
       projectId: string,
@@ -870,6 +905,7 @@ export function useMaintenanceStore({
       options?: {
         readonly focusOverride?: string | null;
         readonly auditLens?: MaintenanceDeepAuditLens;
+        readonly continueFromRunId?: string | null;
       },
     ): Promise<boolean> => {
       const lockKey = `sync:${projectId}`;
@@ -880,11 +916,13 @@ export function useMaintenanceStore({
         const cleanedFocus = options?.focusOverride?.trim() ?? '';
         const explicitLens =
           options?.auditLens && options.auditLens !== 'balanced' ? options.auditLens : undefined;
+        const cleanedContinue = options?.continueFromRunId?.trim() ?? '';
         const res = await api.maintenance.triggerSync({
           projectId,
           mode,
           ...(cleanedFocus.length > 0 ? { focusOverride: cleanedFocus } : {}),
           ...(explicitLens ? { auditLens: explicitLens } : {}),
+          ...(cleanedContinue.length > 0 ? { continueFromRunId: cleanedContinue } : {}),
         });
         if (!mountedRef.current) {
           return res.ok;
@@ -1332,6 +1370,17 @@ export function useMaintenanceStore({
     );
   }, [selectedProject, snapshot]);
 
+  const selectedProjectSyncProgress = useMemo<MaintenanceSyncProgress | null>(() => {
+    if (!selectedProject) return null;
+    return syncProgressByProject[selectedProject.id] ?? null;
+  }, [selectedProject, syncProgressByProject]);
+
+  // Hydrate latest/active sync progress whenever selected project changes
+  useEffect(() => {
+    if (!selectedProject || !isActive) return;
+    void loadSyncProgress(selectedProject.id);
+  }, [isActive, loadSyncProgress, selectedProject?.id]);
+
   return {
     snapshot,
     loading,
@@ -1341,6 +1390,7 @@ export function useMaintenanceStore({
     selectedProject,
     selectedProjectId: selectedProject?.id ?? null,
     isSelectedProjectSyncing,
+    selectedProjectSyncProgress,
     busyKeys,
     refreshSnapshot,
     selectProject,
@@ -1373,5 +1423,6 @@ export function useMaintenanceStore({
     listLinearTeams,
     openRepoFile,
     loadSyncRuns,
+    loadSyncProgress,
   };
 }

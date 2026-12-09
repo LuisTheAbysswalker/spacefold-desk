@@ -87,6 +87,7 @@ import {
   type MaintenanceSnapshotResult,
   type MaintenanceStandupInput,
   type MaintenanceStandupResult,
+  type MaintenanceSyncProgressResult,
   type MaintenanceSyncRunsResult,
   type MaintenanceTriggerSyncInput,
   type MaintenanceTriggerSyncResult,
@@ -729,6 +730,8 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CANCEL_SYNC, projectId),
     listSyncRuns: (input: MaintenanceListSyncRunsInput): Promise<MaintenanceSyncRunsResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LIST_SYNC_RUNS, input),
+    getSyncProgress: (projectId: string): Promise<MaintenanceSyncProgressResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_SYNC_PROGRESS, projectId),
     getLinearKeyStatus: (): Promise<MaintenanceLinearKeyStatusResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_LINEAR_KEY_STATUS),
     setLinearKey: (

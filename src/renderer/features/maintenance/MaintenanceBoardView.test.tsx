@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   MaintenanceBoardSnapshot,
   MaintenanceItem,
+  MaintenancePushEvent,
   ProjectSummary,
 } from '../../../shared/maintenance-types';
 import { App } from '../../App';
@@ -1054,6 +1055,192 @@ describe('MaintenanceBoardView', () => {
       expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
         expect.stringContaining('历史安排与早会口径复盘'),
       );
+    });
+  });
+
+  it('streams live Agent progress in progress modal, supports inline curation of round findings, and launches iterative Round 2 deep audit', async () => {
+    const harness = createMockDeskApi();
+    const onNotify = vi.fn();
+
+    const roundItem = makeItem({
+      id: 'item-round-1',
+      title: '补齐只读查询超时保护',
+      summary: 'client.ts 未传入查询超时参数',
+      category: 'bug',
+      priority: 'P1',
+      effort: 'S',
+      files: ['src/adapters/storage/client.ts'],
+      status: 'backlog',
+    });
+
+    let eventHandler: ((ev: MaintenancePushEvent) => void) | null = null;
+    vi.mocked(harness.api.maintenance.onEvent).mockImplementation((cb) => {
+      eventHandler = cb;
+      return () => {
+        eventHandler = null;
+      };
+    });
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({
+        todayDate: '2026-12-09',
+        items: [roundItem],
+        todayItems: [],
+      }),
+    });
+    vi.mocked(harness.api.maintenance.patchItem).mockResolvedValue({
+      ok: true,
+      item: { ...roundItem, status: 'today', todayDate: '2026-12-09' },
+    });
+    vi.mocked(harness.api.maintenance.triggerSync).mockResolvedValue({
+      ok: true,
+      started: true,
+      message: '已启动第 2 轮深挖',
+    });
+
+    const runningProgress = {
+      runId: 'run-r1',
+      projectId: 'proj-alpha',
+      mode: 'deep' as const,
+      status: 'running' as const,
+      stage: 'ai_review' as const,
+      stageLabel: 'AI 深度审阅',
+      auditLens: 'balanced' as const,
+      focusOverride: '先看连接器可靠性',
+      parentRunId: null,
+      roundNumber: 1,
+      runner: 'agy' as const,
+      model: 'gemini-pro',
+      agentSessionId: 'conv-r1',
+      resumedNativeSession: false,
+      startedAt: '2026-12-09T10:00:00.000Z',
+      updatedAt: 1796810412000,
+      finishedAt: null,
+      currentAction: '读取 storage/client.ts',
+      stats: {
+        commitsScanned: 4,
+        itemsAdded: 0,
+        itemsSuspectedFixed: 0,
+        conflictsFound: 0,
+        droppedFabricated: 0,
+        deduplicated: 0,
+      },
+      addedItemIds: [],
+      warnings: [],
+      errorMessage: null,
+      events: [
+        {
+          id: 'ev-1',
+          timestamp: 1796810402000,
+          stage: 'ai_review' as const,
+          kind: 'info' as const,
+          state: 'done' as const,
+          summary: '已连接 Antigravity 会话（gemini-pro）',
+        },
+        {
+          id: 'ev-2',
+          timestamp: 1796810410000,
+          stage: 'ai_review' as const,
+          kind: 'tool' as const,
+          state: 'active' as const,
+          summary: '读取 storage/client.ts',
+          toolName: 'read_file',
+        },
+      ],
+    };
+
+    vi.mocked(harness.api.maintenance.getSyncProgress).mockResolvedValue({
+      ok: true,
+      progress: runningProgress,
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await screen.findByText('acme-api');
+
+    // Emit live running progress event -> top bar displays live pulsing progress button
+    await act(async () => {
+      eventHandler?.({
+        kind: 'sync_progress',
+        projectId: 'proj-alpha',
+        updatedAt: 1796810412000,
+        progress: runningProgress,
+      });
+    });
+
+    const progressBtn = await screen.findByRole('button', { name: /进度 · 读取 storage\/client\.ts/ });
+    fireEvent.click(progressBtn);
+
+    const modal = await screen.findByRole('dialog');
+    expect(within(modal).getByText('审阅进度与结果 · acme-api')).toBeTruthy();
+    expect(within(modal).getByText('已连接 Antigravity 会话（gemini-pro）')).toBeTruthy();
+    expect(within(modal).getAllByText('读取 storage/client.ts').length).toBeGreaterThanOrEqual(1);
+
+    // Emit completed Round 1 progress -> shows inline round findings + iterative Round 2 panel
+    const doneProgress = {
+      ...runningProgress,
+      status: 'ok' as const,
+      stage: 'done' as const,
+      stageLabel: '审阅完成',
+      updatedAt: 1796810428000,
+      finishedAt: '2026-12-09T10:00:28.000Z',
+      currentAction: '完成 · 新增 1 条发现',
+      stats: {
+        ...runningProgress.stats,
+        itemsAdded: 1,
+      },
+      addedItemIds: ['item-round-1'],
+    };
+
+    await act(async () => {
+      eventHandler?.({
+        kind: 'sync_progress',
+        projectId: 'proj-alpha',
+        updatedAt: 1796810428000,
+        progress: doneProgress,
+      });
+    });
+
+    expect(await within(modal).findByText('补齐只读查询超时保护')).toBeTruthy();
+    expect(
+      within(modal).getByText('同工具将优先续接原 agy 会话 + 注入本轮筛选状态'),
+    ).toBeTruthy();
+
+    // Curate Round 1 finding directly inside the modal
+    fireEvent.click(within(modal).getByRole('button', { name: '加入今日' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'item-round-1',
+          status: 'today',
+          todayDate: '2026-12-09',
+        }),
+      );
+    });
+
+    // Launch Round 2 continuation building on Round 1
+    fireEvent.click(within(modal).getByRole('button', { name: '功能增强' }));
+    fireEvent.click(within(modal).getByRole('button', { name: '深挖本轮发现的底层风险与边界' }));
+    fireEvent.change(within(modal).getByLabelText('基于本轮结果继续深挖补充方向'), {
+      target: { value: '顺便看下批量写入的幂等边界' },
+    });
+    fireEvent.click(within(modal).getByRole('button', { name: '基于本轮继续深挖（第 2 轮）' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.triggerSync).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        mode: 'deep',
+        continueFromRunId: 'run-r1',
+        auditLens: 'enhancements',
+        focusOverride: '本轮续挖策略：深挖本轮发现的底层风险与边界\n顺便看下批量写入的幂等边界',
+      });
     });
   });
 });

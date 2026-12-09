@@ -31,6 +31,12 @@ export {
   type LinearOAuthServiceDeps,
 } from './linear-oauth';
 export {
+  buildPreviousRoundContextBlock,
+  extractFinalAiResponseFromStdout,
+  parseAiStreamLine,
+  type ParsedAiStreamUpdate,
+} from './ai-stream-parser';
+export {
   buildRecentEvolutionSummary,
   buildRepoArchitectureContext,
   buildTrackedHistorySummary,

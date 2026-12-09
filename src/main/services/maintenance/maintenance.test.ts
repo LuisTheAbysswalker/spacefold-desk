@@ -37,8 +37,11 @@ import {
   MaintenanceStore,
   MaintenanceSyncService,
   buildAiRunnerArgs,
+  buildPreviousRoundContextBlock,
   buildRepoArchitectureContext,
   defaultMaintenanceDbPath,
+  extractFinalAiResponseFromStdout,
+  parseAiStreamLine,
   verifyAndDeduplicateAiFindings,
 } from './index';
 import {
@@ -1804,5 +1807,429 @@ describe('Maintenance Board Backend Core', () => {
     expect(activeAfter[0]?.category).toBe('feature');
 
     await syncSvc.disposeAndDrain(1_000);
+  });
+
+  it('parses NDJSON streaming output across agy/codex/claude and builds safe streaming & resume CLI args', () => {
+    // 1. Streaming + resume args per runner
+    const agyStreamArgs = buildAiRunnerArgs('agy', 'gemini-pro', 120_000, {
+      stream: true,
+      resumeSessionId: 'conv-abc-123',
+    });
+    expect(agyStreamArgs).toContain('--sandbox');
+    expect(agyStreamArgs).toContain('--output-format');
+    expect(agyStreamArgs).toContain('stream-json');
+    expect(agyStreamArgs).toContain('--conversation');
+    expect(agyStreamArgs).toContain('conv-abc-123');
+
+    const codexStreamArgs = buildAiRunnerArgs('codex', 'o3', 120_000, {
+      stream: true,
+      resumeSessionId: 'thread-xyz',
+    });
+    expect(codexStreamArgs).toEqual([
+      'exec',
+      '--json',
+      '--sandbox',
+      'read-only',
+      '--model',
+      'o3',
+      '-',
+    ]);
+    // Codex MUST stay in fresh read-only sandbox (never unsafe `exec resume`)
+    expect(codexStreamArgs).not.toContain('resume');
+    expect(codexStreamArgs).not.toContain('thread-xyz');
+
+    const claudeStreamArgs = buildAiRunnerArgs('claude', 'claude-sonnet', 120_000, {
+      stream: true,
+      resumeSessionId: 'sess-claude-1',
+    });
+    expect(claudeStreamArgs).toContain('--permission-mode');
+    expect(claudeStreamArgs).toContain('plan');
+    expect(claudeStreamArgs).toContain('--output-format');
+    expect(claudeStreamArgs).toContain('stream-json');
+    expect(claudeStreamArgs).toContain('--verbose');
+    expect(claudeStreamArgs).toContain('--resume');
+    expect(claudeStreamArgs).toContain('sess-claude-1');
+
+    // 2. agy stream-json lines
+    const agyInit = parseAiStreamLine(
+      'agy',
+      JSON.stringify({ event: 'init', conversation_id: 'conv-1', init: { model: 'gemini-3' } }),
+    );
+    expect(agyInit?.sessionId).toBe('conv-1');
+    expect(agyInit?.summary).toContain('gemini-3');
+
+    const agyTool = parseAiStreamLine(
+      'agy',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_type: 'tool',
+          state: 'ACTIVE',
+          tool_info: {
+            tool_name: 'read_file',
+            params: { Path: '/repo/src/adapters/storage/client.ts' },
+          },
+        },
+      }),
+    );
+    expect(agyTool?.kind).toBe('tool');
+    expect(agyTool?.state).toBe('active');
+    expect(agyTool?.summary).toBe('读取 storage/client.ts…');
+
+    const agyPayload = JSON.stringify([
+      {
+        title: '补齐存储适配器连接超时保护',
+        summary: '缺少查询超时配置',
+        category: 'bug',
+        priority: 'P1',
+        effort: 'S',
+        files: ['src/adapters/storage/client.ts'],
+      },
+    ]);
+    const agyStreamStdout = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-1' }),
+      JSON.stringify({ event: 'result', result: { response: agyPayload } }),
+    ].join('\n');
+    expect(extractFinalAiResponseFromStdout('agy', agyStreamStdout)).toEqual({
+      responseText: agyPayload,
+      sessionId: 'conv-1',
+    });
+
+    // 3. codex --json lines
+    const codexThread = parseAiStreamLine(
+      'codex',
+      JSON.stringify({ type: 'thread.started', thread_id: 'thread-99' }),
+    );
+    expect(codexThread?.sessionId).toBe('thread-99');
+
+    const codexCmd = parseAiStreamLine(
+      'codex',
+      JSON.stringify({
+        type: 'item.started',
+        item: { type: 'command_execution', command: 'rg -n "timeout" src/' },
+      }),
+    );
+    expect(codexCmd?.kind).toBe('tool');
+    expect(codexCmd?.summary).toContain('rg -n "timeout" src/');
+
+    const codexStdout = [
+      JSON.stringify({ type: 'thread.started', thread_id: 'thread-99' }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'agent_message', text: agyPayload },
+      }),
+    ].join('\n');
+    expect(extractFinalAiResponseFromStdout('codex', codexStdout)).toEqual({
+      responseText: agyPayload,
+      sessionId: 'thread-99',
+    });
+
+    // 4. claude stream-json lines
+    const claudeTool = parseAiStreamLine(
+      'claude',
+      JSON.stringify({
+        type: 'assistant',
+        session_id: 'sess-cl-7',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'Grep',
+              input: { pattern: 'retryPolicy' },
+            },
+          ],
+        },
+      }),
+    );
+    expect(claudeTool?.sessionId).toBe('sess-cl-7');
+    expect(claudeTool?.kind).toBe('tool');
+    expect(claudeTool?.summary).toBe('检索 retryPolicy…');
+
+    const claudeStdout = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-cl-7' }),
+      JSON.stringify({ type: 'result', subtype: 'success', result: agyPayload }),
+    ].join('\n');
+    expect(extractFinalAiResponseFromStdout('claude', claudeStdout)).toEqual({
+      responseText: agyPayload,
+      sessionId: 'sess-cl-7',
+    });
+
+    // 5. Raw non-stream JSON array fallback
+    expect(extractFinalAiResponseFromStdout('agy', agyPayload)).toEqual({
+      responseText: agyPayload,
+      sessionId: null,
+    });
+  });
+
+  it('streams live sync_progress events, hydrates persisted run progress across restarts, and runs iterative multi-round deep audit with curation handoff', async () => {
+    const { workDir, peerDir } = await createTempBareAndWorkingRepo(tempRoot);
+    await mkdir(join(peerDir, 'src', 'adapters', 'storage'), { recursive: true });
+    await mkdir(join(peerDir, 'src', 'adapters', 'cache'), { recursive: true });
+    await writeFile(
+      join(peerDir, 'src', 'adapters', 'storage', 'client.ts'),
+      'export async function queryStorage() { return []; }\n',
+      'utf8',
+    );
+    await writeFile(
+      join(peerDir, 'src', 'adapters', 'storage', 'batch.ts'),
+      'export async function batchWrite() { return 0; }\n',
+      'utf8',
+    );
+    await writeFile(
+      join(peerDir, 'src', 'adapters', 'cache', 'client.ts'),
+      'export async function getCache() { return null; }\n',
+      'utf8',
+    );
+    await runGitInDir(peerDir, ['add', '.']);
+    await runGitInDir(peerDir, ['commit', '-m', 'feat(adapters): add initial storage and cache clients']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+
+    const project = store.createProject({
+      name: 'iterative-audit-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      aiRunner: 'agy',
+    });
+
+    const recordedEvents: MaintenancePushEvent[] = [];
+    const capturedRequests: Array<{
+      readonly runner: string;
+      readonly resumeSessionId?: string | null;
+      readonly prompt: string;
+    }> = [];
+
+    let callIndex = 0;
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      onEvent: (ev) => recordedEvents.push(ev),
+      runAiCli: async (req) => {
+        callIndex += 1;
+        capturedRequests.push({
+          runner: req.runner,
+          resumeSessionId: req.resumeSessionId,
+          prompt: req.prompt,
+        });
+
+        if (callIndex === 1) {
+          const lines = [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-round-1',
+              init: { model: 'gemini-pro' },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_update: { step_type: 'thought', state: 'ACTIVE' },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_update: {
+                step_type: 'tool',
+                state: 'ACTIVE',
+                tool_info: {
+                  name: 'read_file',
+                  parameters: { Path: join(workDir, 'src/adapters/storage/client.ts') },
+                },
+              },
+            }),
+            JSON.stringify({
+              event: 'step_update',
+              step_update: {
+                step_type: 'tool',
+                state: 'DONE',
+                duration_seconds: 1.4,
+                tool_info: {
+                  name: 'read_file',
+                  parameters: { Path: join(workDir, 'src/adapters/storage/client.ts') },
+                },
+              },
+            }),
+            JSON.stringify({
+              event: 'result',
+              conversation_id: 'conv-round-1',
+              result: {
+                response: JSON.stringify([
+                  {
+                    title: '存储客户端缺少只读查询超时保护',
+                    summary: 'queryStorage 未配置超时参数，慢查询会长期占满连接',
+                    category: 'bug',
+                    priority: 'P1',
+                    effort: 'S',
+                    files: ['src/adapters/storage/client.ts'],
+                    tags: ['timeout'],
+                  },
+                  {
+                    title: '缓存模块补充本地调试开关',
+                    summary: '可选调试项',
+                    category: 'chore',
+                    priority: 'P2',
+                    effort: 'S',
+                    files: ['src/adapters/cache/client.ts'],
+                    tags: ['debug'],
+                  },
+                ]),
+              },
+            }),
+          ];
+          for (const line of lines) {
+            req.onStdoutLine?.(line);
+          }
+          return { stdout: lines.join('\n'), stderr: '' };
+        }
+
+        if (callIndex === 2) {
+          const lines = [
+            JSON.stringify({
+              event: 'init',
+              conversation_id: 'conv-round-2',
+            }),
+            JSON.stringify({
+              event: 'result',
+              conversation_id: 'conv-round-2',
+              result: {
+                response: JSON.stringify([
+                  {
+                    title: '批量写入缺少幂等重试与部分失败回滚',
+                    summary: 'batchWrite 中途失败后会留下半写入脏数据',
+                    category: 'feature',
+                    priority: 'P1',
+                    effort: 'M',
+                    files: ['src/adapters/storage/batch.ts'],
+                    tags: ['idempotency', 'batch'],
+                  },
+                ]),
+              },
+            }),
+          ];
+          for (const line of lines) {
+            req.onStdoutLine?.(line);
+          }
+          return { stdout: lines.join('\n'), stderr: '' };
+        }
+
+        // Round 3 via codex (cross-runner continuation)
+        const codexLines = [
+          JSON.stringify({ type: 'thread.started', thread_id: 'thread-round-3' }),
+          JSON.stringify({
+            type: 'item.completed',
+            item: {
+              type: 'agent_message',
+              text: JSON.stringify([
+                {
+                  title: '缓存客户端补齐并发穿透防击穿锁',
+                  summary: '热 key 过期时并发请求同时回源',
+                  category: 'perf',
+                  priority: 'P1',
+                  effort: 'M',
+                  files: ['src/adapters/cache/client.ts'],
+                  tags: ['cache'],
+                },
+              ]),
+            },
+          }),
+        ];
+        for (const line of codexLines) {
+          req.onStdoutLine?.(line);
+        }
+        return { stdout: codexLines.join('\n'), stderr: '' };
+      },
+    });
+
+    // --- Round 1 ---
+    const trig1 = syncSvc.triggerSync(project.id, 'deep', {
+      auditLens: 'balanced',
+      focusOverride: '先排查存储与缓存基础健壮性',
+    });
+    expect(trig1.ok).toBe(true);
+    const run1 = await syncSvc.waitForSync(project.id);
+    expect(run1?.status).toBe('ok');
+    expect(run1?.roundNumber).toBe(1);
+    expect(run1?.itemsAdded).toBe(2);
+    expect(run1?.agentSessionId).toBe('conv-round-1');
+    expect(run1?.addedItemIds).toHaveLength(2);
+    expect(run1?.activityLog?.some((e) => e.summary.includes('读取 storage/client.ts'))).toBe(true);
+
+    // Live sync_progress events emitted during Round 1
+    const progressEvents = recordedEvents.filter((e) => e.kind === 'sync_progress');
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+    const finalR1Progress = progressEvents[progressEvents.length - 1]?.progress;
+    expect(finalR1Progress?.status).toBe('ok');
+    expect(finalR1Progress?.addedItemIds).toEqual(run1?.addedItemIds);
+
+    // Hydrate progress from a brand-new service instance backed by SQLite (simulating app restart)
+    const freshSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+    });
+    const hydrated = freshSvc.getSyncProgress(project.id);
+    expect(hydrated?.runId).toBe(run1?.id);
+    expect(hydrated?.roundNumber).toBe(1);
+    expect(hydrated?.agentSessionId).toBe('conv-round-1');
+    expect(hydrated?.addedItemIds).toEqual(run1?.addedItemIds);
+    expect(hydrated?.events.some((e) => e.summary.includes('读取 storage/client.ts'))).toBe(true);
+
+    // Verify standalone previous-round context builder formatting
+    const addedItemsR1 = store.getItemsByIds(run1?.addedItemIds ?? []);
+    expect(addedItemsR1).toHaveLength(2);
+    const storageItem = addedItemsR1.find((i) => i.title.includes('超时保护'));
+    const cacheItem = addedItemsR1.find((i) => i.title.includes('调试开关'));
+    expect(storageItem).toBeDefined();
+    expect(cacheItem).toBeDefined();
+
+    // User curates Round 1 findings: promotes storageItem to today, ignores cacheItem
+    store.patchItem({ id: storageItem!.id, status: 'today', todayDate: '2026-12-09' });
+    store.patchItem({ id: cacheItem!.id, status: 'ignored' });
+
+    const standaloneCtx = buildPreviousRoundContextBlock({
+      parentRun: run1!,
+      parentItems: store.getItemsByIds(run1!.addedItemIds ?? []),
+      resumedNativeSession: true,
+    });
+    expect(standaloneCtx).toContain('USER_PRIORITIZED_TODAY');
+    expect(standaloneCtx).toContain('USER_IGNORED');
+
+    // --- Round 2 (same runner agy -> native session resume + curation handoff) ---
+    const trig2 = syncSvc.triggerSync(project.id, 'deep', {
+      continueFromRunId: run1!.id,
+      auditLens: 'enhancements',
+      focusOverride: '顺着高优方向继续深挖批量写入与可靠性增强',
+    });
+    expect(trig2.ok).toBe(true);
+    const run2 = await syncSvc.waitForSync(project.id);
+    expect(run2?.status).toBe('ok');
+    expect(run2?.roundNumber).toBe(2);
+    expect(run2?.parentRunId).toBe(run1!.id);
+    expect(run2?.itemsAdded).toBe(1);
+    expect(run2?.agentSessionId).toBe('conv-round-2');
+
+    expect(capturedRequests[1]?.resumeSessionId).toBe('conv-round-1');
+    expect(capturedRequests[1]?.prompt).toContain('<previous_round_context>');
+    expect(capturedRequests[1]?.prompt).toContain('Native agent session resumed');
+    expect(capturedRequests[1]?.prompt).toContain('USER_PRIORITIZED_TODAY');
+    expect(capturedRequests[1]?.prompt).toContain('USER_IGNORED');
+    expect(capturedRequests[1]?.prompt).toContain('顺着高优方向继续深挖批量写入与可靠性增强');
+
+    // --- Round 3 (switch project runner to codex -> structured handoff WITHOUT unsafe cross-runner resume) ---
+    store.updateProject({ projectId: project.id, aiRunner: 'codex' });
+    const trig3 = syncSvc.triggerSync(project.id, 'deep', {
+      continueFromRunId: run2!.id,
+      auditLens: 'defects',
+      focusOverride: '换个视角排查缓存并发一致性问题',
+    });
+    expect(trig3.ok).toBe(true);
+    const run3 = await syncSvc.waitForSync(project.id);
+    expect(run3?.status).toBe('ok');
+    expect(run3?.roundNumber).toBe(3);
+    expect(run3?.parentRunId).toBe(run2!.id);
+    expect(run3?.itemsAdded).toBe(1);
+    expect(capturedRequests[2]?.runner).toBe('codex');
+    expect(capturedRequests[2]?.resumeSessionId).toBeNull();
+    expect(capturedRequests[2]?.prompt).toContain('<previous_round_context>');
+    expect(capturedRequests[2]?.prompt).toContain('Fresh read-only session');
+    expect(capturedRequests[2]?.prompt).toContain('批量写入缺少幂等重试与部分失败回滚');
+
+    await syncSvc.disposeAndDrain(1_000);
+    await freshSvc.disposeAndDrain(1_000);
   });
 });

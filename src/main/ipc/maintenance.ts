@@ -33,6 +33,7 @@ import {
   type MaintenanceProjectResult,
   type MaintenanceSnapshotResult,
   type MaintenanceStandupResult,
+  type MaintenanceSyncProgressResult,
   type MaintenanceSyncRunsResult,
   type MaintenanceTrackerType,
   type MaintenanceTriggerSyncResult,
@@ -670,6 +671,7 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       return sync.triggerSync(parsed.data.projectId, parsed.data.mode, {
         focusOverride: parsed.data.focusOverride,
         auditLens: parsed.data.auditLens,
+        continueFromRunId: parsed.data.continueFromRunId,
       });
     },
   );
@@ -710,6 +712,24 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       return {
         ok: true,
         runs: store.listSyncRuns(parsed.data.projectId, parsed.data.limit),
+      };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_GET_SYNC_PROGRESS,
+    async (_ev, rawProjectId: unknown): Promise<MaintenanceSyncProgressResult> => {
+      const sync = getSync();
+      if (!sync) {
+        return { ok: false, message: '维护看板同步服务尚未初始化' };
+      }
+      const parsed = MaintenanceIdSchema.safeParse(rawProjectId);
+      if (!parsed.success) {
+        return { ok: false, message: '项目 ID 无效' };
+      }
+      return {
+        ok: true,
+        progress: sync.getSyncProgress(parsed.data),
       };
     },
   );

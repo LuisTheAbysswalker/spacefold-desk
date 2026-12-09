@@ -1,6 +1,7 @@
 import { memo, type ReactElement } from 'react';
 import type {
   MaintenanceCategory,
+  MaintenanceSyncProgress,
   ProjectSummary,
 } from '../../../shared/maintenance-types';
 import { CosmicIcon, SpacefoldButton, SpacefoldProgressBar } from '../../components/ui';
@@ -28,6 +29,7 @@ export interface MaintenanceTopBarProps {
   readonly counts: BacklogFilterCounts;
   readonly syncing: boolean;
   readonly syncBusy: boolean;
+  readonly syncProgress: MaintenanceSyncProgress | null;
   readonly onSelectProject: (projectId: string) => void;
   readonly onSelectStatusFilter: (filter: BacklogStatusFilter) => void;
   readonly onSelectCategoryFilter: (category: MaintenanceCategory | null) => void;
@@ -35,6 +37,7 @@ export interface MaintenanceTopBarProps {
   readonly onTriggerSync: () => void;
   readonly onTriggerDeepSync: () => void;
   readonly onCancelSync: () => void;
+  readonly onOpenSyncProgress: () => void;
   readonly onOpenImportModal: () => void;
   readonly onOpenAddProjectModal: () => void;
   readonly onOpenSettingsModal: () => void;
@@ -49,6 +52,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
   counts,
   syncing,
   syncBusy,
+  syncProgress,
   onSelectProject,
   onSelectStatusFilter,
   onSelectCategoryFilter,
@@ -56,6 +60,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
   onTriggerSync,
   onTriggerDeepSync,
   onCancelSync,
+  onOpenSyncProgress,
   onOpenImportModal,
   onOpenAddProjectModal,
   onOpenSettingsModal,
@@ -138,18 +143,33 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
           ) : null}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap shrink-0 items-center gap-1.5">
           {selectedProject ? (
-            syncing ? (
-              <SpacefoldButton
-                variant="danger"
-                size="xs"
-                icon="closeX"
-                disabled={syncBusy}
-                onClick={onCancelSync}
-              >
-                取消同步
-              </SpacefoldButton>
+            syncing || syncProgress?.status === 'running' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenSyncProgress}
+                  title={syncProgress?.currentAction || '查看实时同步与 Agent 深挖处理进度'}
+                  className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-lg border border-sf-amber/35 bg-[var(--sf-amber-soft)] px-2.5 text-[11.5px] font-medium text-sf-amber transition-colors hover:border-sf-amber/60"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sf-amber sf-orb-pulse" />
+                  <span className="truncate">
+                    {syncProgress?.currentAction
+                      ? `进度 · ${syncProgress.currentAction}`
+                      : '查看审阅进度'}
+                  </span>
+                </button>
+                <SpacefoldButton
+                  variant="danger"
+                  size="xs"
+                  icon="closeX"
+                  disabled={syncBusy}
+                  onClick={onCancelSync}
+                >
+                  取消同步
+                </SpacefoldButton>
+              </>
             ) : (
               <>
                 <SpacefoldButton
@@ -172,6 +192,21 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
                 >
                   全仓深挖
                 </SpacefoldButton>
+                {syncProgress ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSyncProgress}
+                    title="查看最近一轮 Agent 处理日志与结果，并可基于本轮继续深挖"
+                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-2.5 text-[11.5px] font-medium text-sf-muted transition-colors hover:border-[var(--sf-border-strong)] hover:text-sf-text whitespace-nowrap"
+                  >
+                    <span>本轮进度</span>
+                    {syncProgress.stats.itemsAdded > 0 ? (
+                      <span className="rounded-full bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-sf-emerald sf-tabular">
+                        +{syncProgress.stats.itemsAdded}
+                      </span>
+                    ) : null}
+                  </button>
+                ) : null}
               </>
             )
           ) : null}

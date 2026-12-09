@@ -10,6 +10,7 @@ import {
   MaintenanceCategorySchema,
   MaintenanceCreateItemInputSchema,
   MaintenanceCreateProjectInputSchema,
+  MaintenanceDeepAuditLensSchema,
   MaintenanceEffortSchema,
   MaintenanceItemStatusSchema,
   MaintenancePatchItemInputSchema,
@@ -17,6 +18,7 @@ import {
   MaintenanceResolutionHintSchema,
   MaintenanceSourceKindSchema,
   MaintenanceStandupFormatSchema,
+  MaintenanceSyncActivityEventSchema,
   MaintenanceSyncModeSchema,
   MaintenanceSyncRunStatusSchema,
   MaintenanceSyncStatusSchema,
@@ -27,6 +29,7 @@ import {
   type MaintenanceCategory,
   type MaintenanceCreateItemInput,
   type MaintenanceCreateProjectInput,
+  type MaintenanceDeepAuditLens,
   type MaintenanceEffort,
   type MaintenanceItem,
   type MaintenanceItemStatus,
@@ -39,6 +42,7 @@ import {
   type MaintenanceSourceKind,
   type MaintenanceStandupFormat,
   type MaintenanceStandupInput,
+  type MaintenanceSyncActivityEvent,
   type MaintenanceSyncMode,
   type MaintenanceSyncRun,
   type MaintenanceSyncRunStatus,
@@ -173,6 +177,15 @@ const SyncRunRowSchema = z.object({
   error_message: z.string().nullable(),
   started_at: z.string(),
   finished_at: z.string().nullable(),
+  audit_lens: z.string().nullable().optional(),
+  focus_override: z.string().nullable().optional(),
+  parent_run_id: z.string().nullable().optional(),
+  round_number: z.number().int().nullable().optional(),
+  ai_runner: z.string().nullable().optional(),
+  ai_model: z.string().nullable().optional(),
+  agent_session_id: z.string().nullable().optional(),
+  added_item_ids_json: z.string().nullable().optional(),
+  activity_log_json: z.string().nullable().optional(),
 });
 
 const MaxOrderRowSchema = z.object({
@@ -244,6 +257,12 @@ export interface CreateSyncRunInput {
   readonly mode: MaintenanceSyncMode;
   readonly fromCommit: string | null;
   readonly startedAt?: string;
+  readonly auditLens?: MaintenanceDeepAuditLens | null;
+  readonly focusOverride?: string | null;
+  readonly parentRunId?: string | null;
+  readonly roundNumber?: number;
+  readonly aiRunner?: string | null;
+  readonly aiModel?: string | null;
 }
 
 export interface FinishSyncRunInput {
@@ -256,6 +275,9 @@ export interface FinishSyncRunInput {
   readonly conflictsFound: number;
   readonly warnings: readonly string[];
   readonly errorMessage: string | null;
+  readonly agentSessionId?: string | null;
+  readonly addedItemIds?: readonly string[];
+  readonly activityLog?: readonly MaintenanceSyncActivityEvent[];
 }
 
 export interface ProjectSyncStatePatch {
@@ -450,7 +472,27 @@ function rowToItem(row: z.infer<typeof ItemRowSchema>): MaintenanceItem {
   };
 }
 
+function parseActivityLogJson(raw: string | null | undefined): MaintenanceSyncActivityEvent[] {
+  if (!raw || raw.trim().length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: MaintenanceSyncActivityEvent[] = [];
+    for (const entry of parsed.slice(0, 100)) {
+      const check = MaintenanceSyncActivityEventSchema.safeParse(entry);
+      if (check.success) {
+        out.push(check.data);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function rowToSyncRun(row: z.infer<typeof SyncRunRowSchema>): MaintenanceSyncRun {
+  const lensCheck = row.audit_lens ? MaintenanceDeepAuditLensSchema.safeParse(row.audit_lens) : null;
+  const runnerCheck = row.ai_runner ? MaintenanceAiRunnerSchema.safeParse(row.ai_runner) : null;
   return {
     id: row.id,
     projectId: row.project_id,
@@ -466,6 +508,15 @@ function rowToSyncRun(row: z.infer<typeof SyncRunRowSchema>): MaintenanceSyncRun
     errorMessage: row.error_message,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    auditLens: lensCheck?.success ? lensCheck.data : null,
+    focusOverride: row.focus_override ?? null,
+    parentRunId: row.parent_run_id ?? null,
+    roundNumber: row.round_number && row.round_number >= 1 ? row.round_number : 1,
+    aiRunner: runnerCheck?.success ? runnerCheck.data : null,
+    aiModel: row.ai_model ?? null,
+    agentSessionId: row.agent_session_id ?? null,
+    addedItemIds: row.added_item_ids_json ? parseStringArrayJson(row.added_item_ids_json) : [],
+    activityLog: parseActivityLogJson(row.activity_log_json),
   };
 }
 
@@ -747,6 +798,29 @@ export class MaintenanceStore {
     );
     if (!hasDismissedAtHeadCol) {
       this.db.exec('ALTER TABLE maintenance_items ADD COLUMN dismissed_at_head TEXT');
+    }
+
+    const syncRunCols = this.db.prepare('PRAGMA table_info(maintenance_sync_runs)').all();
+    const existingSyncRunCols = new Set(
+      syncRunCols
+        .filter((col): col is { name: string } => typeof col === 'object' && col !== null && 'name' in col && typeof col.name === 'string')
+        .map((col) => col.name),
+    );
+    const syncRunMigrations: ReadonlyArray<readonly [string, string]> = [
+      ['audit_lens', 'TEXT'],
+      ['focus_override', 'TEXT'],
+      ['parent_run_id', 'TEXT'],
+      ['round_number', 'INTEGER NOT NULL DEFAULT 1'],
+      ['ai_runner', 'TEXT'],
+      ['ai_model', 'TEXT'],
+      ['agent_session_id', 'TEXT'],
+      ['added_item_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['activity_log_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ];
+    for (const [colName, colType] of syncRunMigrations) {
+      if (!existingSyncRunCols.has(colName)) {
+        this.db.exec(`ALTER TABLE maintenance_sync_runs ADD COLUMN ${colName} ${colType}`);
+      }
     }
 
     // Recover orphaned syncing/running rows and demote any duplicate in_progress rows before creating partial unique index
@@ -1993,15 +2067,30 @@ export class MaintenanceStore {
     this.assertOpen();
     const id = `run_${randomUUID().slice(0, 12)}`;
     const startedAt = input.startedAt ?? this.nowIso();
+    const roundNumber = Math.max(1, Math.floor(input.roundNumber ?? 1));
     this.db
       .prepare(`
         INSERT INTO maintenance_sync_runs (
           id, project_id, mode, status, from_commit, to_commit,
           commits_scanned, items_added, items_suspected_fixed, conflicts_found,
-          warnings_json, error_message, started_at, finished_at
-        ) VALUES (?, ?, ?, 'running', ?, NULL, 0, 0, 0, 0, '[]', NULL, ?, NULL)
+          warnings_json, error_message, started_at, finished_at,
+          audit_lens, focus_override, parent_run_id, round_number,
+          ai_runner, ai_model, agent_session_id, added_item_ids_json, activity_log_json
+        ) VALUES (?, ?, ?, 'running', ?, NULL, 0, 0, 0, 0, '[]', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, '[]', '[]')
       `)
-      .run(id, input.projectId, input.mode, input.fromCommit, startedAt);
+      .run(
+        id,
+        input.projectId,
+        input.mode,
+        input.fromCommit,
+        startedAt,
+        input.auditLens ?? null,
+        input.focusOverride ? input.focusOverride.slice(0, 2000) : null,
+        input.parentRunId ?? null,
+        roundNumber,
+        input.aiRunner ?? null,
+        input.aiModel ?? null,
+      );
 
     const row = this.db.prepare('SELECT * FROM maintenance_sync_runs WHERE id = ?').get(id);
     const parsed = SyncRunRowSchema.parse(row);
@@ -2015,6 +2104,8 @@ export class MaintenanceStore {
 
   private finishSyncRunInternal(input: FinishSyncRunInput): MaintenanceSyncRun | null {
     const finishedAt = this.nowIso();
+    const addedItemIdsJson = JSON.stringify((input.addedItemIds ?? []).slice(0, 50));
+    const activityLogJson = JSON.stringify((input.activityLog ?? []).slice(-80));
     this.db
       .prepare(`
         UPDATE maintenance_sync_runs
@@ -2026,7 +2117,10 @@ export class MaintenanceStore {
             conflicts_found = ?,
             warnings_json = ?,
             error_message = ?,
-            finished_at = ?
+            finished_at = ?,
+            agent_session_id = COALESCE(?, agent_session_id),
+            added_item_ids_json = ?,
+            activity_log_json = ?
         WHERE id = ?
       `)
       .run(
@@ -2039,6 +2133,9 @@ export class MaintenanceStore {
         JSON.stringify(input.warnings.slice(0, 50)),
         input.errorMessage ? input.errorMessage.slice(0, 1000) : null,
         finishedAt,
+        input.agentSessionId ?? null,
+        addedItemIdsJson,
+        activityLogJson,
         input.runId,
       );
 
@@ -2102,6 +2199,43 @@ export class MaintenanceStore {
       }
     }
     return runs;
+  }
+
+  getSyncRunById(runId: string): MaintenanceSyncRun | null {
+    this.assertOpen();
+    const row = this.db
+      .prepare('SELECT * FROM maintenance_sync_runs WHERE id = ?')
+      .get(runId);
+    if (!row) return null;
+    const parsed = SyncRunRowSchema.safeParse(row);
+    if (!parsed.success) {
+      warnInvalidDbRow('sync_run', parsed.error);
+      return null;
+    }
+    return rowToSyncRun(parsed.data);
+  }
+
+  getLatestSyncRun(projectId: string): MaintenanceSyncRun | null {
+    const runs = this.listSyncRuns(projectId, 1);
+    return runs[0] ?? null;
+  }
+
+  getItemsByIds(itemIds: readonly string[]): MaintenanceItem[] {
+    this.assertOpen();
+    const uniqueIds = Array.from(new Set(itemIds.map((id) => id.trim()).filter((id) => id.length > 0))).slice(0, 100);
+    if (uniqueIds.length === 0) return [];
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`SELECT * FROM maintenance_items WHERE id IN (${placeholders})`)
+      .all(...uniqueIds);
+    const parsed = this.parseItemRows(rows);
+    const byId = new Map(parsed.map((item) => [item.id, item]));
+    const ordered: MaintenanceItem[] = [];
+    for (const id of uniqueIds) {
+      const hit = byId.get(id);
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
   }
 
   hasSyncRunSince(projectId: string, sinceIso: string): boolean {

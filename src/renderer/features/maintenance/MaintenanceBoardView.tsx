@@ -26,6 +26,7 @@ import {
   MaintenanceImportModal,
   MaintenanceProjectModal,
 } from './MaintenanceModals';
+import { MaintenanceSyncProgressModal } from './MaintenanceSyncProgressModal';
 import { MaintenanceTodayPane } from './MaintenanceTodayPane';
 import { MaintenanceTopBar, type BacklogFilterCounts } from './MaintenanceTopBar';
 import {
@@ -108,6 +109,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   const [projectModalMode, setProjectModalMode] = useState<'create' | 'edit' | null>(null);
   const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
   const [deepAuditModalOpen, setDeepAuditModalOpen] = useState<boolean>(false);
+  const [progressModalOpen, setProgressModalOpen] = useState<boolean>(false);
   const [openImportAfterCreate, setOpenImportAfterCreate] = useState<boolean>(false);
   const [dismissedSyncErrorKey, setDismissedSyncErrorKey] = useState<string | null>(null);
 
@@ -118,6 +120,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
     refreshSnapshot,
     triggerSync,
     cancelSync,
+    loadSyncProgress,
     dismissErrorBanner,
     errorBanner,
     selectedProject,
@@ -287,6 +290,8 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
 
   const handleSelectProject = useCallback(
     (projectId: string): void => {
+      setProgressModalOpen(false);
+      setDeepAuditModalOpen(false);
       void selectProject(projectId);
     },
     [selectProject],
@@ -307,6 +312,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
     if (!selectedProjectRef.current) {
       return;
     }
+    setProgressModalOpen(false);
     setDeepAuditModalOpen(true);
   }, []);
 
@@ -340,9 +346,55 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           return false;
         }
       }
+      const started = await triggerSync(currentProject.id, 'deep', {
+        focusOverride: options.focusOverride,
+        auditLens: options.auditLens,
+      });
+      if (started) {
+        setProgressModalOpen(true);
+      }
+      return started;
+    },
+    [triggerSync, updateProject],
+  );
+
+  const handleOpenSyncProgress = useCallback((): void => {
+    const currentProject = selectedProjectRef.current;
+    if (currentProject) {
+      void loadSyncProgress(currentProject.id);
+    }
+    setDeepAuditModalOpen(false);
+    setProgressModalOpen(true);
+  }, [loadSyncProgress]);
+
+  const handleCloseSyncProgress = useCallback((): void => {
+    setProgressModalOpen(false);
+  }, []);
+
+  const handleContinueDeepAudit = useCallback(
+    async (options: {
+      readonly continueFromRunId: string;
+      readonly focusOverride: string | null;
+      readonly auditLens: MaintenanceDeepAuditLens;
+      readonly aiRunnerOverride: Exclude<MaintenanceAiRunner, 'none'> | null;
+    }): Promise<boolean> => {
+      const currentProject = selectedProjectRef.current;
+      if (!currentProject) {
+        return false;
+      }
+      if (options.aiRunnerOverride !== null) {
+        const updated = await updateProject({
+          projectId: currentProject.id,
+          aiRunner: options.aiRunnerOverride,
+        });
+        if (!updated) {
+          return false;
+        }
+      }
       return triggerSync(currentProject.id, 'deep', {
         focusOverride: options.focusOverride,
         auditLens: options.auditLens,
+        continueFromRunId: options.continueFromRunId,
       });
     },
     [triggerSync, updateProject],
@@ -408,6 +460,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         counts={filterCounts}
         syncing={store.isSelectedProjectSyncing}
         syncBusy={syncBusy}
+        syncProgress={store.selectedProjectSyncProgress}
         onSelectProject={handleSelectProject}
         onSelectStatusFilter={setStatusFilter}
         onSelectCategoryFilter={setCategoryFilter}
@@ -415,6 +468,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
         onTriggerSync={handleTriggerSync}
         onTriggerDeepSync={handleTriggerDeepSync}
         onCancelSync={handleCancelSync}
+        onOpenSyncProgress={handleOpenSyncProgress}
         onOpenImportModal={handleOpenImportModal}
         onOpenAddProjectModal={handleOpenAddProjectModal}
         onOpenSettingsModal={handleOpenSettingsModal}
@@ -610,6 +664,23 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           busy={syncBusy || store.busyKeys.has('project:save')}
           onSubmit={handleSubmitDeepAudit}
           onClose={handleCloseDeepAuditModal}
+        />
+      ) : null}
+
+      {/* Live Sync Progress & Iterative Continuation Modal */}
+      {progressModalOpen && selectedProject ? (
+        <MaintenanceSyncProgressModal
+          project={selectedProject}
+          progress={store.selectedProjectSyncProgress}
+          syncing={store.isSelectedProjectSyncing}
+          allProjectItems={projectItems}
+          todayDate={todayDate}
+          busyKeys={store.busyKeys}
+          onClose={handleCloseSyncProgress}
+          onCancelSync={handleCancelSync}
+          onAddToToday={store.addToToday}
+          onIgnoreItem={store.ignoreItem}
+          onContinueDeepAudit={handleContinueDeepAudit}
         />
       ) : null}
     </div>

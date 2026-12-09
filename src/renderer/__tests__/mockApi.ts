@@ -1012,6 +1012,7 @@ export function createMockDeskApi(
       })),
       cancelSync: vi.fn(async () => ({ ok: true as const })),
       listSyncRuns: vi.fn(async () => ({ ok: true as const, runs: [] })),
+      getSyncProgress: vi.fn(async () => ({ ok: true as const, progress: null })),
       getLinearKeyStatus: vi.fn(async () => ({
         ok: true as const,
         hasLinearApiKey: false,
