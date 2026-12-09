@@ -221,60 +221,59 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
     >
       {/* Sticky Today / History Header */}
       <div className="shrink-0 border-b border-[var(--sf-border-subtle)] px-5 py-3.5 space-y-2.5">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div
-              role="tablist"
-              aria-label="安排视图切换"
-              className="inline-flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={paneTab === 'today'}
-                onClick={() => setPaneTab('today')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                  paneTab === 'today'
-                    ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
-                    : 'border border-transparent text-sf-muted hover:text-sf-text'
-                }`}
-              >
-                <span>今日安排</span>
-                <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
-                  {doneCount}/{totalCount}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={paneTab === 'history'}
-                onClick={() => setPaneTab('history')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                  paneTab === 'history'
-                    ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
-                    : 'border border-transparent text-sf-muted hover:text-sf-text'
-                }`}
-              >
-                <span>历史安排</span>
-                {historyDays.length > 0 ? (
-                  <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
-                    {historyDays.length}天
-                  </span>
-                ) : null}
-              </button>
-            </div>
-            <p className="mt-1 text-[11.5px] text-sf-muted">
-              {paneTab === 'today'
-                ? formatLocalizedTodayHeading(todayDate)
-                : historyDays.length > 0
-                  ? `共 ${historyDays.length} 天记录 · 可对照技术标题直接润色早会口径`
-                  : '按日期归档每日排期与早会表达，方便后续复盘优化'}
-            </p>
-          </div>
+        <div
+          role="tablist"
+          aria-label="安排视图切换"
+          className="grid w-full grid-cols-2 items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={paneTab === 'today'}
+            onClick={() => setPaneTab('today')}
+            className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
+              paneTab === 'today'
+                ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
+                : 'border border-transparent text-sf-muted hover:text-sf-text'
+            }`}
+          >
+            <span>今日安排</span>
+            <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] leading-none text-sf-muted sf-tabular">
+              {doneCount}/{totalCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={paneTab === 'history'}
+            onClick={() => setPaneTab('history')}
+            className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
+              paneTab === 'history'
+                ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
+                : 'border border-transparent text-sf-muted hover:text-sf-text'
+            }`}
+          >
+            <span>历史安排</span>
+            {historyDays.length > 0 ? (
+              <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] leading-none text-sf-muted sf-tabular">
+                {historyDays.length}天
+              </span>
+            ) : null}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="min-w-0 truncate text-xs text-sf-muted">
+            {paneTab === 'today'
+              ? formatLocalizedTodayHeading(todayDate)
+              : historyDays.length > 0
+                ? `共 ${historyDays.length} 天归档记录`
+                : '暂无归档记录'}
+          </p>
 
           {/* Right Header Action: Standup Copy (today) or Multi-Day Audit Export (history) */}
           {paneTab === 'today' ? (
-            <div ref={presetMenuRef} className="relative flex shrink-0 items-center gap-1">
+            <div ref={presetMenuRef} className="relative ml-auto flex shrink-0 items-center gap-1">
               <SpacefoldButton
                 variant="primary"
                 size="xs"
@@ -337,7 +336,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
               ) : null}
             </div>
           ) : (
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex shrink-0 items-center gap-1">
               <SpacefoldButton
                 variant="secondary"
                 size="xs"
@@ -351,6 +350,12 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
             </div>
           )}
         </div>
+
+        {paneTab === 'history' && historyDays.length > 0 ? (
+          <p className="text-[11px] leading-snug text-sf-muted/85">
+            可对照技术标题润色早会口径，或一键导出复盘对照
+          </p>
+        ) : null}
 
         {paneTab === 'today' ? (
           <SpacefoldProgressBar
@@ -389,33 +394,35 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                   data-testid={`history-day-${day.date}`}
                   className="rounded-xl border border-[var(--sf-border)] bg-sf-elevated overflow-hidden"
                 >
-                  <div className="flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2">
                     <button
                       type="button"
                       aria-expanded={!isCollapsed}
                       onClick={() => handleToggleHistoryDay(day.date, defaultExpanded)}
-                      className="flex min-w-0 items-center gap-2 text-left"
+                      className="flex min-w-0 items-center gap-1.5 text-left"
                     >
                       <span className="text-xs font-semibold text-sf-text whitespace-nowrap">
                         {day.heading}
                       </span>
                       {day.isToday ? (
-                        <span className="rounded-md bg-sf-accent px-1.5 py-0.5 text-[10px] font-medium text-sf-on-accent">
+                        <span className="shrink-0 rounded-md bg-sf-accent px-1.5 py-0.5 text-[10px] font-medium text-sf-on-accent whitespace-nowrap">
                           今天
                         </span>
                       ) : (
-                        <span className="font-mono text-[10.5px] text-sf-muted">{day.date}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-sf-muted whitespace-nowrap">
+                          {day.date}
+                        </span>
                       )}
-                      <span className="rounded-full bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
+                      <span className="shrink-0 rounded-full bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular whitespace-nowrap">
                         {day.doneCount}/{day.totalCount}
                       </span>
                     </button>
 
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="ml-auto flex shrink-0 items-center gap-1">
                       <button
                         type="button"
                         onClick={() => handleToggleDayPreview(day.date)}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
                           previewOpen
                             ? 'bg-sf-accent-soft text-sf-text'
                             : 'text-sf-muted hover:bg-sf-elevated hover:text-sf-text'
@@ -431,7 +438,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                             `已复制 ${day.date} 早会文案（${day.totalCount} 项）`,
                           )
                         }
-                        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-elevated hover:text-sf-text"
+                        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-elevated hover:text-sf-text whitespace-nowrap"
                       >
                         复制早会
                       </button>
@@ -728,14 +735,14 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                 </div>
 
                 {/* Today card action strip */}
-                <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-[var(--sf-border-subtle)] pt-2">
-                  <div className="flex items-center gap-1">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-t border-[var(--sf-border-subtle)] pt-2">
+                  <div className="flex flex-wrap items-center gap-1">
                     {!isDone ? (
                       <button
                         type="button"
                         disabled={itemBusy}
                         onClick={() => void onToggleInProgress(item)}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
                           isInProgress
                             ? 'bg-[var(--sf-emerald-soft)] text-sf-emerald'
                             : 'text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
@@ -748,7 +755,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                       type="button"
                       disabled={itemBusy}
                       onClick={() => handleStartEditStandup(item)}
-                      className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                      className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text whitespace-nowrap"
                     >
                       改口径
                     </button>
@@ -756,14 +763,14 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                       type="button"
                       disabled={itemBusy}
                       onClick={() => onHandoffToAi(item)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text whitespace-nowrap"
                     >
                       <CosmicIcon glyph="antigravity" size={11} />
                       <span>交给 AI 开干</span>
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-0.5">
+                  <div className="ml-auto flex shrink-0 items-center gap-0.5">
                     {!isDone ? (
                       <>
                         <button
@@ -792,7 +799,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                       aria-label={`移回发现池：${item.title}`}
                       disabled={itemBusy}
                       onClick={() => void onReturnToBacklog(item)}
-                      className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-[10.5px] text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                      className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-[10.5px] text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text whitespace-nowrap"
                     >
                       退回
                     </button>
@@ -900,7 +907,7 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
       {/* Gentle Collapsible Carryover Bar */}
       {carryoverItems.length > 0 ? (
         <div className="shrink-0 border-t border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               aria-expanded={carryoverExpanded}
@@ -911,11 +918,11 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
               <span className="truncate">
                 昨日及之前未完成（{carryoverItems.length} 项）
               </span>
-              <span className="text-[10.5px] text-sf-muted">
+              <span className="shrink-0 text-[10.5px] text-sf-muted whitespace-nowrap">
                 {carryoverExpanded ? '收起' : '展开'}
               </span>
             </button>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <SpacefoldButton
                 variant="secondary"
                 size="xs"
