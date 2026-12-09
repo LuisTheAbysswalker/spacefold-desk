@@ -543,6 +543,22 @@ export function useMaintenanceStore({
     [patchItemOptimistic],
   );
 
+  const updateItemStandupLine = useCallback(
+    async (item: MaintenanceItem, standupLine: string): Promise<boolean> => {
+      const trimmed = standupLine.trim();
+      const nextStandupLine = trimmed.length > 0 ? trimmed : item.title;
+      if (nextStandupLine === item.standupLine) {
+        return true;
+      }
+      return patchItemOptimistic(
+        item,
+        { standupLine: nextStandupLine },
+        { successToast: '已更新早会口径', errorFallback: '更新早会口径失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
   const deleteItem = useCallback(
     async (item: MaintenanceItem): Promise<boolean> => {
       const lockKey = `item:${item.id}`;
@@ -823,14 +839,46 @@ export function useMaintenanceStore({
     [acquireLock, api, releaseLock, resolveEffectiveProjectId],
   );
 
+  const copyPlainText = useCallback(
+    async (text: string, successMessage: string): Promise<boolean> => {
+      try {
+        const copyRes = await api.copyToClipboard(text);
+        if (!mountedRef.current) {
+          return false;
+        }
+        if (copyRes.ok) {
+          onNotifyRef.current(successMessage, 'emerald');
+          return true;
+        }
+        onNotifyRef.current(copyRes.message || '复制到剪贴板失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '复制到剪贴板失败'), 'crimson');
+        }
+        return false;
+      }
+    },
+    [api],
+  );
+
   const triggerSync = useCallback(
-    async (projectId: string, mode: MaintenanceSyncMode = 'incremental'): Promise<boolean> => {
+    async (
+      projectId: string,
+      mode: MaintenanceSyncMode = 'incremental',
+      options?: { readonly focusOverride?: string | null },
+    ): Promise<boolean> => {
       const lockKey = `sync:${projectId}`;
       if (!acquireLock(lockKey)) {
         return false;
       }
       try {
-        const res = await api.maintenance.triggerSync({ projectId, mode });
+        const cleanedFocus = options?.focusOverride?.trim() ?? '';
+        const res = await api.maintenance.triggerSync({
+          projectId,
+          mode,
+          ...(cleanedFocus.length > 0 ? { focusOverride: cleanedFocus } : {}),
+        });
         if (!mountedRef.current) {
           return res.ok;
         }
@@ -1296,11 +1344,13 @@ export function useMaintenanceStore({
     ignoreItem,
     confirmSuspectedFixed,
     updateItemNotes,
+    updateItemStandupLine,
     deleteItem,
     reorderToday,
     handleCarryover,
     createQuickItem,
     copyStandup,
+    copyPlainText,
     triggerSync,
     cancelSync,
     createProject,

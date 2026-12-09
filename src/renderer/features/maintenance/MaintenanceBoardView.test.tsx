@@ -865,7 +865,7 @@ describe('MaintenanceBoardView', () => {
     });
   });
 
-  it('triggers deep audit directly from the top bar when AI runner is configured, and opens Sync Settings when aiRunner is none', async () => {
+  it('opens deep audit direction modal from top bar when AI runner is configured, forwards focusOverride, and opens Sync Settings when aiRunner is none', async () => {
     const harness = createMockDeskApi();
     const onNotify = vi.fn();
     const twoProjects = [SAMPLE_PROJECT_ALPHA, SAMPLE_PROJECT_BETA];
@@ -877,6 +877,13 @@ describe('MaintenanceBoardView', () => {
       ok: true,
       started: true,
       message: '已启动深度代码审阅同步',
+    });
+    vi.mocked(harness.api.maintenance.updateProject).mockResolvedValue({
+      ok: true,
+      project: {
+        ...SAMPLE_PROJECT_ALPHA,
+        reviewFocus: '重点审阅维度：安全与权限越权\n排查数据库连接池边界',
+      },
     });
 
     render(
@@ -890,12 +897,27 @@ describe('MaintenanceBoardView', () => {
 
     await screen.findByText('acme-api');
 
-    // SAMPLE_PROJECT_ALPHA has aiRunner: 'agy' -> clicking top-bar 全仓深挖 invokes mode: 'deep'
+    // SAMPLE_PROJECT_ALPHA has aiRunner: 'agy' -> clicking top-bar 全仓深挖 opens direction modal
     fireEvent.click(screen.getByRole('button', { name: '全仓深挖' }));
+    const deepDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(deepDialog).getByRole('button', { name: '安全与权限越权' }));
+    fireEvent.change(within(deepDialog).getByLabelText('本次深挖方向 / 指定模块或目录（可选）'), {
+      target: { value: '排查数据库连接池边界' },
+    });
+    fireEvent.click(within(deepDialog).getByRole('checkbox'));
+    fireEvent.click(within(deepDialog).getByRole('button', { name: '开始深挖' }));
+
     await waitFor(() => {
+      expect(harness.api.maintenance.updateProject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: 'proj-alpha',
+          reviewFocus: '重点审阅维度：安全与权限越权\n排查数据库连接池边界',
+        }),
+      );
       expect(harness.api.maintenance.triggerSync).toHaveBeenCalledWith({
         projectId: 'proj-alpha',
         mode: 'deep',
+        focusOverride: '重点审阅维度：安全与权限越权\n排查数据库连接池边界',
       });
     });
 
@@ -922,5 +944,93 @@ describe('MaintenanceBoardView', () => {
       'amber',
     );
     expect(await screen.findByRole('dialog')).toBeTruthy();
+  });
+
+  it('displays historical daily schedules, supports inline standupLine refinement, previews day standup, and exports multi-day audit markdown', async () => {
+    const harness = createMockDeskApi();
+    const onNotify = vi.fn();
+
+    const yesterdayDone = makeItem({
+      id: 'item-yest-1',
+      title: 'Fix O(N^2) regex backtracking in parser.ts',
+      standupLine: 'Fix O(N^2) regex backtracking in parser.ts',
+      status: 'done',
+      priority: 'P0',
+      todayDate: '2026-12-08',
+      completedAt: '2026-12-08T10:00:00.000Z',
+    });
+    const todayPlanned = makeItem({
+      id: 'item-today-1',
+      title: 'Add index usage metrics endpoint',
+      standupLine: '上线索引命中率诊断能力，方便清理冗余索引',
+      status: 'today',
+      priority: 'P1',
+      todayDate: '2026-12-09',
+    });
+
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...makeSnapshot({
+        todayDate: '2026-12-09',
+        items: [todayPlanned, yesterdayDone],
+        todayItems: [todayPlanned],
+      }),
+    });
+    vi.mocked(harness.api.maintenance.patchItem).mockResolvedValue({
+      ok: true,
+      item: {
+        ...yesterdayDone,
+        standupLine: '消除大文档解析卡顿风险，保障网关稳定响应',
+      },
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await screen.findByText('acme-api');
+
+    // Switch right pane to 历史安排
+    fireEvent.click(screen.getByRole('tab', { name: /历史安排/ }));
+    const todaySection = await screen.findByTestId('history-day-2026-12-09');
+    const yestSection = screen.getByTestId('history-day-2026-12-08');
+
+    // Customized standupLine shows both standup text and original tech title
+    expect(within(todaySection).getByText('上线索引命中率诊断能力，方便清理冗余索引')).toBeTruthy();
+    expect(within(todaySection).getByText('技术原标题：Add index usage metrics endpoint')).toBeTruthy();
+
+    // Unrefined item in yesterday's schedule can be refined inline
+    fireEvent.click(within(yestSection).getByRole('button', { name: '润色口径' }));
+    const input = within(yestSection).getByLabelText(
+      '编辑早会口径：Fix O(N^2) regex backtracking in parser.ts',
+    );
+    fireEvent.change(input, { target: { value: '消除大文档解析卡顿风险，保障网关稳定响应' } });
+    fireEvent.click(within(yestSection).getByRole('button', { name: '保存口径' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith({
+        id: 'item-yest-1',
+        standupLine: '消除大文档解析卡顿风险，保障网关稳定响应',
+      });
+    });
+
+    // Preview yesterday's standup inline
+    fireEvent.click(within(yestSection).getByRole('button', { name: '早会预览' }));
+    expect(
+      within(yestSection).getByText(/2026-12-08 安排（1\/1 已完成）/),
+    ).toBeTruthy();
+
+    // Export multi-day audit comparison markdown to clipboard
+    fireEvent.click(screen.getByRole('button', { name: '导出复盘对照' }));
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('历史安排与早会口径复盘'),
+      );
+    });
   });
 });

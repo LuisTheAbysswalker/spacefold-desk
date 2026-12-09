@@ -667,7 +667,9 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
           message: parsed.error.issues[0]?.message ?? '同步参数无效',
         };
       }
-      return sync.triggerSync(parsed.data.projectId, parsed.data.mode);
+      return sync.triggerSync(parsed.data.projectId, parsed.data.mode, {
+        focusOverride: parsed.data.focusOverride,
+      });
     },
   );
 

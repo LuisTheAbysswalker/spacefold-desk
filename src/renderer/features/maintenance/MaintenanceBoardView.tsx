@@ -19,7 +19,11 @@ import {
   type StatusTone,
 } from '../../components/ui';
 import { MaintenanceBacklogPane } from './MaintenanceBacklogPane';
-import { MaintenanceImportModal, MaintenanceProjectModal } from './MaintenanceModals';
+import {
+  MaintenanceDeepAuditModal,
+  MaintenanceImportModal,
+  MaintenanceProjectModal,
+} from './MaintenanceModals';
 import { MaintenanceTodayPane } from './MaintenanceTodayPane';
 import { MaintenanceTopBar, type BacklogFilterCounts } from './MaintenanceTopBar';
 import {
@@ -101,11 +105,13 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [projectModalMode, setProjectModalMode] = useState<'create' | 'edit' | null>(null);
   const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
+  const [deepAuditModalOpen, setDeepAuditModalOpen] = useState<boolean>(false);
   const [openImportAfterCreate, setOpenImportAfterCreate] = useState<boolean>(false);
   const [dismissedSyncErrorKey, setDismissedSyncErrorKey] = useState<string | null>(null);
 
   const {
     createProject,
+    updateProject,
     selectProject,
     refreshSnapshot,
     triggerSync,
@@ -309,8 +315,37 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       );
       return;
     }
-    void triggerSync(currentProject.id, 'deep');
-  }, [onNotify, triggerSync]);
+    setDeepAuditModalOpen(true);
+  }, [onNotify]);
+
+  const handleCloseDeepAuditModal = useCallback((): void => {
+    setDeepAuditModalOpen(false);
+  }, []);
+
+  const handleSubmitDeepAudit = useCallback(
+    async (options: {
+      readonly focusOverride: string | null;
+      readonly saveAsProjectFocus: boolean;
+    }): Promise<boolean> => {
+      const currentProject = selectedProjectRef.current;
+      if (!currentProject) {
+        return false;
+      }
+      if (options.saveAsProjectFocus && options.focusOverride) {
+        const updated = await updateProject({
+          projectId: currentProject.id,
+          reviewFocus: options.focusOverride,
+        });
+        if (!updated) {
+          return false;
+        }
+      }
+      return triggerSync(currentProject.id, 'deep', {
+        focusOverride: options.focusOverride,
+      });
+    },
+    [triggerSync, updateProject],
+  );
 
   const handleCancelSync = useCallback((): void => {
     const currentProject = selectedProjectRef.current;
@@ -507,8 +542,10 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
 
           <MaintenanceTodayPane
             projectId={selectedProject.id}
+            projectName={selectedProject.name}
             todayDate={todayDate}
             todayItems={projectTodayItems}
+            allProjectItems={projectItems}
             carryoverItems={projectCarryoverItems}
             busyKeys={store.busyKeys}
             onToggleDone={store.toggleTodayDone}
@@ -518,6 +555,8 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
             onCarryover={store.handleCarryover}
             onCreateQuickItem={store.createQuickItem}
             onCopyStandup={store.copyStandup}
+            onCopyPlainText={store.copyPlainText}
+            onUpdateStandupLine={store.updateItemStandupLine}
             onHandoffToAi={handleHandoffItemToAi}
           />
         </div>
@@ -560,6 +599,16 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           onImportJsonFile={store.importJsonFile}
           onImportJsonText={store.importJsonText}
           onClose={handleCloseImportModal}
+        />
+      ) : null}
+
+      {/* Deep Audit Direction Modal */}
+      {deepAuditModalOpen && selectedProject ? (
+        <MaintenanceDeepAuditModal
+          project={selectedProject}
+          busy={syncBusy || store.busyKeys.has('project:save')}
+          onSubmit={handleSubmitDeepAudit}
+          onClose={handleCloseDeepAuditModal}
         />
       ) : null}
     </div>

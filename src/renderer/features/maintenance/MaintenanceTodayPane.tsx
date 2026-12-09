@@ -27,14 +27,19 @@ import {
   CATEGORY_TONE_MAP,
   MAINTENANCE_CATEGORIES,
   STANDUP_PRESETS,
+  formatDayStandupText,
   formatLocalizedTodayHeading,
+  formatMultiDayStandupAuditMarkdown,
+  groupScheduleHistoryByDate,
   sortTodayItemsForDisplay,
 } from './maintenance-ui-utils';
 
 export interface MaintenanceTodayPaneProps {
   readonly projectId: string;
+  readonly projectName?: string | null;
   readonly todayDate: string;
   readonly todayItems: readonly MaintenanceItem[];
+  readonly allProjectItems: readonly MaintenanceItem[];
   readonly carryoverItems: readonly MaintenanceItem[];
   readonly busyKeys: ReadonlySet<string>;
   readonly onToggleDone: (item: MaintenanceItem) => Promise<boolean>;
@@ -47,13 +52,19 @@ export interface MaintenanceTodayPaneProps {
   ) => Promise<boolean>;
   readonly onCreateQuickItem: (input: MaintenanceCreateItemInput) => Promise<MaintenanceItem | null>;
   readonly onCopyStandup: (format: MaintenanceStandupFormat) => Promise<boolean>;
+  readonly onCopyPlainText: (text: string, successMessage: string) => Promise<boolean>;
+  readonly onUpdateStandupLine: (item: MaintenanceItem, standupLine: string) => Promise<boolean>;
   readonly onHandoffToAi: (item: MaintenanceItem) => void;
 }
 
+type TodayPaneTab = 'today' | 'history';
+
 export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   projectId,
+  projectName,
   todayDate,
   todayItems,
+  allProjectItems,
   carryoverItems,
   busyKeys,
   onToggleDone,
@@ -63,8 +74,11 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   onCarryover,
   onCreateQuickItem,
   onCopyStandup,
+  onCopyPlainText,
+  onUpdateStandupLine,
   onHandoffToAi,
 }: MaintenanceTodayPaneProps): ReactElement {
+  const [paneTab, setPaneTab] = useState<TodayPaneTab>('today');
   const [standupFormat, setStandupFormat] = useState<MaintenanceStandupFormat>('compact');
   const [presetMenuOpen, setPresetMenuOpen] = useState<boolean>(false);
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
@@ -72,6 +86,10 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   const [quickPriority, setQuickPriority] = useState<MaintenancePriority>('P1');
   const [quickCategory, setQuickCategory] = useState<MaintenanceCategory>('feature');
   const [carryoverExpanded, setCarryoverExpanded] = useState<boolean>(false);
+  const [editingStandupItemId, setEditingStandupItemId] = useState<string | null>(null);
+  const [standupDraft, setStandupDraft] = useState<string>('');
+  const [collapsedHistoryDates, setCollapsedHistoryDates] = useState<Record<string, boolean>>({});
+  const [previewStandupDates, setPreviewStandupDates] = useState<Record<string, boolean>>({});
 
   const presetMenuRef = useRef<HTMLDivElement | null>(null);
   const closePresetMenu = useCallback((): void => {
@@ -85,6 +103,10 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
   });
 
   const sortedItems = useMemo(() => sortTodayItemsForDisplay(todayItems), [todayItems]);
+  const historyDays = useMemo(
+    () => groupScheduleHistoryByDate(allProjectItems, todayDate),
+    [allProjectItems, todayDate],
+  );
   const activeItems = useMemo(
     () => sortedItems.filter((item) => item.status !== 'done'),
     [sortedItems],
@@ -151,99 +173,404 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
     [onCopyStandup],
   );
 
+  const handleStartEditStandup = useCallback((item: MaintenanceItem): void => {
+    setEditingStandupItemId(item.id);
+    setStandupDraft(item.standupLine.trim() || item.title);
+  }, []);
+
+  const handleCancelEditStandup = useCallback((): void => {
+    setEditingStandupItemId(null);
+    setStandupDraft('');
+  }, []);
+
+  const handleSaveStandupLine = useCallback(
+    async (item: MaintenanceItem): Promise<void> => {
+      const ok = await onUpdateStandupLine(item, standupDraft);
+      if (ok) {
+        setEditingStandupItemId(null);
+        setStandupDraft('');
+      }
+    },
+    [onUpdateStandupLine, standupDraft],
+  );
+
+  const handleToggleHistoryDay = useCallback((date: string, defaultExpanded: boolean): void => {
+    setCollapsedHistoryDates((prev) => {
+      const currentCollapsed = prev[date] ?? !defaultExpanded;
+      return { ...prev, [date]: !currentCollapsed };
+    });
+  }, []);
+
+  const handleToggleDayPreview = useCallback((date: string): void => {
+    setPreviewStandupDates((prev) => ({ ...prev, [date]: !prev[date] }));
+  }, []);
+
+  const handleExportHistoryAudit = useCallback((): void => {
+    if (historyDays.length === 0) return;
+    const md = formatMultiDayStandupAuditMarkdown(historyDays, projectName);
+    void onCopyPlainText(
+      md,
+      `已复制近 ${Math.min(14, historyDays.length)} 天历史安排与早会口径对照，可直接用于复盘优化`,
+    );
+  }, [historyDays, onCopyPlainText, projectName]);
+
   return (
     <aside
       aria-label="今日安排 Today"
       className="flex min-w-[330px] max-w-[540px] flex-[38] flex-col overflow-hidden bg-sf-surface"
     >
-      {/* Sticky Today Header */}
+      {/* Sticky Today / History Header */}
       <div className="shrink-0 border-b border-[var(--sf-border-subtle)] px-5 py-3.5 space-y-2.5">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-[13px] font-semibold tracking-tight text-sf-text">今日安排</h2>
-              <span className="rounded-full bg-sf-recessed px-2 py-0.5 text-[10.5px] font-medium text-sf-muted sf-tabular">
-                {doneCount}/{totalCount}
-              </span>
+            <div
+              role="tablist"
+              aria-label="安排视图切换"
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={paneTab === 'today'}
+                onClick={() => setPaneTab('today')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                  paneTab === 'today'
+                    ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
+                    : 'border border-transparent text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                <span>今日安排</span>
+                <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
+                  {doneCount}/{totalCount}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={paneTab === 'history'}
+                onClick={() => setPaneTab('history')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                  paneTab === 'history'
+                    ? 'border border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-sm'
+                    : 'border border-transparent text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                <span>历史安排</span>
+                {historyDays.length > 0 ? (
+                  <span className="rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
+                    {historyDays.length}天
+                  </span>
+                ) : null}
+              </button>
             </div>
-            <p className="mt-0.5 text-[11.5px] text-sf-muted">
-              {formatLocalizedTodayHeading(todayDate)}
+            <p className="mt-1 text-[11.5px] text-sf-muted">
+              {paneTab === 'today'
+                ? formatLocalizedTodayHeading(todayDate)
+                : historyDays.length > 0
+                  ? `共 ${historyDays.length} 天记录 · 可对照技术标题直接润色早会口径`
+                  : '按日期归档每日排期与早会表达，方便后续复盘优化'}
             </p>
           </div>
 
-          {/* One-click Standup Copy + Preset selector */}
-          <div ref={presetMenuRef} className="relative flex shrink-0 items-center gap-1">
-            <SpacefoldButton
-              variant="primary"
-              size="xs"
-              icon="clipboard"
-              loading={copyingStandup}
-              title={`当前格式：${activePreset.label}`}
-              onClick={() => void onCopyStandup(standupFormat)}
-            >
-              一键复制早会
-            </SpacefoldButton>
-            <button
-              type="button"
-              aria-label="选择早会文案格式"
-              aria-expanded={presetMenuOpen}
-              aria-haspopup="menu"
-              title={`切换早会预设（当前：${activePreset.label}）`}
-              onClick={() => setPresetMenuOpen((prev) => !prev)}
-              className="inline-flex h-7 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-1.5 text-[11px] text-sf-muted transition-colors hover:border-[var(--sf-border-strong)] hover:text-sf-text"
-            >
-              <CosmicIcon glyph="constellationMore" size={14} />
-            </button>
-
-            {presetMenuOpen ? (
-              <div
-                role="menu"
-                aria-label="早会文案预设"
-                className="sf-popover absolute right-0 top-full z-30 mt-1.5 w-60 rounded-xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+          {/* Right Header Action: Standup Copy (today) or Multi-Day Audit Export (history) */}
+          {paneTab === 'today' ? (
+            <div ref={presetMenuRef} className="relative flex shrink-0 items-center gap-1">
+              <SpacefoldButton
+                variant="primary"
+                size="xs"
+                icon="clipboard"
+                loading={copyingStandup}
+                title={`当前格式：${activePreset.label}`}
+                onClick={() => void onCopyStandup(standupFormat)}
               >
-                <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
-                  早会预设格式（点选即复制）
-                </p>
-                {STANDUP_PRESETS.map((preset) => {
-                  const selected = preset.id === standupFormat;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      onClick={() => handleSelectPresetAndCopy(preset.id)}
-                      className={`flex w-full flex-col items-start rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        selected
-                          ? 'bg-sf-accent-soft text-sf-text'
-                          : 'text-sf-text/85 hover:bg-sf-recessed'
-                      }`}
-                    >
-                      <div className="flex w-full items-center justify-between gap-2">
-                        <span className="text-xs font-medium">{preset.label}</span>
-                        {selected ? (
-                          <CosmicIcon glyph="checkMark" size={13} className="text-sf-emerald" />
-                        ) : null}
-                      </div>
-                      <span className="mt-0.5 text-[10.5px] leading-snug text-sf-muted">
-                        {preset.desc}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
+                一键复制早会
+              </SpacefoldButton>
+              <button
+                type="button"
+                aria-label="选择早会文案格式"
+                aria-expanded={presetMenuOpen}
+                aria-haspopup="menu"
+                title={`切换早会预设（当前：${activePreset.label}）`}
+                onClick={() => setPresetMenuOpen((prev) => !prev)}
+                className="inline-flex h-7 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated px-1.5 text-[11px] text-sf-muted transition-colors hover:border-[var(--sf-border-strong)] hover:text-sf-text"
+              >
+                <CosmicIcon glyph="constellationMore" size={14} />
+              </button>
+
+              {presetMenuOpen ? (
+                <div
+                  role="menu"
+                  aria-label="早会文案预设"
+                  className="sf-popover absolute right-0 top-full z-30 mt-1.5 w-60 rounded-xl border border-[var(--sf-border-strong)] p-1.5 shadow-sf-glass"
+                >
+                  <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                    早会预设格式（点选即复制）
+                  </p>
+                  {STANDUP_PRESETS.map((preset) => {
+                    const selected = preset.id === standupFormat;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        onClick={() => handleSelectPresetAndCopy(preset.id)}
+                        className={`flex w-full flex-col items-start rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          selected
+                            ? 'bg-sf-accent-soft text-sf-text'
+                            : 'text-sf-text/85 hover:bg-sf-recessed'
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="text-xs font-medium">{preset.label}</span>
+                          {selected ? (
+                            <CosmicIcon glyph="checkMark" size={13} className="text-sf-emerald" />
+                          ) : null}
+                        </div>
+                        <span className="mt-0.5 text-[10.5px] leading-snug text-sf-muted">
+                          {preset.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex shrink-0 items-center gap-1">
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="clipboard"
+                disabled={historyDays.length === 0}
+                title="复制近 14 天「早会口径 vs 技术标题」对照 Markdown，便于复盘和改写表达"
+                onClick={handleExportHistoryAudit}
+              >
+                导出复盘对照
+              </SpacefoldButton>
+            </div>
+          )}
         </div>
 
-        <SpacefoldProgressBar
-          value={progressValue}
-          tone={totalCount > 0 && doneCount === totalCount ? 'emerald' : 'neutral'}
-        />
+        {paneTab === 'today' ? (
+          <SpacefoldProgressBar
+            value={progressValue}
+            tone={totalCount > 0 && doneCount === totalCount ? 'emerald' : 'neutral'}
+          />
+        ) : null}
       </div>
 
-      {/* Today Cards Scroll Region */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5">
+      {paneTab === 'history' ? (
+        <div
+          aria-label="历史安排时间线"
+          className="flex-1 overflow-y-auto px-4 py-3 space-y-3"
+        >
+          {historyDays.length === 0 ? (
+            <div className="py-8">
+              <EmptyErrorState
+                kind="empty"
+                variant="bare"
+                size="sm"
+                glyph="checkMark"
+                title="暂无历史安排记录"
+                description="把任务加入「今日安排」或标记完成后，系统会自动按日期归档每日安排与早会口径，方便回头对比和润色表达。"
+              />
+            </div>
+          ) : (
+            historyDays.map((day, dayIndex) => {
+              const defaultExpanded = dayIndex < 3;
+              const isCollapsed = collapsedHistoryDates[day.date] ?? !defaultExpanded;
+              const previewOpen = Boolean(previewStandupDates[day.date]);
+              const dayStandupText = previewOpen ? formatDayStandupText(day, standupFormat) : '';
+
+              return (
+                <section
+                  key={day.date}
+                  data-testid={`history-day-${day.date}`}
+                  className="rounded-xl border border-[var(--sf-border)] bg-sf-elevated overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2">
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      onClick={() => handleToggleHistoryDay(day.date, defaultExpanded)}
+                      className="flex min-w-0 items-center gap-2 text-left"
+                    >
+                      <span className="text-xs font-semibold text-sf-text whitespace-nowrap">
+                        {day.heading}
+                      </span>
+                      {day.isToday ? (
+                        <span className="rounded-md bg-sf-accent px-1.5 py-0.5 text-[10px] font-medium text-sf-on-accent">
+                          今天
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10.5px] text-sf-muted">{day.date}</span>
+                      )}
+                      <span className="rounded-full bg-sf-elevated px-1.5 py-0.5 text-[10px] text-sf-muted sf-tabular">
+                        {day.doneCount}/{day.totalCount}
+                      </span>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDayPreview(day.date)}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          previewOpen
+                            ? 'bg-sf-accent-soft text-sf-text'
+                            : 'text-sf-muted hover:bg-sf-elevated hover:text-sf-text'
+                        }`}
+                      >
+                        {previewOpen ? '收起早会' : '早会预览'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onCopyPlainText(
+                            formatDayStandupText(day, standupFormat),
+                            `已复制 ${day.date} 早会文案（${day.totalCount} 项）`,
+                          )
+                        }
+                        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-elevated hover:text-sf-text"
+                      >
+                        复制早会
+                      </button>
+                    </div>
+                  </div>
+
+                  {previewOpen ? (
+                    <div className="border-b border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2.5">
+                      <pre className="whitespace-pre-wrap break-words font-sans text-[11.5px] leading-relaxed text-sf-text/90">
+                        {dayStandupText}
+                      </pre>
+                    </div>
+                  ) : null}
+
+                  {!isCollapsed ? (
+                    <ul className="divide-y divide-[var(--sf-border-subtle)]">
+                      {day.items.map((item) => {
+                        const standup = item.standupLine.trim() || item.title;
+                        const isCustomized = standup !== item.title.trim();
+                        const isEditing = editingStandupItemId === item.id;
+                        const itemBusy = busyKeys.has(`item:${item.id}`);
+                        const statusLabel =
+                          item.status === 'done'
+                            ? '已完成'
+                            : item.status === 'in_progress'
+                              ? '进行中'
+                              : '计划中';
+
+                        return (
+                          <li key={item.id} className="px-3 py-2.5 space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      item.status === 'done'
+                                        ? 'bg-sf-emerald'
+                                        : item.status === 'in_progress'
+                                          ? 'bg-sf-amber'
+                                          : 'bg-sf-muted/50'
+                                    }`}
+                                  />
+                                  <span className="font-mono text-[10px] font-semibold text-sf-muted">
+                                    {item.priority}
+                                  </span>
+                                  <span className="text-[10.5px] text-sf-muted">{statusLabel}</span>
+                                  {!isCustomized ? (
+                                    <span className="rounded bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+                                      沿用技术标题
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] text-sf-emerald">
+                                      已润色早会口径
+                                    </span>
+                                  )}
+                                </div>
+
+                                {isEditing ? (
+                                  <div className="space-y-1.5 pt-0.5">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      aria-label={`编辑早会口径：${item.title}`}
+                                      value={standupDraft}
+                                      disabled={itemBusy}
+                                      onChange={(e) => setStandupDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                          e.preventDefault();
+                                          void handleSaveStandupLine(item);
+                                        } else if (
+                                          e.key === 'Escape' &&
+                                          !e.nativeEvent.isComposing
+                                        ) {
+                                          e.preventDefault();
+                                          handleCancelEditStandup();
+                                        }
+                                      }}
+                                      placeholder="改成更适合早会口头同步、突出业务/结果的表达…"
+                                      className="sf-input h-7 w-full rounded-lg px-2 text-xs"
+                                    />
+                                    <div className="flex items-center justify-end gap-1.5">
+                                      <SpacefoldButton
+                                        variant="ghost"
+                                        size="xs"
+                                        disabled={itemBusy}
+                                        onClick={handleCancelEditStandup}
+                                      >
+                                        取消
+                                      </SpacefoldButton>
+                                      <SpacefoldButton
+                                        variant="primary"
+                                        size="xs"
+                                        loading={itemBusy}
+                                        onClick={() => void handleSaveStandupLine(item)}
+                                      >
+                                        保存口径
+                                      </SpacefoldButton>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <p className="text-[12.5px] font-medium leading-snug text-sf-text">
+                                      {standup}
+                                    </p>
+                                    {isCustomized ? (
+                                      <p className="text-[11px] leading-snug text-sf-muted">
+                                        技术原标题：{item.title}
+                                      </p>
+                                    ) : null}
+                                  </>
+                                )}
+                              </div>
+
+                              {!isEditing ? (
+                                <button
+                                  type="button"
+                                  disabled={itemBusy}
+                                  onClick={() => handleStartEditStandup(item)}
+                                  className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                                >
+                                  润色口径
+                                </button>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : null}
+                </section>
+              );
+            })
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Today Cards Scroll Region */}
+          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5">
         {sortedItems.length === 0 ? (
           <div className="py-6">
             <EmptyErrorState
@@ -319,6 +646,53 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                       </span>
                     </div>
 
+                    {editingStandupItemId === item.id ? (
+                      <div className="mt-1.5 space-y-1.5">
+                        <input
+                          type="text"
+                          autoFocus
+                          aria-label={`编辑早会口径：${item.title}`}
+                          value={standupDraft}
+                          disabled={itemBusy}
+                          onChange={(e) => setStandupDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              void handleSaveStandupLine(item);
+                            } else if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              handleCancelEditStandup();
+                            }
+                          }}
+                          placeholder="输入适合早会口头同步的简洁描述…"
+                          className="sf-input h-7 w-full rounded-lg px-2 text-xs"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <SpacefoldButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={itemBusy}
+                            onClick={handleCancelEditStandup}
+                          >
+                            取消
+                          </SpacefoldButton>
+                          <SpacefoldButton
+                            variant="primary"
+                            size="xs"
+                            loading={itemBusy}
+                            onClick={() => void handleSaveStandupLine(item)}
+                          >
+                            保存口径
+                          </SpacefoldButton>
+                        </div>
+                      </div>
+                    ) : item.standupLine.trim().length > 0 &&
+                      item.standupLine.trim() !== item.title.trim() ? (
+                      <p className="mt-1 rounded-md bg-sf-recessed px-2 py-1 text-[11px] leading-snug text-sf-muted">
+                        早会口径：{item.standupLine}
+                      </p>
+                    ) : null}
+
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       <span
                         className={`font-mono text-[10px] font-semibold ${
@@ -370,6 +744,14 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
                         {isInProgress ? '取消进行中' : '设为进行中'}
                       </button>
                     ) : null}
+                    <button
+                      type="button"
+                      disabled={itemBusy}
+                      onClick={() => handleStartEditStandup(item)}
+                      className="rounded-md px-2 py-0.5 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                    >
+                      改口径
+                    </button>
                     <button
                       type="button"
                       disabled={itemBusy}
@@ -570,6 +952,8 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
           ) : null}
         </div>
       ) : null}
+        </>
+      )}
     </aside>
   );
 });

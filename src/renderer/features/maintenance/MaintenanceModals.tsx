@@ -1484,3 +1484,168 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
     </SpacefoldModal>
   );
 });
+
+const DEEP_AUDIT_DIRECTION_TAGS = [
+  '安全与权限越权',
+  '稳定性与并发竞态',
+  '性能与调用成本',
+  '错误处理与边界兜底',
+  '测试缺口与可维护性',
+  '产品体验与交互痛点',
+] as const;
+
+export interface MaintenanceDeepAuditModalProps {
+  readonly project: ProjectSummary;
+  readonly busy: boolean;
+  readonly onClose: () => void;
+  readonly onSubmit: (options: {
+    readonly focusOverride: string | null;
+    readonly saveAsProjectFocus: boolean;
+  }) => Promise<boolean>;
+}
+
+export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal({
+  project,
+  busy,
+  onClose,
+  onSubmit,
+}: MaintenanceDeepAuditModalProps): ReactElement {
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [customDirection, setCustomDirection] = useState<string>('');
+  const [saveAsProjectFocus, setSaveAsProjectFocus] = useState<boolean>(false);
+
+  const toggleTag = useCallback((tag: string): void => {
+    setSelectedTags((prev) =>
+      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
+    );
+  }, []);
+
+  const combinedFocus = (() => {
+    const parts: string[] = [];
+    if (selectedTags.length > 0) {
+      parts.push(`重点审阅维度：${selectedTags.join('、')}`);
+    }
+    const trimmedCustom = customDirection.trim();
+    if (trimmedCustom.length > 0) {
+      parts.push(trimmedCustom);
+    }
+    return parts.join('\n').trim();
+  })();
+
+  const handleConfirm = useCallback(async (): Promise<void> => {
+    if (busy) return;
+    const ok = await onSubmit({
+      focusOverride: combinedFocus.length > 0 ? combinedFocus : null,
+      saveAsProjectFocus: saveAsProjectFocus && combinedFocus.length > 0,
+    });
+    if (ok) {
+      onClose();
+    }
+  }, [busy, combinedFocus, onClose, onSubmit, saveAsProjectFocus]);
+
+  const runnerSubtitle = project.aiModel
+    ? `将调用本机 ${project.aiRunner}（${project.aiModel}）在只读沙盒内审阅仓库源码`
+    : `将调用本机 ${project.aiRunner} 在只读沙盒内审阅仓库源码`;
+
+  return (
+    <SpacefoldModal
+      title={`全仓深挖 · ${project.name}`}
+      subtitle={runnerSubtitle}
+      busy={busy}
+      maxWidthClass="max-w-lg"
+      onClose={onClose}
+      footer={
+        <>
+          <SpacefoldButton variant="ghost" size="sm" disabled={busy} onClick={onClose}>
+            取消
+          </SpacefoldButton>
+          <SpacefoldButton
+            variant="primary"
+            size="sm"
+            icon="sparkle"
+            loading={busy}
+            onClick={() => void handleConfirm()}
+          >
+            开始深挖
+          </SpacefoldButton>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sf-text">关注维度（可选叠加）</span>
+            {selectedTags.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSelectedTags([])}
+                className="text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+              >
+                清空已选
+              </button>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="深挖关注维度">
+            {DEEP_AUDIT_DIRECTION_TAGS.map((tag) => {
+              const active = selectedTags.includes(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => toggleTag(tag)}
+                  className={`rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors ${
+                    active
+                      ? 'border-transparent bg-sf-accent font-medium text-sf-on-accent shadow-sm'
+                      : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                  }`}
+                >
+                  {tag}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="maint-deep-focus" className="block text-xs font-medium text-sf-text">
+            本次深挖方向 / 指定模块或目录（可选）
+          </label>
+          <textarea
+            id="maint-deep-focus"
+            rows={3}
+            maxLength={1800}
+            value={customDirection}
+            onChange={(e) => setCustomDirection(e.target.value)}
+            placeholder="例如：重点排查连接池死锁与重试超时、只审阅 packages/api 下的权限边界，或找出高成本外部调用；留空则按默认全仓巡检"
+            className="sf-input w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed"
+          />
+          <p className="text-[11px] text-sf-muted">
+            AI 会先在只读工作区核实真实源码再输出发现，同时自动避开看板已有条目并生成易读的中文早会口径。
+          </p>
+        </div>
+
+        {project.reviewFocus ? (
+          <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2">
+            <p className="text-[10.5px] font-medium text-sf-muted">已生效的项目级长期关注点</p>
+            <p className="mt-0.5 line-clamp-2 text-[11.5px] text-sf-text/85">
+              {project.reviewFocus}
+            </p>
+          </div>
+        ) : null}
+
+        {combinedFocus.length > 0 ? (
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
+            <input
+              type="checkbox"
+              checked={saveAsProjectFocus}
+              onChange={(e) => setSaveAsProjectFocus(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-current"
+            />
+            <span>同时保存为该仓库的长期审阅关注点</span>
+          </label>
+        ) : null}
+      </div>
+    </SpacefoldModal>
+  );
+});

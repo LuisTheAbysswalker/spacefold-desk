@@ -538,6 +538,7 @@ export type MaintenanceImportJsonInput = z.input<typeof MaintenanceImportJsonInp
 export const MaintenanceTriggerSyncInputSchema = z.object({
   projectId: MaintenanceIdSchema,
   mode: MaintenanceSyncModeSchema.default('incremental'),
+  focusOverride: z.string().trim().max(2000).optional(),
 });
 export type MaintenanceTriggerSyncInput = z.input<typeof MaintenanceTriggerSyncInputSchema>;
 

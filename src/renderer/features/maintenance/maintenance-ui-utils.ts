@@ -265,3 +265,162 @@ export interface MaintenanceHandoffPayload {
   readonly item: MaintenanceItem;
   readonly prompt: string;
 }
+
+export interface ScheduleHistoryDayGroup {
+  readonly date: string;
+  readonly heading: string;
+  readonly isToday: boolean;
+  readonly items: readonly MaintenanceItem[];
+  readonly doneCount: number;
+  readonly totalCount: number;
+}
+
+function resolveItemHistoryDate(item: MaintenanceItem): string | null {
+  if (
+    item.todayDate &&
+    (item.status === 'today' || item.status === 'in_progress' || item.status === 'done')
+  ) {
+    return item.todayDate;
+  }
+  if (item.status === 'done' && item.completedAt) {
+    const parsed = new Date(item.completedAt);
+    if (!Number.isNaN(parsed.getTime())) {
+      return getLocalIsoDate(parsed);
+    }
+  }
+  return null;
+}
+
+export function groupScheduleHistoryByDate(
+  items: readonly MaintenanceItem[],
+  todayDate: string,
+): ScheduleHistoryDayGroup[] {
+  const byDate = new Map<string, MaintenanceItem[]>();
+  for (const item of items) {
+    const dateKey = resolveItemHistoryDate(item);
+    if (!dateKey) continue;
+    const bucket = byDate.get(dateKey);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      byDate.set(dateKey, [item]);
+    }
+  }
+
+  return Array.from(byDate.entries())
+    .sort(([dateA], [dateB]) => dateB.localeCompare(dateA))
+    .map(([date, bucket]) => {
+      const sorted = sortTodayItemsForDisplay(bucket);
+      const doneCount = sorted.filter((i) => i.status === 'done').length;
+      return {
+        date,
+        heading: formatLocalizedTodayHeading(date),
+        isToday: date === todayDate,
+        items: sorted,
+        doneCount,
+        totalCount: sorted.length,
+      };
+    });
+}
+
+export function formatDayStandupText(
+  day: ScheduleHistoryDayGroup,
+  format: MaintenanceStandupFormat,
+): string {
+  const issueSuffix = (item: MaintenanceItem): string =>
+    item.externalIssueKey ? ` (${item.externalIssueKey})` : '';
+  const lineOf = (item: MaintenanceItem): string => item.standupLine.trim() || item.title;
+
+  if (day.items.length === 0) {
+    return `${day.date} 暂无安排任务`;
+  }
+
+  if (format === 'compact') {
+    const lines = [`${day.date} 安排（${day.doneCount}/${day.totalCount} 已完成）`];
+    for (const item of day.items) {
+      const badge =
+        item.status === 'done'
+          ? '[已完成]'
+          : item.status === 'in_progress'
+            ? '[进行中]'
+            : '[计划]';
+      lines.push(`- ${badge} ${lineOf(item)}${issueSuffix(item)}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (format === 'detailed') {
+    const lines = [`${day.date} 工程进度同步（已完成 ${day.doneCount}/${day.totalCount}）`];
+    const sections = [
+      { label: '进行中', list: day.items.filter((i) => i.status === 'in_progress') },
+      { label: '计划中', list: day.items.filter((i) => i.status === 'today') },
+      { label: '已完成', list: day.items.filter((i) => i.status === 'done') },
+    ] as const;
+    for (const section of sections) {
+      if (section.list.length === 0) continue;
+      lines.push('', `${section.label} (${section.list.length})：`);
+      for (const item of section.list) {
+        const lineText = lineOf(item);
+        lines.push(`• [${item.priority}/${item.effort}] ${lineText}${issueSuffix(item)}`);
+        if (item.summary.trim().length > 0 && item.summary.trim() !== lineText) {
+          lines.push(`  说明：${item.summary.trim().slice(0, 200)}`);
+        }
+      }
+    }
+    return lines.join('\n');
+  }
+
+  const lines = [`### ${day.date} Standup (${day.doneCount}/${day.totalCount})`, ''];
+  for (const item of day.items) {
+    const checkbox = item.status === 'done' ? '[x]' : '[ ]';
+    const activeMark = item.status === 'in_progress' ? ' **(进行中)**' : '';
+    const filesPart =
+      item.files.length > 0
+        ? ` — ${item.files
+            .slice(0, 3)
+            .map((f) => `\`${f}\``)
+            .join(', ')}`
+        : '';
+    lines.push(
+      `- ${checkbox} **${item.priority}** ${lineOf(item)}${activeMark}${issueSuffix(item)}${filesPart}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatMultiDayStandupAuditMarkdown(
+  days: readonly ScheduleHistoryDayGroup[],
+  projectName?: string | null,
+): string {
+  const recent = days.slice(0, 14);
+  const title = projectName ? `# ${projectName} 历史安排与早会口径复盘` : '# 历史安排与早会口径复盘';
+  const lines: string[] = [
+    title,
+    '',
+    '用于对比原始技术任务标题与早会汇报口径，便于优化后续早会表达（去技术行话、突出业务与结果价值）：',
+  ];
+
+  for (const day of recent) {
+    lines.push(
+      '',
+      `## ${day.date}（${day.heading}${day.isToday ? ' · 今天' : ''}，已完成 ${day.doneCount}/${day.totalCount}）`,
+    );
+    for (const item of day.items) {
+      const badge =
+        item.status === 'done'
+          ? '已完成'
+          : item.status === 'in_progress'
+            ? '进行中'
+            : '计划中';
+      const standup = item.standupLine.trim() || item.title;
+      const customized = standup !== item.title.trim();
+      lines.push(`- [${badge}][${item.priority}] **早会口径**：${standup}`);
+      if (customized) {
+        lines.push(`  - 技术原标题：${item.title}`);
+      } else {
+        lines.push(`  - （当前直接沿用技术标题，可考虑润色为结果导向的早会口径）`);
+      }
+    }
+  }
+  return lines.join('\n');
+}
