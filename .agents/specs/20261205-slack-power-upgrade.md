@@ -54,7 +54,7 @@
    - Add compact inline formatting strip (`B`, `I`, `S`, `code`, `codeblock`, `link`) + live mrkdwn preview toggle to `SlackTodoDetailPage`.
 2. **Mobile Optional Android Background Notification Service**:
    - Opt-in toggle (`后台消息提醒`) in `SlackInboxPage` persisted in `SlackCompanionStore`.
-   - Dedicated Android Kotlin `MethodChannel('com.lu.remotedesk/slack_notifications')` (`SlackNotificationChannel.kt`) + lightweight `SlackKeepAliveService.kt` (`foregroundServiceType="specialUse"`), requesting `POST_NOTIFICATIONS` on Android 13+, posting incoming `@mention`/DM alerts, and deep-linking tapped notifications directly into `SlackTodoDetailPage(todoId)` via `MainActivity.onNewIntent`.
+   - Dedicated Android Kotlin `MethodChannel('com.spacefold.mobile/slack_notifications')` (`SlackNotificationChannel.kt`) + lightweight `SlackKeepAliveService.kt` (`foregroundServiceType="specialUse"`), requesting `POST_NOTIFICATIONS` on Android 13+, posting incoming `@mention`/DM alerts, and deep-linking tapped notifications directly into `SlackTodoDetailPage(todoId)` via `MainActivity.onNewIntent`.
 3. **Desktop Companion Polish**:
    - Add `SpacefoldModal` confirmation for single-device 「吊销」 in `SlackSettingsSection.tsx`.
    - Resolve macOS localized `ComputerName` via `scutil --get ComputerName` (async cached, fallback `os.hostname()`) in `mobile-companion.ts`.
