@@ -1,0 +1,601 @@
+import { z } from 'zod';
+import type { ActionResult } from './types';
+
+// ---------------------------------------------------------------------------
+// Maintenance Board Domain (Universal Multi-Repo Backlog, Today & Standup)
+// ---------------------------------------------------------------------------
+
+export const MaintenanceTrackerTypeSchema = z.enum(['none', 'github', 'linear']);
+export type MaintenanceTrackerType = z.infer<typeof MaintenanceTrackerTypeSchema>;
+
+export const MaintenanceAiRunnerSchema = z.enum(['agy', 'codex', 'claude', 'none']);
+export type MaintenanceAiRunner = z.infer<typeof MaintenanceAiRunnerSchema>;
+
+export const MaintenanceSyncStatusSchema = z.enum(['idle', 'syncing', 'ok', 'error']);
+export type MaintenanceSyncStatus = z.infer<typeof MaintenanceSyncStatusSchema>;
+
+export const MaintenanceSyncModeSchema = z.enum(['incremental', 'verify_only', 'deep']);
+export type MaintenanceSyncMode = z.infer<typeof MaintenanceSyncModeSchema>;
+
+export const MaintenanceCategorySchema = z.enum([
+  'security',
+  'cost',
+  'feature',
+  'performance',
+  'reliability',
+  'structure',
+  'bug',
+]);
+export type MaintenanceCategory = z.infer<typeof MaintenanceCategorySchema>;
+
+export const MaintenancePrioritySchema = z.enum(['P0', 'P1', 'P2']);
+export type MaintenancePriority = z.infer<typeof MaintenancePrioritySchema>;
+
+export const MaintenanceEffortSchema = z.enum(['S', 'M', 'L']);
+export type MaintenanceEffort = z.infer<typeof MaintenanceEffortSchema>;
+
+export const MaintenanceItemStatusSchema = z.enum([
+  'backlog',
+  'today',
+  'in_progress',
+  'done',
+  'ignored',
+]);
+export type MaintenanceItemStatus = z.infer<typeof MaintenanceItemStatusSchema>;
+
+export const MaintenanceResolutionHintSchema = z.enum(['suspected_fixed']).nullable();
+export type MaintenanceResolutionHint = z.infer<typeof MaintenanceResolutionHintSchema>;
+
+export const MaintenanceSourceKindSchema = z.enum([
+  'seed',
+  'incremental_sync',
+  'deep_audit',
+  'manual',
+]);
+export type MaintenanceSourceKind = z.infer<typeof MaintenanceSourceKindSchema>;
+
+export const MaintenanceStandupFormatSchema = z.enum(['compact', 'detailed', 'markdown']);
+export type MaintenanceStandupFormat = z.infer<typeof MaintenanceStandupFormatSchema>;
+
+export const MaintenanceSyncRunStatusSchema = z.enum(['running', 'ok', 'error', 'canceled']);
+export type MaintenanceSyncRunStatus = z.infer<typeof MaintenanceSyncRunStatusSchema>;
+
+export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+export const CRON_HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+export const MaintenanceIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'ID 不能为空')
+  .max(128, 'ID 过长')
+  .regex(/^[A-Za-z0-9._:-]+$/, 'ID 包含非法字符');
+
+export const MaintenanceCronTimeSchema = z
+  .string()
+  .trim()
+  .regex(CRON_HHMM_RE, '定时同步时间格式须为 HH:MM');
+
+export const MaintenanceIsoDateSchema = z
+  .string()
+  .trim()
+  .regex(ISO_DATE_RE, '日期格式须为 YYYY-MM-DD');
+
+export const MaintenanceSafePathSchema = z
+  .string()
+  .trim()
+  .min(1, '路径不能为空')
+  .max(2048, '路径过长')
+  .refine((v) => !/[\0\r\n]/.test(v), '路径包含非法控制字符');
+
+export const MaintenanceBranchSchema = z
+  .string()
+  .trim()
+  .min(1, '分支名不能为空')
+  .max(128, '分支名过长')
+  .regex(/^[A-Za-z0-9._/-]+$/, '分支名包含非法字符')
+  .refine(
+    (v) => !v.startsWith('-') && !v.includes('..') && !v.startsWith('/') && !v.endsWith('/'),
+    '分支名格式非法',
+  );
+
+export const MaintenanceUrlOrNullSchema = z
+  .union([
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(2048)
+      .refine((v) => {
+        if (v.length === 0) return true;
+        try {
+          const parsed = new URL(v);
+          return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+        } catch {
+          return false;
+        }
+      }, 'URL 必须使用 http 或 https 协议'),
+  ])
+  .transform((v) => (v === null || v.length === 0 ? null : v));
+
+// ---------------------------------------------------------------------------
+// Core Entities (Shared by Desktop IPC & Mobile Companion Wire Contract)
+// ---------------------------------------------------------------------------
+
+export const MaintenanceProjectSchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  repoPath: z.string().min(1),
+  defaultBranch: z.string().min(1),
+  trackerType: MaintenanceTrackerTypeSchema,
+  trackerTeamKey: z.string().nullable(),
+  aiRunner: MaintenanceAiRunnerSchema,
+  aiModel: z.string().nullable(),
+  reviewFocus: z.string().nullable(),
+  syncEnabled: z.boolean(),
+  syncCronTime: z.string(),
+  syncWeekdaysOnly: z.boolean(),
+  lastSyncedAt: z.string().nullable(),
+  lastSyncedCommit: z.string().nullable(),
+  lastSyncStatus: MaintenanceSyncStatusSchema,
+  lastSyncError: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type MaintenanceProject = z.infer<typeof MaintenanceProjectSchema>;
+
+export const ProjectSummarySchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  repoPath: z.string().min(1),
+  defaultBranch: z.string().min(1),
+  trackerType: MaintenanceTrackerTypeSchema,
+  trackerTeamKey: z.string().nullable(),
+  aiRunner: MaintenanceAiRunnerSchema,
+  aiModel: z.string().nullable().optional(),
+  reviewFocus: z.string().nullable().optional(),
+  syncEnabled: z.boolean(),
+  syncCronTime: z.string(),
+  syncWeekdaysOnly: z.boolean(),
+  lastSyncedAt: z.string().nullable(),
+  lastSyncedCommit: z.string().nullable(),
+  lastSyncStatus: MaintenanceSyncStatusSchema,
+  lastSyncError: z.string().nullable(),
+  backlogCount: z.number().int().nonnegative(),
+  todayCount: z.number().int().nonnegative(),
+  todayDoneCount: z.number().int().nonnegative(),
+  suspectedFixedCount: z.number().int().nonnegative(),
+});
+export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
+export type MaintenanceProjectSummary = ProjectSummary;
+
+export const MaintenanceItemSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  fingerprint: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string(),
+  standupLine: z.string(),
+  category: MaintenanceCategorySchema,
+  priority: MaintenancePrioritySchema,
+  effort: MaintenanceEffortSchema,
+  status: MaintenanceItemStatusSchema,
+  resolutionHint: MaintenanceResolutionHintSchema,
+  resolutionCommit: z.string().nullable(),
+  resolutionNote: z.string().nullable(),
+  todayDate: z.string().nullable(),
+  todayOrder: z.number().int(),
+  files: z.array(z.string()),
+  tags: z.array(z.string()),
+  externalIssueKey: z.string().nullable(),
+  externalIssueUrl: z.string().nullable(),
+  conflictNote: z.string().nullable(),
+  prUrl: z.string().nullable(),
+  sourceKind: MaintenanceSourceKindSchema,
+  notes: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().nullable(),
+});
+export type MaintenanceItem = z.infer<typeof MaintenanceItemSchema>;
+
+export const MaintenanceSyncRunSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  mode: MaintenanceSyncModeSchema,
+  status: MaintenanceSyncRunStatusSchema,
+  fromCommit: z.string().nullable(),
+  toCommit: z.string().nullable(),
+  commitsScanned: z.number().int().nonnegative(),
+  itemsAdded: z.number().int().nonnegative(),
+  itemsSuspectedFixed: z.number().int().nonnegative(),
+  conflictsFound: z.number().int().nonnegative(),
+  warnings: z.array(z.string()),
+  errorMessage: z.string().nullable(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+});
+export type MaintenanceSyncRun = z.infer<typeof MaintenanceSyncRunSchema>;
+
+export const MaintenanceBoardSnapshotSchema = z.object({
+  todayDate: MaintenanceIsoDateSchema,
+  projects: z.array(ProjectSummarySchema),
+  selectedProjectId: z.string().nullable(),
+  items: z.array(MaintenanceItemSchema),
+  todayItems: z.array(MaintenanceItemSchema),
+  carryoverItems: z.array(MaintenanceItemSchema),
+  backlogPreview: z.array(MaintenanceItemSchema),
+  syncActiveProjectIds: z.array(z.string()),
+  hasLinearApiKey: z.boolean(),
+});
+export type MaintenanceBoardSnapshot = z.infer<typeof MaintenanceBoardSnapshotSchema>;
+
+export const MaintenanceMobileSnapshotSchema = z.object({
+  ok: z.literal(true),
+  todayDate: MaintenanceIsoDateSchema,
+  projects: z.array(ProjectSummarySchema),
+  selectedProjectId: z.string().nullable(),
+  todayItems: z.array(MaintenanceItemSchema),
+  carryoverItems: z.array(MaintenanceItemSchema),
+  backlogPreview: z.array(MaintenanceItemSchema),
+  syncActiveProjectIds: z.array(z.string()),
+});
+export type MaintenanceMobileSnapshot = z.infer<typeof MaintenanceMobileSnapshotSchema>;
+
+// ---------------------------------------------------------------------------
+// Push / SSE Events
+// ---------------------------------------------------------------------------
+
+export const MaintenancePushEventKindSchema = z.enum([
+  'items_changed',
+  'projects_changed',
+  'sync_state',
+]);
+export type MaintenancePushEventKind = z.infer<typeof MaintenancePushEventKindSchema>;
+
+export const MaintenancePushEventSchema = z.object({
+  kind: MaintenancePushEventKindSchema,
+  projectId: z.string().nullable(),
+  syncStatus: MaintenanceSyncStatusSchema.optional(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type MaintenancePushEvent = z.infer<typeof MaintenancePushEventSchema>;
+
+// ---------------------------------------------------------------------------
+// Input / Output Schemas (Desktop IPC & Mobile Companion)
+// ---------------------------------------------------------------------------
+
+export const MaintenanceSnapshotInputSchema = z
+  .object({
+    projectId: z.string().trim().min(1).max(128).nullable().optional(),
+    todayDate: MaintenanceIsoDateSchema.optional(),
+  })
+  .optional();
+export type MaintenanceSnapshotInput = z.infer<typeof MaintenanceSnapshotInputSchema>;
+
+export const MaintenanceCreateProjectInputSchema = z.object({
+  name: z.string().trim().min(1, '项目名称不能为空').max(120, '项目名称过长'),
+  repoPath: MaintenanceSafePathSchema,
+  slug: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9._-]*$/, 'Slug 仅支持小写字母、数字及 ._-')
+    .optional(),
+  defaultBranch: MaintenanceBranchSchema.default('main'),
+  trackerType: MaintenanceTrackerTypeSchema.default('none'),
+  trackerTeamKey: z
+    .string()
+    .trim()
+    .max(32)
+    .regex(/^[A-Za-z0-9_-]*$/, 'Team Key 包含非法字符')
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  aiRunner: MaintenanceAiRunnerSchema.default('none'),
+  aiModel: z
+    .string()
+    .trim()
+    .max(96)
+    .regex(/^[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  reviewFocus: z
+    .string()
+    .max(2000)
+    .nullable()
+    .optional()
+    .transform((v) => {
+      const trimmed = v?.trim();
+      return trimmed && trimmed.length > 0 ? trimmed : null;
+    }),
+  syncEnabled: z.boolean().default(true),
+  syncCronTime: MaintenanceCronTimeSchema.default('08:30'),
+  syncWeekdaysOnly: z.boolean().default(true),
+});
+export type MaintenanceCreateProjectInput = z.input<typeof MaintenanceCreateProjectInputSchema>;
+
+export const MaintenanceUpdateProjectInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  name: z.string().trim().min(1, '项目名称不能为空').max(120).optional(),
+  repoPath: MaintenanceSafePathSchema.optional(),
+  defaultBranch: MaintenanceBranchSchema.optional(),
+  trackerType: MaintenanceTrackerTypeSchema.optional(),
+  trackerTeamKey: z
+    .string()
+    .trim()
+    .max(32)
+    .regex(/^[A-Za-z0-9_-]*$/, 'Team Key 包含非法字符')
+    .nullable()
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v && v.length > 0 ? v : null)),
+  aiRunner: MaintenanceAiRunnerSchema.optional(),
+  aiModel: z
+    .string()
+    .trim()
+    .max(96)
+    .regex(/^[A-Za-z0-9._:-]*$/, '模型名包含非法字符')
+    .nullable()
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v && v.length > 0 ? v : null)),
+  reviewFocus: z
+    .string()
+    .max(2000)
+    .nullable()
+    .optional()
+    .transform((v) => {
+      if (v === undefined) return undefined;
+      const trimmed = v?.trim();
+      return trimmed && trimmed.length > 0 ? trimmed : null;
+    }),
+  syncEnabled: z.boolean().optional(),
+  syncCronTime: MaintenanceCronTimeSchema.optional(),
+  syncWeekdaysOnly: z.boolean().optional(),
+});
+export type MaintenanceUpdateProjectInput = z.input<typeof MaintenanceUpdateProjectInputSchema>;
+
+export const MaintenancePickRepoResultSchema = z.discriminatedUnion('canceled', [
+  z.object({ canceled: z.literal(true) }),
+  z.object({
+    canceled: z.literal(false),
+    repoPath: z.string().min(1),
+    name: z.string().min(1),
+    defaultBranch: z.string().min(1),
+    remoteUrl: z.string().nullable(),
+    suggestedTrackerType: MaintenanceTrackerTypeSchema,
+    isGitRepo: z.boolean(),
+  }),
+]);
+export type MaintenancePickRepoResult = z.infer<typeof MaintenancePickRepoResultSchema>;
+
+export const MaintenanceCreateItemInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  title: z.string().trim().min(1, '标题不能为空').max(240, '标题过长'),
+  summary: z.string().max(4000).default(''),
+  standupLine: z.string().max(500).optional(),
+  category: MaintenanceCategorySchema.default('feature'),
+  priority: MaintenancePrioritySchema.default('P1'),
+  effort: MaintenanceEffortSchema.default('M'),
+  status: MaintenanceItemStatusSchema.default('backlog'),
+  todayDate: MaintenanceIsoDateSchema.nullable().optional(),
+  files: z.array(z.string().trim().min(1).max(512)).max(64).default([]),
+  tags: z.array(z.string().trim().min(1).max(64)).max(32).default([]),
+  externalIssueKey: z
+    .string()
+    .trim()
+    .max(64)
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  externalIssueUrl: MaintenanceUrlOrNullSchema.optional(),
+  prUrl: MaintenanceUrlOrNullSchema.optional(),
+  notes: z
+    .string()
+    .max(4000)
+    .nullable()
+    .optional()
+    .transform((v) => {
+      const trimmed = v?.trim();
+      return trimmed && trimmed.length > 0 ? trimmed : null;
+    }),
+  sourceKind: MaintenanceSourceKindSchema.default('manual'),
+  fingerprint: z.string().trim().min(1).max(128).optional(),
+});
+export type MaintenanceCreateItemInput = z.input<typeof MaintenanceCreateItemInputSchema>;
+
+export const MaintenancePatchItemBodySchema = z.object({
+  title: z.string().trim().min(1, '标题不能为空').max(240).optional(),
+  summary: z.string().max(4000).optional(),
+  standupLine: z.string().max(500).optional(),
+  category: MaintenanceCategorySchema.optional(),
+  priority: MaintenancePrioritySchema.optional(),
+  effort: MaintenanceEffortSchema.optional(),
+  status: MaintenanceItemStatusSchema.optional(),
+  resolutionHint: MaintenanceResolutionHintSchema.optional(),
+  resolutionCommit: z.string().trim().max(64).nullable().optional(),
+  resolutionNote: z.string().max(1000).nullable().optional(),
+  todayDate: MaintenanceIsoDateSchema.nullable().optional(),
+  todayOrder: z.number().int().min(0).max(100_000).optional(),
+  files: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+  externalIssueKey: z
+    .string()
+    .trim()
+    .max(64)
+    .nullable()
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v && v.length > 0 ? v : null)),
+  externalIssueUrl: MaintenanceUrlOrNullSchema.optional(),
+  conflictNote: z.string().max(1000).nullable().optional(),
+  prUrl: MaintenanceUrlOrNullSchema.optional(),
+  notes: z
+    .string()
+    .max(4000)
+    .nullable()
+    .optional()
+    .transform((v) => {
+      if (v === undefined) return undefined;
+      const trimmed = v?.trim();
+      return trimmed && trimmed.length > 0 ? trimmed : null;
+    }),
+});
+export type MaintenancePatchItemBody = z.input<typeof MaintenancePatchItemBodySchema>;
+
+export const MaintenancePatchItemInputSchema = MaintenancePatchItemBodySchema.extend({
+  id: MaintenanceIdSchema,
+});
+export type MaintenancePatchItemInput = z.input<typeof MaintenancePatchItemInputSchema>;
+
+export const MaintenanceReorderTodayInputSchema = z.object({
+  projectId: MaintenanceIdSchema.nullable().optional(),
+  orderedItemIds: z.array(MaintenanceIdSchema).min(1).max(500),
+  todayDate: MaintenanceIsoDateSchema.optional(),
+});
+export type MaintenanceReorderTodayInput = z.input<typeof MaintenanceReorderTodayInputSchema>;
+
+export const MaintenanceCarryoverInputSchema = z.object({
+  projectId: MaintenanceIdSchema.nullable().optional(),
+  itemIds: z.array(MaintenanceIdSchema).max(500).optional(),
+  action: z.enum(['carryover', 'return_to_backlog']),
+  todayDate: MaintenanceIsoDateSchema.optional(),
+});
+export type MaintenanceCarryoverInput = z.input<typeof MaintenanceCarryoverInputSchema>;
+
+export const MaintenanceStandupInputSchema = z.object({
+  projectId: MaintenanceIdSchema.nullable().optional(),
+  format: MaintenanceStandupFormatSchema.default('compact'),
+  prefix: z.string().max(500).optional(),
+  todayDate: MaintenanceIsoDateSchema.optional(),
+});
+export type MaintenanceStandupInput = z.input<typeof MaintenanceStandupInputSchema>;
+
+export const MaintenanceImportJsonInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  rawJson: z.string().min(2, 'JSON 内容不能为空').max(5 * 1024 * 1024, 'JSON 内容超过 5 MB 上限'),
+});
+export type MaintenanceImportJsonInput = z.input<typeof MaintenanceImportJsonInputSchema>;
+
+export const MaintenanceTriggerSyncInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  mode: MaintenanceSyncModeSchema.default('incremental'),
+});
+export type MaintenanceTriggerSyncInput = z.input<typeof MaintenanceTriggerSyncInputSchema>;
+
+export const MaintenanceListSyncRunsInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  limit: z.number().int().min(1).max(100).default(20),
+});
+export type MaintenanceListSyncRunsInput = z.input<typeof MaintenanceListSyncRunsInputSchema>;
+
+export const MaintenanceSetLinearKeyInputSchema = z.object({
+  apiKey: z
+    .string()
+    .max(512, 'API Key 过长')
+    .refine((v) => !/[\0\r\n]/.test(v), 'API Key 包含非法控制字符')
+    .nullable(),
+});
+export type MaintenanceSetLinearKeyInput = z.input<typeof MaintenanceSetLinearKeyInputSchema>;
+
+export const MaintenanceOpenRepoFileInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  filePath: MaintenanceSafePathSchema,
+  reveal: z.boolean().default(false),
+});
+export type MaintenanceOpenRepoFileInput = z.input<typeof MaintenanceOpenRepoFileInputSchema>;
+
+export const MaintenanceHandoffAcpInputSchema = z.object({
+  projectId: MaintenanceIdSchema,
+  itemId: MaintenanceIdSchema.optional(),
+  prompt: z.string().trim().min(1, '任务提示词不能为空').max(60_000),
+  modelId: z.string().trim().min(1).max(128).optional(),
+  modeId: z.string().trim().min(1).max(64).optional(),
+});
+export type MaintenanceHandoffAcpInput = z.input<typeof MaintenanceHandoffAcpInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Discriminated Union IPC Result Types
+// ---------------------------------------------------------------------------
+
+export type MaintenanceProjectResult =
+  | { readonly ok: true; readonly project: ProjectSummary }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceItemResult =
+  | { readonly ok: true; readonly item: MaintenanceItem }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceImportResult =
+  | {
+      readonly ok: true;
+      readonly projectId: string;
+      readonly added: number;
+      readonly updated: number;
+      readonly skipped: number;
+      readonly canceled?: false;
+    }
+  | { readonly ok: false; readonly canceled?: boolean; readonly message: string };
+
+export type MaintenanceCarryoverResult =
+  | { readonly ok: true; readonly affectedCount: number }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceStandupResult =
+  | {
+      readonly ok: true;
+      readonly format: MaintenanceStandupFormat;
+      readonly text: string;
+      readonly itemCount: number;
+    }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceTriggerSyncResult =
+  | { readonly ok: true; readonly started: boolean; readonly message: string }
+  | { readonly ok: false; readonly busy?: boolean; readonly message: string };
+
+export type MaintenanceSyncRunsResult =
+  | { readonly ok: true; readonly runs: MaintenanceSyncRun[] }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceLinearKeyStatusResult =
+  | { readonly ok: true; readonly hasLinearApiKey: boolean }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceHandoffAcpResult =
+  | { readonly ok: true; readonly sessionId: string; readonly promptSent: boolean }
+  | { readonly ok: false; readonly message: string };
+
+export type MaintenanceSnapshotResult =
+  | ({ readonly ok: true } & MaintenanceBoardSnapshot)
+  | { readonly ok: false; readonly message: string };
+
+// ---------------------------------------------------------------------------
+// Preload Bridge Namespace (window.spacefoldDesk.maintenance)
+// ---------------------------------------------------------------------------
+
+export interface SpacefoldDeskMaintenanceApi {
+  getSnapshot: (input?: MaintenanceSnapshotInput) => Promise<MaintenanceSnapshotResult>;
+  listProjects: () => Promise<ProjectSummary[]>;
+  createProject: (input: MaintenanceCreateProjectInput) => Promise<MaintenanceProjectResult>;
+  updateProject: (input: MaintenanceUpdateProjectInput) => Promise<MaintenanceProjectResult>;
+  deleteProject: (projectId: string) => Promise<ActionResult>;
+  pickRepoDir: () => Promise<MaintenancePickRepoResult>;
+  importJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
+  importJsonText: (input: MaintenanceImportJsonInput) => Promise<MaintenanceImportResult>;
+  createItem: (input: MaintenanceCreateItemInput) => Promise<MaintenanceItemResult>;
+  patchItem: (input: MaintenancePatchItemInput) => Promise<MaintenanceItemResult>;
+  deleteItem: (itemId: string) => Promise<ActionResult>;
+  reorderToday: (input: MaintenanceReorderTodayInput) => Promise<ActionResult>;
+  carryoverItems: (input: MaintenanceCarryoverInput) => Promise<MaintenanceCarryoverResult>;
+  getStandupText: (input?: MaintenanceStandupInput) => Promise<MaintenanceStandupResult>;
+  triggerSync: (input: MaintenanceTriggerSyncInput) => Promise<MaintenanceTriggerSyncResult>;
+  cancelSync: (projectId: string) => Promise<ActionResult>;
+  listSyncRuns: (input: MaintenanceListSyncRunsInput) => Promise<MaintenanceSyncRunsResult>;
+  getLinearKeyStatus: () => Promise<MaintenanceLinearKeyStatusResult>;
+  setLinearKey: (input: MaintenanceSetLinearKeyInput) => Promise<MaintenanceLinearKeyStatusResult>;
+  openRepoFile: (input: MaintenanceOpenRepoFileInput) => Promise<ActionResult>;
+  handoffToAcp: (input: MaintenanceHandoffAcpInput) => Promise<MaintenanceHandoffAcpResult>;
+  onEvent: (listener: (event: MaintenancePushEvent) => void) => () => void;
+}

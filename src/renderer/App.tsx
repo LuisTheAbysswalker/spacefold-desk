@@ -13,6 +13,7 @@ import {
   type MobileBridgePushEvent,
   type MobileCompanionStatus,
   type MobilePairingResult,
+  type NavTab,
   type PickSlackEnvFileResult,
   type SavePeerConfigInput,
   type SlackAgyConfigInput,
@@ -41,7 +42,8 @@ import {
 } from './components/ui';
 import { MobileBridgePopover } from './features/bridge/MobileBridgePopover';
 import { DevicesView } from './features/devices/DevicesView';
-import type { ImFocusTarget } from './features/im/LocalImView';
+import type { ImFocusTarget, ImHandoffRequest } from './features/im/LocalImView';
+import type { MaintenanceHandoffPayload } from './features/maintenance';
 import type { SettingsSection } from './features/settings/SettingsView';
 import { useSshSessions } from './hooks/useSshSessions';
 
@@ -60,6 +62,11 @@ const LazyLocalImView = lazy(() =>
     default: m.LocalImView,
   })),
 );
+const LazyMaintenanceBoardView = lazy(() =>
+  import('./features/maintenance/MaintenanceBoardView').then((m) => ({
+    default: m.MaintenanceBoardView,
+  })),
+);
 const LazySettingsView = lazy(() =>
   import('./features/settings/SettingsView').then((m) => ({
     default: m.SettingsView,
@@ -75,8 +82,6 @@ import {
   loadCachedSlackDoctor,
   saveCachedSlackDoctor,
 } from './lib/slack-doctor-cache';
-
-type NavTab = 'devices' | 'terminal' | 'slack' | 'im' | 'settings';
 
 interface NavItemSpec {
   readonly id: NavTab;
@@ -95,13 +100,14 @@ const PRIMARY_NAV_ITEMS: readonly NavItemSpec[] = [
   { id: 'terminal', label: 'SSH 终端', glyph: 'cosmicTerminal', shortcut: '⌘2' },
   { id: 'slack', label: 'Slack 收件箱', glyph: 'slackInbox', shortcut: '⌘3' },
   { id: 'im', label: 'Agent IM', glyph: 'agentIm', shortcut: '⌘4' },
+  { id: 'maintenance', label: '维护看板', glyph: 'maintenanceBoard', shortcut: '⌘5' },
 ];
 
 const SETTINGS_NAV_ITEM: NavItemSpec = {
   id: 'settings',
   label: '系统设置',
   glyph: 'astrolabe',
-  shortcut: '⌘5',
+  shortcut: '⌘6',
 };
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'spacefold-desk:sidebar-collapsed';
@@ -183,6 +189,8 @@ function navTabTitle(tab: NavTab): string {
       return 'Slack 待办收件箱';
     case 'im':
       return 'Agent IM 协作中心';
+    case 'maintenance':
+      return '工程维护看板';
     case 'settings':
       return '系统与核心守护设置';
     default:
@@ -238,8 +246,15 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [hasVisitedTerminal, setHasVisitedTerminal] = useState<boolean>(false);
   const [hasVisitedSlack, setHasVisitedSlack] = useState<boolean>(false);
   const [hasVisitedIm, setHasVisitedIm] = useState<boolean>(false);
+  const [hasVisitedMaintenance, setHasVisitedMaintenance] = useState<boolean>(false);
   const [imUnreadTotal, setImUnreadTotal] = useState<number>(0);
+  const [imConnected, setImConnected] = useState<boolean>(false);
   const [imFocusTarget, setImFocusTarget] = useState<ImFocusTarget | null>(null);
+  const [imHandoffRequest, setImHandoffRequest] = useState<ImHandoffRequest | null>(null);
+  const [maintenanceBadgeCount, setMaintenanceBadgeCount] = useState<number>(0);
+  const imConnectedRef = useRef<boolean>(false);
+  imConnectedRef.current = imConnected;
+  const handoffReqSeqRef = useRef<number>(0);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const activeTabRef = useRef<NavTab>('devices');
   activeTabRef.current = activeTab;
@@ -397,6 +412,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       if (nextTab === 'im') {
         setHasVisitedIm(true);
       }
+      if (nextTab === 'maintenance') {
+        setHasVisitedMaintenance(true);
+      }
       if (nextTab === activeTabRef.current) {
         return;
       }
@@ -446,6 +464,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         event.preventDefault();
         navigateToTabRef.current('im');
       } else if (event.key === '5') {
+        event.preventDefault();
+        navigateToTabRef.current('maintenance');
+      } else if (event.key === '6') {
         event.preventDefault();
         navigateToTabRef.current('settings');
       } else if (
@@ -521,7 +542,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       api.listSlackTodos('pending'),
       api.getDesktopUpdateStatus(),
       api.im ? api.im.getStatus() : Promise.resolve(null),
-    ]).then(([prefRes, listenerRes, slackListRes, updateStatusRes, imStatusRes]) => {
+      api.maintenance ? api.maintenance.getSnapshot() : Promise.resolve(null),
+    ]).then(([prefRes, listenerRes, slackListRes, updateStatusRes, imStatusRes, maintRes]) => {
       if (!active) {
         return;
       }
@@ -539,6 +561,15 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       }
       if (imStatusRes.status === 'fulfilled' && imStatusRes.value) {
         setImUnreadTotal(imStatusRes.value.unreadTotal);
+        setImConnected(imStatusRes.value.connected);
+      }
+      if (maintRes.status === 'fulfilled' && maintRes.value && maintRes.value.ok) {
+        const snap = maintRes.value;
+        const suspected = snap.projects.reduce((acc, p) => acc + p.suspectedFixedCount, 0);
+        const p0Open = snap.items.filter(
+          (i) => i.priority === 'P0' && i.status !== 'done' && i.status !== 'ignored',
+        ).length;
+        setMaintenanceBadgeCount(suspected > 0 ? suspected : p0Open);
       }
     });
 
@@ -641,6 +672,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       switch (event.type) {
         case 'im_status':
           setImUnreadTotal(event.status.unreadTotal);
+          setImConnected(event.status.connected);
           break;
         case 'im_navigate':
           setImFocusTarget({
@@ -1241,6 +1273,70 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     setImFocusTarget(null);
   }, []);
 
+  const handleClearImHandoffRequest = useCallback((): void => {
+    setImHandoffRequest(null);
+  }, []);
+
+  const handleMaintenanceHandoffToAi = useCallback(
+    async (payload: MaintenanceHandoffPayload): Promise<void> => {
+      // Tier 1: Local Agent IM (when connected)
+      let imReady = imConnectedRef.current;
+      if (!imReady && api.im) {
+        try {
+          const latestStatus = await api.im.getStatus();
+          imReady = latestStatus.connected;
+          if (shellMountedRef.current) {
+            setImConnected(latestStatus.connected);
+          }
+        } catch {
+          imReady = false;
+        }
+      }
+
+      if (imReady) {
+        const reqId = ++handoffReqSeqRef.current;
+        setImHandoffRequest({
+          id: reqId,
+          prompt: payload.prompt,
+          workspacePath: payload.project?.repoPath,
+        });
+        navigateToTab('im');
+        notify('已切换至 Agent IM 并预填任务提示词', 'emerald');
+        return;
+      }
+
+      // Tier 2: ACP Interactive Session via AgyAcpBridge
+      if (payload.project && api.maintenance) {
+        try {
+          const acpRes = await api.maintenance.handoffToAcp({
+            projectId: payload.project.id,
+            itemId: payload.item.id,
+            prompt: payload.prompt,
+          });
+          if (acpRes.ok) {
+            notify('已启动 ACP 互动会话并发送任务上下文', 'emerald');
+            return;
+          }
+        } catch {
+          // Fall through to clipboard fallback
+        }
+      }
+
+      // Tier 3: Clipboard fallback
+      try {
+        const copyRes = await api.copyToClipboard(payload.prompt);
+        if (copyRes.ok) {
+          notify('已复制完整任务提示词到剪贴板（Agent IM / ACP 当前未就绪）', 'neutral');
+        } else {
+          notify(copyRes.message || '复制任务提示词失败', 'crimson');
+        }
+      } catch (error: unknown) {
+        notify(getErrorMessage(error, '复制任务提示词失败'), 'crimson');
+      }
+    },
+    [api, navigateToTab, notify],
+  );
+
   const goToDevicesTab = useCallback((): void => {
     navigateToTab('devices');
   }, [navigateToTab]);
@@ -1270,6 +1366,10 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         return slackCounts.pending > 0 ? { value: slackCounts.pending, emphasize: true } : null;
       case 'im':
         return imUnreadTotal > 0 ? { value: imUnreadTotal, emphasize: true } : null;
+      case 'maintenance':
+        return activeTab !== 'maintenance' && maintenanceBadgeCount > 0
+          ? { value: maintenanceBadgeCount, emphasize: true }
+          : null;
       case 'settings':
         return null;
       default:
@@ -1597,10 +1697,43 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     isActive={activeTab === 'im'}
                     focusTarget={imFocusTarget}
                     onClearFocusTarget={handleClearImFocusTarget}
+                    handoffRequest={imHandoffRequest}
+                    onClearHandoffRequest={handleClearImHandoffRequest}
                     onUnreadTotalChange={setImUnreadTotal}
                     onOpenSettings={openGeneralSettings}
                     onOpenExternalUrl={handleOpenExternalUrl}
                     onNotify={notify}
+                  />
+                </Suspense>
+              </div>
+            ) : null}
+
+            {/* Lazy-load MaintenanceBoardView on first visit and keep alive via CSS hidden */}
+            {hasVisitedMaintenance || activeTab === 'maintenance' ? (
+              <div
+                data-testid="maintenance-keepalive-container"
+                className={activeTab === 'maintenance' ? 'h-full w-full' : 'hidden'}
+                aria-hidden={activeTab !== 'maintenance' || undefined}
+              >
+                <Suspense
+                  fallback={
+                    <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                      <EmptyErrorState
+                        kind="loading"
+                        variant="bare"
+                        title="正在加载工程维护看板…"
+                        description="正在按需初始化多仓库维护与今日安排工作区。"
+                      />
+                    </div>
+                  }
+                >
+                  <LazyMaintenanceBoardView
+                    api={api}
+                    isActive={activeTab === 'maintenance'}
+                    onHandoffToAi={handleMaintenanceHandoffToAi}
+                    onOpenExternalUrl={handleOpenExternalUrl}
+                    onNotify={notify}
+                    onBadgeCountChange={setMaintenanceBadgeCount}
                   />
                 </Suspense>
               </div>

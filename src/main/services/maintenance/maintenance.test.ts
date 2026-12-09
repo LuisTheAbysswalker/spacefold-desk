@@ -1,0 +1,733 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import type { MaintenancePushEvent } from '../../../shared/maintenance-types';
+import { detectGitRepoMetadata, resolveRepoFileForOpen } from '../../ipc/maintenance';
+import {
+  formatMaintenanceSseEventPayload,
+  handleMobileCompanionMaintenanceRequest,
+  type MobileCompanionMaintenanceProxyDeps,
+  type MobileCompanionMaintenanceServiceLike,
+} from '../mobile-companion-maintenance-proxy';
+import type { SafeStorageLike } from '../preferences';
+import {
+  GitHubGhTrackerAdapter,
+  LinearGraphqlTrackerAdapter,
+  MaintenanceSecretStore,
+  MaintenanceStore,
+  MaintenanceSyncService,
+  buildAiRunnerArgs,
+  defaultMaintenanceDbPath,
+} from './index';
+
+const execFileAsync = promisify(execFile);
+
+async function runGitInDir(cwd: string, args: readonly string[]): Promise<string> {
+  const res = await execFileAsync('git', [...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Bot',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Bot',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  return (res.stdout ?? '').trim();
+}
+
+async function createTempBareAndWorkingRepo(baseDir: string): Promise<{
+  readonly bareDir: string;
+  readonly workDir: string;
+  readonly peerDir: string;
+  readonly initialSha: string;
+}> {
+  const bareDir = join(baseDir, 'origin.git');
+  const workDir = join(baseDir, 'workspace-repo');
+  const peerDir = join(baseDir, 'peer-clone');
+
+  await mkdir(bareDir, { recursive: true });
+  await runGitInDir(bareDir, ['init', '--bare', '--initial-branch=main']);
+
+  await runGitInDir(baseDir, ['clone', bareDir, workDir]);
+  await runGitInDir(workDir, ['checkout', '-b', 'main']);
+  await mkdir(join(workDir, 'src'), { recursive: true });
+  await writeFile(join(workDir, 'src', 'auth.ts'), 'export const authVersion = 1;\n', 'utf8');
+  await writeFile(join(workDir, 'README.md'), '# Demo Repo\n', 'utf8');
+  await runGitInDir(workDir, ['add', '.']);
+  await runGitInDir(workDir, ['commit', '-m', 'chore: initial commit']);
+  await runGitInDir(workDir, ['push', '-u', 'origin', 'main']);
+  const initialSha = await runGitInDir(workDir, ['rev-parse', 'HEAD']);
+
+  await runGitInDir(baseDir, ['clone', bareDir, peerDir]);
+  return { bareDir, workDir, peerDir, initialSha };
+}
+
+function createFakeSafeStorage(available: boolean): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (plainText: string) => Buffer.from(`enc:${plainText}`, 'utf8'),
+    decryptString: (encrypted: Buffer) => {
+      const str = encrypted.toString('utf8');
+      if (!str.startsWith('enc:')) throw new Error('corrupt');
+      return str.slice(4);
+    },
+  };
+}
+
+describe('Maintenance Board Backend Core', () => {
+  let tempRoot = '';
+  let store: MaintenanceStore;
+
+  beforeEach(async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'sf-maint-test-'));
+    store = new MaintenanceStore(defaultMaintenanceDbPath(tempRoot), {
+      now: () => new Date('2026-12-09T09:00:00.000Z'),
+    });
+  });
+
+  afterEach(async () => {
+    store.close();
+    if (tempRoot) {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports project & item CRUD, single in_progress invariant, reorder, and carryover', () => {
+    const projectA = store.createProject({
+      name: 'alpha-service',
+      repoPath: join(tempRoot, 'alpha'),
+      defaultBranch: 'main',
+    });
+    const projectB = store.createProject({
+      name: 'beta-worker',
+      repoPath: join(tempRoot, 'beta'),
+      defaultBranch: 'main',
+    });
+
+    const item1 = store.createItem({
+      projectId: projectA.id,
+      title: 'Fix retry jitter overflow',
+      status: 'in_progress',
+      priority: 'P0',
+    });
+    const item2 = store.createItem({
+      projectId: projectA.id,
+      title: 'Add metrics endpoint',
+      status: 'today',
+      priority: 'P1',
+    });
+    const itemOtherProj = store.createItem({
+      projectId: projectB.id,
+      title: 'Refactor worker loop',
+      status: 'in_progress',
+      priority: 'P1',
+    });
+
+    expect(item1.status).toBe('in_progress');
+    expect(item2.status).toBe('today');
+    expect(itemOtherProj.status).toBe('in_progress');
+
+    // Promoting item2 to in_progress must demote item1 back to today, without touching projectB
+    const promoted = store.patchItem({ id: item2.id, status: 'in_progress' });
+    expect(promoted?.status).toBe('in_progress');
+    expect(store.getItemById(item1.id)?.status).toBe('today');
+    expect(store.getItemById(itemOtherProj.id)?.status).toBe('in_progress');
+
+    // Reorder today items atomically
+    store.reorderTodayItems({
+      projectId: projectA.id,
+      orderedItemIds: [item2.id, item1.id],
+    });
+    const orderedToday = store.listTodayItems(projectA.id);
+    expect(orderedToday.map((i) => i.id)).toEqual([item2.id, item1.id]);
+
+    // Yesterday unfinished carryover query + bulk carryover / return
+    const yesterday1 = store.createItem({
+      projectId: projectA.id,
+      title: 'Yesterday carryover task A',
+      status: 'today',
+      todayDate: '2026-12-08',
+    });
+    const yesterday2 = store.createItem({
+      projectId: projectA.id,
+      title: 'Yesterday return task B',
+      status: 'in_progress',
+      todayDate: '2026-12-08',
+    });
+
+    const carryList = store.listCarryoverItems(projectA.id, '2026-12-09');
+    expect(carryList.map((i) => i.id)).toEqual([yesterday1.id, yesterday2.id]);
+
+    expect(
+      store.applyCarryover({
+        projectId: projectA.id,
+        itemIds: [yesterday1.id],
+        action: 'carryover',
+        todayDate: '2026-12-09',
+      }),
+    ).toBe(1);
+    const carried = store.getItemById(yesterday1.id);
+    expect(carried?.todayDate).toBe('2026-12-09');
+    expect(carried?.status).toBe('today');
+
+    expect(
+      store.applyCarryover({
+        projectId: projectA.id,
+        itemIds: [yesterday2.id],
+        action: 'return_to_backlog',
+        todayDate: '2026-12-09',
+      }),
+    ).toBe(1);
+    const returned = store.getItemById(yesterday2.id);
+    expect(returned?.status).toBe('backlog');
+    expect(returned?.todayDate).toBeNull();
+  });
+
+  it('imports generic JSON with optional linearTeamKey/linearIssueKey normalization and preserves done/today items', () => {
+    const project = store.createProject({
+      name: 'core-api',
+      repoPath: join(tempRoot, 'core-api'),
+    });
+
+    const payload = JSON.stringify({
+      linearTeamKey: 'ENG',
+      items: [
+        {
+          title: 'Harden session token TTL',
+          summary: 'Ensure refresh tokens rotate cleanly',
+          priority: 'p0',
+          effort: 's',
+          category: 'security',
+          files: ['src/session.ts'],
+          linearIssueKey: 'ENG-104',
+          linearIssueUrl: 'https://linear.app/example/issue/ENG-104',
+        },
+        {
+          title: 'Reduce N+1 query in audit log',
+          priority: 'P1',
+          effort: 'M',
+          category: 'performance',
+          files: ['src/audit.ts'],
+        },
+      ],
+    });
+
+    const first = store.importJsonItems(project.id, payload);
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.added).toBe(2);
+      expect(first.updated).toBe(0);
+      expect(first.skipped).toBe(0);
+    }
+
+    // Verify optional linearTeamKey normalized onto project tracker fields
+    const updatedProj = store.getProjectById(project.id);
+    expect(updatedProj?.trackerType).toBe('linear');
+    expect(updatedProj?.trackerTeamKey).toBe('ENG');
+
+    const items = store.listItems({ projectId: project.id });
+    const p0Item = items.find((i) => i.title === 'Harden session token TTL');
+    expect(p0Item?.externalIssueKey).toBe('ENG-104');
+    expect(p0Item?.externalIssueUrl).toBe('https://linear.app/example/issue/ENG-104');
+    expect(p0Item?.priority).toBe('P0');
+    expect(p0Item?.effort).toBe('S');
+
+    // Mark first item done; re-importing the same JSON must NOT overwrite done item
+    if (p0Item) {
+      store.patchItem({ id: p0Item.id, status: 'done' });
+    }
+    const second = store.importJsonItems(project.id, payload);
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.added).toBe(0);
+      expect(second.skipped).toBe(1);
+      expect(second.updated).toBe(1);
+    }
+    if (p0Item) {
+      expect(store.getItemById(p0Item.id)?.status).toBe('done');
+    }
+  });
+
+  it('generates standup text in all 3 presets (compact, detailed, markdown) with optional prefix', () => {
+    const project = store.createProject({
+      name: 'web-client',
+      repoPath: join(tempRoot, 'web-client'),
+    });
+
+    store.createItem({
+      projectId: project.id,
+      title: 'Eliminate layout shift on hydration',
+      standupLine: '修复首屏 Hydration 抖动',
+      summary: 'Reserve skeleton dimensions before client mount',
+      status: 'in_progress',
+      priority: 'P0',
+      effort: 'S',
+      files: ['src/app/layout.tsx'],
+      externalIssueKey: 'WEB-12',
+    });
+    const doneItem = store.createItem({
+      projectId: project.id,
+      title: 'Upgrade router bundle splitting',
+      standupLine: '完成路由懒加载拆包',
+      status: 'today',
+      priority: 'P1',
+      effort: 'M',
+    });
+    store.patchItem({ id: doneItem.id, status: 'done' });
+
+    const compact = store.formatStandupText({
+      projectId: project.id,
+      format: 'compact',
+      prefix: '早安各位：',
+    });
+    expect(compact.itemCount).toBe(2);
+    expect(compact.text).toContain('早安各位：');
+    expect(compact.text).toContain('[进行中] 修复首屏 Hydration 抖动 (WEB-12)');
+    expect(compact.text).toContain('[已完成] 完成路由懒加载拆包');
+
+    const detailed = store.formatStandupText({
+      projectId: project.id,
+      format: 'detailed',
+    });
+    expect(detailed.text).toContain('进行中 (1)：');
+    expect(detailed.text).toContain('已完成 (1)：');
+    expect(detailed.text).toContain('src/app/layout.tsx');
+
+    const markdown = store.formatStandupText({
+      projectId: project.id,
+      format: 'markdown',
+    });
+    expect(markdown.text).toContain('### 2026-12-09 Standup (1/2)');
+    expect(markdown.text).toContain('- [ ] **P0** 修复首屏 Hydration 抖动 **(进行中)** (WEB-12)');
+    expect(markdown.text).toContain('- [x] **P1** 完成路由懒加载拆包');
+  });
+
+  it('stores Linear API key encrypted via safeStorage and fails closed when unavailable', async () => {
+    const unavailableStore = new MaintenanceSecretStore(tempRoot, {
+      safeStorage: createFakeSafeStorage(false),
+    });
+    await expect(unavailableStore.setLinearApiKey('lin_api_test_secret')).rejects.toThrow(
+      /safeStorage/,
+    );
+
+    const secretStore = new MaintenanceSecretStore(tempRoot, {
+      safeStorage: createFakeSafeStorage(true),
+    });
+    expect(await secretStore.hasLinearApiKey()).toBe(false);
+    expect(await secretStore.setLinearApiKey('lin_api_example_123')).toBe(true);
+    expect(await secretStore.hasLinearApiKey()).toBe(true);
+    expect(await secretStore.getLinearApiKey()).toBe('lin_api_example_123');
+
+    // On-disk file must not contain plaintext key
+    const rawOnDisk = await readFile(secretStore.keyPath, 'utf8');
+    expect(rawOnDisk).not.toContain('lin_api_example_123');
+
+    expect(await secretStore.setLinearApiKey(null)).toBe(false);
+    expect(await secretStore.hasLinearApiKey()).toBe(false);
+  });
+
+  it('performs read-only git fetch on real bare+working repo, detects suspected_fixed without modifying working tree, handles singleflight 409 lock, and runs AI review', async () => {
+    const { workDir, peerDir, initialSha } = await createTempBareAndWorkingRepo(tempRoot);
+
+    // Verify metadata auto-detection
+    const detected = await detectGitRepoMetadata(workDir);
+    expect(detected.isGitRepo).toBe(true);
+    expect(detected.defaultBranch).toBe('main');
+
+    // Create dirty uncommitted file in working tree — sync MUST NOT touch working tree or HEAD
+    const localDirtyFile = join(workDir, 'src', 'local-wip.txt');
+    await writeFile(localDirtyFile, 'uncommitted local work\n', 'utf8');
+
+    const project = store.createProject({
+      name: 'demo-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      trackerType: 'github',
+      aiRunner: 'agy',
+    });
+
+    // Seed an active item touching src/auth.ts and record baseline commit
+    const trackedItem = store.createItem({
+      projectId: project.id,
+      title: 'Fix token verification edge case',
+      files: ['src/auth.ts'],
+      priority: 'P1',
+    });
+    store.setProjectSyncState(project.id, {
+      status: 'ok',
+      lastSyncedCommit: initialSha,
+    });
+
+    // Push a new commit from peer clone to bare remote modifying src/auth.ts
+    await writeFile(join(peerDir, 'src', 'auth.ts'), 'export const authVersion = 2;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', 'src/auth.ts']);
+    await runGitInDir(peerDir, ['commit', '-m', 'fix(auth): harden token verification']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+    const remoteNewSha = await runGitInDir(peerDir, ['rev-parse', 'HEAD']);
+
+    const pushedEvents: MaintenancePushEvent[] = [];
+    const discoveredP0s: string[] = [];
+
+    const gate = { release: (): void => undefined };
+    const aiGate = new Promise<void>((resolve) => {
+      gate.release = resolve;
+    });
+
+    const syncService = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      onEvent: (ev) => pushedEvents.push(ev),
+      onP0Discovered: (_proj, items) => {
+        discoveredP0s.push(...items.map((i) => i.title));
+      },
+      // Simulate gh CLI unavailable (must fail-soft with warning and NOT abort Git sync)
+      runGh: async () => {
+        const err: NodeJS.ErrnoException = new Error('spawn gh ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+      runAiCli: async () => {
+        await aiGate;
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            response: JSON.stringify([
+              {
+                title: 'Missing rate limit on auth callback',
+                summary: 'Auth callback lacks rate limiting under burst traffic',
+                standupLine: '补齐认证回调限流保护',
+                category: 'security',
+                priority: 'P0',
+                effort: 'S',
+                files: ['src/auth.ts'],
+                tags: ['rate-limit'],
+              },
+            ]),
+          }),
+          stderr: '',
+        };
+      },
+    });
+
+    const started = syncService.triggerSync(project.id, 'incremental');
+    expect(started.ok).toBe(true);
+
+    // Concurrent trigger must be rejected immediately by singleflight mutex
+    const concurrent = syncService.triggerSync(project.id, 'incremental');
+    expect(concurrent.ok).toBe(false);
+    if (!concurrent.ok) {
+      expect(concurrent.busy).toBe(true);
+    }
+
+    gate.release();
+    const run = await syncService.waitForSync(project.id);
+    expect(run?.status).toBe('ok');
+    expect(run?.toCommit).toBe(remoteNewSha);
+    expect(run?.commitsScanned).toBe(1);
+    expect(run?.itemsSuspectedFixed).toBe(1);
+    expect(run?.itemsAdded).toBe(1);
+    expect(run?.warnings.some((w) => w.includes('gh'))).toBe(true);
+
+    // Working tree HEAD and uncommitted file must remain completely untouched
+    expect(await runGitInDir(workDir, ['rev-parse', 'HEAD'])).toBe(initialSha);
+    expect(await readFile(localDirtyFile, 'utf8')).toBe('uncommitted local work\n');
+
+    // Original item must be marked suspected_fixed (NOT deleted or auto-closed)
+    const updatedItem = store.getItemById(trackedItem.id);
+    expect(updatedItem?.status).toBe('backlog');
+    expect(updatedItem?.resolutionHint).toBe('suspected_fixed');
+    expect(updatedItem?.resolutionCommit).toBe(remoteNewSha.slice(0, 12));
+
+    // P0 notification callback fired & push events emitted
+    expect(discoveredP0s).toEqual(['Missing rate limit on auth callback']);
+    expect(pushedEvents.some((e) => e.kind === 'sync_state' && e.syncStatus === 'syncing')).toBe(
+      true,
+    );
+    expect(pushedEvents.some((e) => e.kind === 'sync_state' && e.syncStatus === 'ok')).toBe(true);
+    expect(pushedEvents.some((e) => e.kind === 'items_changed')).toBe(true);
+
+    syncService.dispose();
+  });
+
+  it('rejects symlink escape and path traversal in resolveRepoFileForOpen', async () => {
+    const repoDir = join(tempRoot, 'safe-repo');
+    const outsideDir = join(tempRoot, 'outside-secret');
+    await mkdir(join(repoDir, 'src'), { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    const insideFile = join(repoDir, 'src', 'app.ts');
+    const outsideFile = join(outsideDir, 'credentials.txt');
+    const symlinkEscape = join(repoDir, 'src', 'escape-link.ts');
+
+    await writeFile(insideFile, 'export const ok = true;\n', 'utf8');
+    await writeFile(outsideFile, 'top-secret\n', 'utf8');
+    await symlink(outsideFile, symlinkEscape);
+
+    const valid = await resolveRepoFileForOpen(repoDir, 'src/app.ts:10:2');
+    expect(valid.ok).toBe(true);
+
+    const traversal = await resolveRepoFileForOpen(repoDir, '../outside-secret/credentials.txt');
+    expect(traversal.ok).toBe(false);
+
+    const escaped = await resolveRepoFileForOpen(repoDir, 'src/escape-link.ts');
+    expect(escaped.ok).toBe(false);
+
+    const dirAttempt = await resolveRepoFileForOpen(repoDir, 'src');
+    expect(dirAttempt.ok).toBe(false);
+  });
+
+  it('handles tracker fail-soft errors cleanly for GitHub and Linear adapters', async () => {
+    const ghAdapter = new GitHubGhTrackerAdapter({
+      runGh: async () => ({
+        stdout: JSON.stringify([
+          {
+            number: 42,
+            title: 'Fix auth token verification',
+            url: 'https://github.com/example/repo/pull/42',
+            state: 'OPEN',
+            files: [{ path: 'src/auth.ts' }],
+          },
+        ]),
+        stderr: '',
+      }),
+    });
+    const ghRes = await ghAdapter.scanActiveWork({
+      repoPath: tempRoot,
+      teamKey: null,
+      signal: new AbortController().signal,
+    });
+    expect(ghRes.ok).toBe(true);
+    expect(ghRes.activeEntries[0]?.key).toBe('#42');
+
+    const linearNoKey = new LinearGraphqlTrackerAdapter({
+      loadApiKey: async () => null,
+    });
+    const skipRes = await linearNoKey.scanActiveWork({
+      repoPath: tempRoot,
+      teamKey: 'TEAM',
+      signal: new AbortController().signal,
+    });
+    expect(skipRes.ok).toBe(true);
+    expect(skipRes.warning).toContain('Linear API Key');
+
+    const linearAuthFail = new LinearGraphqlTrackerAdapter({
+      loadApiKey: async () => 'lin_api_bad_secret',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ errors: [{ message: 'Unauthorized' }] }), {
+          status: 401,
+        }),
+    });
+    const failRes = await linearAuthFail.scanActiveWork({
+      repoPath: tempRoot,
+      teamKey: 'TEAM',
+      signal: new AbortController().signal,
+    });
+    expect(failRes.ok).toBe(false);
+    // Secret must never appear in warning text
+    expect(failRes.warning).not.toContain('lin_api_bad_secret');
+  });
+
+  it('serves exact Mobile Companion /api/v1/maintenance/* wire contract and SSE payload', async () => {
+    const project = store.createProject({
+      name: 'companion-test',
+      repoPath: join(tempRoot, 'companion-test'),
+    });
+
+    let busy = false;
+    const mutations: MaintenancePushEvent[] = [];
+    const service: MobileCompanionMaintenanceServiceLike = {
+      getSnapshot: (projectId) =>
+        store.getBoardSnapshot({
+          projectId: projectId ?? null,
+          syncActiveProjectIds: busy ? [project.id] : [],
+        }),
+      createItem: (input) => store.createItem(input),
+      patchItem: (input) => store.patchItem(input),
+      formatStandupText: (input) => store.formatStandupText(input),
+      triggerSync: (projectId) => {
+        if (projectId !== project.id) {
+          return { ok: false, message: '项目不存在' };
+        }
+        if (busy) {
+          return { ok: false, busy: true, message: '该项目正在同步中，请稍候' };
+        }
+        busy = true;
+        return { ok: true, started: true, message: '已启动增量同步' };
+      },
+      onMutation: (ev) => mutations.push(ev),
+    };
+
+    const RecordSchema = z.record(z.string(), z.unknown());
+    const ItemIdStatusSchema = z.object({ id: z.string(), status: z.string() });
+
+    const invoke = async (
+      method: string,
+      pathAndQuery: string,
+      body?: unknown,
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      let capturedStatus = 0;
+      let capturedBody: unknown = null;
+      const parsedUrl = new URL(`http://100.64.0.1:19488${pathAndQuery}`);
+      const fakeReq = new IncomingMessage(new Socket());
+      const fakeRes = new ServerResponse(fakeReq);
+
+      const deps: MobileCompanionMaintenanceProxyDeps = {
+        getService: () => service,
+        sendJson: (_res, statusCode, payload) => {
+          capturedStatus = statusCode;
+          capturedBody = payload;
+        },
+        decodeRouteSegment: (raw) => decodeURIComponent(raw).trim() || null,
+        readJsonBodyOrRespond: async () => body,
+      };
+
+      const handled = await handleMobileCompanionMaintenanceRequest(
+        deps,
+        fakeReq,
+        fakeRes,
+        method,
+        parsedUrl.pathname,
+        parsedUrl,
+      );
+      expect(handled).toBe(true);
+      return {
+        status: capturedStatus,
+        body: RecordSchema.parse(capturedBody),
+      };
+    };
+
+    // POST /api/v1/maintenance/items
+    const createdRes = await invoke('POST', '/api/v1/maintenance/items', {
+      projectId: project.id,
+      title: 'Mobile quick task',
+      status: 'today',
+      priority: 'P0',
+    });
+    expect(createdRes.status).toBe(200);
+    expect(createdRes.body.ok).toBe(true);
+    const createdItem = ItemIdStatusSchema.parse(createdRes.body.item);
+    expect(createdItem.status).toBe('today');
+    expect(mutations).toHaveLength(1);
+
+    // PATCH /api/v1/maintenance/items/:id
+    const patchedRes = await invoke('PATCH', `/api/v1/maintenance/items/${createdItem.id}`, {
+      status: 'done',
+      notes: 'Verified on device',
+    });
+    expect(patchedRes.status).toBe(200);
+    expect(ItemIdStatusSchema.parse(patchedRes.body.item).status).toBe('done');
+
+    // PATCH missing item -> 404
+    const missingPatch = await invoke('PATCH', '/api/v1/maintenance/items/nonexistent_id', {
+      status: 'done',
+    });
+    expect(missingPatch.status).toBe(404);
+
+    // GET /api/v1/maintenance/snapshot
+    const snapRes = await invoke(
+      'GET',
+      `/api/v1/maintenance/snapshot?projectId=${encodeURIComponent(project.id)}`,
+    );
+    expect(snapRes.status).toBe(200);
+    expect(snapRes.body).toMatchObject({
+      ok: true,
+      todayDate: '2026-12-09',
+      selectedProjectId: project.id,
+      syncActiveProjectIds: [],
+    });
+    expect(Array.isArray(snapRes.body.todayItems)).toBe(true);
+    expect(Array.isArray(snapRes.body.carryoverItems)).toBe(true);
+    expect(Array.isArray(snapRes.body.backlogPreview)).toBe(true);
+
+    // POST /api/v1/maintenance/standup-text
+    const standupRes = await invoke('POST', '/api/v1/maintenance/standup-text', {
+      projectId: project.id,
+      format: 'markdown',
+    });
+    expect(standupRes.status).toBe(200);
+    expect(standupRes.body.ok).toBe(true);
+    expect(standupRes.body.itemCount).toBe(1);
+    expect(String(standupRes.body.text)).toContain('Mobile quick task');
+
+    // POST /api/v1/maintenance/sync -> 200 then 409 when busy
+    const sync1 = await invoke('POST', '/api/v1/maintenance/sync', {
+      projectId: project.id,
+      mode: 'verify_only',
+    });
+    expect(sync1.status).toBe(200);
+    expect(sync1.body).toMatchObject({ ok: true, started: true });
+
+    const syncBusy = await invoke('POST', '/api/v1/maintenance/sync', {
+      projectId: project.id,
+      mode: 'incremental',
+    });
+    expect(syncBusy.status).toBe(409);
+
+    // SSE wire format
+    const sseFrame = formatMaintenanceSseEventPayload({
+      kind: 'sync_state',
+      projectId: project.id,
+      syncStatus: 'ok',
+      updatedAt: 1733731200000,
+    });
+    expect(sseFrame).toMatch(/^event: maintenance\ndata: \{.*\}\n\n$/);
+  });
+
+  it('splits AGY model-effort suffix into separate --model and --effort CLI flags', () => {
+    const claudeArgs = buildAiRunnerArgs('agy', 'claude-sonnet-5-5-high', 90_000);
+    expect(claudeArgs).toContain('--model');
+    expect(claudeArgs[claudeArgs.indexOf('--model') + 1]).toBe('claude-sonnet-5-5');
+    expect(claudeArgs).toContain('--effort');
+    expect(claudeArgs[claudeArgs.indexOf('--effort') + 1]).toBe('high');
+
+    const geminiArgs = buildAiRunnerArgs('agy', 'gemini-4-hydrogen-low', 90_000);
+    expect(geminiArgs[geminiArgs.indexOf('--model') + 1]).toBe('gemini-4-hydrogen');
+    expect(geminiArgs[geminiArgs.indexOf('--effort') + 1]).toBe('low');
+
+    const plainArgs = buildAiRunnerArgs('agy', 'gemini-4-hydrogen', 90_000);
+    expect(plainArgs[plainArgs.indexOf('--model') + 1]).toBe('gemini-4-hydrogen');
+    expect(plainArgs).not.toContain('--effort');
+
+    const codexArgs = buildAiRunnerArgs('codex', 'o3', 90_000);
+    expect(codexArgs).toEqual(['exec', '--sandbox', 'read-only', '--model', 'o3', '-']);
+  });
+
+  it('recovers orphaned syncing projects and running sync_runs on store restart', () => {
+    const dbPath = defaultMaintenanceDbPath(tempRoot);
+    const project = store.createProject({
+      name: 'crash-recovery-repo',
+      repoPath: join(tempRoot, 'crash-recovery-repo'),
+    });
+    store.setProjectSyncState(project.id, { status: 'syncing', error: null });
+    const orphanRun = store.createSyncRun({
+      projectId: project.id,
+      mode: 'incremental',
+      fromCommit: null,
+    });
+    expect(store.getProjectById(project.id)?.lastSyncStatus).toBe('syncing');
+    expect(orphanRun.status).toBe('running');
+
+    // Simulate process restart by closing and reopening SQLite store
+    store.close();
+    store = new MaintenanceStore(dbPath, {
+      now: () => new Date('2026-12-09T10:00:00.000Z'),
+    });
+
+    const recoveredProject = store.getProjectById(project.id);
+    expect(recoveredProject?.lastSyncStatus).toBe('idle');
+
+    const runs = store.listSyncRuns(project.id, 10);
+    const recoveredRun = runs.find((r) => r.id === orphanRun.id);
+    expect(recoveredRun?.status).toBe('canceled');
+    expect(recoveredRun?.finishedAt).toBe('2026-12-09T10:00:00.000Z');
+    expect(recoveredRun?.errorMessage).toBeTruthy();
+  });
+});

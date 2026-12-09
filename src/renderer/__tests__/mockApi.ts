@@ -17,6 +17,7 @@ import {
   type LocalImStatus,
   type MacKeepAwakeInput,
   type MacSystemStatus,
+  type MaintenancePushEvent,
   type MobileBridgePushEvent,
   type MobileDropItem,
   type MobileDropSendFilesInput,
@@ -265,6 +266,7 @@ export interface MockDeskHarness {
   readonly emitMobileBridgeEvent: (event: MobileBridgePushEvent) => void;
   readonly emitAgyEvent: (event: AgyPushEvent) => void;
   readonly emitLocalImEvent: (event: LocalImPushEvent) => void;
+  readonly emitMaintenanceEvent: (event: MaintenancePushEvent) => void;
   readonly getLastSshSessionId: () => string | null;
 }
 
@@ -286,6 +288,7 @@ export function createMockDeskApi(
   const mobileBridgeListeners = new Set<(event: MobileBridgePushEvent) => void>();
   const agyListeners = new Set<(event: AgyPushEvent) => void>();
   const localImListeners = new Set<(event: LocalImPushEvent) => void>();
+  const maintenanceListeners = new Set<(event: MaintenancePushEvent) => void>();
   const desktopUpdateListeners = new Set<(event: DesktopUpdatePushEvent) => void>();
   let localImStatus: LocalImStatus = {
     connected: true,
@@ -961,6 +964,72 @@ export function createMockDeskApi(
         };
       }),
     },
+    maintenance: {
+      getSnapshot: vi.fn(async () => ({
+        ok: true as const,
+        todayDate: '2026-12-09',
+        projects: [],
+        selectedProjectId: null,
+        items: [],
+        todayItems: [],
+        carryoverItems: [],
+        backlogPreview: [],
+        syncActiveProjectIds: [],
+        hasLinearApiKey: false,
+      })),
+      listProjects: vi.fn(async () => []),
+      createProject: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      updateProject: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      deleteProject: vi.fn(async () => ({ ok: true as const })),
+      pickRepoDir: vi.fn(async () => ({ canceled: true as const })),
+      importJsonFile: vi.fn(async () => ({
+        ok: false as const,
+        canceled: true,
+        message: '已取消导入',
+      })),
+      importJsonText: vi.fn(async (input) => ({
+        ok: true as const,
+        projectId: input.projectId,
+        added: 0,
+        updated: 0,
+        skipped: 0,
+      })),
+      createItem: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      patchItem: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
+      deleteItem: vi.fn(async () => ({ ok: true as const })),
+      reorderToday: vi.fn(async () => ({ ok: true as const })),
+      carryoverItems: vi.fn(async () => ({ ok: true as const, affectedCount: 0 })),
+      getStandupText: vi.fn(async (input) => ({
+        ok: true as const,
+        format: input?.format ?? ('compact' as const),
+        text: '2026-12-09 今日暂无安排任务',
+        itemCount: 0,
+      })),
+      triggerSync: vi.fn(async () => ({
+        ok: true as const,
+        started: true,
+        message: '已启动增量同步',
+      })),
+      cancelSync: vi.fn(async () => ({ ok: true as const })),
+      listSyncRuns: vi.fn(async () => ({ ok: true as const, runs: [] })),
+      getLinearKeyStatus: vi.fn(async () => ({ ok: true as const, hasLinearApiKey: false })),
+      setLinearKey: vi.fn(async (input) => ({
+        ok: true as const,
+        hasLinearApiKey: Boolean(input.apiKey && input.apiKey.trim().length > 0),
+      })),
+      openRepoFile: vi.fn(async () => ({ ok: true as const })),
+      handoffToAcp: vi.fn(async () => ({
+        ok: true as const,
+        sessionId: 'acp-mock-1',
+        promptSent: true,
+      })),
+      onEvent: vi.fn((listener: (event: MaintenancePushEvent) => void) => {
+        maintenanceListeners.add(listener);
+        return () => {
+          maintenanceListeners.delete(listener);
+        };
+      }),
+    },
     ...overrides,
   };
 
@@ -988,6 +1057,11 @@ export function createMockDeskApi(
     },
     emitLocalImEvent: (event) => {
       for (const listener of localImListeners) {
+        listener(event);
+      }
+    },
+    emitMaintenanceEvent: (event) => {
+      for (const listener of maintenanceListeners) {
         listener(event);
       }
     },

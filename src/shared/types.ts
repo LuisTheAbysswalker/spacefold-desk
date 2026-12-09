@@ -10,8 +10,23 @@ import {
   LocalImUrlSchema,
   type SpacefoldDeskImApi,
 } from './local-im-types';
+import {
+  MaintenancePushEventSchema,
+  type SpacefoldDeskMaintenanceApi,
+} from './maintenance-types';
 
 export * from './local-im-types';
+export * from './maintenance-types';
+
+export const NavTabSchema = z.enum([
+  'devices',
+  'terminal',
+  'slack',
+  'im',
+  'maintenance',
+  'settings',
+]);
+export type NavTab = z.infer<typeof NavTabSchema>;
 
 // ---------------------------------------------------------------------------
 // Theme & Preferences
@@ -1480,6 +1495,7 @@ export const MobileCompanionSseEventSchema = z.union([
   MobileBridgePushEventSchema,
   AgyPushEventSchema,
   LocalImPushEventSchema,
+  MaintenancePushEventSchema,
 ]);
 export type MobileCompanionSseEvent = z.infer<typeof MobileCompanionSseEventSchema>;
 
@@ -1709,6 +1725,9 @@ export interface SpacefoldDeskApi {
 
   // Local Agent IM Bridge (local-im-agent)
   readonly im: SpacefoldDeskImApi;
+
+  // Universal Maintenance Board (Multi-Repo Backlog, Today & Standup)
+  readonly maintenance: SpacefoldDeskMaintenanceApi;
 
   // Preferences & window
   getPreferences: () => Promise<DeskPreferences>;

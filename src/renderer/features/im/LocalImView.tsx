@@ -26,14 +26,23 @@ import { ImOfflineWorkspace } from './ImOfflineWorkspace';
 import { ImRecoveryBanner } from './ImRecoveryBanner';
 import { useImViewActions } from './useImViewActions';
 import { useLocalImStore, type ImFocusTarget } from './useLocalImStore';
+import { chatScopeKey, getDraftEntry, notifyImComposerCache } from './im-ui-utils';
 
 export type { ImFocusTarget };
+
+export interface ImHandoffRequest {
+  readonly id: number;
+  readonly prompt: string;
+  readonly workspacePath?: string;
+}
 
 export interface LocalImViewProps {
   readonly api: SpacefoldDeskApi;
   readonly isActive?: boolean;
   readonly focusTarget: ImFocusTarget | null;
   readonly onClearFocusTarget: () => void;
+  readonly handoffRequest?: ImHandoffRequest | null;
+  readonly onClearHandoffRequest?: () => void;
   readonly onUnreadTotalChange?: (total: number) => void;
   readonly onOpenSettings?: () => void;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -45,6 +54,8 @@ export const LocalImView = memo(function LocalImView({
   isActive = true,
   focusTarget,
   onClearFocusTarget,
+  handoffRequest = null,
+  onClearHandoffRequest,
   onUnreadTotalChange,
   onOpenSettings,
   onOpenExternalUrl,
@@ -66,6 +77,62 @@ export const LocalImView = memo(function LocalImView({
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const handledHandoffIdRef = useRef<number | null>(null);
+
+  // Prefill IM composer when handed off from Maintenance Board (without clobbering focusTarget)
+  const { handleSelectChat, composerCacheRef } = store;
+  useEffect(() => {
+    if (!handoffRequest || store.initialLoading) {
+      return;
+    }
+    if (handledHandoffIdRef.current === handoffRequest.id) {
+      return;
+    }
+    if (store.chats.length === 0) {
+      return;
+    }
+    handledHandoffIdRef.current = handoffRequest.id;
+    const normalizedWs = handoffRequest.workspacePath?.replace(/\/+$/, '') ?? '';
+    const targetChat =
+      (normalizedWs
+        ? store.chats.find(
+            (c) =>
+              c.kind === 'dm' &&
+              (c.workspacePath?.replace(/\/+$/, '') ?? '') === normalizedWs,
+          )
+        : undefined) ??
+      store.chats.find((c) => c.id === 'assistant:main') ??
+      store.chats.find((c) => c.kind === 'dm') ??
+      store.chats[0];
+    if (!targetChat) {
+      onClearHandoffRequest?.();
+      return;
+    }
+    const scope = chatScopeKey(targetChat.id, null);
+    const cache = composerCacheRef.current;
+    const prev = getDraftEntry(cache, scope);
+    cache.draftsByScope = {
+      ...cache.draftsByScope,
+      [scope]: {
+        ...prev,
+        text: handoffRequest.prompt,
+      },
+    };
+    notifyImComposerCache(cache);
+    if (store.selectedChatId !== targetChat.id || store.selectedTopicId !== null) {
+      void handleSelectChat(targetChat.id);
+    }
+    onClearHandoffRequest?.();
+  }, [
+    composerCacheRef,
+    handleSelectChat,
+    handoffRequest,
+    onClearHandoffRequest,
+    store.chats,
+    store.initialLoading,
+    store.selectedChatId,
+    store.selectedTopicId,
+  ]);
 
   // Stable window keydown listener with ref + IME guard (per [react/keydown-effect-stale-closure])
   const isActiveRef = useRef(isActive);

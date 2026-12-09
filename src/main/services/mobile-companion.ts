@@ -57,6 +57,7 @@ import {
   type MobileBridgePushEvent,
   type MobileClipboardKind,
   type MobileClipboardSource,
+  type MaintenancePushEvent,
   type MobileClipboardState,
   type MobileCompanionStatus,
   type MobileDropActionResult,
@@ -100,6 +101,11 @@ import {
   handleMobileCompanionImRequest,
   type LocalImBridgeLike,
 } from './mobile-companion-im-proxy';
+import {
+  formatMaintenanceSseEventPayload,
+  handleMobileCompanionMaintenanceRequest,
+  type MobileCompanionMaintenanceServiceLike,
+} from './mobile-companion-maintenance-proxy';
 import { MacPowerControl, type MacPowerControlLike } from './mac-power-control';
 import { MacWindowControl, type MacWindowControlLike } from './mac-window-control';
 import {
@@ -690,7 +696,7 @@ export interface AgyDesktopHistoryLike {
   buildForkContext(conversationId: string): Promise<BuildDesktopForkContextResult>;
 }
 
-export type { LocalImBridgeLike };
+export type { LocalImBridgeLike, MobileCompanionMaintenanceServiceLike };
 
 export interface MobileCompanionServerOptions {
   readonly userDataPath: string;
@@ -701,6 +707,7 @@ export interface MobileCompanionServerOptions {
   readonly agyAcpBridge?: AgyAcpBridgeLike;
   readonly agyDesktopHistory?: AgyDesktopHistoryLike;
   readonly localImBridge?: LocalImBridgeLike;
+  readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
   readonly agyFallbackHomeDir?: string;
   readonly clipboardAdapter?: BridgeClipboardAdapter;
   readonly openExternalUrl?: (url: string) => Promise<void>;
@@ -779,6 +786,7 @@ export class MobileCompanionServer {
   private readonly agyAcpBridge?: AgyAcpBridgeLike;
   private readonly agyDesktopHistory?: AgyDesktopHistoryLike;
   private readonly localImBridge?: LocalImBridgeLike;
+  private readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
   private readonly agyFallbackHomeDir: string;
   private readonly ownsMacPowerControl: boolean;
   private readonly clipboardAdapter: BridgeClipboardAdapter;
@@ -853,6 +861,7 @@ export class MobileCompanionServer {
     this.agyAcpBridge = options.agyAcpBridge;
     this.agyDesktopHistory = options.agyDesktopHistory;
     this.localImBridge = options.localImBridge;
+    this.maintenanceService = options.maintenanceService;
     this.agyFallbackHomeDir = options.agyFallbackHomeDir ?? homedir();
     this.clipboardAdapter = options.clipboardAdapter ?? createNoopClipboardAdapter();
     this.openExternalUrlFn = options.openExternalUrl ?? (async () => undefined);
@@ -1111,6 +1120,15 @@ export class MobileCompanionServer {
       return;
     }
     // Multiplex IM events strictly onto /api/v1/bridge/events clients (never onto /api/v1/slack/events)
+    this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
+  }
+
+  broadcastMaintenanceEvent(event: MaintenancePushEvent): void {
+    if (this.sseClients.size === 0) {
+      return;
+    }
+    const payload = formatMaintenanceSseEventPayload(event);
+    // Multiplex Maintenance Board events strictly onto /api/v1/bridge/events clients
     this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
   }
 
@@ -2946,6 +2964,16 @@ export class MobileCompanionServer {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Maintenance Board Endpoints (`/api/v1/maintenance/*`)
+    // -----------------------------------------------------------------------
+    if (pathname.startsWith('/api/v1/maintenance/')) {
+      const handled = await this.handleMaintenanceRequest(req, res, method, pathname, parsedUrl);
+      if (handled) {
+        return;
+      }
+    }
+
     this.sendJson(res, 404, {
       ok: false,
       error: 'not_found',
@@ -3543,6 +3571,30 @@ export class MobileCompanionServer {
           this.readJsonBodyOrRespond(r, s, allowEmpty, maxBytes),
         readRawBodyWithLimit: (r, maxBytes, msg) => this.readRawBodyWithLimit(r, maxBytes, msg),
         isPayloadTooLargeError: (err) => err instanceof PayloadTooLargeError,
+      },
+      req,
+      res,
+      method,
+      pathname,
+      parsedUrl,
+    );
+  }
+
+  private handleMaintenanceRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    parsedUrl: URL,
+  ): Promise<boolean> {
+    return handleMobileCompanionMaintenanceRequest(
+      {
+        getService: () => this.maintenanceService ?? null,
+        sendJson: (r, statusCode, body) => this.sendJson(r, statusCode, body),
+        decodeRouteSegment: (raw) => this.decodeRouteSegment(raw),
+        readJsonBodyOrRespond: (r, s, allowEmpty, maxBytes) =>
+          this.readJsonBodyOrRespond(r, s, allowEmpty, maxBytes),
+        now: this.now,
       },
       req,
       res,

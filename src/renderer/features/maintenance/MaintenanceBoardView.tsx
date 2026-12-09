@@ -1,0 +1,487 @@
+import { memo, useCallback, useMemo, useState, type ReactElement } from 'react';
+import type {
+  MaintenanceCategory,
+  MaintenanceItem,
+} from '../../../shared/maintenance-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
+import {
+  CosmicIcon,
+  EmptyErrorState,
+  SpacefoldButton,
+  type StatusTone,
+} from '../../components/ui';
+import { MaintenanceBacklogPane } from './MaintenanceBacklogPane';
+import { MaintenanceImportModal, MaintenanceProjectModal } from './MaintenanceModals';
+import { MaintenanceTodayPane } from './MaintenanceTodayPane';
+import { MaintenanceTopBar, type BacklogFilterCounts } from './MaintenanceTopBar';
+import {
+  buildMaintenanceHandoffPrompt,
+  getLocalIsoDate,
+  sortBacklogItems,
+  type BacklogStatusFilter,
+  type MaintenanceHandoffPayload,
+} from './maintenance-ui-utils';
+import { useMaintenanceStore } from './useMaintenanceStore';
+
+export type { MaintenanceHandoffPayload };
+
+export interface MaintenanceBoardViewProps {
+  readonly api: SpacefoldDeskApi;
+  readonly isActive?: boolean;
+  readonly onHandoffToAi: (payload: MaintenanceHandoffPayload) => void | Promise<void>;
+  readonly onOpenExternalUrl: (url: string) => void;
+  readonly onNotify: (message: string, tone: StatusTone) => void;
+  readonly onBadgeCountChange?: (count: number) => void;
+}
+
+function DualColumnSkeleton(): ReactElement {
+  return (
+    <div
+      data-testid="maintenance-loading-skeleton"
+      className="flex flex-1 min-h-0 overflow-hidden"
+    >
+      <div className="flex flex-[62] flex-col border-r border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)] p-5 space-y-3">
+        <div className="h-4 w-32 sf-orb-pulse rounded-md bg-sf-recessed" />
+        {[0, 1, 2, 3, 4].map((idx) => (
+          <div
+            key={idx}
+            className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-3.5 space-y-2"
+          >
+            <div className="h-3.5 w-3/5 sf-orb-pulse rounded bg-sf-elevated" />
+            <div className="h-3 w-4/5 sf-orb-pulse rounded bg-sf-elevated" />
+          </div>
+        ))}
+      </div>
+      <div className="flex flex-[38] min-w-[330px] max-w-[540px] flex-col bg-sf-surface p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="h-4 w-28 sf-orb-pulse rounded-md bg-sf-recessed" />
+          <div className="h-7 w-24 sf-orb-pulse rounded-lg bg-sf-recessed" />
+        </div>
+        <div className="h-1 w-full sf-orb-pulse rounded-full bg-sf-recessed" />
+        {[0, 1, 2].map((idx) => (
+          <div
+            key={idx}
+            className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-3.5 space-y-2"
+          >
+            <div className="h-3.5 w-2/3 sf-orb-pulse rounded bg-sf-elevated" />
+            <div className="h-3 w-1/3 sf-orb-pulse rounded bg-sf-elevated" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export const MaintenanceBoardView = memo(function MaintenanceBoardView({
+  api,
+  isActive = true,
+  onHandoffToAi,
+  onOpenExternalUrl,
+  onNotify,
+  onBadgeCountChange,
+}: MaintenanceBoardViewProps): ReactElement {
+  const store = useMaintenanceStore({
+    api,
+    isActive,
+    onNotify,
+    onBadgeCountChange,
+  });
+
+  const [statusFilter, setStatusFilter] = useState<BacklogStatusFilter>('open');
+  const [categoryFilter, setCategoryFilter] = useState<MaintenanceCategory | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [projectModalMode, setProjectModalMode] = useState<'create' | 'edit' | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
+  const [openImportAfterCreate, setOpenImportAfterCreate] = useState<boolean>(false);
+  const [dismissedSyncErrorKey, setDismissedSyncErrorKey] = useState<string | null>(null);
+
+  const projectItems = useMemo(() => {
+    if (!store.snapshot || !store.selectedProject) {
+      return [];
+    }
+    return store.snapshot.items.filter((item) => item.projectId === store.selectedProject!.id);
+  }, [store.selectedProject, store.snapshot]);
+
+  const projectTodayItems = useMemo(() => {
+    if (!store.snapshot || !store.selectedProject) {
+      return [];
+    }
+    return store.snapshot.todayItems.filter(
+      (item) => item.projectId === store.selectedProject!.id,
+    );
+  }, [store.selectedProject, store.snapshot]);
+
+  const projectCarryoverItems = useMemo(() => {
+    if (!store.snapshot || !store.selectedProject) {
+      return [];
+    }
+    return store.snapshot.carryoverItems.filter(
+      (item) => item.projectId === store.selectedProject!.id,
+    );
+  }, [store.selectedProject, store.snapshot]);
+
+  const filterCounts = useMemo<BacklogFilterCounts>(() => {
+    let open = 0;
+    let p0 = 0;
+    let suspectedFixed = 0;
+    let done = 0;
+    let ignored = 0;
+    for (const item of projectItems) {
+      if (item.status === 'done') {
+        done += 1;
+        continue;
+      }
+      if (item.status === 'ignored') {
+        ignored += 1;
+        continue;
+      }
+      open += 1;
+      if (item.priority === 'P0') {
+        p0 += 1;
+      }
+      if (item.resolutionHint === 'suspected_fixed') {
+        suspectedFixed += 1;
+      }
+    }
+    return {
+      open,
+      p0,
+      suspected_fixed: suspectedFixed,
+      done,
+      ignored,
+    };
+  }, [projectItems]);
+
+  const filteredBacklogItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    const matched = projectItems.filter((item) => {
+      switch (statusFilter) {
+        case 'open':
+          if (item.status === 'done' || item.status === 'ignored') return false;
+          break;
+        case 'p0':
+          if (item.status === 'done' || item.status === 'ignored' || item.priority !== 'P0') {
+            return false;
+          }
+          break;
+        case 'suspected_fixed':
+          if (
+            item.status === 'done' ||
+            item.status === 'ignored' ||
+            item.resolutionHint !== 'suspected_fixed'
+          ) {
+            return false;
+          }
+          break;
+        case 'done':
+          if (item.status !== 'done') return false;
+          break;
+        case 'ignored':
+          if (item.status !== 'ignored') return false;
+          break;
+      }
+
+      if (categoryFilter && item.category !== categoryFilter) {
+        return false;
+      }
+
+      if (query.length > 0) {
+        const haystack = [
+          item.title,
+          item.summary,
+          item.notes ?? '',
+          item.externalIssueKey ?? '',
+          ...item.files,
+          ...item.tags,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(query)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return sortBacklogItems(matched);
+  }, [categoryFilter, projectItems, searchQuery, statusFilter]);
+
+  const hasActiveFilter =
+    statusFilter !== 'open' || categoryFilter !== null || searchQuery.trim().length > 0;
+
+  const handleClearFilters = useCallback((): void => {
+    setStatusFilter('open');
+    setCategoryFilter(null);
+    setSearchQuery('');
+  }, []);
+
+  const handleOpenAddProjectModal = useCallback((): void => {
+    setOpenImportAfterCreate(false);
+    setProjectModalMode('create');
+  }, []);
+
+  const handleOpenImportFromEmpty = useCallback((): void => {
+    setOpenImportAfterCreate(true);
+    setProjectModalMode('create');
+  }, []);
+
+  const handleOpenSettingsModal = useCallback((): void => {
+    setOpenImportAfterCreate(false);
+    setProjectModalMode('edit');
+  }, []);
+
+  const handleCloseProjectModal = useCallback((): void => {
+    setProjectModalMode(null);
+    setOpenImportAfterCreate(false);
+  }, []);
+
+  const handleOpenImportModal = useCallback((): void => {
+    setImportModalOpen(true);
+  }, []);
+
+  const handleCloseImportModal = useCallback((): void => {
+    setImportModalOpen(false);
+  }, []);
+
+  const handleCreateProject = useCallback(
+    async (input: Parameters<typeof store.createProject>[0]) => {
+      const created = await store.createProject(input);
+      if (created && openImportAfterCreate) {
+        setOpenImportAfterCreate(false);
+        setImportModalOpen(true);
+      }
+      return created;
+    },
+    [openImportAfterCreate, store],
+  );
+
+  const handleSelectProject = useCallback(
+    (projectId: string): void => {
+      void store.selectProject(projectId);
+    },
+    [store],
+  );
+
+  const handleRetryLoad = useCallback((): void => {
+    void store.refreshSnapshot();
+  }, [store]);
+
+  const handleTriggerSync = useCallback((): void => {
+    if (store.selectedProject) {
+      void store.triggerSync(store.selectedProject.id, 'incremental');
+    }
+  }, [store]);
+
+  const handleCancelSync = useCallback((): void => {
+    if (store.selectedProject) {
+      void store.cancelSync(store.selectedProject.id);
+    }
+  }, [store]);
+
+  const handleHandoffItemToAi = useCallback(
+    (item: MaintenanceItem): void => {
+      const prompt = buildMaintenanceHandoffPrompt(store.selectedProject, item);
+      void onHandoffToAi({
+        project: store.selectedProject,
+        item,
+        prompt,
+      });
+    },
+    [onHandoffToAi, store.selectedProject],
+  );
+
+  const projectSyncErrorKey =
+    store.selectedProject &&
+    store.selectedProject.lastSyncStatus === 'error' &&
+    store.selectedProject.lastSyncError
+      ? `${store.selectedProject.id}:${store.selectedProject.lastSyncError}`
+      : null;
+
+  const visibleSyncError =
+    store.errorBanner ??
+    (projectSyncErrorKey && projectSyncErrorKey !== dismissedSyncErrorKey
+      ? store.selectedProject?.lastSyncError ?? null
+      : null);
+
+  const handleDismissBanner = useCallback((): void => {
+    if (store.errorBanner) {
+      store.dismissErrorBanner();
+    } else if (projectSyncErrorKey) {
+      setDismissedSyncErrorKey(projectSyncErrorKey);
+    }
+  }, [projectSyncErrorKey, store]);
+
+  const projects = store.snapshot?.projects ?? [];
+  const todayDate = store.snapshot?.todayDate ?? getLocalIsoDate();
+  const selectedProject = store.selectedProject;
+  const syncBusy = selectedProject
+    ? store.busyKeys.has(`sync:${selectedProject.id}`) ||
+      store.busyKeys.has(`cancelSync:${selectedProject.id}`)
+    : false;
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--sf-im-backdrop)]">
+      {/* Top Toolbar */}
+      <MaintenanceTopBar
+        projects={projects}
+        selectedProject={selectedProject}
+        statusFilter={statusFilter}
+        categoryFilter={categoryFilter}
+        searchQuery={searchQuery}
+        counts={filterCounts}
+        syncing={store.isSelectedProjectSyncing}
+        syncBusy={syncBusy}
+        onSelectProject={handleSelectProject}
+        onSelectStatusFilter={setStatusFilter}
+        onSelectCategoryFilter={setCategoryFilter}
+        onChangeSearchQuery={setSearchQuery}
+        onTriggerSync={handleTriggerSync}
+        onCancelSync={handleCancelSync}
+        onOpenImportModal={handleOpenImportModal}
+        onOpenAddProjectModal={handleOpenAddProjectModal}
+        onOpenSettingsModal={handleOpenSettingsModal}
+      />
+
+      {/* Non-destructive Dismissible Sync / Load Error Banner */}
+      {visibleSyncError ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-5 py-2 text-xs text-sf-crimson"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+            <span className="truncate">{visibleSyncError}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {selectedProject ? (
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                onClick={handleTriggerSync}
+              >
+                重试同步
+              </SpacefoldButton>
+            ) : (
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                onClick={handleRetryLoad}
+              >
+                重新加载
+              </SpacefoldButton>
+            )}
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              icon="closeX"
+              aria-label="关闭错误提示"
+              onClick={handleDismissBanner}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Main Content Area: Full 4 States (Loading skeleton / 0-project bare empty / Normal 2-column) */}
+      {store.loading && !store.snapshot ? (
+        <DualColumnSkeleton />
+      ) : projects.length === 0 ? (
+        <div className="flex flex-1 min-h-0 flex-col items-center justify-center bg-[var(--sf-im-backdrop)] px-6">
+          <EmptyErrorState
+            kind="empty"
+            variant="bare"
+            glyph="maintenanceBoard"
+            title="还没有接入维护仓库"
+            description="添加任意本地 Git 仓库即可自动追踪代码演进、核销已解决项、检测协作冲突，并一键生成今日早会安排。"
+            actions={
+              <>
+                <SpacefoldButton
+                  variant="primary"
+                  size="sm"
+                  icon="plus"
+                  onClick={handleOpenAddProjectModal}
+                >
+                  添加 Git 仓库
+                </SpacefoldButton>
+                <SpacefoldButton
+                  variant="secondary"
+                  size="sm"
+                  icon="fileUpload"
+                  onClick={handleOpenImportFromEmpty}
+                >
+                  导入 JSON 清单
+                </SpacefoldButton>
+              </>
+            }
+          />
+        </div>
+      ) : selectedProject ? (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <MaintenanceBacklogPane
+            items={filteredBacklogItems}
+            totalProjectItemsCount={projectItems.length}
+            todayDate={todayDate}
+            statusFilter={statusFilter}
+            hasActiveFilter={hasActiveFilter}
+            busyKeys={store.busyKeys}
+            onClearFilters={handleClearFilters}
+            onAddToToday={store.addToToday}
+            onIgnoreItem={store.ignoreItem}
+            onConfirmSuspectedFixed={store.confirmSuspectedFixed}
+            onUpdateNotes={store.updateItemNotes}
+            onDeleteItem={store.deleteItem}
+            onOpenRepoFile={store.openRepoFile}
+            onOpenExternalUrl={onOpenExternalUrl}
+            onHandoffToAi={handleHandoffItemToAi}
+            onOpenImportModal={handleOpenImportModal}
+          />
+
+          <MaintenanceTodayPane
+            projectId={selectedProject.id}
+            todayDate={todayDate}
+            todayItems={projectTodayItems}
+            carryoverItems={projectCarryoverItems}
+            busyKeys={store.busyKeys}
+            onToggleDone={store.toggleTodayDone}
+            onToggleInProgress={store.toggleInProgress}
+            onReorderToday={store.reorderToday}
+            onReturnToBacklog={store.returnToBacklog}
+            onCarryover={store.handleCarryover}
+            onCreateQuickItem={store.createQuickItem}
+            onCopyStandup={store.copyStandup}
+            onHandoffToAi={handleHandoffItemToAi}
+          />
+        </div>
+      ) : null}
+
+      {/* Add / Edit Project & Sync Settings Modal */}
+      {projectModalMode ? (
+        <MaintenanceProjectModal
+          api={api}
+          mode={projectModalMode}
+          project={projectModalMode === 'edit' ? selectedProject : null}
+          hasLinearApiKey={store.snapshot?.hasLinearApiKey ?? false}
+          busy={store.busyKeys.has('project:save')}
+          linearKeyBusy={store.busyKeys.has('linear:key')}
+          syncBusy={syncBusy}
+          onCreateProject={handleCreateProject}
+          onUpdateProject={store.updateProject}
+          onDeleteProject={store.deleteProject}
+          onSetLinearKey={store.setLinearKey}
+          onTriggerSync={store.triggerSync}
+          onLoadSyncRuns={store.loadSyncRuns}
+          onClose={handleCloseProjectModal}
+        />
+      ) : null}
+
+      {/* JSON Import Modal */}
+      {importModalOpen && selectedProject ? (
+        <MaintenanceImportModal
+          project={selectedProject}
+          busy={store.busyKeys.has('import:json')}
+          onImportJsonFile={store.importJsonFile}
+          onImportJsonText={store.importJsonText}
+          onClose={handleCloseImportModal}
+        />
+      ) : null}
+    </div>
+  );
+});

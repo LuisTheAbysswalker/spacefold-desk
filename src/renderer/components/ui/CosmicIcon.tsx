@@ -41,7 +41,8 @@ export type CosmicGlyph =
   | 'sparkle'
   | 'clipboard'
   | 'fileUpload'
-  | 'agentIm';
+  | 'agentIm'
+  | 'maintenanceBoard';
 
 export interface CosmicIconProps {
   readonly glyph: CosmicGlyph;
@@ -749,6 +750,47 @@ function renderGlyph(glyph: CosmicGlyph): ReactElement {
             strokeOpacity={GUIDE_OPACITY}
           />
           <path d={star4Path(18.2, 6.0, 2.75)} fill="currentColor" stroke="none" />
+        </>
+      );
+
+    case 'maintenanceBoard':
+      return (
+        <>
+          <rect x="3.2" y="4.2" width="17.6" height="15.6" rx="2.8" />
+          <line
+            x1="12.4"
+            y1="4.5"
+            x2="12.4"
+            y2="19.5"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={GUIDE_OPACITY}
+          />
+          <line x1="6.0" y1="9.0" x2="9.8" y2="9.0" />
+          <line
+            x1="6.0"
+            y1="12.4"
+            x2="9.8"
+            y2="12.4"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={0.72}
+          />
+          <line
+            x1="6.0"
+            y1="15.6"
+            x2="8.8"
+            y2="15.6"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={GUIDE_OPACITY}
+          />
+          <polyline points="14.6,9.4 15.8,10.6 18.2,8.0" />
+          <line
+            x1="14.8"
+            y1="14.6"
+            x2="18.0"
+            y2="14.6"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={0.68}
+          />
         </>
       );
 

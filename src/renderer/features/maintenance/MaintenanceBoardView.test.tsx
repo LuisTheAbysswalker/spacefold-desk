@@ -1,0 +1,598 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  MaintenanceBoardSnapshot,
+  MaintenanceItem,
+  ProjectSummary,
+} from '../../../shared/maintenance-types';
+import { App } from '../../App';
+import { createMockDeskApi } from '../../__tests__/mockApi';
+import { MaintenanceBoardView } from './MaintenanceBoardView';
+
+afterEach(() => {
+  cleanup();
+  delete window.spacefoldDesk;
+});
+
+const SAMPLE_PROJECT_ALPHA: ProjectSummary = {
+  id: 'proj-alpha',
+  slug: 'acme-api',
+  name: 'acme-api',
+  repoPath: '/workspace/acme-api',
+  defaultBranch: 'main',
+  trackerType: 'github',
+  trackerTeamKey: null,
+  aiRunner: 'agy',
+  aiModel: 'gemini-4-hydrogen-medium',
+  reviewFocus: '关注接口幂等与权限边界',
+  syncEnabled: true,
+  syncCronTime: '08:30',
+  syncWeekdaysOnly: true,
+  lastSyncedAt: new Date(Date.now() - 120_000).toISOString(),
+  lastSyncedCommit: 'abcdef1234567890',
+  lastSyncStatus: 'ok',
+  lastSyncError: null,
+  backlogCount: 2,
+  todayCount: 1,
+  todayDoneCount: 0,
+  suspectedFixedCount: 1,
+};
+
+const SAMPLE_PROJECT_BETA: ProjectSummary = {
+  id: 'proj-beta',
+  slug: 'acme-web',
+  name: 'acme-web',
+  repoPath: '/workspace/acme-web',
+  defaultBranch: 'main',
+  trackerType: 'none',
+  trackerTeamKey: null,
+  aiRunner: 'none',
+  aiModel: null,
+  reviewFocus: null,
+  syncEnabled: false,
+  syncCronTime: '09:00',
+  syncWeekdaysOnly: true,
+  lastSyncedAt: null,
+  lastSyncedCommit: null,
+  lastSyncStatus: 'idle',
+  lastSyncError: null,
+  backlogCount: 1,
+  todayCount: 0,
+  todayDoneCount: 0,
+  suspectedFixedCount: 0,
+};
+
+function makeItem(overrides: Partial<MaintenanceItem>): MaintenanceItem {
+  return {
+    id: 'item-1',
+    projectId: 'proj-alpha',
+    fingerprint: 'fp-1',
+    title: '加固 Webhook 签名校验',
+    summary: '在入口中间件增加恒定时间签名比对，防止重放攻击。',
+    standupLine: '加固 Webhook 签名校验',
+    category: 'security',
+    priority: 'P0',
+    effort: 'M',
+    status: 'backlog',
+    resolutionHint: null,
+    resolutionCommit: null,
+    resolutionNote: null,
+    todayDate: null,
+    todayOrder: 0,
+    files: ['src/middleware/webhook.ts'],
+    tags: ['auth'],
+    externalIssueKey: 'PR #128',
+    externalIssueUrl: 'https://github.com/example/acme-api/pull/128',
+    conflictNote: '检测到 PR #128 正在改动同一中间件',
+    prUrl: 'https://github.com/example/acme-api/pull/128',
+    sourceKind: 'incremental_sync',
+    notes: null,
+    createdAt: '2026-12-08T08:00:00.000Z',
+    updatedAt: '2026-12-09T08:00:00.000Z',
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(overrides: Partial<MaintenanceBoardSnapshot> = {}): MaintenanceBoardSnapshot {
+  const backlogP0 = makeItem({ id: 'item-p0' });
+  const suspectedItem = makeItem({
+    id: 'item-suspected',
+    fingerprint: 'fp-suspected',
+    title: '修复连接池泄漏告警',
+    summary: '高并发查询异常退出时未释放连接句柄。',
+    category: 'reliability',
+    priority: 'P1',
+    effort: 'S',
+    status: 'backlog',
+    resolutionHint: 'suspected_fixed',
+    resolutionCommit: '1234567890abcdef',
+    resolutionNote: '近期 commit 修改了 src/db/pool.ts',
+    files: ['src/db/pool.ts'],
+    externalIssueKey: null,
+    externalIssueUrl: null,
+    conflictNote: null,
+    prUrl: null,
+  });
+  const todayItem = makeItem({
+    id: 'item-today',
+    fingerprint: 'fp-today',
+    title: '优化列表分页慢查询索引',
+    summary: '为 created_at + status 增加联合索引。',
+    category: 'performance',
+    priority: 'P1',
+    effort: 'S',
+    status: 'today',
+    todayDate: '2026-12-09',
+    todayOrder: 0,
+    files: ['src/db/migrations/004.sql'],
+    externalIssueKey: null,
+    externalIssueUrl: null,
+    conflictNote: null,
+    prUrl: null,
+  });
+
+  return {
+    todayDate: '2026-12-09',
+    projects: [SAMPLE_PROJECT_ALPHA],
+    selectedProjectId: 'proj-alpha',
+    items: [backlogP0, suspectedItem, todayItem],
+    todayItems: [todayItem],
+    carryoverItems: [],
+    backlogPreview: [backlogP0, suspectedItem],
+    syncActiveProjectIds: [],
+    hasLinearApiKey: false,
+    ...overrides,
+  };
+}
+
+describe('MaintenanceBoardView', () => {
+  it('renders 0-project empty state with variant="bare" (zero floating GlassCard)', async () => {
+    const harness = createMockDeskApi();
+    const { container } = render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('还没有接入维护仓库')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '添加 Git 仓库' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '导入 JSON 清单' })).toBeTruthy();
+    // Enforce [ui/no-floating-centered-card]: bare empty state must not wrap in backdrop-blur GlassCard
+    expect(container.querySelector('.shadow-sf-card')).toBeNull();
+  });
+
+  it('renders 2-column workspace, filters backlog by status/category/search, and confirms suspected_fixed', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot({
+      projects: [SAMPLE_PROJECT_ALPHA, SAMPLE_PROJECT_BETA],
+    });
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.maintenance.patchItem).mockImplementation(async (input) => {
+      const existing = snap.items.find((i) => i.id === input.id)!;
+      return {
+        ok: true,
+        item: {
+          ...existing,
+          ...(input.status !== undefined ? { status: input.status } : {}),
+          ...(input.resolutionHint !== undefined ? { resolutionHint: input.resolutionHint } : {}),
+        },
+      };
+    });
+
+    const onNotify = vi.fn();
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    // 2+ projects shows project switcher tablist
+    expect(await screen.findByRole('tablist', { name: '维护仓库切换' })).toBeTruthy();
+    expect(screen.getByText('加固 Webhook 签名校验')).toBeTruthy();
+    expect(screen.getByText('修复连接池泄漏告警')).toBeTruthy();
+
+    // Filter to P0 only
+    fireEvent.click(screen.getByRole('tab', { name: /P0 紧急/ }));
+    expect(screen.getByText('加固 Webhook 签名校验')).toBeTruthy();
+    expect(screen.queryByText('修复连接池泄漏告警')).toBeNull();
+
+    // Filter to suspected_fixed and click 确认已解决
+    fireEvent.click(screen.getByRole('tab', { name: /疑似已解决/ }));
+    expect(screen.getByText('修复连接池泄漏告警')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '确认已解决' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.patchItem).toHaveBeenCalledWith({
+        id: 'item-suspected',
+        status: 'done',
+        resolutionHint: null,
+      });
+    });
+
+    // Switch back to all open and verify search filters Backlog pane accurately without hiding Today pane
+    fireEvent.click(screen.getByRole('tab', { name: /全部待选/ }));
+    const searchInput = screen.getByLabelText('搜索维护任务');
+    fireEvent.change(searchInput, { target: { value: 'Webhook' } });
+    const backlogPane = screen.getByLabelText('发现池 Backlog');
+    expect(within(backlogPane).getByText('加固 Webhook 签名校验')).toBeTruthy();
+    expect(within(backlogPane).queryByText('优化列表分页慢查询索引')).toBeNull();
+  });
+
+  it('optimistically updates +加入今日 and Today checkbox, and rolls back cleanly on IPC error', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+
+    let resolvePatch!: (val: { ok: false; message: string }) => void;
+    vi.mocked(harness.api.maintenance.patchItem).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+
+    const onNotify = vi.fn();
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    const todayCard = await screen.findByTestId('today-item-item-today');
+    const checkbox = within(todayCard).getByRole('checkbox');
+    expect(checkbox.getAttribute('aria-checked')).toBe('false');
+
+    // Click checkbox -> immediately optimistic checked
+    fireEvent.click(checkbox);
+    expect(checkbox.getAttribute('aria-checked')).toBe('true');
+
+    // Fail IPC -> rolls back to unchecked and notifies error
+    resolvePatch({ ok: false, message: '数据库写入失败' });
+    await waitFor(() => {
+      expect(checkbox.getAttribute('aria-checked')).toBe('false');
+    });
+    expect(onNotify).toHaveBeenCalledWith('数据库写入失败', 'crimson');
+
+    // Now test + 加入今日 succeeding
+    vi.mocked(harness.api.maintenance.patchItem).mockResolvedValue({
+      ok: true,
+      item: {
+        ...snap.items[0]!,
+        status: 'today',
+        todayDate: '2026-12-09',
+        todayOrder: 1,
+      },
+    });
+    const backlogRow = screen.getByTestId('backlog-item-item-p0');
+    fireEvent.click(within(backlogRow).getByRole('button', { name: '加入今日' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('today-item-item-p0')).toBeTruthy();
+    });
+  });
+
+  it('copies standup text across presets (compact, detailed, markdown)', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.maintenance.getStandupText).mockImplementation(async (input) => ({
+      ok: true,
+      format: input?.format ?? 'compact',
+      text: `STANDUP[${input?.format ?? 'compact'}]`,
+      itemCount: 1,
+    }));
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const copyBtn = await screen.findByRole('button', { name: '一键复制早会' });
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.getStandupText).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        format: 'compact',
+        todayDate: '2026-12-09',
+      });
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith('STANDUP[compact]');
+    });
+
+    // Open preset dropdown and choose Markdown preset
+    fireEvent.click(screen.getByRole('button', { name: '选择早会文案格式' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Markdown 清单版/ }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.getStandupText).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        format: 'markdown',
+        todayDate: '2026-12-09',
+      });
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith('STANDUP[markdown]');
+    });
+  });
+
+  it('supports JSON import modal (file pick and raw JSON paste)', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.maintenance.importJsonText).mockResolvedValue({
+      ok: true,
+      projectId: 'proj-alpha',
+      added: 2,
+      updated: 0,
+      skipped: 0,
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '导入清单' }));
+    const textarea = await screen.findByLabelText('或直接粘贴 JSON 清单内容');
+    fireEvent.change(textarea, {
+      target: { value: '[{"title":"补齐重试退避策略","priority":"P1"}]' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '导入粘贴的 JSON' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.importJsonText).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        rawJson: '[{"title":"补齐重试退避策略","priority":"P1"}]',
+      });
+    });
+  });
+
+  it('saves Linear API key securely without displaying or leaking plaintext key', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot({ hasLinearApiKey: false });
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '同步设置' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Linear（自定义 Team）/ }));
+
+    const keyInput = screen.getByLabelText<HTMLInputElement>(/Linear API Key/);
+    expect(keyInput.type).toBe('password');
+    expect(keyInput.value).toBe('');
+
+    fireEvent.change(keyInput, { target: { value: 'lin_api_test_secret_token' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存密钥' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.setLinearKey).toHaveBeenCalledWith({
+        apiKey: 'lin_api_test_secret_token',
+      });
+      // Input cleared after encrypted save; only status pill shows configured state
+      expect(keyInput.value).toBe('');
+      expect(screen.getByText('已加密配置')).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('lin_api_test_secret_token');
+  });
+
+  it('executes 3-tier AI handoff fallback in App (IM -> ACP -> Clipboard)', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    // Start with IM disconnected so Tier 2 (ACP) triggers first
+    vi.mocked(harness.api.im.getStatus).mockResolvedValue({
+      connected: false,
+      enabled: false,
+      url: 'http://127.0.0.1:18790',
+      hasToken: false,
+      version: null,
+      latestPts: 0,
+      unreadTotal: 0,
+      activeRunsCount: 0,
+      error: null,
+      defaultBackend: 'antigravity',
+      defaultModel: 'gemini-4-hydrogen',
+      defaultEffort: 'medium',
+    });
+    window.spacefoldDesk = harness.api;
+
+    render(<App />);
+
+    // Navigate via Cmd+5 to Maintenance Board
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
+
+    const todayCard = await screen.findByTestId('today-item-item-today');
+    const handoffBtn = within(todayCard).getByRole('button', { name: '交给 AI 开干' });
+
+    // Tier 2: ACP succeeds
+    fireEvent.click(handoffBtn);
+    await waitFor(() => {
+      expect(harness.api.maintenance.handoffToAcp).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: 'proj-alpha',
+          itemId: 'item-today',
+        }),
+      );
+    });
+
+    // Tier 3: ACP fails -> falls back to clipboard
+    vi.mocked(harness.api.maintenance.handoffToAcp).mockResolvedValue({
+      ok: false,
+      message: 'ACP 不可用',
+    });
+    fireEvent.click(handoffBtn);
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('优化列表分页慢查询索引'),
+      );
+    });
+  });
+
+  it('hands off to Local Agent IM (Tier 1) when IM is connected and prefills composer', async () => {
+    const harness = createMockDeskApi();
+    const snap = makeSnapshot();
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...snap,
+    });
+    vi.mocked(harness.api.im.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 1,
+      chats: [
+        {
+          id: 'assistant:main',
+          kind: 'dm',
+          title: '主助手',
+          subtitle: '全能本地 Agent',
+          avatarGlyph: '✦',
+          folder: 'chats',
+          pinnedRank: 100,
+          mutedUntil: null,
+          defaultBackend: 'antigravity',
+          defaultModel: 'gemini-4-hydrogen',
+          defaultEffort: 'medium',
+          workspacePath: '/workspace/acme-api',
+          personaKey: null,
+          sessionKey: 'localim:dm:assistant:main',
+          unreadCount: 0,
+          readSeq: 0,
+          lastSeq: 0,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          draftText: null,
+          draftReplyToId: null,
+          isRunning: false,
+          hasPendingApproval: false,
+          createdAt: '2026-12-09T08:00:00.000Z',
+          updatedAt: '2026-12-09T08:00:00.000Z',
+        },
+      ],
+    });
+    vi.mocked(harness.api.im.getMessages).mockResolvedValue({
+      ok: true,
+      latestPts: 1,
+      session: {
+        sessionKey: 'localim:dm:assistant:main',
+        backend: 'antigravity',
+        model: 'gemini-4-hydrogen',
+        effort: 'medium',
+        workspacePath: '/workspace/acme-api',
+        personaKey: null,
+        status: 'idle',
+        approvalState: 'none',
+        availableBackends: ['antigravity'],
+        availableModels: { antigravity: [] },
+        availableEfforts: { antigravity: ['medium'] },
+        cdAllowedRoots: ['/workspace/acme-api'],
+      },
+      messages: [],
+      hasMore: false,
+    });
+    vi.mocked(harness.api.im.getSession).mockResolvedValue({
+      ok: false,
+      message: 'no session',
+    });
+    window.spacefoldDesk = harness.api;
+
+    render(<App />);
+
+    // Navigate via Cmd+5 to Maintenance Board
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
+    const todayCard = await screen.findByTestId('today-item-item-today');
+    fireEvent.click(within(todayCard).getByRole('button', { name: '交给 AI 开干' }));
+
+    // Switches to IM tab and prefills composer textarea with structured task prompt
+    const composerInput = await screen.findByPlaceholderText<HTMLTextAreaElement>(/输入消息/);
+    await waitFor(() => {
+      expect(composerInput.value).toContain('优化列表分页慢查询索引');
+      expect(composerInput.value).toContain('/workspace/acme-api');
+    });
+    expect(harness.api.maintenance.handoffToAcp).not.toHaveBeenCalled();
+  });
+
+  it('isolates Today/Carryover items & standup projectId on multi-project initial load when snapshot.selectedProjectId is null', async () => {
+    const harness = createMockDeskApi();
+    const betaTodayItem = makeItem({
+      id: 'item-beta-today',
+      projectId: 'proj-beta',
+      fingerprint: 'fp-beta-today',
+      title: 'Beta 仓库独有的今日任务',
+      status: 'today',
+      todayDate: '2026-12-09',
+    });
+    const baseSnap = makeSnapshot({
+      projects: [SAMPLE_PROJECT_ALPHA, SAMPLE_PROJECT_BETA],
+      selectedProjectId: null,
+    });
+    vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
+      ok: true,
+      ...baseSnap,
+      items: [...baseSnap.items, betaTodayItem],
+      todayItems: [...baseSnap.todayItems, betaTodayItem],
+    });
+
+    render(
+      <MaintenanceBoardView
+        api={harness.api}
+        onHandoffToAi={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const todayPane = await screen.findByLabelText('今日安排 Today');
+    expect(within(todayPane).getByText('优化列表分页慢查询索引')).toBeTruthy();
+    expect(within(todayPane).queryByText('Beta 仓库独有的今日任务')).toBeNull();
+
+    fireEvent.click(within(todayPane).getByRole('button', { name: '一键复制早会' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.getStandupText).toHaveBeenCalledWith({
+        projectId: 'proj-alpha',
+        format: 'compact',
+        todayDate: '2026-12-09',
+      });
+    });
+  });
+});

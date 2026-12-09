@@ -1,0 +1,1104 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  MaintenanceBoardSnapshot,
+  MaintenanceCreateItemInput,
+  MaintenanceCreateProjectInput,
+  MaintenanceImportResult,
+  MaintenanceItem,
+  MaintenanceItemStatus,
+  MaintenancePatchItemBody,
+  MaintenancePushEvent,
+  MaintenanceStandupFormat,
+  MaintenanceSyncMode,
+  MaintenanceSyncRun,
+  MaintenanceUpdateProjectInput,
+  ProjectSummary,
+} from '../../../shared/maintenance-types';
+import type { SpacefoldDeskApi } from '../../../shared/types';
+import type { StatusTone } from '../../components/ui';
+import { getErrorMessage } from '../../lib/bridge';
+import { getLocalIsoDate, sortTodayItemsForDisplay } from './maintenance-ui-utils';
+
+export interface UseMaintenanceStoreOptions {
+  readonly api: SpacefoldDeskApi;
+  readonly isActive: boolean;
+  readonly onNotify: (message: string, tone: StatusTone) => void;
+  readonly onBadgeCountChange?: (count: number) => void;
+}
+
+function recomputeSnapshotDerived(
+  base: MaintenanceBoardSnapshot,
+  nextItems: readonly MaintenanceItem[],
+): MaintenanceBoardSnapshot {
+  const todayDate = base.todayDate;
+  const itemsArr = [...nextItems];
+  const todayItems = sortTodayItemsForDisplay(
+    itemsArr.filter(
+      (item) =>
+        item.todayDate === todayDate &&
+        (item.status === 'today' || item.status === 'in_progress' || item.status === 'done'),
+    ),
+  );
+  const carryoverItems = itemsArr.filter(
+    (item) =>
+      item.todayDate !== null &&
+      item.todayDate < todayDate &&
+      (item.status === 'today' || item.status === 'in_progress'),
+  );
+  const backlogPreview = itemsArr
+    .filter((item) => item.status === 'backlog')
+    .slice(0, 20);
+
+  const selectedId = base.selectedProjectId;
+  const projects = base.projects.map((proj): ProjectSummary => {
+    if (selectedId && proj.id !== selectedId) {
+      return proj;
+    }
+    const projItems = itemsArr.filter((i) => i.projectId === proj.id);
+    if (!selectedId && projItems.length === 0) {
+      return proj;
+    }
+    let backlogCount = 0;
+    let todayCount = 0;
+    let todayDoneCount = 0;
+    let suspectedFixedCount = 0;
+    for (const item of projItems) {
+      if (item.status === 'backlog') backlogCount += 1;
+      if (item.todayDate === todayDate) {
+        if (item.status === 'today' || item.status === 'in_progress' || item.status === 'done') {
+          todayCount += 1;
+          if (item.status === 'done') {
+            todayDoneCount += 1;
+          }
+        }
+      }
+      if (
+        item.resolutionHint === 'suspected_fixed' &&
+        item.status !== 'done' &&
+        item.status !== 'ignored'
+      ) {
+        suspectedFixedCount += 1;
+      }
+    }
+    return {
+      ...proj,
+      backlogCount,
+      todayCount,
+      todayDoneCount,
+      suspectedFixedCount,
+    };
+  });
+
+  return {
+    ...base,
+    projects,
+    items: itemsArr,
+    todayItems,
+    carryoverItems,
+    backlogPreview,
+  };
+}
+
+function replaceItemInList(
+  items: readonly MaintenanceItem[],
+  updated: MaintenanceItem,
+): MaintenanceItem[] {
+  let found = false;
+  const next = items.map((item) => {
+    if (item.id === updated.id) {
+      found = true;
+      return updated;
+    }
+    return item;
+  });
+  return found ? next : [updated, ...next];
+}
+
+function computeAttentionBadgeCount(snapshot: MaintenanceBoardSnapshot | null): number {
+  if (!snapshot) {
+    return 0;
+  }
+  const suspected = snapshot.projects.reduce((acc, p) => acc + p.suspectedFixedCount, 0);
+  if (suspected > 0) {
+    return suspected;
+  }
+  const p0Open = snapshot.items.filter(
+    (item) =>
+      item.priority === 'P0' && item.status !== 'done' && item.status !== 'ignored',
+  ).length;
+  return p0Open;
+}
+
+export function useMaintenanceStore({
+  api,
+  isActive,
+  onNotify,
+  onBadgeCountChange,
+}: UseMaintenanceStoreOptions) {
+  const [snapshot, setSnapshot] = useState<MaintenanceBoardSnapshot | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  // Parent-owned persistent refs (strictly complies with PITFALLS.md)
+  const mountedRef = useRef<boolean>(true);
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
+  const snapshotRef = useRef<MaintenanceBoardSnapshot | null>(snapshot);
+  snapshotRef.current = snapshot;
+  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
+  const reqSeqRef = useRef<number>(0);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const pendingEventRefreshRef = useRef<boolean>(false);
+
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onBadgeCountChangeRef = useRef(onBadgeCountChange);
+  onBadgeCountChangeRef.current = onBadgeCountChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const acquireLock = useCallback((key: string): boolean => {
+    if (inFlightKeysRef.current.has(key)) {
+      return false;
+    }
+    inFlightKeysRef.current.add(key);
+    setBusyKeys(new Set(inFlightKeysRef.current));
+    return true;
+  }, []);
+
+  const releaseLock = useCallback((key: string): void => {
+    if (!inFlightKeysRef.current.has(key)) {
+      return;
+    }
+    inFlightKeysRef.current.delete(key);
+    if (mountedRef.current) {
+      setBusyKeys(new Set(inFlightKeysRef.current));
+    }
+  }, []);
+
+  const applySnapshot = useCallback((next: MaintenanceBoardSnapshot): void => {
+    snapshotRef.current = next;
+    setSnapshot(next);
+    if (next.selectedProjectId !== selectedProjectIdRef.current) {
+      selectedProjectIdRef.current = next.selectedProjectId;
+      setSelectedProjectId(next.selectedProjectId);
+    }
+    onBadgeCountChangeRef.current?.(computeAttentionBadgeCount(next));
+  }, []);
+
+  const refreshSnapshot = useCallback(
+    async (opts?: { readonly projectId?: string | null; readonly silent?: boolean }): Promise<void> => {
+      const targetProjectId =
+        opts && 'projectId' in opts ? opts.projectId : selectedProjectIdRef.current;
+      const reqSeq = ++reqSeqRef.current;
+      if (!opts?.silent && snapshotRef.current === null) {
+        setLoading(true);
+      }
+      try {
+        const res = await api.maintenance.getSnapshot(
+          targetProjectId ? { projectId: targetProjectId } : undefined,
+        );
+        if (!mountedRef.current || reqSeqRef.current !== reqSeq) {
+          return;
+        }
+        if (res.ok) {
+          const { ok: _ok, ...snap } = res;
+          applySnapshot(snap);
+          setErrorBanner(null);
+        } else {
+          setErrorBanner(res.message);
+        }
+      } catch (error: unknown) {
+        if (!mountedRef.current || reqSeqRef.current !== reqSeq) {
+          return;
+        }
+        setErrorBanner(getErrorMessage(error, '加载维护看板数据失败'));
+      } finally {
+        if (mountedRef.current && reqSeqRef.current === reqSeq) {
+          setLoading(false);
+        }
+      }
+    },
+    [api.maintenance, applySnapshot],
+  );
+
+  // Initial load
+  useEffect(() => {
+    void refreshSnapshot();
+  }, [refreshSnapshot]);
+
+  // Refresh if an event arrived while tab was inactive
+  useEffect(() => {
+    if (isActive && pendingEventRefreshRef.current) {
+      pendingEventRefreshRef.current = false;
+      void refreshSnapshot({ silent: true });
+    }
+  }, [isActive, refreshSnapshot]);
+
+  // Live IPC event subscription
+  useEffect(() => {
+    const unsubscribe = api.maintenance.onEvent((event: MaintenancePushEvent) => {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (event.kind === 'sync_state' && event.projectId && snapshotRef.current) {
+        const current = snapshotRef.current;
+        const pid = event.projectId;
+        const isSyncing = event.syncStatus === 'syncing';
+        const nextActive = isSyncing
+          ? current.syncActiveProjectIds.includes(pid)
+            ? current.syncActiveProjectIds
+            : [...current.syncActiveProjectIds, pid]
+          : current.syncActiveProjectIds.filter((id) => id !== pid);
+        const nextProjects = current.projects.map((p) =>
+          p.id === pid && event.syncStatus ? { ...p, lastSyncStatus: event.syncStatus } : p,
+        );
+        applySnapshot({
+          ...current,
+          projects: nextProjects,
+          syncActiveProjectIds: nextActive,
+        });
+      }
+      if (!isActiveRef.current) {
+        pendingEventRefreshRef.current = true;
+      }
+      void refreshSnapshot({ silent: true });
+    });
+    return unsubscribe;
+  }, [api.maintenance, applySnapshot, refreshSnapshot]);
+
+  const selectProject = useCallback(
+    async (projectId: string): Promise<void> => {
+      if (projectId === selectedProjectIdRef.current) {
+        return;
+      }
+      selectedProjectIdRef.current = projectId;
+      setSelectedProjectId(projectId);
+      await refreshSnapshot({ projectId, silent: true });
+    },
+    [refreshSnapshot],
+  );
+
+  // Generic optimistic patch helper with exact rollback and parent-level lock
+  const patchItemOptimistic = useCallback(
+    async (
+      item: MaintenanceItem,
+      patch: MaintenancePatchItemBody,
+      opts?: {
+        readonly extraOptimisticMap?: (items: readonly MaintenanceItem[]) => MaintenanceItem[];
+        readonly successToast?: string;
+        readonly errorFallback?: string;
+      },
+    ): Promise<boolean> => {
+      const lockKey = `item:${item.id}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      const prevSnapshot = snapshotRef.current;
+      if (prevSnapshot) {
+        const nowIso = new Date().toISOString();
+        const optimisticItem: MaintenanceItem = {
+          ...item,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+          ...(patch.standupLine !== undefined ? { standupLine: patch.standupLine } : {}),
+          ...(patch.category !== undefined ? { category: patch.category } : {}),
+          ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+          ...(patch.status !== undefined ? { status: patch.status } : {}),
+          ...(patch.resolutionHint !== undefined ? { resolutionHint: patch.resolutionHint } : {}),
+          ...(patch.resolutionCommit !== undefined
+            ? { resolutionCommit: patch.resolutionCommit }
+            : {}),
+          ...(patch.resolutionNote !== undefined ? { resolutionNote: patch.resolutionNote } : {}),
+          ...(patch.todayDate !== undefined ? { todayDate: patch.todayDate } : {}),
+          ...(patch.todayOrder !== undefined ? { todayOrder: patch.todayOrder } : {}),
+          ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+          ...(patch.status === 'done'
+            ? { completedAt: nowIso }
+            : patch.status !== undefined
+              ? { completedAt: null }
+              : {}),
+          updatedAt: nowIso,
+        };
+        let nextItems = replaceItemInList(prevSnapshot.items, optimisticItem);
+        if (opts?.extraOptimisticMap) {
+          nextItems = opts.extraOptimisticMap(nextItems);
+        }
+        applySnapshot(recomputeSnapshotDerived(prevSnapshot, nextItems));
+      }
+
+      try {
+        const res = await api.maintenance.patchItem({ id: item.id, ...patch });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          const cur = snapshotRef.current;
+          if (cur) {
+            applySnapshot(recomputeSnapshotDerived(cur, replaceItemInList(cur.items, res.item)));
+          }
+          if (opts?.successToast) {
+            onNotifyRef.current(opts.successToast, 'emerald');
+          }
+          return true;
+        }
+        if (prevSnapshot) {
+          applySnapshot(prevSnapshot);
+        }
+        onNotifyRef.current(res.message || opts?.errorFallback || '更新任务失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          if (prevSnapshot) {
+            applySnapshot(prevSnapshot);
+          }
+          onNotifyRef.current(
+            getErrorMessage(error, opts?.errorFallback ?? '更新任务失败'),
+            'crimson',
+          );
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, applySnapshot, releaseLock],
+  );
+
+  const resolveEffectiveProjectId = useCallback(
+    (snap: MaintenanceBoardSnapshot | null): string | null =>
+      selectedProjectIdRef.current ?? snap?.selectedProjectId ?? snap?.projects[0]?.id ?? null,
+    [],
+  );
+
+  const addToToday = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      const todayDate = snap?.todayDate ?? getLocalIsoDate();
+      const projectTodayItems = (snap?.todayItems ?? []).filter(
+        (i) => i.projectId === item.projectId,
+      );
+      const maxOrder = projectTodayItems.reduce((m, i) => Math.max(m, i.todayOrder), -1);
+      return patchItemOptimistic(
+        item,
+        {
+          status: 'today',
+          todayDate,
+          todayOrder: maxOrder + 1,
+        },
+        { successToast: '已加入今日安排', errorFallback: '加入今日安排失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const returnToBacklog = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      return patchItemOptimistic(
+        item,
+        { status: 'backlog', todayDate: null },
+        { successToast: '已移回发现池', errorFallback: '移回发现池失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const toggleTodayDone = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      const todayDate = item.todayDate ?? snap?.todayDate ?? getLocalIsoDate();
+      const nextStatus: MaintenanceItemStatus = item.status === 'done' ? 'today' : 'done';
+      return patchItemOptimistic(
+        item,
+        {
+          status: nextStatus,
+          todayDate,
+          ...(nextStatus === 'done' ? { resolutionHint: null } : {}),
+        },
+        { errorFallback: '更新完成状态失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const toggleInProgress = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      const nextStatus: MaintenanceItemStatus =
+        item.status === 'in_progress' ? 'today' : 'in_progress';
+      const todayDate = item.todayDate ?? snap?.todayDate ?? getLocalIsoDate();
+      const hasOtherActiveInProject =
+        nextStatus === 'in_progress' &&
+        (snap?.todayItems ?? []).some(
+          (other) =>
+            other.projectId === item.projectId &&
+            other.id !== item.id &&
+            other.status === 'in_progress',
+        );
+
+      return patchItemOptimistic(
+        item,
+        { status: nextStatus, todayDate },
+        {
+          extraOptimisticMap: hasOtherActiveInProject
+            ? (items) =>
+                items.map((it) =>
+                  it.projectId === item.projectId &&
+                  it.id !== item.id &&
+                  it.status === 'in_progress'
+                    ? { ...it, status: 'today' as const }
+                    : it,
+                )
+            : undefined,
+          errorFallback: '切换进行中状态失败',
+        },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const ignoreItem = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      const nextStatus: MaintenanceItemStatus = item.status === 'ignored' ? 'backlog' : 'ignored';
+      return patchItemOptimistic(
+        item,
+        { status: nextStatus, todayDate: null },
+        {
+          successToast: nextStatus === 'ignored' ? '已忽略该任务' : '已恢复到发现池',
+          errorFallback: '更新忽略状态失败',
+        },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const confirmSuspectedFixed = useCallback(
+    async (item: MaintenanceItem, confirmedResolved: boolean): Promise<boolean> => {
+      if (confirmedResolved) {
+        return patchItemOptimistic(
+          item,
+          { status: 'done', resolutionHint: null },
+          { successToast: '已确认解决并归档', errorFallback: '确认已解决失败' },
+        );
+      }
+      return patchItemOptimistic(
+        item,
+        { resolutionHint: null, resolutionCommit: null, resolutionNote: null },
+        { successToast: '已保留在待选清单中', errorFallback: '清除提示失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const updateItemNotes = useCallback(
+    async (item: MaintenanceItem, notes: string): Promise<boolean> => {
+      const normalized = notes.trim().length > 0 ? notes.trim() : null;
+      return patchItemOptimistic(
+        item,
+        { notes: normalized },
+        { successToast: '已保存备注', errorFallback: '保存备注失败' },
+      );
+    },
+    [patchItemOptimistic],
+  );
+
+  const deleteItem = useCallback(
+    async (item: MaintenanceItem): Promise<boolean> => {
+      const lockKey = `item:${item.id}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      const prevSnapshot = snapshotRef.current;
+      if (prevSnapshot) {
+        const nextItems = prevSnapshot.items.filter((i) => i.id !== item.id);
+        applySnapshot(recomputeSnapshotDerived(prevSnapshot, nextItems));
+      }
+      try {
+        const res = await api.maintenance.deleteItem(item.id);
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          onNotifyRef.current('已删除任务', 'neutral');
+          return true;
+        }
+        if (prevSnapshot) {
+          applySnapshot(prevSnapshot);
+        }
+        onNotifyRef.current(res.message || '删除任务失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          if (prevSnapshot) {
+            applySnapshot(prevSnapshot);
+          }
+          onNotifyRef.current(getErrorMessage(error, '删除任务失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const reorderToday = useCallback(
+    async (itemId: string, direction: 'up' | 'down'): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      if (!snap) {
+        return false;
+      }
+      const lockKey = 'reorder:today';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      const targetProjectId = resolveEffectiveProjectId(snap);
+      const scopedToday = targetProjectId
+        ? snap.todayItems.filter((i) => i.projectId === targetProjectId)
+        : snap.todayItems;
+      const ordered = sortTodayItemsForDisplay(scopedToday);
+      const activeIds = ordered.filter((i) => i.status !== 'done').map((i) => i.id);
+      const doneIds = ordered.filter((i) => i.status === 'done').map((i) => i.id);
+      const idx = activeIds.indexOf(itemId);
+      if (idx === -1) {
+        releaseLock(lockKey);
+        return false;
+      }
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= activeIds.length) {
+        releaseLock(lockKey);
+        return false;
+      }
+      const nextActive = [...activeIds];
+      const moved = nextActive[idx]!;
+      nextActive[idx] = nextActive[targetIdx]!;
+      nextActive[targetIdx] = moved;
+      const nextFullIds = [...nextActive, ...doneIds];
+      const orderMap = new Map<string, number>();
+      nextFullIds.forEach((id, orderIdx) => orderMap.set(id, orderIdx));
+
+      const prevSnapshot = snap;
+      const nextItems = snap.items.map((it) => {
+        const ord = orderMap.get(it.id);
+        return ord !== undefined ? { ...it, todayOrder: ord } : it;
+      });
+      applySnapshot(recomputeSnapshotDerived(snap, nextItems));
+
+      try {
+        const res = await api.maintenance.reorderToday({
+          projectId: targetProjectId,
+          orderedItemIds: nextFullIds,
+          todayDate: snap.todayDate,
+        });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (!res.ok) {
+          applySnapshot(prevSnapshot);
+          onNotifyRef.current(res.message || '调整排序失败', 'crimson');
+          return false;
+        }
+        return true;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          applySnapshot(prevSnapshot);
+          onNotifyRef.current(getErrorMessage(error, '调整排序失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const handleCarryover = useCallback(
+    async (action: 'carryover' | 'return_to_backlog', itemIds?: string[]): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      if (!snap) {
+        return false;
+      }
+      const lockKey = `carryover:${action}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.carryoverItems({
+          projectId: resolveEffectiveProjectId(snap),
+          itemIds,
+          action,
+          todayDate: snap.todayDate,
+        });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          onNotifyRef.current(
+            action === 'carryover'
+              ? `已将 ${res.affectedCount} 项顺延至今日安排`
+              : `已将 ${res.affectedCount} 项退回发现池`,
+            'emerald',
+          );
+          await refreshSnapshot({ silent: true });
+          return true;
+        }
+        onNotifyRef.current(res.message || '处理未完成任务失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '处理未完成任务失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const createQuickItem = useCallback(
+    async (input: MaintenanceCreateItemInput): Promise<MaintenanceItem | null> => {
+      const lockKey = 'create:item';
+      if (!acquireLock(lockKey)) {
+        return null;
+      }
+      try {
+        const res = await api.maintenance.createItem(input);
+        if (!mountedRef.current) {
+          return res.ok ? res.item : null;
+        }
+        if (res.ok) {
+          const cur = snapshotRef.current;
+          if (cur) {
+            applySnapshot(recomputeSnapshotDerived(cur, [res.item, ...cur.items]));
+          } else {
+            void refreshSnapshot({ silent: true });
+          }
+          onNotifyRef.current(
+            res.item.status === 'today' ? '已添加到今日安排' : '已添加到发现池',
+            'emerald',
+          );
+          return res.item;
+        }
+        onNotifyRef.current(res.message || '创建任务失败', 'crimson');
+        return null;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '创建任务失败'), 'crimson');
+        }
+        return null;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, applySnapshot, refreshSnapshot, releaseLock],
+  );
+
+  const copyStandup = useCallback(
+    async (format: MaintenanceStandupFormat): Promise<boolean> => {
+      const lockKey = 'standup:copy';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      const snap = snapshotRef.current;
+      try {
+        const res = await api.maintenance.getStandupText({
+          projectId: resolveEffectiveProjectId(snap),
+          format,
+          todayDate: snap?.todayDate,
+        });
+        if (!mountedRef.current) {
+          return false;
+        }
+        if (!res.ok) {
+          onNotifyRef.current(res.message || '生成早会文本失败', 'crimson');
+          return false;
+        }
+        const copyRes = await api.copyToClipboard(res.text);
+        if (!mountedRef.current) {
+          return false;
+        }
+        if (copyRes.ok) {
+          const firstLine = res.text.split('\n')[0]?.slice(0, 64) ?? '';
+          onNotifyRef.current(
+            res.itemCount > 0
+              ? `已复制早会文案（${res.itemCount} 项）· ${firstLine}`
+              : '已复制早会文案到剪贴板',
+            'emerald',
+          );
+          return true;
+        }
+        onNotifyRef.current(copyRes.message || '复制到剪贴板失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '复制早会文案失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const triggerSync = useCallback(
+    async (projectId: string, mode: MaintenanceSyncMode = 'incremental'): Promise<boolean> => {
+      const lockKey = `sync:${projectId}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.triggerSync({ projectId, mode });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          onNotifyRef.current(
+            res.message || (mode === 'deep' ? '已启动全仓深挖同步' : '已启动增量同步'),
+            'neutral',
+          );
+          void refreshSnapshot({ silent: true });
+          return true;
+        }
+        onNotifyRef.current(res.message || '启动同步失败', res.busy ? 'amber' : 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '启动同步失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const cancelSync = useCallback(
+    async (projectId: string): Promise<boolean> => {
+      const lockKey = `cancelSync:${projectId}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.cancelSync(projectId);
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          onNotifyRef.current('已取消同步任务', 'neutral');
+          void refreshSnapshot({ silent: true });
+          return true;
+        }
+        onNotifyRef.current(res.message || '取消同步失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '取消同步失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const createProject = useCallback(
+    async (input: MaintenanceCreateProjectInput): Promise<ProjectSummary | null> => {
+      const lockKey = 'project:save';
+      if (!acquireLock(lockKey)) {
+        return null;
+      }
+      try {
+        const res = await api.maintenance.createProject(input);
+        if (!mountedRef.current) {
+          return res.ok ? res.project : null;
+        }
+        if (res.ok) {
+          selectedProjectIdRef.current = res.project.id;
+          setSelectedProjectId(res.project.id);
+          onNotifyRef.current(`已添加仓库「${res.project.name}」`, 'emerald');
+          await refreshSnapshot({ projectId: res.project.id, silent: true });
+          return res.project;
+        }
+        onNotifyRef.current(res.message || '添加仓库失败', 'crimson');
+        return null;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '添加仓库失败'), 'crimson');
+        }
+        return null;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const updateProject = useCallback(
+    async (input: MaintenanceUpdateProjectInput): Promise<ProjectSummary | null> => {
+      const lockKey = 'project:save';
+      if (!acquireLock(lockKey)) {
+        return null;
+      }
+      try {
+        const res = await api.maintenance.updateProject(input);
+        if (!mountedRef.current) {
+          return res.ok ? res.project : null;
+        }
+        if (res.ok) {
+          onNotifyRef.current(`已保存「${res.project.name}」同步设置`, 'emerald');
+          await refreshSnapshot({ projectId: res.project.id, silent: true });
+          return res.project;
+        }
+        onNotifyRef.current(res.message || '更新仓库设置失败', 'crimson');
+        return null;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '更新仓库设置失败'), 'crimson');
+        }
+        return null;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const deleteProject = useCallback(
+    async (projectId: string, projectName: string): Promise<boolean> => {
+      const lockKey = `project:delete:${projectId}`;
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.deleteProject(projectId);
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          if (selectedProjectIdRef.current === projectId) {
+            selectedProjectIdRef.current = null;
+            setSelectedProjectId(null);
+          }
+          onNotifyRef.current(`已移除仓库「${projectName}」`, 'neutral');
+          await refreshSnapshot({ projectId: null, silent: true });
+          return true;
+        }
+        onNotifyRef.current(res.message || '移除仓库失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '移除仓库失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const importJsonFile = useCallback(
+    async (projectId: string): Promise<MaintenanceImportResult> => {
+      const lockKey = 'import:json';
+      if (!acquireLock(lockKey)) {
+        return { ok: false, message: '已有导入正在进行中' };
+      }
+      try {
+        const res = await api.maintenance.importJsonFile(projectId);
+        if (!mountedRef.current) {
+          return res;
+        }
+        if (res.ok) {
+          onNotifyRef.current(
+            `导入完成：新增 ${res.added} 条，更新 ${res.updated} 条，跳过 ${res.skipped} 条`,
+            'emerald',
+          );
+          await refreshSnapshot({ projectId, silent: true });
+        } else if (!res.canceled) {
+          onNotifyRef.current(res.message || '导入 JSON 文件失败', 'crimson');
+        }
+        return res;
+      } catch (error: unknown) {
+        const msg = getErrorMessage(error, '导入 JSON 文件失败');
+        if (mountedRef.current) {
+          onNotifyRef.current(msg, 'crimson');
+        }
+        return { ok: false, message: msg };
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const importJsonText = useCallback(
+    async (projectId: string, rawJson: string): Promise<MaintenanceImportResult> => {
+      const lockKey = 'import:json';
+      if (!acquireLock(lockKey)) {
+        return { ok: false, message: '已有导入正在进行中' };
+      }
+      try {
+        const res = await api.maintenance.importJsonText({ projectId, rawJson });
+        if (!mountedRef.current) {
+          return res;
+        }
+        if (res.ok) {
+          onNotifyRef.current(
+            `导入完成：新增 ${res.added} 条，更新 ${res.updated} 条，跳过 ${res.skipped} 条`,
+            'emerald',
+          );
+          await refreshSnapshot({ projectId, silent: true });
+        } else {
+          onNotifyRef.current(res.message || '导入 JSON 清单失败', 'crimson');
+        }
+        return res;
+      } catch (error: unknown) {
+        const msg = getErrorMessage(error, '导入 JSON 清单失败');
+        if (mountedRef.current) {
+          onNotifyRef.current(msg, 'crimson');
+        }
+        return { ok: false, message: msg };
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, refreshSnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const setLinearKey = useCallback(
+    async (apiKey: string | null): Promise<boolean> => {
+      const lockKey = 'linear:key';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.setLinearKey({ apiKey });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          const cur = snapshotRef.current;
+          if (cur) {
+            applySnapshot({ ...cur, hasLinearApiKey: res.hasLinearApiKey });
+          }
+          onNotifyRef.current(
+            res.hasLinearApiKey ? 'Linear API Key 已通过 safeStorage 加密保存' : '已清除 Linear API Key',
+            res.hasLinearApiKey ? 'emerald' : 'neutral',
+          );
+          return true;
+        }
+        onNotifyRef.current(res.message || '保存 Linear API Key 失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '保存 Linear API Key 失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, applySnapshot, releaseLock, resolveEffectiveProjectId],
+  );
+
+  const openRepoFile = useCallback(
+    async (projectId: string, filePath: string, reveal = false): Promise<void> => {
+      try {
+        const res = await api.maintenance.openRepoFile({ projectId, filePath, reveal });
+        if (!res.ok && mountedRef.current) {
+          onNotifyRef.current(res.message || '打开仓库文件失败', 'crimson');
+        }
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '打开仓库文件失败'), 'crimson');
+        }
+      }
+    },
+    [api.maintenance],
+  );
+
+  const loadSyncRuns = useCallback(
+    async (projectId: string): Promise<readonly MaintenanceSyncRun[]> => {
+      try {
+        const res = await api.maintenance.listSyncRuns({ projectId, limit: 30 });
+        if (res.ok) {
+          return res.runs;
+        }
+        return [];
+      } catch {
+        return [];
+      }
+    },
+    [api.maintenance],
+  );
+
+  const dismissErrorBanner = useCallback((): void => {
+    setErrorBanner(null);
+  }, []);
+
+  const selectedProject = useMemo<ProjectSummary | null>(() => {
+    if (!snapshot || snapshot.projects.length === 0) {
+      return null;
+    }
+    const targetId = selectedProjectId ?? snapshot.selectedProjectId;
+    return snapshot.projects.find((p) => p.id === targetId) ?? snapshot.projects[0] ?? null;
+  }, [selectedProjectId, snapshot]);
+
+  const isSelectedProjectSyncing = useMemo<boolean>(() => {
+    if (!snapshot || !selectedProject) {
+      return false;
+    }
+    return (
+      snapshot.syncActiveProjectIds.includes(selectedProject.id) ||
+      selectedProject.lastSyncStatus === 'syncing'
+    );
+  }, [selectedProject, snapshot]);
+
+  return {
+    snapshot,
+    loading,
+    errorBanner,
+    dismissErrorBanner,
+    selectedProject,
+    selectedProjectId: selectedProject?.id ?? null,
+    isSelectedProjectSyncing,
+    busyKeys,
+    refreshSnapshot,
+    selectProject,
+    addToToday,
+    returnToBacklog,
+    toggleTodayDone,
+    toggleInProgress,
+    ignoreItem,
+    confirmSuspectedFixed,
+    updateItemNotes,
+    deleteItem,
+    reorderToday,
+    handleCarryover,
+    createQuickItem,
+    copyStandup,
+    triggerSync,
+    cancelSync,
+    createProject,
+    updateProject,
+    deleteProject,
+    importJsonFile,
+    importJsonText,
+    setLinearKey,
+    openRepoFile,
+    loadSyncRuns,
+  };
+}

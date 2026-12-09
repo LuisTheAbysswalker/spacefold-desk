@@ -17,6 +17,7 @@ import {
   type AgyPushEvent,
   type DesktopUpdatePushEvent,
   type LocalImPushEvent,
+  type MaintenancePushEvent,
   type MobileBridgePushEvent,
   type MobileDropFileAction,
   type MobileDropItem,
@@ -190,7 +191,8 @@ export class WindowTrayController {
       | MobileBridgePushEvent
       | AgyPushEvent
       | DesktopUpdatePushEvent
-      | LocalImPushEvent,
+      | LocalImPushEvent
+      | MaintenancePushEvent,
   ): void {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       this.mainWindow.webContents.send(channel, payload);

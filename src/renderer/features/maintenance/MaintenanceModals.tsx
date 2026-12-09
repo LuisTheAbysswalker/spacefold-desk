@@ -1,0 +1,975 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useState,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
+import type {
+  MaintenanceAiRunner,
+  MaintenanceCreateProjectInput,
+  MaintenanceImportResult,
+  MaintenanceSyncMode,
+  MaintenanceSyncRun,
+  MaintenanceTrackerType,
+  MaintenanceUpdateProjectInput,
+  ProjectSummary,
+} from '../../../shared/maintenance-types';
+import type { SlackAgyConfigInput, SpacefoldDeskApi } from '../../../shared/types';
+import {
+  CosmicIcon,
+  EmptyErrorState,
+  SpacefoldButton,
+  SpacefoldModal,
+  StatusPill,
+} from '../../components/ui';
+import { AgyModelEffortPicker } from '../slack/AgyModelEffortPicker';
+import {
+  AI_RUNNER_OPTIONS,
+  TRACKER_OPTIONS,
+  encodeAgyModelAndEffort,
+  formatIsoRelativeTime,
+  parseAgyModelAndEffort,
+} from './maintenance-ui-utils';
+
+export interface MaintenanceProjectModalProps {
+  readonly api: SpacefoldDeskApi;
+  readonly mode: 'create' | 'edit';
+  readonly project: ProjectSummary | null;
+  readonly hasLinearApiKey: boolean;
+  readonly busy: boolean;
+  readonly linearKeyBusy: boolean;
+  readonly syncBusy: boolean;
+  readonly onCreateProject: (input: MaintenanceCreateProjectInput) => Promise<ProjectSummary | null>;
+  readonly onUpdateProject: (input: MaintenanceUpdateProjectInput) => Promise<ProjectSummary | null>;
+  readonly onDeleteProject: (projectId: string, projectName: string) => Promise<boolean>;
+  readonly onSetLinearKey: (apiKey: string | null) => Promise<boolean>;
+  readonly onTriggerSync: (projectId: string, mode: MaintenanceSyncMode) => Promise<boolean>;
+  readonly onLoadSyncRuns: (projectId: string) => Promise<readonly MaintenanceSyncRun[]>;
+  readonly onClose: () => void;
+}
+
+type ProjectModalTab = 'settings' | 'history';
+
+function deriveSlug(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+function syncRunStatusTone(
+  status: MaintenanceSyncRun['status'],
+): 'emerald' | 'crimson' | 'amber' | 'neutral' {
+  switch (status) {
+    case 'ok':
+      return 'emerald';
+    case 'error':
+      return 'crimson';
+    case 'running':
+      return 'amber';
+    case 'canceled':
+      return 'neutral';
+  }
+}
+
+function syncRunStatusLabel(status: MaintenanceSyncRun['status']): string {
+  switch (status) {
+    case 'ok':
+      return '成功';
+    case 'error':
+      return '失败';
+    case 'running':
+      return '运行中';
+    case 'canceled':
+      return '已取消';
+  }
+}
+
+function syncModeLabel(mode: MaintenanceSyncRun['mode']): string {
+  switch (mode) {
+    case 'incremental':
+      return '增量同步';
+    case 'verify_only':
+      return '仅核销验证';
+    case 'deep':
+      return '全仓深挖';
+  }
+}
+
+export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
+  api,
+  mode,
+  project,
+  hasLinearApiKey,
+  busy,
+  linearKeyBusy,
+  syncBusy,
+  onCreateProject,
+  onUpdateProject,
+  onDeleteProject,
+  onSetLinearKey,
+  onTriggerSync,
+  onLoadSyncRuns,
+  onClose,
+}: MaintenanceProjectModalProps): ReactElement {
+  const isEdit = mode === 'edit' && project !== null;
+  const [activeTab, setActiveTab] = useState<ProjectModalTab>('settings');
+  const [name, setName] = useState<string>(isEdit ? project.name : '');
+  const [slug, setSlug] = useState<string>(isEdit ? project.slug : '');
+  const [repoPath, setRepoPath] = useState<string>(isEdit ? project.repoPath : '');
+  const [defaultBranch, setDefaultBranch] = useState<string>(
+    isEdit ? project.defaultBranch : 'main',
+  );
+  const [syncEnabled, setSyncEnabled] = useState<boolean>(isEdit ? project.syncEnabled : true);
+  const [syncCronTime, setSyncCronTime] = useState<string>(isEdit ? project.syncCronTime : '08:30');
+  const [syncWeekdaysOnly, setSyncWeekdaysOnly] = useState<boolean>(
+    isEdit ? project.syncWeekdaysOnly : true,
+  );
+  const [aiRunner, setAiRunner] = useState<MaintenanceAiRunner>(
+    isEdit ? project.aiRunner : 'none',
+  );
+  const [modelByRunner, setModelByRunner] = useState<Partial<Record<MaintenanceAiRunner, string>>>(
+    () => (isEdit && project.aiModel ? { [project.aiRunner]: project.aiModel } : {}),
+  );
+  const aiModel = modelByRunner[aiRunner] ?? '';
+  const setAiModel = useCallback(
+    (nextModel: string): void => {
+      setModelByRunner((prev) => ({ ...prev, [aiRunner]: nextModel }));
+    },
+    [aiRunner],
+  );
+  const [reviewFocus, setReviewFocus] = useState<string>(
+    isEdit ? (project.reviewFocus ?? '') : '',
+  );
+  const [trackerType, setTrackerType] = useState<MaintenanceTrackerType>(
+    isEdit ? project.trackerType : 'none',
+  );
+  const [trackerTeamKey, setTrackerTeamKey] = useState<string>(
+    isEdit ? (project.trackerTeamKey ?? '') : '',
+  );
+  const [linearKeyInput, setLinearKeyInput] = useState<string>('');
+  const [pickingDir, setPickingDir] = useState<boolean>(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
+
+  const [runs, setRuns] = useState<readonly MaintenanceSyncRun[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!isEdit || activeTab !== 'history') {
+      return;
+    }
+    let active = true;
+    setLoadingRuns(true);
+    void onLoadSyncRuns(project.id).then((list) => {
+      if (active) {
+        setRuns(list);
+        setLoadingRuns(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeTab, isEdit, onLoadSyncRuns, project]);
+
+  const handlePickRepoDir = useCallback(async (): Promise<void> => {
+    if (pickingDir) {
+      return;
+    }
+    setPickingDir(true);
+    setValidationError(null);
+    try {
+      const picked = await api.maintenance.pickRepoDir();
+      if (!picked.canceled) {
+        setRepoPath(picked.repoPath);
+        if (!name.trim()) {
+          setName(picked.name);
+        }
+        if (!slug.trim()) {
+          setSlug(deriveSlug(picked.name));
+        }
+        setDefaultBranch(picked.defaultBranch || 'main');
+        if (!isEdit && picked.suggestedTrackerType !== 'none') {
+          setTrackerType(picked.suggestedTrackerType);
+        }
+        if (!picked.isGitRepo) {
+          setValidationError('所选目录未检测到 .git 仓库，仍可添加但自动 Git 同步将跳过。');
+        }
+      }
+    } finally {
+      setPickingDir(false);
+    }
+  }, [api.maintenance, isEdit, name, pickingDir, slug]);
+
+  const parsedAgy = parseAgyModelAndEffort(aiModel);
+  const handleAgyModelChange = useCallback((input: SlackAgyConfigInput): void => {
+    setModelByRunner((prev) => ({
+      ...prev,
+      agy: encodeAgyModelAndEffort(input.model, input.effort),
+    }));
+  }, []);
+
+  const handleSaveLinearKey = useCallback(async (): Promise<void> => {
+    const trimmed = linearKeyInput.trim();
+    if (!trimmed) {
+      return;
+    }
+    const ok = await onSetLinearKey(trimmed);
+    if (ok) {
+      setLinearKeyInput('');
+    }
+  }, [linearKeyInput, onSetLinearKey]);
+
+  const handleClearLinearKey = useCallback(async (): Promise<void> => {
+    await onSetLinearKey(null);
+  }, [onSetLinearKey]);
+
+  const handleSubmit = useCallback(
+    async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+      event.preventDefault();
+      const trimmedName = name.trim();
+      const trimmedPath = repoPath.trim();
+      const trimmedBranch = defaultBranch.trim() || 'main';
+      if (!trimmedName) {
+        setValidationError('请填写仓库显示名称');
+        return;
+      }
+      if (!trimmedPath) {
+        setValidationError('请选择或填写本地 Git 仓库路径');
+        return;
+      }
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(syncCronTime.trim())) {
+        setValidationError('定时同步时间格式须为 HH:MM（如 08:30）');
+        return;
+      }
+      setValidationError(null);
+
+      const normalizedModel =
+        aiRunner === 'none'
+          ? null
+          : aiRunner === 'agy'
+            ? aiModel.trim() || encodeAgyModelAndEffort(parsedAgy.model, parsedAgy.effort)
+            : aiModel.trim() || null;
+
+      if (isEdit) {
+        const updated = await onUpdateProject({
+          projectId: project.id,
+          name: trimmedName,
+          repoPath: trimmedPath,
+          defaultBranch: trimmedBranch,
+          trackerType,
+          trackerTeamKey: trackerType === 'linear' ? trackerTeamKey.trim() || null : null,
+          aiRunner,
+          aiModel: normalizedModel,
+          reviewFocus: reviewFocus.trim() || null,
+          syncEnabled,
+          syncCronTime: syncCronTime.trim(),
+          syncWeekdaysOnly,
+        });
+        if (updated) {
+          onClose();
+        }
+      } else {
+        const cleanSlug = slug.trim() ? deriveSlug(slug) : deriveSlug(trimmedName);
+        const created = await onCreateProject({
+          name: trimmedName,
+          repoPath: trimmedPath,
+          slug: cleanSlug || undefined,
+          defaultBranch: trimmedBranch,
+          trackerType,
+          trackerTeamKey: trackerType === 'linear' ? trackerTeamKey.trim() || null : null,
+          aiRunner,
+          aiModel: normalizedModel,
+          reviewFocus: reviewFocus.trim() || null,
+          syncEnabled,
+          syncCronTime: syncCronTime.trim(),
+          syncWeekdaysOnly,
+        });
+        if (created) {
+          onClose();
+        }
+      }
+    },
+    [
+      aiModel,
+      aiRunner,
+      defaultBranch,
+      isEdit,
+      name,
+      onClose,
+      onCreateProject,
+      onUpdateProject,
+      parsedAgy.effort,
+      parsedAgy.model,
+      project,
+      repoPath,
+      reviewFocus,
+      slug,
+      syncCronTime,
+      syncEnabled,
+      syncWeekdaysOnly,
+      trackerTeamKey,
+      trackerType,
+    ],
+  );
+
+  const handleConfirmDeleteProject = useCallback(async (): Promise<void> => {
+    if (!isEdit) {
+      return;
+    }
+    const ok = await onDeleteProject(project.id, project.name);
+    if (ok) {
+      onClose();
+    }
+  }, [isEdit, onClose, onDeleteProject, project]);
+
+  const handleTriggerDeepAudit = useCallback(async (): Promise<void> => {
+    if (!isEdit) {
+      return;
+    }
+    const ok = await onTriggerSync(project.id, 'deep');
+    if (ok) {
+      const nextRuns = await onLoadSyncRuns(project.id);
+      setRuns(nextRuns);
+    }
+  }, [isEdit, onLoadSyncRuns, onTriggerSync, project]);
+
+  return (
+    <SpacefoldModal
+      title={isEdit ? `同步与仓库设置 · ${project.name}` : '添加本地 Git 仓库'}
+      subtitle={
+        isEdit
+          ? '配置定时同步、AI 审阅工具、自定义关注点与外部工单冲突检测'
+          : '只读 Git 探测，绝不切换分支或修改工作区文件'
+      }
+      busy={busy}
+      maxWidthClass="max-w-2xl"
+      onClose={onClose}
+      footer={
+        activeTab === 'settings' ? (
+          <div className="flex w-full items-center justify-between gap-2">
+            <div>
+              {isEdit ? (
+                confirmDelete ? (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-sf-crimson">确认移除仓库及任务？</span>
+                    <SpacefoldButton
+                      variant="danger"
+                      size="xs"
+                      loading={busy}
+                      onClick={() => void handleConfirmDeleteProject()}
+                    >
+                      确认移除
+                    </SpacefoldButton>
+                    <SpacefoldButton
+                      variant="ghost"
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => setConfirmDelete(false)}
+                    >
+                      取消
+                    </SpacefoldButton>
+                  </div>
+                ) : (
+                  <SpacefoldButton
+                    variant="ghost"
+                    size="xs"
+                    icon="trash"
+                    disabled={busy}
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    移除仓库
+                  </SpacefoldButton>
+                )
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <SpacefoldButton variant="ghost" size="sm" disabled={busy} onClick={onClose}>
+                取消
+              </SpacefoldButton>
+              <SpacefoldButton
+                type="submit"
+                form="maintenance-project-form"
+                variant="primary"
+                size="sm"
+                loading={busy}
+              >
+                {isEdit ? '保存设置' : '添加仓库'}
+              </SpacefoldButton>
+            </div>
+          </div>
+        ) : (
+          <div className="flex w-full items-center justify-between gap-2">
+            {isEdit ? (
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="sparkle"
+                loading={syncBusy}
+                onClick={() => void handleTriggerDeepAudit()}
+              >
+                深挖全仓
+              </SpacefoldButton>
+            ) : (
+              <span />
+            )}
+            <SpacefoldButton variant="primary" size="sm" onClick={onClose}>
+              完成
+            </SpacefoldButton>
+          </div>
+        )
+      }
+    >
+      {isEdit ? (
+        <div
+          role="tablist"
+          aria-label="仓库设置分页"
+          className="mb-4 flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'settings'}
+            onClick={() => setActiveTab('settings')}
+            className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'settings'
+                ? 'bg-sf-elevated text-sf-text shadow-sm'
+                : 'text-sf-muted hover:text-sf-text'
+            }`}
+          >
+            基础与同步设置
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'history'}
+            onClick={() => setActiveTab('history')}
+            className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'history'
+                ? 'bg-sf-elevated text-sf-text shadow-sm'
+                : 'text-sf-muted hover:text-sf-text'
+            }`}
+          >
+            同步运行历史
+          </button>
+        </div>
+      ) : null}
+
+      {activeTab === 'settings' ? (
+        <form
+          id="maintenance-project-form"
+          onSubmit={(e) => void handleSubmit(e)}
+          className="space-y-4"
+        >
+          {validationError ? (
+            <div className="rounded-xl border border-sf-amber/30 bg-[var(--sf-amber-soft)] px-3 py-2 text-xs text-sf-amber">
+              {validationError}
+            </div>
+          ) : null}
+
+          {/* Repo directory picker */}
+          <div className="space-y-1.5">
+            <label htmlFor="maint-repo-path" className="block text-xs font-medium text-sf-text">
+              本地 Git 仓库目录
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="maint-repo-path"
+                type="text"
+                value={repoPath}
+                onChange={(e) => setRepoPath(e.target.value)}
+                placeholder="/path/to/your-repository"
+                className="sf-input h-8 flex-1 rounded-xl px-3 font-mono text-xs"
+              />
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="stellarVault"
+                loading={pickingDir}
+                onClick={() => void handlePickRepoDir()}
+              >
+                选择目录
+              </SpacefoldButton>
+            </div>
+          </div>
+
+          {/* Name, Slug & Branch */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="space-y-1.5">
+              <label htmlFor="maint-repo-name" className="block text-xs font-medium text-sf-text">
+                仓库名称
+              </label>
+              <input
+                id="maint-repo-name"
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如 my-service"
+                className="sf-input h-8 w-full rounded-xl px-3 text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="maint-repo-branch" className="block text-xs font-medium text-sf-text">
+                默认跟踪分支
+              </label>
+              <input
+                id="maint-repo-branch"
+                type="text"
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                placeholder="main"
+                className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
+              />
+            </div>
+            {!isEdit ? (
+              <div className="space-y-1.5">
+                <label htmlFor="maint-repo-slug" className="block text-xs font-medium text-sf-text">
+                  标识 Slug（可选）
+                </label>
+                <input
+                  id="maint-repo-slug"
+                  type="text"
+                  value={slug}
+                  onChange={(e) => setSlug(e.target.value)}
+                  placeholder="自动生成"
+                  className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
+                />
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-sf-muted">标识 Slug</span>
+                <div className="flex h-8 items-center rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3 font-mono text-xs text-sf-muted">
+                  {project.slug}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Cron Schedule */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-sf-text">每日定时增量同步</p>
+                <p className="mt-0.5 text-[11px] text-sf-muted">
+                  静默执行只读 git fetch、提交核销检测与可选工单冲突扫描
+                </p>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
+                <input
+                  type="checkbox"
+                  checked={syncEnabled}
+                  onChange={(e) => setSyncEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded accent-current"
+                />
+                <span>启用定时</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <label htmlFor="maint-cron-time" className="text-xs text-sf-muted">
+                  每日触发时间
+                </label>
+                <input
+                  id="maint-cron-time"
+                  type="time"
+                  value={syncCronTime}
+                  disabled={!syncEnabled}
+                  onChange={(e) => setSyncCronTime(e.target.value)}
+                  className="sf-input h-7 rounded-lg px-2 font-mono text-xs"
+                />
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-sf-text">
+                <input
+                  type="checkbox"
+                  checked={syncWeekdaysOnly}
+                  disabled={!syncEnabled}
+                  onChange={(e) => setSyncWeekdaysOnly(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-current"
+                />
+                <span>仅工作日运行（周一至周五）</span>
+              </label>
+            </div>
+          </div>
+
+          {/* AI Runner & Model/Effort */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-3">
+            <div>
+              <p className="text-xs font-semibold text-sf-text">增量 AI 审阅引擎</p>
+              <p className="mt-0.5 text-[11px] text-sf-muted">
+                仅审阅上次同步后的新增 commit diff；选择「关闭 AI」可零 Token 纯规则运行
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {AI_RUNNER_OPTIONS.map((opt) => {
+                const selected = aiRunner === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setAiRunner(opt.id)}
+                    className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors ${
+                      selected
+                        ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text'
+                        : 'border-[var(--sf-border-subtle)] bg-transparent text-sf-muted hover:border-[var(--sf-border)] hover:text-sf-text'
+                    }`}
+                  >
+                    <span className="text-xs font-medium">{opt.label}</span>
+                    <span className="mt-0.5 text-[10.5px] leading-snug text-sf-muted">
+                      {opt.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {aiRunner === 'agy' ? (
+              <div className="pt-1">
+                <AgyModelEffortPicker
+                  variant="cards"
+                  model={parsedAgy.model}
+                  effort={parsedAgy.effort}
+                  onChange={handleAgyModelChange}
+                />
+              </div>
+            ) : aiRunner !== 'none' ? (
+              <div className="space-y-1">
+                <label htmlFor="maint-ai-model" className="block text-[11px] text-sf-muted">
+                  自定义模型名称（可选）
+                </label>
+                <input
+                  id="maint-ai-model"
+                  type="text"
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                  placeholder="留空使用 CLI 默认模型"
+                  className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
+                />
+              </div>
+            ) : null}
+
+            <div className="space-y-1">
+              <label htmlFor="maint-review-focus" className="block text-[11px] text-sf-muted">
+                项目级审阅关注点 Prompt（可选）
+              </label>
+              <textarea
+                id="maint-review-focus"
+                rows={2}
+                value={reviewFocus}
+                onChange={(e) => setReviewFocus(e.target.value)}
+                placeholder="例如：优先关注鉴权边界、并发锁、数据库迁移安全性与高频接口性能"
+                className="sf-input w-full resize-y rounded-xl px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+
+          {/* Pluggable External Issue Tracker */}
+          <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-3">
+            <div>
+              <p className="text-xs font-semibold text-sf-text">外部工单 / PR 冲突检测</p>
+              <p className="mt-0.5 text-[11px] text-sf-muted">
+                发现池任务与团队开放 PR 或活跃工单重叠时自动标出协作提示
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {TRACKER_OPTIONS.map((opt) => {
+                const selected = trackerType === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setTrackerType(opt.id)}
+                    className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors ${
+                      selected
+                        ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text'
+                        : 'border-[var(--sf-border-subtle)] bg-transparent text-sf-muted hover:border-[var(--sf-border)] hover:text-sf-text'
+                    }`}
+                  >
+                    <span className="text-xs font-medium">{opt.label}</span>
+                    <span className="mt-0.5 text-[10.5px] leading-snug text-sf-muted">
+                      {opt.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {trackerType === 'linear' ? (
+              <div className="space-y-3 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated p-3">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="maint-linear-team"
+                    className="block text-[11px] font-medium text-sf-text"
+                  >
+                    Linear Team Key
+                  </label>
+                  <input
+                    id="maint-linear-team"
+                    type="text"
+                    value={trackerTeamKey}
+                    onChange={(e) => setTrackerTeamKey(e.target.value)}
+                    placeholder="例如 ENG 或 CORE"
+                    className="sf-input h-8 w-full rounded-xl px-3 font-mono text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="maint-linear-key"
+                      className="text-[11px] font-medium text-sf-text"
+                    >
+                      Linear API Key（经系统 safeStorage 加密保存，绝不回显明文）
+                    </label>
+                    <StatusPill
+                      tone={hasLinearApiKey ? 'emerald' : 'neutral'}
+                      size="sm"
+                      indicator="dot"
+                    >
+                      {hasLinearApiKey ? '已加密配置' : '未配置'}
+                    </StatusPill>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="maint-linear-key"
+                      type="password"
+                      autoComplete="off"
+                      value={linearKeyInput}
+                      onChange={(e) => setLinearKeyInput(e.target.value)}
+                      placeholder={
+                        hasLinearApiKey ? '输入新 Key 以覆盖保存…' : '输入 lin_api_... 个人密钥'
+                      }
+                      className="sf-input h-8 flex-1 rounded-xl px-3 font-mono text-xs"
+                    />
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="xs"
+                      loading={linearKeyBusy}
+                      disabled={linearKeyInput.trim().length === 0}
+                      onClick={() => void handleSaveLinearKey()}
+                    >
+                      保存密钥
+                    </SpacefoldButton>
+                    {hasLinearApiKey ? (
+                      <SpacefoldButton
+                        variant="ghost"
+                        size="xs"
+                        disabled={linearKeyBusy}
+                        onClick={() => void handleClearLinearKey()}
+                      >
+                        清除
+                      </SpacefoldButton>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </form>
+      ) : (
+        <div className="space-y-3">
+          {loadingRuns ? (
+            <EmptyErrorState
+              kind="loading"
+              variant="bare"
+              size="sm"
+              title="正在加载同步记录…"
+            />
+          ) : runs.length === 0 ? (
+            <EmptyErrorState
+              kind="empty"
+              variant="bare"
+              size="sm"
+              glyph="orbitalSync"
+              title="暂无同步运行记录"
+              description="点击顶部「立即同步」或下方「深挖全仓」执行首次同步扫描。"
+            />
+          ) : (
+            <div className="space-y-2">
+              {runs.map((run) => (
+                <div
+                  key={run.id}
+                  className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3.5 py-2.5 text-xs space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <StatusPill
+                        tone={syncRunStatusTone(run.status)}
+                        size="sm"
+                        indicator="dot"
+                      >
+                        {syncRunStatusLabel(run.status)}
+                      </StatusPill>
+                      <span className="font-medium text-sf-text">{syncModeLabel(run.mode)}</span>
+                      {run.toCommit ? (
+                        <span className="font-mono text-[10.5px] text-sf-muted">
+                          {run.fromCommit ? `${run.fromCommit.slice(0, 7)}..` : ''}
+                          {run.toCommit.slice(0, 7)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="text-[11px] text-sf-muted">
+                      {formatIsoRelativeTime(run.startedAt)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-sf-muted sf-tabular">
+                    <span>扫描提交 {run.commitsScanned}</span>
+                    <span>新增发现 {run.itemsAdded}</span>
+                    <span>疑似已解决 {run.itemsSuspectedFixed}</span>
+                    <span>冲突提示 {run.conflictsFound}</span>
+                  </div>
+
+                  {run.errorMessage ? (
+                    <p className="text-[11px] text-sf-crimson">{run.errorMessage}</p>
+                  ) : null}
+                  {run.warnings.length > 0 ? (
+                    <p className="text-[11px] text-sf-amber">{run.warnings.join(' · ')}</p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </SpacefoldModal>
+  );
+});
+
+export interface MaintenanceImportModalProps {
+  readonly project: ProjectSummary;
+  readonly busy: boolean;
+  readonly onImportJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
+  readonly onImportJsonText: (projectId: string, rawJson: string) => Promise<MaintenanceImportResult>;
+  readonly onClose: () => void;
+}
+
+const SAMPLE_SCHEMA_HINT = `[
+  {
+    "title": "为 Webhook 入口补充幂等键去重",
+    "summary": "重复回调在并发重试下可能产生双写记录，建议增加幂等表约束。",
+    "category": "reliability",
+    "priority": "P1",
+    "effort": "M",
+    "files": ["src/server/webhook.ts"],
+    "tags": ["idempotency"]
+  }
+]`;
+
+export const MaintenanceImportModal = memo(function MaintenanceImportModal({
+  project,
+  busy,
+  onImportJsonFile,
+  onImportJsonText,
+  onClose,
+}: MaintenanceImportModalProps): ReactElement {
+  const [rawJson, setRawJson] = useState<string>('');
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const handlePickFile = useCallback(async (): Promise<void> => {
+    setErrorText(null);
+    const res = await onImportJsonFile(project.id);
+    if (res.ok) {
+      onClose();
+    } else if (!res.canceled) {
+      setErrorText(res.message);
+    }
+  }, [onClose, onImportJsonFile, project.id]);
+
+  const handleImportPaste = useCallback(async (): Promise<void> => {
+    const trimmed = rawJson.trim();
+    if (!trimmed) {
+      setErrorText('请粘贴有效的 JSON 清单数组或对象');
+      return;
+    }
+    setErrorText(null);
+    const res = await onImportJsonText(project.id, trimmed);
+    if (res.ok) {
+      onClose();
+    } else {
+      setErrorText(res.message);
+    }
+  }, [onClose, onImportJsonText, project.id, rawJson]);
+
+  return (
+    <SpacefoldModal
+      title={`导入维护清单 · ${project.name}`}
+      subtitle="支持选择本地 JSON 文件或直接粘贴 JSON 文本，按 fingerprint 智能去重且不覆盖已有进度"
+      busy={busy}
+      maxWidthClass="max-w-xl"
+      onClose={onClose}
+      footer={
+        <>
+          <SpacefoldButton variant="ghost" size="sm" disabled={busy} onClick={onClose}>
+            取消
+          </SpacefoldButton>
+          <SpacefoldButton
+            variant="primary"
+            size="sm"
+            icon="fileUpload"
+            loading={busy}
+            disabled={rawJson.trim().length === 0}
+            onClick={() => void handleImportPaste()}
+          >
+            导入粘贴的 JSON
+          </SpacefoldButton>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {errorText ? (
+          <div className="rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs text-sf-crimson">
+            {errorText}
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-sf-text">从本地文件导入</p>
+            <p className="mt-0.5 text-[11px] text-sf-muted">
+              打开系统文件选择器，读取任意 .json 维护清单文件
+            </p>
+          </div>
+          <SpacefoldButton
+            variant="secondary"
+            size="sm"
+            icon="stellarVault"
+            loading={busy}
+            onClick={() => void handlePickFile()}
+          >
+            选择本地 JSON 文件
+          </SpacefoldButton>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="maint-json-paste" className="block text-xs font-medium text-sf-text">
+            或直接粘贴 JSON 清单内容
+          </label>
+          <textarea
+            id="maint-json-paste"
+            rows={7}
+            value={rawJson}
+            onChange={(e) => setRawJson(e.target.value)}
+            placeholder={SAMPLE_SCHEMA_HINT}
+            className="sf-input w-full resize-y rounded-xl p-3 font-mono text-[11.5px] leading-relaxed"
+          />
+          <p className="flex items-center gap-1.5 text-[11px] text-sf-muted">
+            <CosmicIcon glyph="sparkle" size={12} className="shrink-0" />
+            <span>
+              支持数组或 {`{ "items": [...] }`}；必填 title，可选 summary / category / priority /
+              effort / files / externalIssueKey。
+            </span>
+          </p>
+        </div>
+      </div>
+    </SpacefoldModal>
+  );
+});

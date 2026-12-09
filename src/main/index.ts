@@ -5,6 +5,7 @@ import { MainServiceContainer } from './bootstrap';
 import { LOCAL_IM_MEDIA_PROTOCOL_SCHEME } from './services/local-im-bridge';
 import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
 import { registerLocalImIpc } from './ipc/local-im';
+import { registerMaintenanceIpc } from './ipc/maintenance';
 import { registerMobileCompanionIpc } from './ipc/mobile-companion';
 import { configureTrustedIpcOrigin } from './ipc/origin-guard';
 import { registerPreferencesIpc } from './ipc/preferences';
@@ -21,6 +22,7 @@ function registerAllIpcHandlers(container: MainServiceContainer): void {
   registerSlackIpc(container);
   registerMobileCompanionIpc(container);
   registerLocalImIpc(container);
+  registerMaintenanceIpc(container);
   registerDesktopUpdaterIpc(container);
   registerPreferencesIpc(container);
 }
@@ -126,6 +128,7 @@ function bootstrapMainProcess(): void {
 
     activeContainer.startMobileCompanionIfEnabled();
     activeContainer.startLocalImBridge();
+    activeContainer.startMaintenanceScheduler();
 
     void activeContainer
       .initSlackRuntime(false)

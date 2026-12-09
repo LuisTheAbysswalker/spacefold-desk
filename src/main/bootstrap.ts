@@ -19,6 +19,7 @@ import {
   createEmptySlackCounts,
   type AgyEffortLevel,
   type DeskPreferences,
+  type MaintenancePushEvent,
   type MobileDropBatchSendResult,
   type SlackAgyConfigInput,
   type SlackPreferencesPatch,
@@ -39,6 +40,12 @@ import { LocalImLauncherService } from './services/local-im-launcher';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
 import {
+  MaintenanceSecretStore,
+  MaintenanceStore,
+  MaintenanceSyncService,
+  defaultMaintenanceDbPath,
+} from './services/maintenance';
+import {
   isTailnetIpv4,
   MobileCompanionServer,
   type BridgeClipboardAdapter,
@@ -54,7 +61,7 @@ import { loadSlackEnv, redactSlackTokens, type SlackEnvConfig } from './slack/en
 import { SlackInboxService } from './slack/inbox-service';
 import { SlackSocketListener } from './slack/listener';
 import { SlackInboxStore } from './slack/store';
-import type { WindowTrayController } from './window-tray';
+import { isWithinDndWindow, type WindowTrayController } from './window-tray';
 
 function hashSampledBuffer(buf: Buffer): string {
   const hash = createHash('sha256');
@@ -198,6 +205,9 @@ export class MainServiceContainer {
   desktopUpdateService: DesktopUpdateService | null = null;
   localImBridge: LocalImBridgeService | null = null;
   localImLauncher: LocalImLauncherService | null = null;
+  maintenanceStore: MaintenanceStore | null = null;
+  maintenanceSecretStore: MaintenanceSecretStore | null = null;
+  maintenanceSyncService: MaintenanceSyncService | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -325,6 +335,11 @@ export class MainServiceContainer {
     this.mobileCompanionServer?.broadcastSlackEvent(event);
   }
 
+  emitMaintenanceEvent(event: MaintenancePushEvent): void {
+    this.windowTray.sendToRenderer(IPC_CHANNELS.MAINTENANCE_EVENT, event);
+    this.mobileCompanionServer?.broadcastMaintenanceEvent(event);
+  }
+
   async updateSlackAgyConfig(
     input: SlackAgyConfigInput,
   ): Promise<{ model: string; effort: AgyEffortLevel }> {
@@ -379,6 +394,10 @@ export class MainServiceContainer {
 
   startLocalImBridge(): void {
     void this.localImBridge?.start().catch(() => undefined);
+  }
+
+  startMaintenanceScheduler(): void {
+    this.maintenanceSyncService?.startScheduler();
   }
 
   registerLocalImMediaProtocol(): void {
@@ -681,6 +700,65 @@ export class MainServiceContainer {
       },
     });
 
+    this.maintenanceSecretStore = new MaintenanceSecretStore(this.userDataPath, { safeStorage });
+    try {
+      const store = new MaintenanceStore(defaultMaintenanceDbPath(this.userDataPath));
+      const syncService = new MaintenanceSyncService({
+        store,
+        loadLinearApiKey: () =>
+          this.maintenanceSecretStore?.getLinearApiKey() ?? Promise.resolve(null),
+        onEvent: (event) => {
+          this.emitMaintenanceEvent(event);
+        },
+        onP0Discovered: (project, p0Items) => {
+          if (isWithinDndWindow(this.configuredSlackDndStart, this.configuredSlackDndEnd)) {
+            return;
+          }
+          const firstTitle = p0Items[0]?.title ?? '';
+          const body =
+            p0Items.length === 1
+              ? `${project.name}: ${firstTitle}`
+              : `${project.name} 发现 ${p0Items.length} 条 P0 维护项：${firstTitle}`;
+          this.windowTray.showBridgeNotice('维护看板发现 P0 风险', body);
+        },
+      });
+      this.maintenanceStore = store;
+      this.maintenanceSyncService = syncService;
+    } catch (err: unknown) {
+      console.error(
+        '[spacefold-desk] Failed to initialize Maintenance Board store:',
+        err instanceof Error ? err.message : String(err),
+      );
+      this.maintenanceStore = null;
+      this.maintenanceSyncService = null;
+    }
+
+    const activeMaintStore = this.maintenanceStore;
+    const activeMaintSync = this.maintenanceSyncService;
+    const maintenanceCompanionAdapter =
+      activeMaintStore && activeMaintSync
+        ? {
+            getSnapshot: (projectId?: string | null) =>
+              activeMaintStore.getBoardSnapshot({
+                projectId: projectId ?? null,
+                syncActiveProjectIds: activeMaintSync.getActiveSyncProjectIds(),
+              }),
+            createItem: (input: Parameters<MaintenanceStore['createItem']>[0]) =>
+              activeMaintStore.createItem(input),
+            patchItem: (input: Parameters<MaintenanceStore['patchItem']>[0]) =>
+              activeMaintStore.patchItem(input),
+            formatStandupText: (input: Parameters<MaintenanceStore['formatStandupText']>[0]) =>
+              activeMaintStore.formatStandupText(input),
+            triggerSync: (
+              projectId: string,
+              mode: Parameters<MaintenanceSyncService['triggerSync']>[1],
+            ) => activeMaintSync.triggerSync(projectId, mode),
+            onMutation: (event: MaintenancePushEvent) => {
+              this.emitMaintenanceEvent(event);
+            },
+          }
+        : undefined;
+
     this.mobileCompanionServer = new MobileCompanionServer({
       userDataPath: this.userDataPath,
       dropStore,
@@ -689,6 +767,7 @@ export class MainServiceContainer {
       agyAcpBridge: this.agyAcpBridge,
       agyDesktopHistory: this.agyDesktopHistory,
       localImBridge: this.localImBridge,
+      maintenanceService: maintenanceCompanionAdapter,
       clipboardAdapter: createElectronClipboardAdapter(),
       openExternalUrl: (url) => shell.openExternal(url),
       onBridgeEvent: (event) => {
@@ -780,6 +859,9 @@ export class MainServiceContainer {
     const drainTasks: Array<Promise<unknown>> = [
       this.preferencesStore.drainWrites(),
     ];
+    if (this.maintenanceSecretStore) {
+      drainTasks.push(this.maintenanceSecretStore.drainWrites());
+    }
     if (this.mobileCompanionServer) {
       drainTasks.push(this.mobileCompanionServer.dispose());
     }
@@ -801,6 +883,7 @@ export class MainServiceContainer {
     this.agyAcpBridge?.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
+    this.maintenanceSyncService?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
@@ -822,6 +905,8 @@ export class MainServiceContainer {
 
     this.slackStore?.close();
     this.slackStore = null;
+    this.maintenanceStore?.close();
+    this.maintenanceStore = null;
     this.windowTray.destroyTray();
   }
 
@@ -839,12 +924,15 @@ export class MainServiceContainer {
     this.agyAcpBridge?.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
+    this.maintenanceSyncService?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
     this.slackListener?.stop();
     this.slackStore?.close();
     this.slackStore = null;
+    this.maintenanceStore?.close();
+    this.maintenanceStore = null;
     this.sshPtyManager?.disposeAll();
     this.tunnelManager?.disposeAll();
     this.windowTray.destroyTray();

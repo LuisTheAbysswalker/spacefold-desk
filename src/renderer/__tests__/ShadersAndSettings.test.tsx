@@ -1411,7 +1411,7 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     expect(getMobileCompanionStatus).toHaveBeenCalledTimes(1);
 
     // Navigate to Settings -> 手机联机
-    fireEvent.keyDown(window, { key: '5', metaKey: true });
+    fireEvent.keyDown(window, { key: '6', metaKey: true });
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
