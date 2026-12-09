@@ -8,6 +8,7 @@ import {
   type ReactElement,
 } from 'react';
 import type {
+  MaintenanceAiRunner,
   MaintenanceCategory,
   MaintenanceItem,
 } from '../../../shared/maintenance-types';
@@ -302,21 +303,11 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
   }, [triggerSync]);
 
   const handleTriggerDeepSync = useCallback((): void => {
-    const currentProject = selectedProjectRef.current;
-    if (!currentProject) {
-      return;
-    }
-    if (currentProject.aiRunner === 'none') {
-      setOpenImportAfterCreate(false);
-      setProjectModalMode('edit');
-      onNotify(
-        '请先在「同步设置」中选择 AI 审阅工具（agy / codex / claude）后再启动全仓深挖',
-        'amber',
-      );
+    if (!selectedProjectRef.current) {
       return;
     }
     setDeepAuditModalOpen(true);
-  }, [onNotify]);
+  }, []);
 
   const handleCloseDeepAuditModal = useCallback((): void => {
     setDeepAuditModalOpen(false);
@@ -326,15 +317,22 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
     async (options: {
       readonly focusOverride: string | null;
       readonly saveAsProjectFocus: boolean;
+      readonly aiRunnerOverride: Exclude<MaintenanceAiRunner, 'none'> | null;
     }): Promise<boolean> => {
       const currentProject = selectedProjectRef.current;
       if (!currentProject) {
         return false;
       }
-      if (options.saveAsProjectFocus && options.focusOverride) {
+      const needProjectPatch =
+        options.aiRunnerOverride !== null ||
+        (options.saveAsProjectFocus && Boolean(options.focusOverride));
+      if (needProjectPatch) {
         const updated = await updateProject({
           projectId: currentProject.id,
-          reviewFocus: options.focusOverride,
+          ...(options.aiRunnerOverride !== null ? { aiRunner: options.aiRunnerOverride } : {}),
+          ...(options.saveAsProjectFocus && options.focusOverride
+            ? { reviewFocus: options.focusOverride }
+            : {}),
         });
         if (!updated) {
           return false;

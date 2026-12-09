@@ -921,8 +921,16 @@ describe('MaintenanceBoardView', () => {
       });
     });
 
-    // Switch to SAMPLE_PROJECT_BETA (aiRunner: 'none') -> clicking 全仓深挖 opens Settings modal + warns
+    // Switch to SAMPLE_PROJECT_BETA (aiRunner: 'none') -> clicking 全仓深挖 STILL opens lightweight modal with inline AI runner selector!
     vi.mocked(harness.api.maintenance.triggerSync).mockClear();
+    vi.mocked(harness.api.maintenance.updateProject).mockClear();
+    vi.mocked(harness.api.maintenance.updateProject).mockResolvedValue({
+      ok: true,
+      project: {
+        ...SAMPLE_PROJECT_BETA,
+        aiRunner: 'codex',
+      },
+    });
     vi.mocked(harness.api.maintenance.getSnapshot).mockResolvedValue({
       ok: true,
       ...makeSnapshot({
@@ -938,12 +946,23 @@ describe('MaintenanceBoardView', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '全仓深挖' }));
-    expect(harness.api.maintenance.triggerSync).not.toHaveBeenCalled();
-    expect(onNotify).toHaveBeenCalledWith(
-      expect.stringContaining('AI 审阅工具'),
-      'amber',
-    );
-    expect(await screen.findByRole('dialog')).toBeTruthy();
+    const betaDialog = await screen.findByRole('dialog');
+    expect(within(betaDialog).getByText('当前未开启，确认后将自动保存并启动')).toBeTruthy();
+    fireEvent.click(within(betaDialog).getByRole('button', { name: 'Codex CLI' }));
+    fireEvent.click(within(betaDialog).getByRole('button', { name: '开始深挖' }));
+
+    await waitFor(() => {
+      expect(harness.api.maintenance.updateProject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: 'proj-beta',
+          aiRunner: 'codex',
+        }),
+      );
+      expect(harness.api.maintenance.triggerSync).toHaveBeenCalledWith({
+        projectId: 'proj-beta',
+        mode: 'deep',
+      });
+    });
   });
 
   it('displays historical daily schedules, supports inline standupLine refinement, previews day standup, and exports multi-day audit markdown', async () => {

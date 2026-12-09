@@ -167,11 +167,7 @@ export const MaintenanceTopBar = memo(function MaintenanceTopBar({
                   size="xs"
                   icon="sparkle"
                   disabled={syncBusy}
-                  title={
-                    selectedProject.aiRunner === 'none'
-                      ? '需先在「同步设置」选择 AI 审阅工具（agy / codex / claude）'
-                      : `使用 ${selectedProject.aiRunner} 扫描全仓目录树与变更，深度挖掘维护任务`
-                  }
+                  title="打开全仓深挖确认框，可指定本次关注方向与 AI 审阅工具"
                   onClick={onTriggerDeepSync}
                 >
                   全仓深挖

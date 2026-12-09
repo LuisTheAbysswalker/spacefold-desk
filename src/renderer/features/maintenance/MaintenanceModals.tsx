@@ -1494,6 +1494,15 @@ const DEEP_AUDIT_DIRECTION_TAGS = [
   '产品体验与交互痛点',
 ] as const;
 
+const DEEP_AUDIT_RUNNERS: ReadonlyArray<{
+  readonly id: Exclude<MaintenanceAiRunner, 'none'>;
+  readonly label: string;
+}> = [
+  { id: 'agy', label: 'Antigravity (agy)' },
+  { id: 'codex', label: 'Codex CLI' },
+  { id: 'claude', label: 'Claude Code' },
+];
+
 export interface MaintenanceDeepAuditModalProps {
   readonly project: ProjectSummary;
   readonly busy: boolean;
@@ -1501,6 +1510,7 @@ export interface MaintenanceDeepAuditModalProps {
   readonly onSubmit: (options: {
     readonly focusOverride: string | null;
     readonly saveAsProjectFocus: boolean;
+    readonly aiRunnerOverride: Exclude<MaintenanceAiRunner, 'none'> | null;
   }) => Promise<boolean>;
 }
 
@@ -1510,6 +1520,9 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
   onClose,
   onSubmit,
 }: MaintenanceDeepAuditModalProps): ReactElement {
+  const [selectedRunner, setSelectedRunner] = useState<Exclude<MaintenanceAiRunner, 'none'>>(
+    project.aiRunner === 'none' ? 'agy' : project.aiRunner,
+  );
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [customDirection, setCustomDirection] = useState<string>('');
   const [saveAsProjectFocus, setSaveAsProjectFocus] = useState<boolean>(false);
@@ -1534,18 +1547,21 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
 
   const handleConfirm = useCallback(async (): Promise<void> => {
     if (busy) return;
+    const runnerChanged = selectedRunner !== project.aiRunner;
     const ok = await onSubmit({
       focusOverride: combinedFocus.length > 0 ? combinedFocus : null,
       saveAsProjectFocus: saveAsProjectFocus && combinedFocus.length > 0,
+      aiRunnerOverride: runnerChanged ? selectedRunner : null,
     });
     if (ok) {
       onClose();
     }
-  }, [busy, combinedFocus, onClose, onSubmit, saveAsProjectFocus]);
+  }, [busy, combinedFocus, onClose, onSubmit, project.aiRunner, saveAsProjectFocus, selectedRunner]);
 
-  const runnerSubtitle = project.aiModel
-    ? `将调用本机 ${project.aiRunner}（${project.aiModel}）在只读沙盒内审阅仓库源码`
-    : `将调用本机 ${project.aiRunner} 在只读沙盒内审阅仓库源码`;
+  const runnerSubtitle =
+    selectedRunner === project.aiRunner && project.aiModel
+      ? `将调用本机 ${selectedRunner}（${project.aiModel}）在只读沙盒内审阅仓库源码`
+      : `将调用本机 ${selectedRunner} 在只读沙盒内审阅仓库源码`;
 
   return (
     <SpacefoldModal
@@ -1572,6 +1588,37 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
       }
     >
       <div className="space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sf-text">AI 审阅工具</span>
+            {project.aiRunner === 'none' ? (
+              <span className="text-[10.5px] text-sf-amber">
+                当前未开启，确认后将自动保存并启动
+              </span>
+            ) : null}
+          </div>
+          <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="深挖 AI 审阅工具">
+            {DEEP_AUDIT_RUNNERS.map((opt) => {
+              const active = selectedRunner === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSelectedRunner(opt.id)}
+                  className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] transition-colors ${
+                    active
+                      ? 'border-transparent bg-sf-accent font-medium text-sf-on-accent shadow-sm'
+                      : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-sf-text">关注维度（可选叠加）</span>
