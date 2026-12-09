@@ -1081,6 +1081,46 @@ export class MaintenanceStore {
     return this.parseItemRows(rows);
   }
 
+  /**
+   * Returns active items plus recent completed and ignored items so AI deep/incremental
+   * audits can calibrate quality against shipped work and avoid re-proposing completed
+   * or deliberately dismissed ideas.
+   */
+  listProjectItemsForAuditContext(
+    projectId: string,
+    options: { readonly doneLimit?: number; readonly ignoredLimit?: number } = {},
+  ): {
+    readonly active: MaintenanceItem[];
+    readonly recentlyDone: MaintenanceItem[];
+    readonly recentlyIgnored: MaintenanceItem[];
+  } {
+    this.assertOpen();
+    const doneLimit = Math.max(1, Math.min(100, Math.floor(options.doneLimit ?? 30)));
+    const ignoredLimit = Math.max(1, Math.min(100, Math.floor(options.ignoredLimit ?? 30)));
+    const active = this.listActiveProjectItems(projectId);
+    const doneRows = this.db
+      .prepare(`
+        SELECT * FROM maintenance_items
+        WHERE project_id = ? AND status = 'done'
+        ORDER BY COALESCE(completed_at, updated_at) DESC, created_at DESC
+        LIMIT ?
+      `)
+      .all(projectId, doneLimit);
+    const ignoredRows = this.db
+      .prepare(`
+        SELECT * FROM maintenance_items
+        WHERE project_id = ? AND status = 'ignored'
+        ORDER BY updated_at DESC, created_at DESC
+        LIMIT ?
+      `)
+      .all(projectId, ignoredLimit);
+    return {
+      active,
+      recentlyDone: this.parseItemRows(doneRows),
+      recentlyIgnored: this.parseItemRows(ignoredRows),
+    };
+  }
+
   listTodayItems(
     projectId: string | null = null,
     todayDate: string = this.getTodayDate(),

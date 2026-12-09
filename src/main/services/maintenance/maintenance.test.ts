@@ -37,7 +37,9 @@ import {
   MaintenanceStore,
   MaintenanceSyncService,
   buildAiRunnerArgs,
+  buildRepoArchitectureContext,
   defaultMaintenanceDbPath,
+  verifyAndDeduplicateAiFindings,
 } from './index';
 import {
   buildMaintenanceReviewPrompt,
@@ -1567,6 +1569,239 @@ describe('Maintenance Board Backend Core', () => {
     expect(run3?.itemsSuspectedFixed).toBe(1);
     expect(store.getItemById(item.id)?.resolutionHint).toBe('suspected_fixed');
     expect(store.getItemById(item.id)?.resolutionCommit).toBe(newerFixSha.slice(0, 12));
+
+    await syncSvc.disposeAndDrain(1_000);
+  });
+
+  it('builds project-agnostic repo architecture map with sibling parity radar and stratified sampling', () => {
+    const files: string[] = [];
+    // Simulate a large front-loaded docs/assets prefix that would starve alphabetical slice(0, 400)
+    for (let i = 0; i < 450; i += 1) {
+      files.push(`assets/icon-${i}.png`);
+      files.push(`docs/archive/note-${String(i).padStart(3, '0')}.md`);
+    }
+    // Peer connector family with asymmetric depth: postgres has 6 files, mongo only has 1 read/write file
+    files.push(
+      'src/connectors/postgres/client.ts',
+      'src/connectors/postgres/diagnostics.ts',
+      'src/connectors/postgres/indexes.ts',
+      'src/connectors/postgres/locks.ts',
+      'src/connectors/postgres/explain.ts',
+      'src/connectors/postgres/admin.ts',
+      'src/connectors/mongo/client.ts',
+      'src/connectors/redis/client.ts',
+      'src/connectors/redis/stats.ts',
+      'package.json',
+      'pnpm-lock.yaml',
+    );
+
+    const arch = buildRepoArchitectureContext(files, [
+      {
+        path: 'package.json',
+        summary: 'name: demo-workspace\ndependencies (2): mongodb, pg',
+      },
+    ]);
+
+    expect(arch).toContain('[Subsystems & Module Map');
+    expect(arch).toContain('[Peer / Sibling Module Families');
+    expect(arch).toContain('src/connectors/ -> postgres(6), redis(2), mongo(1)');
+    expect(arch).toContain('[Tech Stack & Installed SDK Manifests]');
+    expect(arch).toContain('dependencies (2): mongodb, pg');
+    // Stratified sampling MUST include late-alphabet src/connectors/* despite 450 docs/ files before it!
+    expect(arch).toContain('src/connectors/mongo/client.ts');
+    expect(arch).not.toContain('pnpm-lock.yaml');
+    expect(arch).not.toContain('assets/icon-0.png');
+  });
+
+  it('verifies AI-cited file paths, drops hallucinated paths, and semantically deduplicates against active/done/ignored items', () => {
+    const repoFiles = [
+      'src/connectors/mongo/client.ts',
+      'src/connectors/mongo/index.ts',
+      'src/connectors/postgres/diagnostics.ts',
+    ];
+    const existingItems = [
+      {
+        title: 'MongoDB 接入索引使用统计 ($indexStats)',
+        files: ['src/connectors/mongo/client.ts'],
+      },
+      {
+        title: 'PostgreSQL 补齐连接池泄漏告警',
+        files: ['src/connectors/postgres/diagnostics.ts'],
+      },
+    ];
+
+    const res = verifyAndDeduplicateAiFindings({
+      repoFiles,
+      existingItems,
+      findings: [
+        // 1. Hallucinated file only -> must be dropped!
+        {
+          title: '不存在模块的内存泄漏修复',
+          summary: 'fabricates file',
+          category: 'bug',
+          priority: 'P1',
+          effort: 'M',
+          files: ['src/phantom/nonexistent.ts'],
+          tags: ['memory'],
+          sourceKind: 'deep_audit',
+        },
+        // 2. Semantic duplicate of already-done/active $indexStats -> must be deduplicated!
+        {
+          title: '为 MongoDB 增加 $indexStats 索引使用统计分析',
+          summary: 'duplicate phrasing',
+          category: 'feature',
+          priority: 'P1',
+          effort: 'S',
+          files: ['src/connectors/mongo/client.ts'],
+          tags: ['mongodb'],
+          sourceKind: 'deep_audit',
+        },
+        // 3. Distinct enhancement sharing the SAME file + citing real directory -> MUST be kept (with fake extra path stripped)!
+        {
+          title: 'MongoDB 接入慢查询分析与索引建议 (explain)',
+          summary: 'distinct high-value enhancement',
+          category: 'feature',
+          priority: 'P1',
+          effort: 'M',
+          files: ['src/connectors/mongo/client.ts', 'src/connectors/mongo', 'src/fake/extra.ts'],
+          tags: ['mongodb', 'performance'],
+          sourceKind: 'deep_audit',
+        },
+        // 4. Intra-batch duplicate of #3 -> must be deduplicated!
+        {
+          title: '为 MongoDB 增加 explain 慢查询分析与索引建议',
+          summary: 'same batch duplicate',
+          category: 'feature',
+          priority: 'P2',
+          effort: 'M',
+          files: ['src/connectors/mongo/client.ts'],
+          tags: ['mongodb'],
+          sourceKind: 'deep_audit',
+        },
+      ],
+    });
+
+    expect(res.droppedFabricatedFilesCount).toBe(1);
+    expect(res.deduplicatedCount).toBe(2);
+    expect(res.accepted).toHaveLength(1);
+    expect(res.accepted[0]?.title).toBe('MongoDB 接入慢查询分析与索引建议 (explain)');
+    expect(res.accepted[0]?.files).toEqual(['src/connectors/mongo/client.ts', 'src/connectors/mongo']);
+  });
+
+  it('delivers architecture map, recent evolution, and done/ignored history in deep enhancements audit even when HEAD is unchanged', async () => {
+    const { workDir, peerDir } = await createTempBareAndWorkingRepo(tempRoot);
+    await mkdir(join(peerDir, 'src', 'connectors', 'postgres'), { recursive: true });
+    await mkdir(join(peerDir, 'src', 'connectors', 'mongo'), { recursive: true });
+    await writeFile(
+      join(peerDir, 'package.json'),
+      JSON.stringify({ name: 'demo-db-suite', dependencies: { mongodb: '^6.0.0', pg: '^8.0.0' } }),
+      'utf8',
+    );
+    await writeFile(join(peerDir, 'src', 'connectors', 'postgres', 'diagnostics.ts'), 'export const pgDiag = 1;\n', 'utf8');
+    await writeFile(join(peerDir, 'src', 'connectors', 'postgres', 'indexes.ts'), 'export const pgIdx = 1;\n', 'utf8');
+    await writeFile(join(peerDir, 'src', 'connectors', 'mongo', 'client.ts'), 'export const mongoRead = 1;\n', 'utf8');
+    await runGitInDir(peerDir, ['add', '.']);
+    await runGitInDir(peerDir, ['commit', '-m', 'feat(mongo): add basic read/write client and initial atlas hook']);
+    await runGitInDir(peerDir, ['push', 'origin', 'main']);
+    const headSha = await runGitInDir(peerDir, ['rev-parse', 'HEAD']);
+
+    const project = store.createProject({
+      name: 'deep-enhancements-repo',
+      repoPath: workDir,
+      defaultBranch: 'main',
+      aiRunner: 'agy',
+    });
+    // Mark already synced at HEAD so deltaCommits is empty!
+    store.setProjectSyncState(project.id, {
+      status: 'ok',
+      error: null,
+      lastSyncedAt: new Date().toISOString(),
+      lastSyncedCommit: headSha,
+    });
+
+    const doneItem = store.createItem({
+      projectId: project.id,
+      title: 'MongoDB 接入索引使用统计 ($indexStats)',
+      summary: 'Already shipped',
+      files: ['src/connectors/mongo/client.ts'],
+    });
+    store.patchItem({ id: doneItem.id, status: 'done' });
+
+    const ignoredItem = store.createItem({
+      projectId: project.id,
+      title: '给 MongoDB 加上 GraphQL 代理层',
+      summary: 'User declined',
+      files: ['src/connectors/mongo/client.ts'],
+    });
+    store.patchItem({ id: ignoredItem.id, status: 'ignored' });
+
+    let capturedPrompt = '';
+    const syncSvc = new MaintenanceSyncService({
+      store,
+      loadLinearApiKey: async () => null,
+      runAiCli: async (req) => {
+        capturedPrompt = req.prompt;
+        return {
+          stdout: JSON.stringify([
+            // Repeat of done item -> filtered out by semantic dedup!
+            {
+              title: '支持 MongoDB $indexStats 索引使用统计',
+              summary: 'duplicate of done',
+              category: 'feature',
+              priority: 'P1',
+              effort: 'S',
+              files: ['src/connectors/mongo/client.ts'],
+            },
+            // Fabricated path -> filtered out with warning!
+            {
+              title: '修复虚构路径的崩溃',
+              summary: 'fake file',
+              category: 'bug',
+              priority: 'P0',
+              effort: 'S',
+              files: ['src/does-not-exist/crash.ts'],
+            },
+            // Real high-value capability enhancement -> persisted!
+            {
+              title: 'MongoDB 接入 Atlas 集群巡检与慢查询索引建议',
+              summary: '- **现状与证据**：目前 mongo 模块仅封装基础读写。\n- **缺口或风险**：排查慢查询缺少索引诊断。\n- **建议方案**：参考 postgres/indexes.ts 补齐只读索引诊断与 Atlas 监控摘要。',
+              standupLine: '补齐 MongoDB 慢查询索引建议与 Atlas 集群巡检，提升线上排查效率',
+              category: 'feature',
+              priority: 'P1',
+              effort: 'M',
+              files: ['src/connectors/mongo/client.ts'],
+              tags: ['mongodb', 'atlas', 'diagnostics'],
+            },
+          ]),
+          stderr: '',
+        };
+      },
+    });
+
+    const trig = syncSvc.triggerSync(project.id, 'deep', {
+      auditLens: 'enhancements',
+      focusOverride: '重点对比连接器能力深度，挖掘高价值运维与诊断增强',
+    });
+    expect(trig.ok).toBe(true);
+    const run = await syncSvc.waitForSync(project.id);
+    expect(run?.status).toBe('ok');
+    expect(run?.itemsAdded).toBe(1);
+    expect(run?.warnings.some((w) => w.includes('已自动过滤 1 条引用不存在路径'))).toBe(true);
+
+    // Prompt must include enhancements lens, repo architecture, recent evolution (despite unchanged HEAD!), and done/ignored history
+    expect(capturedPrompt).toContain('CAPABILITY & PRODUCT ENHANCEMENT MINING');
+    expect(capturedPrompt).toContain('<repo_architecture>');
+    expect(capturedPrompt).toContain('src/connectors/ -> postgres(2), mongo(1)');
+    expect(capturedPrompt).toContain('<recent_evolution>');
+    expect(capturedPrompt).toContain('add basic read/write client and initial atlas hook');
+    expect(capturedPrompt).toContain('<tracked_history>');
+    expect(capturedPrompt).toContain('MongoDB 接入索引使用统计 ($indexStats)');
+    expect(capturedPrompt).toContain('给 MongoDB 加上 GraphQL 代理层');
+
+    const activeAfter = store.listActiveProjectItems(project.id);
+    expect(activeAfter).toHaveLength(1);
+    expect(activeAfter[0]?.title).toBe('MongoDB 接入 Atlas 集群巡检与慢查询索引建议');
+    expect(activeAfter[0]?.category).toBe('feature');
 
     await syncSvc.disposeAndDrain(1_000);
   });

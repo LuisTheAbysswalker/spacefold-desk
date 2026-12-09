@@ -31,6 +31,17 @@ export {
   type LinearOAuthServiceDeps,
 } from './linear-oauth';
 export {
+  buildRecentEvolutionSummary,
+  buildRepoArchitectureContext,
+  buildTrackedHistorySummary,
+  readLocalRepoManifestExcerpts,
+  verifyAndDeduplicateAiFindings,
+  type AuditCommitLike,
+  type RepoManifestExcerpt,
+  type TrackedAuditHistory,
+  type VerifiedAiFindingsResult,
+} from './audit-intelligence';
+export {
   MaintenanceSyncService,
   buildAiRunnerArgs,
   buildMaintenanceReviewPrompt,

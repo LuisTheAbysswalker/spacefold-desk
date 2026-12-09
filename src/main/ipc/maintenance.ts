@@ -669,6 +669,7 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       }
       return sync.triggerSync(parsed.data.projectId, parsed.data.mode, {
         focusOverride: parsed.data.focusOverride,
+        auditLens: parsed.data.auditLens,
       });
     },
   );

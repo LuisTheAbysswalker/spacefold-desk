@@ -10,6 +10,7 @@ import {
 import type {
   MaintenanceAiRunner,
   MaintenanceCategory,
+  MaintenanceDeepAuditLens,
   MaintenanceItem,
 } from '../../../shared/maintenance-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
@@ -318,6 +319,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       readonly focusOverride: string | null;
       readonly saveAsProjectFocus: boolean;
       readonly aiRunnerOverride: Exclude<MaintenanceAiRunner, 'none'> | null;
+      readonly auditLens: MaintenanceDeepAuditLens;
     }): Promise<boolean> => {
       const currentProject = selectedProjectRef.current;
       if (!currentProject) {
@@ -340,6 +342,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       }
       return triggerSync(currentProject.id, 'deep', {
         focusOverride: options.focusOverride,
+        auditLens: options.auditLens,
       });
     },
     [triggerSync, updateProject],

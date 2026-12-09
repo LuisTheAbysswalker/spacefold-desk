@@ -17,6 +17,9 @@ export type MaintenanceSyncStatus = z.infer<typeof MaintenanceSyncStatusSchema>;
 export const MaintenanceSyncModeSchema = z.enum(['incremental', 'verify_only', 'deep']);
 export type MaintenanceSyncMode = z.infer<typeof MaintenanceSyncModeSchema>;
 
+export const MaintenanceDeepAuditLensSchema = z.enum(['balanced', 'defects', 'enhancements']);
+export type MaintenanceDeepAuditLens = z.infer<typeof MaintenanceDeepAuditLensSchema>;
+
 export const MaintenanceCategorySchema = z.enum([
   'security',
   'cost',
@@ -539,6 +542,7 @@ export const MaintenanceTriggerSyncInputSchema = z.object({
   projectId: MaintenanceIdSchema,
   mode: MaintenanceSyncModeSchema.default('incremental'),
   focusOverride: z.string().trim().max(2000).optional(),
+  auditLens: MaintenanceDeepAuditLensSchema.optional(),
 });
 export type MaintenanceTriggerSyncInput = z.input<typeof MaintenanceTriggerSyncInputSchema>;
 

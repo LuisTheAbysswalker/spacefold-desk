@@ -948,6 +948,8 @@ describe('MaintenanceBoardView', () => {
     fireEvent.click(screen.getByRole('button', { name: '全仓深挖' }));
     const betaDialog = await screen.findByRole('dialog');
     expect(within(betaDialog).getByText('当前未开启，确认后将自动保存并启动')).toBeTruthy();
+    fireEvent.click(within(betaDialog).getByRole('button', { name: '功能增强' }));
+    fireEvent.click(within(betaDialog).getByRole('button', { name: '能力补齐与生态深度' }));
     fireEvent.click(within(betaDialog).getByRole('button', { name: 'Codex CLI' }));
     fireEvent.click(within(betaDialog).getByRole('button', { name: '开始深挖' }));
 
@@ -961,6 +963,8 @@ describe('MaintenanceBoardView', () => {
       expect(harness.api.maintenance.triggerSync).toHaveBeenCalledWith({
         projectId: 'proj-beta',
         mode: 'deep',
+        focusOverride: '重点审阅维度：能力补齐与生态深度',
+        auditLens: 'enhancements',
       });
     });
   });

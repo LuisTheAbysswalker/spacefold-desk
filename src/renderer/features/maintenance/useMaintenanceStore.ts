@@ -3,6 +3,7 @@ import type {
   MaintenanceBoardSnapshot,
   MaintenanceCreateItemInput,
   MaintenanceCreateProjectInput,
+  MaintenanceDeepAuditLens,
   MaintenanceImportResult,
   MaintenanceItem,
   MaintenanceItemStatus,
@@ -866,7 +867,10 @@ export function useMaintenanceStore({
     async (
       projectId: string,
       mode: MaintenanceSyncMode = 'incremental',
-      options?: { readonly focusOverride?: string | null },
+      options?: {
+        readonly focusOverride?: string | null;
+        readonly auditLens?: MaintenanceDeepAuditLens;
+      },
     ): Promise<boolean> => {
       const lockKey = `sync:${projectId}`;
       if (!acquireLock(lockKey)) {
@@ -874,10 +878,13 @@ export function useMaintenanceStore({
       }
       try {
         const cleanedFocus = options?.focusOverride?.trim() ?? '';
+        const explicitLens =
+          options?.auditLens && options.auditLens !== 'balanced' ? options.auditLens : undefined;
         const res = await api.maintenance.triggerSync({
           projectId,
           mode,
           ...(cleanedFocus.length > 0 ? { focusOverride: cleanedFocus } : {}),
+          ...(explicitLens ? { auditLens: explicitLens } : {}),
         });
         if (!mountedRef.current) {
           return res.ok;

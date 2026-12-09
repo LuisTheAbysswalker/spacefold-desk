@@ -10,6 +10,7 @@ import {
 import type {
   MaintenanceAiRunner,
   MaintenanceCreateProjectInput,
+  MaintenanceDeepAuditLens,
   MaintenanceImportResult,
   MaintenanceLinearAuthResult,
   MaintenanceLinearAuthStatus,
@@ -1485,13 +1486,37 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
   );
 });
 
+const DEEP_AUDIT_LENSES: ReadonlyArray<{
+  readonly id: MaintenanceDeepAuditLens;
+  readonly label: string;
+  readonly desc: string;
+}> = [
+  {
+    id: 'balanced',
+    label: '综合深挖',
+    desc: '兼顾线上缺陷排查与高价值功能增强',
+  },
+  {
+    id: 'enhancements',
+    label: '功能增强',
+    desc: '深挖浅层集成能力补齐、同类模块对齐与运维诊断升级',
+  },
+  {
+    id: 'defects',
+    label: '缺陷排查',
+    desc: '聚焦安全权限、并发竞态、超时兜底与性能成本隐患',
+  },
+];
+
 const DEEP_AUDIT_DIRECTION_TAGS = [
+  '能力补齐与生态深度',
+  '同类模块能力对齐',
   '安全与权限越权',
   '稳定性与并发竞态',
-  '性能与调用成本',
+  '性能、索引与调用成本',
   '错误处理与边界兜底',
+  '用户工作流与体验',
   '测试缺口与可维护性',
-  '产品体验与交互痛点',
 ] as const;
 
 const DEEP_AUDIT_RUNNERS: ReadonlyArray<{
@@ -1511,6 +1536,7 @@ export interface MaintenanceDeepAuditModalProps {
     readonly focusOverride: string | null;
     readonly saveAsProjectFocus: boolean;
     readonly aiRunnerOverride: Exclude<MaintenanceAiRunner, 'none'> | null;
+    readonly auditLens: MaintenanceDeepAuditLens;
   }) => Promise<boolean>;
 }
 
@@ -1523,6 +1549,7 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
   const [selectedRunner, setSelectedRunner] = useState<Exclude<MaintenanceAiRunner, 'none'>>(
     project.aiRunner === 'none' ? 'agy' : project.aiRunner,
   );
+  const [selectedLens, setSelectedLens] = useState<MaintenanceDeepAuditLens>('balanced');
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [customDirection, setCustomDirection] = useState<string>('');
   const [saveAsProjectFocus, setSaveAsProjectFocus] = useState<boolean>(false);
@@ -1552,12 +1579,24 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
       focusOverride: combinedFocus.length > 0 ? combinedFocus : null,
       saveAsProjectFocus: saveAsProjectFocus && combinedFocus.length > 0,
       aiRunnerOverride: runnerChanged ? selectedRunner : null,
+      auditLens: selectedLens,
     });
     if (ok) {
       onClose();
     }
-  }, [busy, combinedFocus, onClose, onSubmit, project.aiRunner, saveAsProjectFocus, selectedRunner]);
+  }, [
+    busy,
+    combinedFocus,
+    onClose,
+    onSubmit,
+    project.aiRunner,
+    saveAsProjectFocus,
+    selectedLens,
+    selectedRunner,
+  ]);
 
+  const activeLensSpec =
+    DEEP_AUDIT_LENSES.find((item) => item.id === selectedLens) ?? DEEP_AUDIT_LENSES[0]!;
   const runnerSubtitle =
     selectedRunner === project.aiRunner && project.aiModel
       ? `将调用本机 ${selectedRunner}（${project.aiModel}）在只读沙盒内审阅仓库源码`
@@ -1588,6 +1627,33 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
       }
     >
       <div className="space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sf-text">深挖模式</span>
+            <span className="text-[10.5px] text-sf-muted">{activeLensSpec.desc}</span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="深挖模式">
+            {DEEP_AUDIT_LENSES.map((opt) => {
+              const active = selectedLens === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSelectedLens(opt.id)}
+                  className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] transition-colors ${
+                    active
+                      ? 'border-transparent bg-sf-accent font-medium text-sf-on-accent shadow-sm'
+                      : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-sf-text">AI 审阅工具</span>
@@ -1664,11 +1730,11 @@ export const MaintenanceDeepAuditModal = memo(function MaintenanceDeepAuditModal
             maxLength={1800}
             value={customDirection}
             onChange={(e) => setCustomDirection(e.target.value)}
-            placeholder="例如：重点排查连接池死锁与重试超时、只审阅 packages/api 下的权限边界，或找出高成本外部调用；留空则按默认全仓巡检"
+            placeholder="例如：重点深挖核心连接器除基础读写外还能补哪些诊断、索引分析或平台管理能力；或排查 packages/api 的并发锁与超时边界；留空则按所选模式全仓巡检"
             className="sf-input w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed"
           />
           <p className="text-[11px] text-sf-muted">
-            AI 会先在只读工作区核实真实源码再输出发现，同时自动避开看板已有条目并生成易读的中文早会口径。
+            会自动注入仓库架构图谱、同类模块对照、近期演进热区及已完成/已忽略历史，并在入库前核验真实文件路径与语义去重。
           </p>
         </div>
 
