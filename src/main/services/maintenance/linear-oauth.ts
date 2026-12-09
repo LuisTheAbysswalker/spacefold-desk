@@ -206,13 +206,17 @@ function safeEqualStrings(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-function renderOAuthCallbackHtml(options: {
+export function renderOAuthCallbackHtml(options: {
   readonly ok: boolean;
   readonly heading: string;
   readonly detail: string;
 }): string {
-  const badgeColor = options.ok ? '#34d399' : '#f43f5e';
+  const statusClass = options.ok ? 'is-ok' : 'is-err';
   const badgeText = options.ok ? '授权成功' : '授权未完成';
+  const footerHint = options.ok
+    ? 'OAuth 2.1 · PKCE S256 · 仅只读权限'
+    : '请返回 Spacefold Desk 重新发起授权';
+  const shortcutHint = options.ok ? '关闭此标签页' : '返回桌面端';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -220,36 +224,409 @@ function renderOAuthCallbackHtml(options: {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Spacefold Desk · Linear</title>
   <style>
-    :root { color-scheme: dark light; }
-    body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-      background: #0a0a0f; color: #f4f4f7;
+    :root {
+      color-scheme: dark light;
+      --sf-bg: #060609;
+      --sf-surface: rgba(16, 16, 23, 0.78);
+      --sf-recessed: rgba(255, 255, 255, 0.032);
+      --sf-border: rgba(255, 255, 255, 0.085);
+      --sf-border-subtle: rgba(255, 255, 255, 0.055);
+      --sf-border-strong: rgba(255, 255, 255, 0.14);
+      --sf-text: #f5f5f7;
+      --sf-muted: #8e8e9e;
+      --sf-emerald: #34d399;
+      --sf-emerald-soft: rgba(52, 211, 153, 0.12);
+      --sf-emerald-border: rgba(52, 211, 153, 0.28);
+      --sf-crimson: #f43f5e;
+      --sf-crimson-soft: rgba(244, 63, 94, 0.12);
+      --sf-crimson-border: rgba(244, 63, 94, 0.28);
+      --sf-halo-core: rgba(244, 244, 247, 0.085);
+      --sf-halo-ring: rgba(214, 220, 232, 0.055);
+      --sf-star: rgba(255, 255, 255, 0.34);
+      --sf-star-dim: rgba(255, 255, 255, 0.14);
+      --sf-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 28px 72px rgba(0, 0, 0, 0.68);
+      --sf-kbd-bg: rgba(255, 255, 255, 0.06);
+      --sf-kbd-border: rgba(255, 255, 255, 0.12);
     }
+
     @media (prefers-color-scheme: light) {
-      body { background: #fafafc; color: #14141b; }
-      .card { background: #ffffff; border-color: #e3e3eb; }
-      .detail { color: #686876; }
+      :root {
+        --sf-bg: #f7f7fa;
+        --sf-surface: rgba(255, 255, 255, 0.88);
+        --sf-recessed: rgba(20, 20, 27, 0.036);
+        --sf-border: rgba(20, 20, 27, 0.085);
+        --sf-border-subtle: rgba(20, 20, 27, 0.055);
+        --sf-border-strong: rgba(20, 20, 27, 0.15);
+        --sf-text: #111116;
+        --sf-muted: #686876;
+        --sf-emerald: #059669;
+        --sf-emerald-soft: rgba(5, 150, 105, 0.10);
+        --sf-emerald-border: rgba(5, 150, 105, 0.25);
+        --sf-crimson: #dc2626;
+        --sf-crimson-soft: rgba(220, 38, 38, 0.10);
+        --sf-crimson-border: rgba(220, 38, 38, 0.25);
+        --sf-halo-core: rgba(20, 20, 27, 0.045);
+        --sf-halo-ring: rgba(20, 20, 27, 0.035);
+        --sf-star: rgba(20, 20, 27, 0.14);
+        --sf-star-dim: rgba(20, 20, 27, 0.07);
+        --sf-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 22px 54px rgba(17, 17, 22, 0.09);
+        --sf-kbd-bg: rgba(20, 20, 27, 0.045);
+        --sf-kbd-border: rgba(20, 20, 27, 0.11);
+      }
     }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background-color: var(--sf-bg);
+      color: var(--sf-text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+        "Hiragino Sans GB", "PingFang SC", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      position: relative;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      overflow: hidden;
+      background-image:
+        radial-gradient(620px 360px at 50% 34%, var(--sf-halo-core) 0%, transparent 68%),
+        radial-gradient(900px 540px at 50% 62%, var(--sf-halo-ring) 0%, transparent 72%),
+        radial-gradient(1.2px 1.2px at 14% 22%, var(--sf-star) 50%, transparent 100%),
+        radial-gradient(1px 1px at 26% 78%, var(--sf-star-dim) 50%, transparent 100%),
+        radial-gradient(1.3px 1.3px at 78% 18%, var(--sf-star) 50%, transparent 100%),
+        radial-gradient(1px 1px at 86% 72%, var(--sf-star-dim) 50%, transparent 100%),
+        radial-gradient(1.1px 1.1px at 64% 86%, var(--sf-star-dim) 50%, transparent 100%),
+        radial-gradient(1px 1px at 38% 14%, var(--sf-star-dim) 50%, transparent 100%);
+    }
+
+    .ambient-ring {
+      position: fixed;
+      inset: 50% auto auto 50%;
+      width: 680px;
+      height: 240px;
+      transform: translate(-50%, -50%) rotate(-14deg);
+      border-radius: 50%;
+      border: 1px solid var(--sf-border-subtle);
+      pointer-events: none;
+      opacity: 0.7;
+    }
+
+    .ambient-ring::after {
+      content: "";
+      position: absolute;
+      inset: -44px;
+      border-radius: 50%;
+      border: 1px dashed var(--sf-border-subtle);
+      opacity: 0.55;
+    }
+
     .card {
-      max-width: 420px; width: calc(100% - 48px); padding: 28px;
-      border-radius: 16px; border: 1px solid #2b2b36; background: #14141b;
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 448px;
+      border-radius: 22px;
+      border: 1px solid var(--sf-border);
+      background: var(--sf-surface);
+      backdrop-filter: blur(28px) saturate(130%);
+      -webkit-backdrop-filter: blur(28px) saturate(130%);
+      box-shadow: var(--sf-shadow);
+      overflow: hidden;
     }
-    .badge {
-      display: inline-block; font-size: 12px; font-weight: 600;
-      padding: 3px 10px; border-radius: 999px; margin-bottom: 14px;
-      color: ${badgeColor}; border: 1px solid ${badgeColor};
+
+    .card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 1.5px;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--sf-tone-beam) 38%,
+        rgba(255, 255, 255, 0.72) 50%,
+        var(--sf-tone-beam) 62%,
+        transparent 100%
+      );
+      opacity: 0.85;
     }
-    h1 { margin: 0 0 8px; font-size: 18px; line-height: 1.35; }
-    .detail { margin: 0; font-size: 13.5px; line-height: 1.55; color: #9c9cae; }
+
+    .card.is-ok {
+      --sf-tone: var(--sf-emerald);
+      --sf-tone-soft: var(--sf-emerald-soft);
+      --sf-tone-border: var(--sf-emerald-border);
+      --sf-tone-beam: var(--sf-emerald);
+    }
+
+    .card.is-err {
+      --sf-tone: var(--sf-crimson);
+      --sf-tone-soft: var(--sf-crimson-soft);
+      --sf-tone-border: var(--sf-crimson-border);
+      --sf-tone-beam: var(--sf-crimson);
+    }
+
+    .card-body {
+      padding: 28px 28px 24px;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .brand-lockup {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .orb-wrap {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 11px;
+      border: 1px solid var(--sf-border);
+      background: var(--sf-recessed);
+      color: var(--sf-text);
+      flex-shrink: 0;
+    }
+
+    .brand-names {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .brand-sep {
+      color: var(--sf-muted);
+      font-weight: 400;
+      opacity: 0.65;
+    }
+
+    .brand-partner {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--sf-muted);
+      font-weight: 500;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: var(--sf-tone);
+      background: var(--sf-tone-soft);
+      border: 1px solid var(--sf-tone-border);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--sf-tone);
+      box-shadow: 0 0 8px var(--sf-tone);
+    }
+
+    .card.is-ok .status-dot {
+      animation: sf-pulse 2.2s ease-in-out infinite;
+    }
+
+    .hero {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .hero-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: var(--sf-tone-soft);
+      border: 1px solid var(--sf-tone-border);
+      color: var(--sf-tone);
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 19px;
+      font-weight: 600;
+      line-height: 1.3;
+      letter-spacing: -0.02em;
+      color: var(--sf-text);
+    }
+
+    .detail {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.62;
+      color: var(--sf-muted);
+    }
+
+    .card-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 28px;
+      border-top: 1px solid var(--sf-border-subtle);
+      background: var(--sf-recessed);
+      font-size: 11.5px;
+      color: var(--sf-muted);
+    }
+
+    .meta-tag {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      letter-spacing: -0.01em;
+      opacity: 0.9;
+    }
+
+    .shortcut {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 6px;
+      border: 1px solid var(--sf-kbd-border);
+      background: var(--sf-kbd-bg);
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--sf-text);
+    }
+
+    .orb-spin {
+      transform-origin: 24px 24px;
+      animation: sf-spin 11s linear infinite;
+    }
+
+    .orb-counter {
+      transform-origin: 24px 24px;
+      animation: sf-counter 16s linear infinite;
+    }
+
+    @keyframes sf-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes sf-counter {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(-360deg); }
+    }
+
+    @keyframes sf-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.86); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .orb-spin, .orb-counter, .card.is-ok .status-dot { animation: none; }
+    }
+
+    @media (max-width: 440px) {
+      .card-body { padding: 22px 20px 18px; }
+      .card-footer { padding: 12px 20px; flex-wrap: wrap; }
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="badge">${badgeText}</div>
-    <h1>${escapeHtml(options.heading)}</h1>
-    <p class="detail">${escapeHtml(options.detail)}</p>
-  </div>
+  <div class="ambient-ring" aria-hidden="true"></div>
+  <main class="card ${statusClass}" role="main">
+    <div class="card-body">
+      <header class="brand-row">
+        <div class="brand-lockup">
+          <span class="orb-wrap" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 48 48" fill="none">
+              <circle cx="24" cy="24" r="19.5" stroke="currentColor" stroke-opacity="0.16" stroke-width="2.1" />
+              <g class="orb-spin">
+                <path d="M 24 4.5 A 19.5 19.5 0 0 1 43.2 21.2" stroke="currentColor" stroke-opacity="0.92" stroke-width="2.8" stroke-linecap="round" />
+                <path d="M 24 43.5 A 19.5 19.5 0 0 1 6.2 31.8" stroke="currentColor" stroke-opacity="0.48" stroke-width="2.2" stroke-linecap="round" />
+                <circle cx="43.2" cy="21.2" r="2.2" fill="currentColor" />
+              </g>
+              <g transform="rotate(-22 24 24)">
+                <g class="orb-counter">
+                  <ellipse cx="24" cy="24" rx="17.5" ry="6.6" stroke="currentColor" stroke-opacity="0.78" stroke-width="2" stroke-dasharray="34 12 18 14" />
+                </g>
+              </g>
+              <circle cx="24" cy="24" r="4.5" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-opacity="0.75" stroke-width="1.6" />
+            </svg>
+          </span>
+          <div class="brand-names">
+            <span>Spacefold Desk</span>
+            <span class="brand-sep" aria-hidden="true">×</span>
+            <span class="brand-partner">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.7" stroke-opacity="0.7" />
+                <path d="M5.6 14.8 L9.2 18.4 M4.6 11.4 L12.6 19.4 M6.4 8.2 L15.8 17.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              </svg>
+              <span>Linear</span>
+            </span>
+          </div>
+        </div>
+        <span class="status-pill">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>${badgeText}</span>
+        </span>
+      </header>
+
+      <section class="hero">
+        <span class="hero-icon" aria-hidden="true">
+          ${
+            options.ok
+              ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M5.5 12.5 L10 17 L18.5 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>'
+              : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M12 8.2 V13.2 M12 16.6 H12.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" /><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" stroke-opacity="0.55" /></svg>'
+          }
+        </span>
+        <div>
+          <h1>${escapeHtml(options.heading)}</h1>
+          <p class="detail">${escapeHtml(options.detail)}</p>
+        </div>
+      </section>
+    </div>
+
+    <footer class="card-footer">
+      <span class="meta-tag">${footerHint}</span>
+      <span class="shortcut"><kbd>⌘W</kbd><span>${shortcutHint}</span></span>
+    </footer>
+  </main>
 </body>
 </html>`;
 }
@@ -494,6 +871,11 @@ export class LinearOAuthService {
   private writeQueue: Promise<void> = Promise.resolve();
   private authEpoch = 0;
   private pendingLogin: PendingOAuthLogin | null = null;
+  private cachedDecryptedOAuth: {
+    readonly raw: string;
+    readonly record: StoredOAuthCredential;
+  } | null = null;
+  private failedDecryptRaw: string | null = null;
   private refreshInFlight: {
     readonly epoch: number;
     readonly promise: Promise<StoredOAuthCredential | null>;
@@ -545,6 +927,14 @@ export class LinearOAuthService {
     try {
       raw = await readFile(this.oauthFilePath, 'utf8');
     } catch {
+      this.cachedDecryptedOAuth = null;
+      this.failedDecryptRaw = null;
+      return null;
+    }
+    if (this.cachedDecryptedOAuth && this.cachedDecryptedOAuth.raw === raw) {
+      return this.cachedDecryptedOAuth.record;
+    }
+    if (this.failedDecryptRaw === raw) {
       return null;
     }
     let parsedEnvelope: unknown;
@@ -570,6 +960,9 @@ export class LinearOAuthService {
         decodedJsonText = buf.toString('utf8');
       }
     } catch {
+      // Memoize decrypt failure for this exact ciphertext to avoid hammering macOS Keychain on polls
+      this.cachedDecryptedOAuth = null;
+      this.failedDecryptRaw = raw;
       return null;
     }
 
@@ -580,7 +973,10 @@ export class LinearOAuthService {
       return null;
     }
     const check = StoredOAuthCredentialSchema.safeParse(payload);
-    return check.success ? check.data : null;
+    if (!check.success) return null;
+    this.failedDecryptRaw = null;
+    this.cachedDecryptedOAuth = { raw, record: check.data };
+    return check.data;
   }
 
   private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -593,6 +989,8 @@ export class LinearOAuthService {
   }
 
   private async writeStoredOAuthLocked(record: StoredOAuthCredential | null): Promise<void> {
+    this.cachedDecryptedOAuth = null;
+    this.failedDecryptRaw = null;
     if (record === null) {
       await unlink(this.oauthFilePath).catch((err: unknown) => {
         if (!isNodeErrno(err) || err.code !== 'ENOENT') {
@@ -624,12 +1022,14 @@ export class LinearOAuthService {
       };
     }
 
+    const serialized = `${JSON.stringify(encoded)}\n`;
     await mkdir(dirname(this.oauthFilePath), { recursive: true });
     const tmpPath = `${this.oauthFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
     try {
-      await writeFile(tmpPath, `${JSON.stringify(encoded)}\n`, { encoding: 'utf8', mode: 0o600 });
+      await writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
       await chmod(tmpPath, 0o600);
       await rename(tmpPath, this.oauthFilePath);
+      this.cachedDecryptedOAuth = { raw: serialized, record };
     } catch (err: unknown) {
       await unlink(tmpPath).catch(() => undefined);
       throw err;

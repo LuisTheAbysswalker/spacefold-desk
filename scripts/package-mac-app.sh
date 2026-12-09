@@ -215,10 +215,12 @@ set_plist_key "CFBundleVersion" "${APP_VERSION}"
 set_plist_key "LSApplicationCategoryType" "public.app-category.developer-tools"
 set_plist_key "NSHumanReadableCopyright" "Spacefold Desk"
 
-# Sign the outer bundle ONLY (never --deep!) so nested SpacefoldHost.app keeps its
-# original Apple Developer ID notarized signature and macOS TCC continuity.
-# Prefer a stable local Developer ID / Apple Development signing identity so macOS
-# Keychain ("Always Allow" for safeStorage) and TCC permissions persist across rebuilds.
+# Sign Electron's nested Frameworks/Helpers + bundled tailscaled + the outer bundle inside-out
+# (NEVER `--deep` on the outer bundle!) so:
+#   1. `codesign --verify --deep --strict` passes across the entire app bundle, allowing macOS
+#      Keychain ("Always Allow" for safeStorage) and TCC permissions to persist across rebuilds.
+#   2. Nested `Contents/Resources/runtime/SpacefoldHost.app` keeps its original Apple Developer ID
+#      notarized signature untouched.
 resolve_codesign_identity() {
   if [ "${SPACEFOLD_CODESIGN_IDENTITY+x}" = "x" ] && [ -n "${SPACEFOLD_CODESIGN_IDENTITY}" ]; then
     printf '%s' "${SPACEFOLD_CODESIGN_IDENTITY}"
@@ -241,21 +243,68 @@ resolve_codesign_identity() {
 }
 
 CODESIGN_IDENTITY="$(resolve_codesign_identity)"
+sign_component() {
+  local target="$1"
+  if [ "${CODESIGN_IDENTITY}" = "-" ]; then
+    codesign --force --sign - "${target}"
+  else
+    codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp=none "${target}"
+  fi
+}
+
 if [ "${CODESIGN_IDENTITY}" = "-" ]; then
-  echo "[package-mac-app] Applying outer ad-hoc codesign (preserving nested SpacefoldHost.app signature)..."
-  codesign --force --sign - "${STAGE_APP}"
+  echo "[package-mac-app] Applying inside-out ad-hoc codesign (preserving nested SpacefoldHost.app signature)..."
 else
-  echo "[package-mac-app] Applying outer codesign with local certificate (${CODESIGN_IDENTITY:0:12}..., preserving nested SpacefoldHost.app signature)..."
-  codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp=none "${STAGE_APP}"
+  echo "[package-mac-app] Applying inside-out codesign with local certificate (${CODESIGN_IDENTITY:0:12}..., preserving nested SpacefoldHost.app signature)..."
 fi
+
+FRAMEWORKS_DIR="${STAGE_APP}/Contents/Frameworks"
+ELECTRON_FW="${FRAMEWORKS_DIR}/Electron Framework.framework"
+
+# 1. Nested dylibs and helper binaries inside Electron Framework & Squirrel
+if [ -d "${ELECTRON_FW}/Versions/A/Libraries" ]; then
+  while IFS= read -r dylib_path; do
+    sign_component "${dylib_path}"
+  done < <(find "${ELECTRON_FW}/Versions/A/Libraries" -maxdepth 1 -type f -name '*.dylib' | sort)
+fi
+if [ -f "${ELECTRON_FW}/Versions/A/Helpers/chrome_crashpad_handler" ]; then
+  sign_component "${ELECTRON_FW}/Versions/A/Helpers/chrome_crashpad_handler"
+fi
+if [ -f "${FRAMEWORKS_DIR}/Squirrel.framework/Versions/A/Resources/ShipIt" ]; then
+  sign_component "${FRAMEWORKS_DIR}/Squirrel.framework/Versions/A/Resources/ShipIt"
+fi
+
+# 2. Frameworks themselves (Electron Framework, Mantle, ReactiveObjC, Squirrel)
+for fw_name in \
+  "Electron Framework.framework" \
+  "Mantle.framework" \
+  "ReactiveObjC.framework" \
+  "Squirrel.framework"; do
+  if [ -d "${FRAMEWORKS_DIR}/${fw_name}" ]; then
+    sign_component "${FRAMEWORKS_DIR}/${fw_name}"
+  fi
+done
+
+# 3. Electron Helper app bundles
+while IFS= read -r helper_app; do
+  sign_component "${helper_app}"
+done < <(find "${FRAMEWORKS_DIR}" -maxdepth 1 -type d -name '*.app' | sort)
+
+# 4. Bundled Tailscale daemon helper (SpacefoldHost.app stays untouched)
+if [ -f "${RESOURCES_DIR}/bin/spacefold-tailscaled" ]; then
+  sign_component "${RESOURCES_DIR}/bin/spacefold-tailscaled"
+fi
+
+# 5. Outer Spacefold Desk.app bundle (no --deep, preserving SpacefoldHost.app's Developer ID signature)
+sign_component "${STAGE_APP}"
 
 rm -rf "${OUT_APP}"
 mv "${STAGE_APP}" "${OUT_APP}"
 touch "${OUT_APP}"
 
 echo "[package-mac-app] Verifying outer and nested signatures..."
-codesign --verify "${OUT_APP}"
-codesign --verify --deep "${OUT_APP}/Contents/Resources/runtime/SpacefoldHost.app"
+codesign --verify --deep --strict "${OUT_APP}"
+codesign --verify --deep --strict "${OUT_APP}/Contents/Resources/runtime/SpacefoldHost.app"
 
 APP_SIZE="$(du -sh "${OUT_APP}" | awk '{print $1}')"
 echo "[package-mac-app] Packaged successfully:"

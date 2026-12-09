@@ -70,6 +70,8 @@ export class PreferencesStore {
   private readonly filePath: string;
   private readonly localImTokenPath: string;
   private readonly safeStorage?: SafeStorageLike;
+  private cachedLocalImToken: { readonly raw: string; readonly value: string | null } | null = null;
+  private failedLocalImDecryptRaw: string | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastBackedUpCorruptRaw: string | null = null;
 
@@ -320,6 +322,14 @@ export class PreferencesStore {
     try {
       raw = await readFile(this.localImTokenPath, 'utf8');
     } catch {
+      this.cachedLocalImToken = null;
+      this.failedLocalImDecryptRaw = null;
+      return null;
+    }
+    if (this.cachedLocalImToken && this.cachedLocalImToken.raw === raw) {
+      return this.cachedLocalImToken.value;
+    }
+    if (this.failedLocalImDecryptRaw === raw) {
       return null;
     }
     let parsedJson: unknown;
@@ -347,8 +357,13 @@ export class PreferencesStore {
         decoded = buf.toString('utf8');
       }
       const trimmed = decoded.trim();
-      return trimmed.length > 0 ? trimmed : null;
+      const value = trimmed.length > 0 ? trimmed : null;
+      this.failedLocalImDecryptRaw = null;
+      this.cachedLocalImToken = { raw, value };
+      return value;
     } catch {
+      this.cachedLocalImToken = null;
+      this.failedLocalImDecryptRaw = raw;
       return null;
     }
   }
@@ -371,6 +386,8 @@ export class PreferencesStore {
     let hasToken = false;
     await this.enqueueWrite(async () => {
       if (trimmed.length === 0) {
+        this.cachedLocalImToken = null;
+        this.failedLocalImDecryptRaw = null;
         await unlink(this.localImTokenPath).catch((err: unknown) => {
           if (!isNodeErrno(err) || err.code !== 'ENOENT') {
             throw err;
@@ -408,6 +425,8 @@ export class PreferencesStore {
         await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
         await chmod(tmpPath, 0o600);
         await rename(tmpPath, this.localImTokenPath);
+        this.failedLocalImDecryptRaw = null;
+        this.cachedLocalImToken = { raw: payload, value: trimmed };
         hasToken = true;
       } catch (err: unknown) {
         await unlink(tmpPath).catch(() => undefined);

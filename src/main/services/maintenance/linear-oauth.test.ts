@@ -9,6 +9,7 @@ import {
   isTrustedLinearHttpsUrl,
   type FetchLike,
 } from './index';
+import { renderOAuthCallbackHtml } from './linear-oauth';
 import type { SafeStorageLike } from '../preferences';
 
 function createFakeSafeStorage(available = true): SafeStorageLike {
@@ -689,5 +690,100 @@ describe('LinearOAuthService (OAuth 2.1 DCR + PKCE & Dual-Transport GraphQL/MCP)
 
     // Credential MUST stay disconnected (not resurrected by stale refresh write)
     expect((await raceService.getAuthStatus()).connected).toBe(false);
+  });
+
+  it('renders Spacefold-styled OAuth callback HTML with XSS escaping and no external scripts', () => {
+    const okHtml = renderOAuthCallbackHtml({
+      ok: true,
+      heading: 'Linear 账号已授权',
+      detail: '你可以关闭此标签页并返回 Spacefold Desk。',
+    });
+    expect(okHtml).toContain('Spacefold Desk');
+    expect(okHtml).toContain('Linear');
+    expect(okHtml).toContain('card is-ok');
+    expect(okHtml).toContain('授权成功');
+    expect(okHtml).toContain('OAuth 2.1 · PKCE S256');
+    expect(okHtml).not.toContain('<script');
+
+    const errHtml = renderOAuthCallbackHtml({
+      ok: false,
+      heading: '授权失败 <script>alert(1)</script>',
+      detail: 'error="denied" & retry',
+    });
+    expect(errHtml).toContain('card is-err');
+    expect(errHtml).toContain('授权未完成');
+    expect(errHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(errHtml).toContain('error=&quot;denied&quot; &amp; retry');
+    expect(errHtml).not.toContain('<script>');
+  });
+
+  it('memoizes decrypt failures and cache hits so repeated status polls do not spam safeStorage/Keychain', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const oauthPath = join(tempDir, 'maintenance-linear-oauth.enc');
+
+    // 1. Failing decrypt (e.g. user clicked Deny on macOS Keychain) must NOT hammer decryptString on repeated polls
+    writeFileSync(
+      oauthPath,
+      JSON.stringify({
+        version: 1,
+        mode: 'safeStorage',
+        data: Buffer.from('corrupt-keychain-denied', 'utf8').toString('base64'),
+      }),
+      { mode: 0o600 },
+    );
+
+    let decryptCalls = 0;
+    const countingStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain: string) => Buffer.from(`enc:${plain}`, 'utf8'),
+      decryptString: (buf: Buffer) => {
+        decryptCalls += 1;
+        const str = buf.toString('utf8');
+        if (!str.startsWith('enc:')) {
+          throw new Error('keychain access denied');
+        }
+        return str.slice(4);
+      },
+    };
+
+    const guardedService = new LinearOAuthService({
+      baseDir: tempDir,
+      secretStore: new MaintenanceSecretStore(tempDir, { safeStorage: countingStorage }),
+      safeStorage: countingStorage,
+      openExternalUrl: () => undefined,
+    });
+
+    expect((await guardedService.getAuthStatus()).connected).toBe(false);
+    expect((await guardedService.getAuthStatus()).connected).toBe(false);
+    expect((await guardedService.getAuthStatus()).connected).toBe(false);
+    expect(decryptCalls).toBe(1);
+
+    // 2. When a fresh valid ciphertext is written, it decrypts once and caches subsequent polls
+    const validRecord = JSON.stringify({
+      version: 1,
+      clientId: 'cli_cache_test',
+      accessToken: 'tok_cache_ok',
+      refreshToken: null,
+      tokenEndpoint: 'https://api.linear.app/oauth/token',
+      revocationEndpoint: null,
+      expiresAtMs: Date.now() + 3_600_000,
+      accountLabel: 'Alice',
+      workspaceName: 'Acme',
+      updatedAtMs: Date.now(),
+    });
+    writeFileSync(
+      oauthPath,
+      JSON.stringify({
+        version: 1,
+        mode: 'safeStorage',
+        data: countingStorage.encryptString(validRecord).toString('base64'),
+      }),
+      { mode: 0o600 },
+    );
+
+    expect((await guardedService.getAuthStatus()).connected).toBe(true);
+    expect((await guardedService.getAuthStatus()).connected).toBe(true);
+    expect((await guardedService.getAuthStatus()).connected).toBe(true);
+    expect(decryptCalls).toBe(2);
   });
 });

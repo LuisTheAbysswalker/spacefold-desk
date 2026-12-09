@@ -38,6 +38,8 @@ export class MaintenanceSecretStore {
   private readonly linearKeyPath: string;
   private readonly safeStorage?: SafeStorageLike;
   private writeQueue: Promise<void> = Promise.resolve();
+  private cachedKey: { readonly raw: string; readonly value: string | null } | null = null;
+  private failedDecryptRaw: string | null = null;
 
   constructor(baseDir: string, options: { readonly safeStorage?: SafeStorageLike } = {}) {
     this.linearKeyPath = join(baseDir, LINEAR_KEY_FILENAME);
@@ -57,6 +59,14 @@ export class MaintenanceSecretStore {
     try {
       raw = await readFile(this.linearKeyPath, 'utf8');
     } catch {
+      this.cachedKey = null;
+      this.failedDecryptRaw = null;
+      return null;
+    }
+    if (this.cachedKey && this.cachedKey.raw === raw) {
+      return this.cachedKey.value;
+    }
+    if (this.failedDecryptRaw === raw) {
       return null;
     }
     let parsedJson: unknown;
@@ -84,8 +94,13 @@ export class MaintenanceSecretStore {
         decoded = buf.toString('utf8');
       }
       const trimmed = decoded.trim();
-      return trimmed.length > 0 ? trimmed : null;
+      const value = trimmed.length > 0 ? trimmed : null;
+      this.failedDecryptRaw = null;
+      this.cachedKey = { raw, value };
+      return value;
     } catch {
+      this.cachedKey = null;
+      this.failedDecryptRaw = raw;
       return null;
     }
   }
@@ -109,6 +124,8 @@ export class MaintenanceSecretStore {
 
     const run = this.writeQueue.then(async () => {
       if (trimmed.length === 0) {
+        this.cachedKey = null;
+        this.failedDecryptRaw = null;
         await unlink(this.linearKeyPath).catch((err: unknown) => {
           if (!isNodeErrno(err) || err.code !== 'ENOENT') {
             throw err;
@@ -146,6 +163,8 @@ export class MaintenanceSecretStore {
         await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
         await chmod(tmpPath, 0o600);
         await rename(tmpPath, this.linearKeyPath);
+        this.failedDecryptRaw = null;
+        this.cachedKey = { raw: payload, value: trimmed };
         hasKey = true;
       } catch (err: unknown) {
         await unlink(tmpPath).catch(() => undefined);
