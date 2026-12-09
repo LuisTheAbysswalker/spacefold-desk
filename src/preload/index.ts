@@ -73,6 +73,7 @@ import {
   type MaintenanceExportJsonResult,
   type MaintenanceHandoffAcpInput,
   type MaintenanceHandoffAcpResult,
+  type MaintenanceImportJsonFileInput,
   type MaintenanceImportJsonInput,
   type MaintenanceImportResult,
   type MaintenanceItemResult,
@@ -93,6 +94,7 @@ import {
   type MaintenanceSnapshotResult,
   type MaintenanceStandupInput,
   type MaintenanceStandupResult,
+  type MaintenanceSyncAntigravityMcpInput,
   type MaintenanceSyncProgressResult,
   type MaintenanceSyncRunsResult,
   type MaintenanceTriggerSyncInput,
@@ -714,8 +716,8 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_DELETE_PROJECT, projectId),
     pickRepoDir: (): Promise<MaintenancePickRepoResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_PICK_REPO_DIR),
-    importJsonFile: (projectId: string): Promise<MaintenanceImportResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_FILE, projectId),
+    importJsonFile: (input: MaintenanceImportJsonFileInput): Promise<MaintenanceImportResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_FILE, input),
     importJsonText: (input: MaintenanceImportJsonInput): Promise<MaintenanceImportResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_TEXT, input),
     exportJson: (input: MaintenanceExportJsonInput): Promise<MaintenanceExportJsonResult> =>
@@ -752,6 +754,10 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SET_OPEN_API_ENABLED, input),
     rotateOpenApiToken: (): Promise<MaintenanceOpenApiStatusResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_ROTATE_OPEN_API_TOKEN),
+    syncAntigravityMcp: (
+      input: MaintenanceSyncAntigravityMcpInput,
+    ): Promise<MaintenanceOpenApiStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SYNC_ANTIGRAVITY_MCP, input),
     getLinearKeyStatus: (): Promise<MaintenanceLinearKeyStatusResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_LINEAR_KEY_STATUS),
     setLinearKey: (

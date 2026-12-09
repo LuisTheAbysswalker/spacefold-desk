@@ -21,7 +21,7 @@ function loadConnectionConfig() {
   const envToken = process.env.SPACEFOLD_MAINTENANCE_API_TOKEN?.trim();
   if (envUrl && envToken) {
     const cleanUrl = envUrl.endsWith('/mcp') ? envUrl : `${envUrl.replace(/\/+$/, '')}/mcp`;
-    return { mcpUrl: cleanUrl, token: envToken };
+    return { mcpUrl: cleanUrl, token: envToken, fromEnv: true };
   }
 
   const configPath = process.env.SPACEFOLD_MAINTENANCE_API_CONFIG?.trim() || DEFAULT_CONFIG_PATH;
@@ -36,7 +36,7 @@ function loadConnectionConfig() {
       typeof parsed.token === 'string' &&
       parsed.token.length > 0
     ) {
-      return { mcpUrl: parsed.mcpUrl, token: parsed.token };
+      return { mcpUrl: parsed.mcpUrl, token: parsed.token, fromEnv: false };
     }
   } catch {
     // Fall through to descriptive error
@@ -57,24 +57,12 @@ function writeRpcError(id, code, message) {
   });
 }
 
-async function forwardJsonRpcMessage(message) {
-  const id = Object.prototype.hasOwnProperty.call(message, 'id') ? message.id : undefined;
-  const config = loadConnectionConfig();
-  if (!config) {
-    writeRpcError(
-      id,
-      -32001,
-      'Spacefold Desk Maintenance Open API is not running. Please launch Spacefold Desk and ensure Maintenance Open API is enabled.',
-    );
-    return;
-  }
-
+async function postToEndpoint(config, message) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   timer.unref();
-
   try {
-    const response = await fetch(config.mcpUrl, {
+    return await fetch(config.mcpUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -83,6 +71,54 @@ async function forwardJsonRpcMessage(message) {
       body: JSON.stringify(message),
       signal: controller.signal,
     });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function forwardJsonRpcMessage(message) {
+  const isBatch = Array.isArray(message);
+  const id =
+    !isBatch && Object.prototype.hasOwnProperty.call(message, 'id') ? message.id : undefined;
+  let config = loadConnectionConfig();
+  if (!config) {
+    if (isBatch) {
+      const errs = message
+        .filter((entry) => entry && typeof entry === 'object' && Object.prototype.hasOwnProperty.call(entry, 'id'))
+        .map((entry) => ({
+          jsonrpc: '2.0',
+          id: entry.id,
+          error: {
+            code: -32001,
+            message:
+              'Spacefold Desk Maintenance Open API is not running. Please launch Spacefold Desk and ensure Maintenance Open API is enabled.',
+          },
+        }));
+      if (errs.length > 0) writeJsonLine(errs);
+    } else {
+      writeRpcError(
+        id,
+        -32001,
+        'Spacefold Desk Maintenance Open API is not running. Please launch Spacefold Desk and ensure Maintenance Open API is enabled.',
+      );
+    }
+    return;
+  }
+
+  try {
+    let response = await postToEndpoint(config, message);
+
+    // If token rotated or port restarted mid-flight, re-read discovery file once and retry
+    if (response.status === 401 && !config.fromEnv) {
+      const refreshed = loadConnectionConfig();
+      if (
+        refreshed &&
+        (refreshed.token !== config.token || refreshed.mcpUrl !== config.mcpUrl)
+      ) {
+        config = refreshed;
+        response = await postToEndpoint(config, message);
+      }
+    }
 
     if (response.status === 202 || response.status === 204) {
       return;
@@ -104,8 +140,19 @@ async function forwardJsonRpcMessage(message) {
       return;
     }
 
+    if (Array.isArray(parsed)) {
+      if (parsed.length > 0) {
+        writeJsonLine(parsed);
+      }
+      return;
+    }
+
     if (parsed && typeof parsed === 'object' && parsed.jsonrpc === '2.0') {
       if (id !== undefined) {
+        // Preserve caller's request id even if server emitted id: null on validation error
+        if (parsed.id === null && id !== null) {
+          parsed.id = id;
+        }
         writeJsonLine(parsed);
       }
       return;
@@ -130,8 +177,6 @@ async function forwardJsonRpcMessage(message) {
       -32001,
       `Failed to connect to Spacefold Desk Maintenance Open API (${reason}). Make sure Spacefold Desk is running.`,
     );
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -153,11 +198,19 @@ rl.on('line', (rawLine) => {
     writeRpcError(null, -32700, 'Parse error: invalid JSON');
     return;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    writeRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object');
+  const isValidObj = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  const isValidBatch = Array.isArray(parsed) && parsed.length > 0;
+  if (!isValidObj && !isValidBatch) {
+    writeRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object or non-empty array');
     return;
   }
   queue = queue.then(() => forwardJsonRpcMessage(parsed)).catch(() => undefined);
+});
+
+rl.on('close', () => {
+  void queue.finally(() => {
+    process.exit(0);
+  });
 });
 
 process.stdout.on('error', () => {

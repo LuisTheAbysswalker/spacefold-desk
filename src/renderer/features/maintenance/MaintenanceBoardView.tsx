@@ -31,6 +31,7 @@ import { MaintenanceSyncProgressModal } from './MaintenanceSyncProgressModal';
 import { MaintenanceTodayPane } from './MaintenanceTodayPane';
 import { MaintenanceTopBar, type BacklogFilterCounts } from './MaintenanceTopBar';
 import {
+  SOURCE_KIND_LABELS,
   buildMaintenanceHandoffPrompt,
   getLocalIsoDate,
   sortBacklogItems,
@@ -232,7 +233,10 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           item.standupLine,
           item.summary,
           item.notes ?? '',
+          item.conflictNote ?? '',
           item.externalIssueKey ?? '',
+          item.sourceKind,
+          SOURCE_KIND_LABELS[item.sourceKind],
           ...item.files,
           ...item.tags,
         ]
@@ -679,7 +683,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
       ) : null}
 
       {/* JSON Import & Open API Modal */}
-      {importModalTab && selectedProject ? (
+      {importModalTab && (selectedProject || importModalTab === 'open_api') ? (
         <MaintenanceImportModal
           project={selectedProject}
           initialTab={importModalTab}
@@ -688,7 +692,9 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           exportBusy={store.busyKeys.has('export:json')}
           openApiStatus={openApiStatus}
           openApiBusy={
-            store.busyKeys.has('openapi:toggle') || store.busyKeys.has('openapi:rotate')
+            store.busyKeys.has('openapi:toggle') ||
+            store.busyKeys.has('openapi:rotate') ||
+            store.busyKeys.has('openapi:agy-mcp')
           }
           onImportJsonFile={store.importJsonFile}
           onImportJsonText={store.importJsonText}
@@ -696,6 +702,7 @@ export const MaintenanceBoardView = memo(function MaintenanceBoardView({
           onCopyPlainText={store.copyPlainText}
           onSetOpenApiEnabled={store.setOpenApiEnabled}
           onRotateOpenApiToken={store.rotateOpenApiToken}
+          onSyncAntigravityMcp={store.syncAntigravityMcp}
           onClose={handleCloseImportModal}
         />
       ) : null}

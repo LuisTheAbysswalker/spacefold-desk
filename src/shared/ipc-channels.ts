@@ -146,6 +146,7 @@ export const IPC_CHANNELS = {
   MAINTENANCE_GET_OPEN_API_STATUS: 'spacefold:maintenance:get-open-api-status',
   MAINTENANCE_SET_OPEN_API_ENABLED: 'spacefold:maintenance:set-open-api-enabled',
   MAINTENANCE_ROTATE_OPEN_API_TOKEN: 'spacefold:maintenance:rotate-open-api-token',
+  MAINTENANCE_SYNC_ANTIGRAVITY_MCP: 'spacefold:maintenance:sync-antigravity-mcp',
   MAINTENANCE_GET_LINEAR_KEY_STATUS: 'spacefold:maintenance:get-linear-key-status',
   MAINTENANCE_SET_LINEAR_KEY: 'spacefold:maintenance:set-linear-key',
   MAINTENANCE_LINEAR_AUTH_STATUS: 'spacefold:maintenance:linear-auth-status',

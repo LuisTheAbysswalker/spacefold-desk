@@ -199,44 +199,44 @@ const MaxOrderRowSchema = z.object({
   max_order: z.number().nullable(),
 });
 
-const RawImportItemSchema = z
-  .object({
-    title: z.string().trim().min(1).max(240).optional(),
-    name: z.string().trim().min(1).max(240).optional(),
-    summary: z.string().max(4000).optional(),
-    description: z.string().max(4000).optional(),
-    detail: z.string().max(4000).optional(),
-    standupLine: z.string().max(500).optional(),
-    standup: z.string().max(500).optional(),
-    standup_line: z.string().max(500).optional(),
-    category: z.string().optional(),
-    priority: z.string().optional(),
-    effort: z.string().optional(),
-    status: z.string().optional(),
-    files: z.union([z.array(z.string()), z.string()]).optional(),
-    file: z.union([z.array(z.string()), z.string()]).optional(),
-    paths: z.union([z.array(z.string()), z.string()]).optional(),
-    tags: z.array(z.string()).optional(),
-    fingerprint: z.string().trim().min(1).max(128).optional(),
-    externalIssueKey: z.string().trim().max(64).nullable().optional(),
-    issueKey: z.string().trim().max(64).nullable().optional(),
-    externalIssueUrl: z.string().trim().max(2048).nullable().optional(),
-    issueUrl: z.string().trim().max(2048).nullable().optional(),
-    // Optional backward-compatible fields normalized into generic externalIssue* fields
-    linearIssueKey: z.string().trim().max(64).nullable().optional(),
-    linearIssueUrl: z.string().trim().max(2048).nullable().optional(),
-    linearUrl: z.string().trim().max(2048).nullable().optional(),
-    prUrl: z.string().trim().max(2048).nullable().optional(),
-    pr_url: z.string().trim().max(2048).nullable().optional(),
-    notes: z.string().max(4000).nullable().optional(),
-    sourceKind: z.string().optional(),
-  })
-  .refine(
-    (item) => (item.title ?? item.name ?? '').trim().length > 0,
-    '每条任务必须包含非空 title（或 name）字段',
-  );
+const RawImportItemFieldsSchema = z.object({
+  title: z.string().max(240).optional(),
+  name: z.string().max(240).optional(),
+  summary: z.string().max(4000).optional(),
+  description: z.string().max(4000).optional(),
+  detail: z.string().max(4000).optional(),
+  standupLine: z.string().max(500).optional(),
+  standup: z.string().max(500).optional(),
+  standup_line: z.string().max(500).optional(),
+  category: z.string().optional(),
+  priority: z.string().optional(),
+  effort: z.string().optional(),
+  status: z.string().optional(),
+  files: z.union([z.array(z.string()), z.string()]).optional(),
+  file: z.union([z.array(z.string()), z.string()]).optional(),
+  paths: z.union([z.array(z.string()), z.string()]).optional(),
+  tags: z.array(z.string()).optional(),
+  fingerprint: z.string().trim().min(1).max(128).optional(),
+  externalIssueKey: z.string().trim().max(64).nullable().optional(),
+  issueKey: z.string().trim().max(64).nullable().optional(),
+  externalIssueUrl: z.string().trim().max(2048).nullable().optional(),
+  issueUrl: z.string().trim().max(2048).nullable().optional(),
+  // Optional backward-compatible fields normalized into generic externalIssue* fields
+  linearIssueKey: z.string().trim().max(64).nullable().optional(),
+  linearIssueUrl: z.string().trim().max(2048).nullable().optional(),
+  linearUrl: z.string().trim().max(2048).nullable().optional(),
+  prUrl: z.string().trim().max(2048).nullable().optional(),
+  pr_url: z.string().trim().max(2048).nullable().optional(),
+  notes: z.string().max(4000).nullable().optional(),
+  sourceKind: z.string().optional(),
+});
 
-type RawImportItem = z.infer<typeof RawImportItemSchema>;
+const RawImportSingleItemSchema = RawImportItemFieldsSchema.refine(
+  (item) => (item.title ?? item.name ?? '').trim().length > 0,
+  '每条任务必须包含非空 title（或 name）字段',
+);
+
+type RawImportItem = z.infer<typeof RawImportItemFieldsSchema>;
 
 const RawImportProjectMetaSchema = z.object({
   trackerType: MaintenanceTrackerTypeSchema.optional(),
@@ -248,10 +248,10 @@ const MAX_IMPORT_ITEMS = 500;
 
 const RawImportEnvelopeObjectSchema = z
   .object({
-    items: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
-    findings: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
-    issues: z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
-    item: RawImportItemSchema.optional(),
+    items: z.array(RawImportItemFieldsSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    findings: z.array(RawImportItemFieldsSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    issues: z.array(RawImportItemFieldsSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务').optional(),
+    item: RawImportSingleItemSchema.optional(),
     trackerType: MaintenanceTrackerTypeSchema.optional(),
     trackerTeamKey: z.string().trim().max(32).nullable().optional(),
     linearTeamKey: z.string().trim().max(32).nullable().optional(),
@@ -267,9 +267,9 @@ const RawImportEnvelopeObjectSchema = z
   );
 
 const RawImportEnvelopeSchema = z.union([
-  z.array(RawImportItemSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务'),
+  z.array(RawImportItemFieldsSchema).max(MAX_IMPORT_ITEMS, '单次最多导入 500 条任务'),
   RawImportEnvelopeObjectSchema,
-  RawImportItemSchema,
+  RawImportSingleItemSchema,
 ]);
 
 export interface ImportJsonItemsOptions {
@@ -288,9 +288,25 @@ export interface ProjectSelector {
 
 function unwrapMarkdownJsonFence(raw: string): string {
   const trimmed = raw.trim();
-  const fenceMatch = /^```(?:json|jsonc)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
-  if (fenceMatch && fenceMatch[1]) {
-    return fenceMatch[1].trim();
+  const exactFence = /^```(?:json|jsonc)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+  if (exactFence?.[1]) {
+    return exactFence[1].trim();
+  }
+  // If the user pasted an AI reply with surrounding prose around a ```json ... ``` block, extract it
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    const fencedBlocks = trimmed.matchAll(/```(?:json|jsonc)?\s*\r?\n([\s\S]*?)\r?\n```/gi);
+    for (const match of fencedBlocks) {
+      const candidate = match[1]?.trim();
+      if (!candidate) continue;
+      if (candidate.startsWith('{') || candidate.startsWith('[')) {
+        try {
+          JSON.parse(candidate);
+          return candidate;
+        } catch {
+          // Keep scanning subsequent blocks
+        }
+      }
+    }
   }
   return trimmed;
 }
@@ -1677,7 +1693,12 @@ export class MaintenanceStore {
       input.todayOrder !== undefined ? input.todayOrder : existing.todayOrder;
 
     if (nextStatus === 'today' || nextStatus === 'in_progress') {
-      if (nextTodayDate === null) {
+      if (
+        nextTodayDate === null ||
+        (input.todayDate === undefined &&
+          existing.status === 'done' &&
+          nextTodayDate < todayDateDefault)
+      ) {
         nextTodayDate = todayDateDefault;
       }
       if (
@@ -2051,6 +2072,7 @@ export class MaintenanceStore {
         readonly title: string;
         readonly files: readonly string[];
       }> = [];
+      const updatedExistingIds = new Set<string>();
 
       const updateExistingStmt = dryRun
         ? null
@@ -2062,6 +2084,9 @@ export class MaintenanceStore {
                 category = ?,
                 priority = ?,
                 effort = ?,
+                status = ?,
+                today_date = ?,
+                today_order = ?,
                 files_json = ?,
                 tags_json = ?,
                 external_issue_key = COALESCE(?, external_issue_key),
@@ -2111,6 +2136,12 @@ export class MaintenanceStore {
         const summary = (raw.summary ?? raw.description ?? raw.detail ?? '').trim().slice(0, 4000);
         const explicitStandup = (raw.standupLine ?? raw.standup ?? raw.standup_line ?? '').trim();
         const standupLine = (explicitStandup || title).slice(0, 500);
+        const hasExplicitCategory =
+          typeof raw.category === 'string' && raw.category.trim().length > 0;
+        const hasExplicitPriority =
+          typeof raw.priority === 'string' && raw.priority.trim().length > 0;
+        const hasExplicitEffort =
+          typeof raw.effort === 'string' && raw.effort.trim().length > 0;
         const category = normalizeImportCategory(raw.category);
         const priority = normalizeImportPriority(raw.priority);
         const effort = normalizeImportEffort(raw.effort);
@@ -2124,107 +2155,161 @@ export class MaintenanceStore {
         );
         const prUrl = normalizeHttpUrl(raw.prUrl ?? raw.pr_url ?? null);
         const notes = raw.notes?.trim() || null;
-        const fingerprint = raw.fingerprint ?? computeItemFingerprint(title, files);
+        const baseFingerprint = raw.fingerprint ?? computeItemFingerprint(title, files);
 
-        // 1. Exact fingerprint match against existing project items
-        const existing = existingByFingerprint.get(fingerprint);
-        if (existing) {
-          if (PROTECTED_IMPORT_STATUSES.has(existing.status)) {
+        // 1. Exact fingerprint match against existing project items (skipped when dedupMode === 'off')
+        if (dedupMode !== 'off') {
+          const existing = existingByFingerprint.get(baseFingerprint);
+          if (existing) {
+            if (updatedExistingIds.has(existing.id)) {
+              skipped += 1;
+              skippedItems.push({
+                title,
+                reason: 'batch_duplicate',
+                matchedItemId: existing.id,
+                matchedTitle: existing.title,
+                matchedStatus: existing.status,
+              });
+              continue;
+            }
+            if (PROTECTED_IMPORT_STATUSES.has(existing.status)) {
+              skipped += 1;
+              skippedItems.push({
+                title,
+                reason: 'protected_status',
+                matchedItemId: existing.id,
+                matchedTitle: existing.title,
+                matchedStatus: existing.status,
+              });
+              continue;
+            }
+
+            // Preserve user-customized standupLine & existing metadata unless incoming explicitly supplies them
+            const existingUncustomized =
+              existing.standupLine.trim().length === 0 ||
+              existing.standupLine.trim() === existing.title.trim();
+            const nextStandupLine =
+              explicitStandup.length > 0
+                ? explicitStandup.slice(0, 500)
+                : existingUncustomized
+                  ? standupLine
+                  : existing.standupLine;
+            const nextCategory = hasExplicitCategory ? category : existing.category;
+            const nextPriority = hasExplicitPriority ? priority : existing.priority;
+            const nextEffort = hasExplicitEffort ? effort : existing.effort;
+            const promoteToToday =
+              addToToday || requestedStatus === 'today' || requestedStatus === 'in_progress';
+            const nextStatus: MaintenanceItemStatus = promoteToToday
+              ? requestedStatus === 'in_progress'
+                ? 'in_progress'
+                : 'today'
+              : existing.status;
+            const nextTodayDate = promoteToToday ? todayDate : existing.todayDate;
+            const nextTodayOrder =
+              promoteToToday && !dryRun
+                ? this.getNextTodayOrder(projectId, todayDate)
+                : existing.todayOrder;
+
+            if (!dryRun && updateExistingStmt) {
+              if (nextStatus === 'in_progress' && demoteInProgressStmt) {
+                demoteInProgressStmt.run(now, projectId, todayDate);
+              }
+              updateExistingStmt.run(
+                title,
+                summary || existing.summary,
+                nextStandupLine,
+                nextCategory,
+                nextPriority,
+                nextEffort,
+                nextStatus,
+                nextTodayDate,
+                nextTodayOrder,
+                JSON.stringify(files.length > 0 ? files : existing.files),
+                JSON.stringify(tags.length > 0 ? tags : existing.tags),
+                externalIssueKey,
+                externalIssueUrl,
+                prUrl,
+                notes,
+                now,
+                existing.id,
+              );
+              const refreshed = this.getItemById(existing.id);
+              if (refreshed) {
+                existingByFingerprint.set(baseFingerprint, refreshed);
+                const idx = existingItems.findIndex((it) => it.id === refreshed.id);
+                if (idx !== -1) {
+                  existingItems[idx] = refreshed;
+                }
+                updatedItems.push(refreshed);
+              }
+            }
+            updatedExistingIds.add(existing.id);
+            batchAccepted.push({
+              fingerprint: baseFingerprint,
+              title,
+              files: files.length > 0 ? files : existing.files,
+            });
+            previewItems.push({
+              title,
+              standupLine: nextStandupLine,
+              priority: nextPriority,
+              category: nextCategory,
+              effort: nextEffort,
+              action: 'update',
+            });
+            updated += 1;
+            continue;
+          }
+
+          // 2. Duplicate within the same incoming batch (exact fingerprint or semantic)
+          const batchDup = batchAccepted.find(
+            (prev) =>
+              prev.fingerprint === baseFingerprint ||
+              (dedupMode === 'semantic' &&
+                isSemanticDuplicate(title, files, prev.title, prev.files)),
+          );
+          if (batchDup) {
             skipped += 1;
             skippedItems.push({
               title,
-              reason: 'protected_status',
-              matchedItemId: existing.id,
-              matchedTitle: existing.title,
-              matchedStatus: existing.status,
+              reason: 'batch_duplicate',
+              matchedTitle: batchDup.title,
             });
             continue;
           }
 
-          // Preserve user-customized standupLine unless incoming explicitly provides a new one
-          const existingUncustomized =
-            existing.standupLine.trim().length === 0 ||
-            existing.standupLine.trim() === existing.title.trim();
-          const nextStandupLine =
-            explicitStandup.length > 0
-              ? explicitStandup.slice(0, 500)
-              : existingUncustomized
-                ? standupLine
-                : existing.standupLine;
-
-          if (!dryRun && updateExistingStmt) {
-            updateExistingStmt.run(
-              title,
-              summary || existing.summary,
-              nextStandupLine,
-              category,
-              priority,
-              effort,
-              JSON.stringify(files.length > 0 ? files : existing.files),
-              JSON.stringify(tags.length > 0 ? tags : existing.tags),
-              externalIssueKey,
-              externalIssueUrl,
-              prUrl,
-              notes,
-              now,
-              existing.id,
+          // 3. Semantic deduplication against all existing project items (active + done + ignored)
+          if (dedupMode === 'semantic') {
+            const semanticMatch = existingItems.find((item) =>
+              isSemanticDuplicate(title, files, item.title, item.files),
             );
-            const refreshed = this.getItemById(existing.id);
-            if (refreshed) {
-              existingByFingerprint.set(fingerprint, refreshed);
-              updatedItems.push(refreshed);
+            if (semanticMatch) {
+              skipped += 1;
+              skippedItems.push({
+                title,
+                reason: PROTECTED_IMPORT_STATUSES.has(semanticMatch.status)
+                  ? 'protected_status'
+                  : 'semantic_duplicate',
+                matchedItemId: semanticMatch.id,
+                matchedTitle: semanticMatch.title,
+                matchedStatus: semanticMatch.status,
+              });
+              continue;
             }
           }
-          previewItems.push({
-            title,
-            standupLine: nextStandupLine,
-            priority,
-            category,
-            effort,
-            action: 'update',
-          });
-          updated += 1;
-          continue;
         }
 
-        // 2. Duplicate within the same incoming batch (exact fingerprint or semantic)
-        const batchDup = batchAccepted.find(
-          (prev) =>
-            prev.fingerprint === fingerprint ||
-            (dedupMode === 'semantic' &&
-              isSemanticDuplicate(title, files, prev.title, prev.files)),
-        );
-        if (batchDup) {
-          skipped += 1;
-          skippedItems.push({
-            title,
-            reason: 'batch_duplicate',
-            matchedTitle: batchDup.title,
-          });
-          continue;
+        // When dedupMode === 'off', guarantee a unique fingerprint if a matching row already exists
+        let insertFingerprint = baseFingerprint;
+        if (
+          dedupMode === 'off' &&
+          (existingByFingerprint.has(insertFingerprint) ||
+            batchAccepted.some((prev) => prev.fingerprint === insertFingerprint))
+        ) {
+          insertFingerprint = `${baseFingerprint}_${randomUUID().slice(0, 6)}`;
         }
 
-        // 3. Semantic deduplication against all existing project items (active + done + ignored)
-        if (dedupMode === 'semantic') {
-          const semanticMatch = existingItems.find((item) =>
-            isSemanticDuplicate(title, files, item.title, item.files),
-          );
-          if (semanticMatch) {
-            skipped += 1;
-            skippedItems.push({
-              title,
-              reason: PROTECTED_IMPORT_STATUSES.has(semanticMatch.status)
-                ? 'protected_status'
-                : 'semantic_duplicate',
-              matchedItemId: semanticMatch.id,
-              matchedTitle: semanticMatch.title,
-              matchedStatus: semanticMatch.status,
-            });
-            continue;
-          }
-        }
-
-        batchAccepted.push({ fingerprint, title, files });
+        batchAccepted.push({ fingerprint: insertFingerprint, title, files });
         previewItems.push({
           title,
           standupLine,
@@ -2249,7 +2334,7 @@ export class MaintenanceStore {
           insertItemStmt.run(
             id,
             projectId,
-            fingerprint,
+            insertFingerprint,
             title,
             summary,
             standupLine,
@@ -2272,7 +2357,7 @@ export class MaintenanceStore {
           );
           const created = this.getItemById(id);
           if (created) {
-            existingByFingerprint.set(fingerprint, created);
+            existingByFingerprint.set(insertFingerprint, created);
             existingItems.push(created);
             addedItems.push(created);
           }

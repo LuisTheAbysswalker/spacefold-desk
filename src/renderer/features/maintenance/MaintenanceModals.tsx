@@ -1357,14 +1357,20 @@ export const MaintenanceProjectModal = memo(function MaintenanceProjectModal({
 export type MaintenanceImportModalTab = 'import' | 'open_api';
 
 export interface MaintenanceImportModalProps {
-  readonly project: ProjectSummary;
+  readonly project: ProjectSummary | null;
   readonly initialTab?: MaintenanceImportModalTab;
   readonly busy: boolean;
   readonly previewBusy?: boolean;
   readonly exportBusy?: boolean;
   readonly openApiStatus?: MaintenanceOpenApiStatus | null;
   readonly openApiBusy?: boolean;
-  readonly onImportJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
+  readonly onImportJsonFile: (
+    projectId: string,
+    options?: {
+      readonly dedupMode?: MaintenanceImportDedupMode;
+      readonly addToToday?: boolean;
+    },
+  ) => Promise<MaintenanceImportResult>;
   readonly onImportJsonText: (
     projectId: string,
     rawJson: string,
@@ -1378,6 +1384,7 @@ export interface MaintenanceImportModalProps {
   readonly onCopyPlainText?: (text: string, successMessage: string) => Promise<boolean>;
   readonly onSetOpenApiEnabled?: (enabled: boolean) => Promise<boolean>;
   readonly onRotateOpenApiToken?: () => Promise<boolean>;
+  readonly onSyncAntigravityMcp?: (action: 'install' | 'uninstall') => Promise<boolean>;
   readonly onClose: () => void;
 }
 
@@ -1421,9 +1428,12 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
   onCopyPlainText,
   onSetOpenApiEnabled,
   onRotateOpenApiToken,
+  onSyncAntigravityMcp,
   onClose,
 }: MaintenanceImportModalProps): ReactElement {
-  const [activeTab, setActiveTab] = useState<MaintenanceImportModalTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<MaintenanceImportModalTab>(
+    project ? initialTab : 'open_api',
+  );
   const [rawJson, setRawJson] = useState<string>('');
   const [semanticDedup, setSemanticDedup] = useState<boolean>(true);
   const [addToToday, setAddToToday] = useState<boolean>(false);
@@ -1444,24 +1454,13 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
   }, []);
 
   useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
+    setActiveTab(project ? initialTab : 'open_api');
+  }, [initialTab, project]);
 
   // Reset preview whenever JSON or options change
   useEffect(() => {
     setPreviewResult(null);
   }, [rawJson, semanticDedup, addToToday]);
-
-  const handlePickFile = useCallback(async (): Promise<void> => {
-    setErrorText(null);
-    const res = await onImportJsonFile(project.id);
-    if (!importMountedRef.current) return;
-    if (res.ok) {
-      onClose();
-    } else if (!res.canceled) {
-      setErrorText(res.message);
-    }
-  }, [onClose, onImportJsonFile, project.id]);
 
   const buildImportOptions = useCallback(
     (dryRun: boolean) => {
@@ -1480,7 +1479,26 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
     [addToToday, semanticDedup],
   );
 
+  const handlePickFile = useCallback(async (): Promise<void> => {
+    if (!project) return;
+    setErrorText(null);
+    const fileOpts = buildImportOptions(false);
+    const res = fileOpts
+      ? await onImportJsonFile(project.id, {
+          dedupMode: fileOpts.dedupMode,
+          addToToday: fileOpts.addToToday,
+        })
+      : await onImportJsonFile(project.id);
+    if (!importMountedRef.current) return;
+    if (res.ok) {
+      onClose();
+    } else if (!res.canceled) {
+      setErrorText(res.message);
+    }
+  }, [buildImportOptions, onClose, onImportJsonFile, project]);
+
   const handlePreviewPaste = useCallback(async (): Promise<void> => {
+    if (!project) return;
     const trimmed = rawJson.trim();
     if (!trimmed) {
       setErrorText('请先粘贴要预览的 JSON 清单内容');
@@ -1495,9 +1513,10 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
       setPreviewResult(null);
       setErrorText(res.message);
     }
-  }, [buildImportOptions, onImportJsonText, project.id, rawJson]);
+  }, [buildImportOptions, onImportJsonText, project, rawJson]);
 
   const handleImportPaste = useCallback(async (): Promise<void> => {
+    if (!project) return;
     const trimmed = rawJson.trim();
     if (!trimmed) {
       setErrorText('请粘贴有效的 JSON 清单数组或对象');
@@ -1514,7 +1533,7 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
     } else {
       setErrorText(res.message);
     }
-  }, [buildImportOptions, onClose, onImportJsonText, project.id, rawJson]);
+  }, [buildImportOptions, onClose, onImportJsonText, project, rawJson]);
 
   const handleRotateToken = useCallback(async (): Promise<void> => {
     if (!onRotateOpenApiToken) return;
@@ -1526,22 +1545,29 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
 
   const mcpSnippetDisplay =
     mcpConfigMode === 'stdio'
-      ? buildMcpStdioConfigSnippet(openApiStatus?.mcpBridgeScriptPath ?? null)
+      ? buildMcpStdioConfigSnippet(
+          openApiStatus?.mcpBridgeScriptPath ?? null,
+          openApiStatus?.nodeExecutablePath ?? null,
+        )
       : buildMcpHttpConfigSnippet(openApiStatus, false);
 
   const mcpSnippetForCopy =
     mcpConfigMode === 'stdio'
-      ? buildMcpStdioConfigSnippet(openApiStatus?.mcpBridgeScriptPath ?? null)
+      ? buildMcpStdioConfigSnippet(
+          openApiStatus?.mcpBridgeScriptPath ?? null,
+          openApiStatus?.nodeExecutablePath ?? null,
+        )
       : buildMcpHttpConfigSnippet(openApiStatus, true);
 
   const agyPrompt = buildAntigravitySyncPrompt(project, openApiStatus);
   const curlSnippet = buildOpenApiCurlSnippet(project, openApiStatus);
+  const agyMcpState = openApiStatus?.antigravityMcpState ?? 'not_installed';
 
   return (
     <SpacefoldModal
-      title={`导入与外部接入 · ${project.name}`}
+      title={project ? `导入与外部接入 · ${project.name}` : '本机开放接口 · Antigravity 接入'}
       subtitle={
-        activeTab === 'import'
+        activeTab === 'import' && project
           ? '增量合并外部扫描结果：自动指纹 + 语义去重，绝不覆盖已完成、已忽略或已润色的早会口径'
           : '本机 127.0.0.1 开放 REST API 与原生 MCP 服务，支持在 Antigravity / Claude / Codex 中一键同步问题'
       }
@@ -1549,7 +1575,7 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
       maxWidthClass="max-w-2xl"
       onClose={onClose}
       footer={
-        activeTab === 'import' ? (
+        activeTab === 'import' && project ? (
           <>
             <SpacefoldButton variant="ghost" size="sm" disabled={busy || previewBusy} onClick={onClose}>
               取消
@@ -1581,46 +1607,48 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
         )
       }
     >
-      <div
-        role="tablist"
-        aria-label="导入与开放接口分页"
-        className="mb-4 flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-1"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'import'}
-          onClick={() => setActiveTab('import')}
-          className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-            activeTab === 'import'
-              ? 'bg-sf-elevated text-sf-text shadow-sm'
-              : 'text-sf-muted hover:text-sf-text'
-          }`}
+      {project ? (
+        <div
+          role="tablist"
+          aria-label="导入与开放接口分页"
+          className="mb-4 flex items-center gap-1 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-1"
         >
-          增量导入 JSON
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'open_api'}
-          onClick={() => setActiveTab('open_api')}
-          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-            activeTab === 'open_api'
-              ? 'bg-sf-elevated text-sf-text shadow-sm'
-              : 'text-sf-muted hover:text-sf-text'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${
-              openApiStatus?.running ? 'bg-sf-emerald' : 'bg-sf-muted/60'
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'import'}
+            onClick={() => setActiveTab('import')}
+            className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'import'
+                ? 'bg-sf-elevated text-sf-text shadow-sm'
+                : 'text-sf-muted hover:text-sf-text'
             }`}
-          />
-          <span>开放接口 · Antigravity 接入</span>
-        </button>
-      </div>
+          >
+            增量导入 JSON
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'open_api'}
+            onClick={() => setActiveTab('open_api')}
+            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'open_api'
+                ? 'bg-sf-elevated text-sf-text shadow-sm'
+                : 'text-sf-muted hover:text-sf-text'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${
+                openApiStatus?.running ? 'bg-sf-emerald' : 'bg-sf-muted/60'
+              }`}
+            />
+            <span>开放接口 · Antigravity 接入</span>
+          </button>
+        </div>
+      ) : null}
 
-      {activeTab === 'import' ? (
+      {activeTab === 'import' && project ? (
         <div className="space-y-4">
           {errorText ? (
             <div className="rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs text-sf-crimson">
@@ -1908,7 +1936,7 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
             </div>
           </div>
 
-          {/* 1. Native MCP Config (Stdio Auto-Discovery & HTTP Streamable) */}
+          {/* 1. Native MCP Config (One-Click Antigravity Install + Stdio / Streamable HTTP) */}
           <div className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1916,12 +1944,12 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
                   1. Antigravity / MCP 接入（原生工具直推与结项回写）
                 </p>
                 <p className="mt-0.5 text-[11px] text-sf-muted">
-                  暴露 6 个工具：查仓库、查已有条目、语义去重增量入库、更新进度/结项、取早会、触发同步
+                  暴露 7 个工具：查仓库、查列表、查单条、语义去重增量入库、更新进度/结项、取早会、触发同步
                 </p>
               </div>
               {onCopyPlainText ? (
                 <SpacefoldButton
-                  variant="primary"
+                  variant="secondary"
                   size="xs"
                   icon="holoCopy"
                   onClick={() =>
@@ -1937,6 +1965,66 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
                 </SpacefoldButton>
               ) : null}
             </div>
+
+            {openApiStatus?.antigravityMcpConfigPath && onSyncAntigravityMcp ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-elevated px-3 py-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-sf-text">
+                      Antigravity 一键注册 MCP
+                    </span>
+                    <StatusPill
+                      tone={
+                        agyMcpState === 'installed'
+                          ? 'emerald'
+                          : agyMcpState === 'outdated'
+                            ? 'amber'
+                            : agyMcpState === 'config_error'
+                              ? 'crimson'
+                              : 'neutral'
+                      }
+                      size="sm"
+                      indicator="dot"
+                    >
+                      {agyMcpState === 'installed'
+                        ? '已接入'
+                        : agyMcpState === 'outdated'
+                          ? '路径需更新'
+                          : agyMcpState === 'config_error'
+                            ? '配置文件异常'
+                            : '未接入'}
+                    </StatusPill>
+                  </div>
+                  <p className="truncate font-mono text-[10.5px] text-sf-muted">
+                    {openApiStatus.antigravityMcpError || openApiStatus.antigravityMcpConfigPath}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {agyMcpState === 'installed' ? (
+                    <SpacefoldButton
+                      variant="ghost"
+                      size="xs"
+                      loading={openApiBusy}
+                      onClick={() => void onSyncAntigravityMcp('uninstall')}
+                    >
+                      移除接入
+                    </SpacefoldButton>
+                  ) : (
+                    <SpacefoldButton
+                      variant="primary"
+                      size="xs"
+                      loading={openApiBusy}
+                      disabled={
+                        agyMcpState === 'config_error' || !openApiStatus.mcpBridgeScriptPath
+                      }
+                      onClick={() => void onSyncAntigravityMcp('install')}
+                    >
+                      {agyMcpState === 'outdated' ? '一键更新路径' : '一键写入 Antigravity MCP'}
+                    </SpacefoldButton>
+                  )}
+                </div>
+              </div>
+            ) : null}
 
             <div className="flex items-center gap-1.5" role="group" aria-label="MCP 接入方式">
               <button
@@ -1989,7 +2077,9 @@ export const MaintenanceImportModal = memo(function MaintenanceImportModal({
                   onClick={() =>
                     void onCopyPlainText(
                       agyPrompt,
-                      `已复制「${project.name}」的 Antigravity 同步指令`,
+                      project
+                        ? `已复制「${project.name}」的 Antigravity 同步指令`
+                        : '已复制 Antigravity 同步指令',
                     )
                   }
                 >

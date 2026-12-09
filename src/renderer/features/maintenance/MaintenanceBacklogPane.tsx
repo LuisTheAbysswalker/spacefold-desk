@@ -47,6 +47,18 @@ function parseFilePathsInput(raw: string): string[] {
   ).slice(0, 64);
 }
 
+function parseTagsInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\n,，]+/)
+        .map((s) => s.trim().replace(/^#+/, '').trim())
+        .filter((s) => s.length > 0)
+        .map((s) => s.slice(0, 64)),
+    ),
+  ).slice(0, 32);
+}
+
 export interface MaintenanceBacklogPaneProps {
   readonly projectId: string;
   readonly items: readonly MaintenanceItem[];
@@ -151,6 +163,7 @@ const BacklogRow = memo(function BacklogRow({
   const [titleDraft, setTitleDraft] = useState<string>(item.title);
   const [summaryDraft, setSummaryDraft] = useState<string>(item.summary);
   const [filesDraft, setFilesDraft] = useState<string>(item.files.join('\n'));
+  const [tagsDraft, setTagsDraft] = useState<string>(item.tags.join(', '));
   const [issueKeyDraft, setIssueKeyDraft] = useState<string>(item.externalIssueKey ?? '');
   const [issueUrlDraft, setIssueUrlDraft] = useState<string>(item.externalIssueUrl ?? '');
   const [prUrlDraft, setPrUrlDraft] = useState<string>(item.prUrl ?? '');
@@ -179,6 +192,7 @@ const BacklogRow = memo(function BacklogRow({
       setTitleDraft(item.title);
       setSummaryDraft(item.summary);
       setFilesDraft(item.files.join('\n'));
+      setTagsDraft(item.tags.join(', '));
       setIssueKeyDraft(item.externalIssueKey ?? '');
       setIssueUrlDraft(item.externalIssueUrl ?? '');
       setPrUrlDraft(item.prUrl ?? '');
@@ -193,6 +207,7 @@ const BacklogRow = memo(function BacklogRow({
     item.files,
     item.prUrl,
     item.summary,
+    item.tags,
     item.title,
   ]);
 
@@ -237,6 +252,7 @@ const BacklogRow = memo(function BacklogRow({
         title: trimmedTitle,
         summary: summaryDraft.trim(),
         files: parseFilePathsInput(filesDraft),
+        tags: parseTagsInput(tagsDraft),
         externalIssueKey: issueKeyDraft.trim() || null,
         externalIssueUrl: issueUrlDraft.trim() || null,
         prUrl: prUrlDraft.trim() || null,
@@ -254,6 +270,7 @@ const BacklogRow = memo(function BacklogRow({
     onUpdateItemDetails,
     prUrlDraft,
     summaryDraft,
+    tagsDraft,
     titleDraft,
   ]);
 
@@ -689,6 +706,20 @@ const BacklogRow = memo(function BacklogRow({
                       onChange={(e) => setIssueUrlDraft(e.target.value)}
                       placeholder="https://..."
                       className="sf-input h-7 w-full rounded-lg px-2 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor={`edit-tags-${item.id}`} className="block text-[10.5px] text-sf-muted">
+                      标签（逗号分隔）
+                    </label>
+                    <input
+                      id={`edit-tags-${item.id}`}
+                      type="text"
+                      value={tagsDraft}
+                      disabled={busy}
+                      onChange={(e) => setTagsDraft(e.target.value)}
+                      placeholder="auth, idempotency"
+                      className="sf-input h-7 w-full rounded-lg px-2 text-[11px]"
                     />
                   </div>
                 </div>

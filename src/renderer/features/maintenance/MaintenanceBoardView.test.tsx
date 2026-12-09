@@ -1387,11 +1387,30 @@ describe('MaintenanceBoardView', () => {
     // Token is masked by default, never leaking raw token into DOM text before reveal
     expect(document.body.textContent).not.toContain('sfm_mock_token_1234567890abcdef');
 
-    // Copy MCP Stdio config and Antigravity sync prompt
+    // Copy MCP Stdio config (uses resolved node executable path) and trigger one-click Antigravity install
     fireEvent.click(screen.getByRole('button', { name: '复制 MCP 配置' }));
     await waitFor(() => {
       expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('"/usr/local/bin/node"'),
+      );
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
         expect.stringContaining('maintenance-mcp-bridge.mjs'),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '一键写入 Antigravity MCP' }));
+    await waitFor(() => {
+      expect(harness.api.maintenance.syncAntigravityMcp).toHaveBeenCalledWith({
+        action: 'install',
+      });
+    });
+    expect(await screen.findByText('已接入')).toBeTruthy();
+
+    // Copy curl snippet (uses safe REPO_PATH shell variable, never unexpanded $(pwd) inside single quotes)
+    fireEvent.click(screen.getByRole('button', { name: '复制 curl 示例' }));
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith(
+        expect.stringContaining('REPO_PATH='),
       );
     });
 
@@ -1553,10 +1572,14 @@ describe('MaintenanceBoardView', () => {
       });
     });
 
-    // 5. Today standup preview + Today card detail peek + closed-loop AI handoff prompt
+    // 5. Today standup preview matches store format & supports inline format switch + Today card detail peek + closed-loop AI handoff prompt
     fireEvent.click(within(todayPane).getByRole('button', { name: '预览' }));
     const preview = await within(todayPane).findByTestId('today-standup-preview');
+    expect(preview.textContent).toContain('今日安排');
     expect(preview.textContent).toContain('优化列表分页慢查询索引');
+    fireEvent.click(within(preview).getByRole('button', { name: '详细' }));
+    expect(preview.textContent).toContain('今日计划');
+    expect(preview.textContent).toContain('文件：src/db/migrations/004.sql');
 
     const todayCard = within(todayPane).getByTestId('today-item-item-today');
     fireEvent.click(within(todayCard).getByRole('button', { name: '详情' }));

@@ -357,6 +357,16 @@ export function useMaintenanceStore({
           ...(patch.resolutionNote !== undefined ? { resolutionNote: patch.resolutionNote } : {}),
           ...(patch.todayDate !== undefined ? { todayDate: patch.todayDate } : {}),
           ...(patch.todayOrder !== undefined ? { todayOrder: patch.todayOrder } : {}),
+          ...(patch.files !== undefined ? { files: [...patch.files] } : {}),
+          ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
+          ...(patch.externalIssueKey !== undefined
+            ? { externalIssueKey: patch.externalIssueKey?.trim() || null }
+            : {}),
+          ...(patch.externalIssueUrl !== undefined
+            ? { externalIssueUrl: patch.externalIssueUrl?.trim() || null }
+            : {}),
+          ...(patch.conflictNote !== undefined ? { conflictNote: patch.conflictNote } : {}),
+          ...(patch.prUrl !== undefined ? { prUrl: patch.prUrl?.trim() || null } : {}),
           ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
           ...(patch.status === 'done'
             ? { completedAt: nowIso }
@@ -1164,13 +1174,30 @@ export function useMaintenanceStore({
   );
 
   const importJsonFile = useCallback(
-    async (projectId: string): Promise<MaintenanceImportResult> => {
+    async (
+      projectId: string,
+      options?: {
+        readonly dedupMode?: MaintenanceImportDedupMode;
+        readonly addToToday?: boolean;
+      },
+    ): Promise<MaintenanceImportResult> => {
       const lockKey = 'import:json';
       if (!acquireLock(lockKey)) {
         return { ok: false, message: '已有导入正在进行中' };
       }
       try {
-        const res = await api.maintenance.importJsonFile(projectId);
+        const hasOpts =
+          options !== undefined &&
+          (options.dedupMode !== undefined || options.addToToday !== undefined);
+        const res = await api.maintenance.importJsonFile(
+          hasOpts
+            ? {
+                projectId,
+                ...(options.dedupMode !== undefined ? { dedupMode: options.dedupMode } : {}),
+                ...(options.addToToday !== undefined ? { addToToday: options.addToToday } : {}),
+              }
+            : projectId,
+        );
         if (!mountedRef.current) {
           return res;
         }
@@ -1364,6 +1391,44 @@ export function useMaintenanceStore({
       releaseLock(lockKey);
     }
   }, [acquireLock, api.maintenance, releaseLock]);
+
+  const syncAntigravityMcp = useCallback(
+    async (action: 'install' | 'uninstall'): Promise<boolean> => {
+      if (typeof api.maintenance.syncAntigravityMcp !== 'function') {
+        return false;
+      }
+      const lockKey = 'openapi:agy-mcp';
+      if (!acquireLock(lockKey)) {
+        return false;
+      }
+      try {
+        const res = await api.maintenance.syncAntigravityMcp({ action });
+        if (!mountedRef.current) {
+          return res.ok;
+        }
+        if (res.ok) {
+          setOpenApiStatus(res.status);
+          onNotifyRef.current(
+            action === 'install'
+              ? '已将 spacefold-maintenance 写入 Antigravity MCP 配置（重启或重载 MCP 后生效）'
+              : '已从 Antigravity MCP 配置移除 spacefold-maintenance',
+            action === 'install' ? 'emerald' : 'neutral',
+          );
+          return true;
+        }
+        onNotifyRef.current(res.message || '更新 Antigravity MCP 配置失败', 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotifyRef.current(getErrorMessage(error, '更新 Antigravity MCP 配置失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        releaseLock(lockKey);
+      }
+    },
+    [acquireLock, api.maintenance, releaseLock],
+  );
 
   const setLinearKey = useCallback(
     async (apiKey: string | null): Promise<boolean> => {
@@ -1649,6 +1714,7 @@ export function useMaintenanceStore({
     loadOpenApiStatus,
     setOpenApiEnabled,
     rotateOpenApiToken,
+    syncAntigravityMcp,
     setLinearKey,
     linearAuthStatus,
     startLinearOAuth,

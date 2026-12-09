@@ -240,14 +240,18 @@ export function buildMaintenanceHandoffPrompt(
   return lines.join('\n');
 }
 
-export function buildMcpStdioConfigSnippet(bridgeScriptPath: string | null): string {
+export function buildMcpStdioConfigSnippet(
+  bridgeScriptPath: string | null,
+  nodeExecutablePath?: string | null,
+): string {
   const scriptPath =
     bridgeScriptPath || '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs';
+  const nodeCommand = nodeExecutablePath?.trim() || 'node';
   return JSON.stringify(
     {
       mcpServers: {
         'spacefold-maintenance': {
-          command: 'node',
+          command: nodeCommand,
           args: [scriptPath],
         },
       },
@@ -300,41 +304,48 @@ export function buildAntigravitySyncPrompt(
   ].join('\n');
 }
 
+function shellDoubleQuote(value: string): string {
+  return `"${value.replace(/([\\"$`])/g, '\\$1')}"`;
+}
+
 export function buildOpenApiCurlSnippet(
   project: ProjectSummary | null,
   openApiStatus: MaintenanceOpenApiStatus | null,
 ): string {
   const discoveryPath =
     openApiStatus?.discoveryFilePath || '~/.config/spacefold-desk/maintenance-api.json';
-  const selectorLine = project
-    ? `    "repoPath": ${JSON.stringify(project.repoPath)},`
-    : `    "repoPath": "$(pwd)",`;
+  const nodeBin = openApiStatus?.nodeExecutablePath?.trim() || 'node';
+  const repoAssign = project
+    ? `REPO_PATH=${shellDoubleQuote(project.repoPath)}`
+    : 'REPO_PATH="$(pwd)"';
 
   return [
-    `# 自动读取本机 0600 发现文件（免硬编码端口与 Token）`,
-    `API_CFG="${discoveryPath}"`,
-    `API_URL=$(node -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).url" "$API_CFG")`,
-    `API_TOKEN=$(node -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token" "$API_CFG")`,
+    `# 自动读取本机 0600 发现文件（免硬编码端口与 Token，安全转义仓库路径）`,
+    `API_CFG=${shellDoubleQuote(discoveryPath)}`,
+    `API_URL=$(${shellDoubleQuote(nodeBin)} -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).url" "$API_CFG")`,
+    `API_TOKEN=$(${shellDoubleQuote(nodeBin)} -pe "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token" "$API_CFG")`,
+    repoAssign,
+    '',
+    `PAYLOAD=$(${shellDoubleQuote(nodeBin)} -e 'console.log(JSON.stringify({`,
+    `  repoPath: process.argv[1],`,
+    `  dedupMode: "semantic",`,
+    `  verifyFiles: true,`,
+    `  items: [{`,
+    `    title: "为 Webhook 回调增加幂等键校验",`,
+    `    standupLine: "保障外部回调幂等处理，避免并发重试触发重复入账",`,
+    `    summary: "- **现状与证据**：入口缺少幂等键去重\\n- **缺口或风险**：网络超时重试可能双写\\n- **建议方案**：增加唯一键约束与幂等缓存",`,
+    `    category: "reliability",`,
+    `    priority: "P1",`,
+    `    effort: "M",`,
+    `    files: ["src/server/webhook.ts"],`,
+    `    tags: ["idempotency"]`,
+    `  }]`,
+    `}))' "$REPO_PATH")`,
     '',
     `curl -sS -X POST "$API_URL/api/v1/open/maintenance/ingest" \\`,
     `  -H "Authorization: Bearer $API_TOKEN" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{`,
-    selectorLine,
-    `    "dedupMode": "semantic",`,
-    `    "items": [`,
-    `      {`,
-    `        "title": "为 Webhook 回调增加幂等键校验",`,
-    `        "standupLine": "保障外部回调幂等处理，避免并发重试触发重复入账",`,
-    `        "summary": "- **现状与证据**：入口缺少幂等键去重\\n- **缺口或风险**：网络超时重试可能双写\\n- **建议方案**：增加唯一键约束与幂等缓存",`,
-    `        "category": "reliability",`,
-    `        "priority": "P1",`,
-    `        "effort": "M",`,
-    `        "files": ["src/server/webhook.ts"],`,
-    `        "tags": ["idempotency"]`,
-    `      }`,
-    `    ]`,
-    `  }'`,
+    `  --data-binary "$PAYLOAD"`,
   ].join('\n');
 }
 
@@ -479,11 +490,12 @@ export function formatDayStandupText(
   const lineOf = (item: MaintenanceItem): string => item.standupLine.trim() || item.title;
 
   if (day.items.length === 0) {
-    return `${day.date} 暂无安排任务`;
+    return day.isToday ? `${day.date} 今日暂无安排任务` : `${day.date} 暂无安排任务`;
   }
 
   if (format === 'compact') {
-    const lines = [`${day.date} 安排（${day.doneCount}/${day.totalCount} 已完成）`];
+    const label = day.isToday ? '今日安排' : '安排';
+    const lines = [`${day.date} ${label}（${day.doneCount}/${day.totalCount} 已完成）`];
     for (const item of day.items) {
       const badge =
         item.status === 'done'
@@ -500,7 +512,7 @@ export function formatDayStandupText(
     const lines = [`${day.date} 工程进度同步（已完成 ${day.doneCount}/${day.totalCount}）`];
     const sections = [
       { label: '进行中', list: day.items.filter((i) => i.status === 'in_progress') },
-      { label: '计划中', list: day.items.filter((i) => i.status === 'today') },
+      { label: day.isToday ? '今日计划' : '计划中', list: day.items.filter((i) => i.status === 'today') },
       { label: '已完成', list: day.items.filter((i) => i.status === 'done') },
     ] as const;
     for (const section of sections) {
@@ -511,6 +523,9 @@ export function formatDayStandupText(
         lines.push(`• [${item.priority}/${item.effort}] ${lineText}${issueSuffix(item)}`);
         if (item.summary.trim().length > 0 && item.summary.trim() !== lineText) {
           lines.push(`  说明：${item.summary.trim().slice(0, 200)}`);
+        }
+        if (item.files.length > 0) {
+          lines.push(`  文件：${item.files.slice(0, 4).join(', ')}`);
         }
       }
     }

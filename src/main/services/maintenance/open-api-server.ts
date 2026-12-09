@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import {
   createServer,
@@ -8,7 +8,7 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
   DEFAULT_MAINTENANCE_OPEN_API_PORT,
@@ -23,12 +23,14 @@ import {
   MaintenanceSourceKindSchema,
   MaintenanceStandupFormatSchema,
   MaintenanceSyncModeSchema,
+  type MaintenanceAntigravityMcpState,
   type MaintenanceItem,
   type MaintenanceOpenApiStatus,
   type MaintenanceProject,
   type MaintenancePushEvent,
   type MaintenanceTriggerSyncResult,
 } from '../../../shared/maintenance-types';
+import { resolveCliBinaryPath } from '../env-utils';
 import type { SafeStorageLike } from '../preferences';
 import { isPathInsideRoot } from '../safe-file-preview';
 import type { MaintenanceStore } from './store';
@@ -38,8 +40,20 @@ const OPEN_API_ENABLED_SETTING_KEY = 'open_api_enabled';
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 const MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_PORT_FALLBACK_ATTEMPTS = 10;
+const MAX_MCP_BATCH_SIZE = 20;
+const MCP_SERVER_CONFIG_KEY = 'spacefold-maintenance';
 const MCP_SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const MCP_DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const ALLOWED_LIST_STATUS_FILTERS = new Set([
+  'open',
+  'all',
+  'suspected_fixed',
+  'backlog',
+  'today',
+  'in_progress',
+  'done',
+  'ignored',
+]);
 
 const FORBIDDEN_PROXY_HEADERS = [
   'x-forwarded-for',
@@ -134,6 +148,46 @@ const McpToolsCallParamsSchema = z.object({
 
 export function defaultOpenApiDiscoveryPath(home: string = homedir()): string {
   return join(home, '.config', 'spacefold-desk', 'maintenance-api.json');
+}
+
+export function defaultAntigravityMcpConfigPath(home: string = homedir()): string {
+  const primary = join(home, '.gemini', 'config', 'mcp_config.json');
+  if (existsSync(primary)) {
+    return primary;
+  }
+  const alt = join(home, '.gemini', 'antigravity', 'mcp_config.json');
+  if (existsSync(alt)) {
+    return alt;
+  }
+  return primary;
+}
+
+export function resolveNodeExecutablePath(
+  home: string = homedir(),
+  fileExists: (path: string) => boolean = existsSync,
+): string {
+  const standard = resolveCliBinaryPath('node', home, fileExists);
+  if (standard !== 'node') {
+    return standard;
+  }
+  const extraCandidates = [
+    join(home, '.volta', 'bin', 'node'),
+    join(home, '.nvm', 'current', 'bin', 'node'),
+    join(home, '.fnm', 'current', 'bin', 'node'),
+  ];
+  for (const candidate of extraCandidates) {
+    if (fileExists(candidate)) {
+      return candidate;
+    }
+  }
+  const pathDirs = (process.env.PATH ?? '').split(':').filter((p) => p.length > 0);
+  for (const dir of pathDirs) {
+    const candidate = join(dir, 'node');
+    if (fileExists(candidate)) {
+      return candidate;
+    }
+  }
+  return 'node';
 }
 
 export function resolveMaintenanceMcpBridgeScriptPath(
@@ -250,6 +304,8 @@ export interface MaintenanceOpenApiServerOptions {
   readonly preferredPort?: number;
   readonly discoveryFilePath?: string;
   readonly mcpBridgeScriptPath?: string | null;
+  readonly nodeExecutablePath?: string;
+  readonly antigravityMcpConfigPath?: string | null;
   readonly onMutation?: (event: MaintenancePushEvent) => void;
   readonly onP0Discovered?: (
     project: MaintenanceProject,
@@ -278,9 +334,10 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         projectId: { type: 'string', description: 'Project ID (optional if repoPath or projectSlug is given)' },
         projectSlug: { type: 'string', description: 'Project slug (optional)' },
+        projectName: { type: 'string', description: 'Exact project display name (optional)' },
         repoPath: {
           type: 'string',
-          description: 'Local repository path or any subdirectory inside the repository (auto-matched)',
+          description: 'Local repository path, subdirectory, or linked Git worktree inside the repository (auto-matched)',
         },
         status: {
           type: 'string',
@@ -299,6 +356,19 @@ const MCP_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'maintenance_get_item',
+    description:
+      'Fetch full details of a single maintenance item by ID (including summary, standupLine, files, notes, conflictNote, resolutionCommit, and prUrl). Useful when executing or closing a handed-off task.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Maintenance item ID (e.g. item_...)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'maintenance_ingest_issues',
     description:
       'Incrementally push one or more discovered engineering issues or feature enhancements into Spacefold Maintenance Board with fingerprint + semantic deduplication. Never overwrites done/ignored/today/in_progress items or user-polished standupLine. Always provide a concise product/user-value standupLine (15-30 chars, zero code symbols or filenames) alongside technical title and Markdown summary.',
@@ -307,9 +377,10 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         projectId: { type: 'string', description: 'Target project ID' },
         projectSlug: { type: 'string', description: 'Target project slug' },
+        projectName: { type: 'string', description: 'Target exact project display name' },
         repoPath: {
           type: 'string',
-          description: 'Target local repository path or subdirectory (auto-matched to registered project)',
+          description: 'Target local repository path, subdirectory, or linked Git worktree (auto-matched to registered project)',
         },
         items: {
           type: 'array',
@@ -393,6 +464,8 @@ const MCP_TOOL_DEFINITIONS = [
         tags: { type: 'array', items: { type: 'string' } },
         resolutionCommit: { type: ['string', 'null'] },
         resolutionNote: { type: ['string', 'null'] },
+        resolutionHint: { type: ['string', 'null'], enum: ['suspected_fixed', null] },
+        conflictNote: { type: ['string', 'null'] },
         prUrl: { type: ['string', 'null'] },
         externalIssueKey: { type: ['string', 'null'] },
         externalIssueUrl: { type: ['string', 'null'] },
@@ -411,6 +484,7 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         projectId: { type: 'string' },
         projectSlug: { type: 'string' },
+        projectName: { type: 'string' },
         repoPath: { type: 'string' },
         format: { type: 'string', enum: ['compact', 'detailed', 'markdown'] },
         todayDate: { type: 'string', description: 'Optional YYYY-MM-DD date' },
@@ -427,6 +501,7 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         projectId: { type: 'string' },
         projectSlug: { type: 'string' },
+        projectName: { type: 'string' },
         repoPath: { type: 'string' },
         mode: { type: 'string', enum: ['incremental', 'verify_only', 'deep'] },
         auditLens: { type: 'string', enum: ['balanced', 'defects', 'enhancements'] },
@@ -455,6 +530,8 @@ export class MaintenanceOpenApiServer {
   private readonly tokenFilePath: string;
   private readonly discoveryFilePath: string;
   private readonly mcpBridgeScriptPath: string | null;
+  private readonly nodeExecutablePath: string;
+  private readonly antigravityMcpConfigPath: string | null;
   private readonly safeStorage?: SafeStorageLike;
   private readonly preferredPort: number;
   private readonly onMutation?: (event: MaintenancePushEvent) => void;
@@ -479,6 +556,11 @@ export class MaintenanceOpenApiServer {
     this.tokenFilePath = join(options.userDataPath, OPEN_API_TOKEN_FILENAME);
     this.discoveryFilePath = options.discoveryFilePath ?? defaultOpenApiDiscoveryPath();
     this.mcpBridgeScriptPath = options.mcpBridgeScriptPath ?? null;
+    this.nodeExecutablePath = options.nodeExecutablePath ?? resolveNodeExecutablePath();
+    this.antigravityMcpConfigPath =
+      options.antigravityMcpConfigPath !== undefined
+        ? options.antigravityMcpConfigPath
+        : defaultAntigravityMcpConfigPath();
     this.safeStorage = options.safeStorage;
     this.preferredPort = options.preferredPort ?? DEFAULT_MAINTENANCE_OPEN_API_PORT;
     this.boundPort = this.preferredPort;
@@ -494,8 +576,71 @@ export class MaintenanceOpenApiServer {
     }
   }
 
+  private inspectAntigravityMcpConfig(): {
+    readonly configPath: string | null;
+    readonly state: MaintenanceAntigravityMcpState;
+    readonly error: string | null;
+  } {
+    const configPath = this.antigravityMcpConfigPath;
+    if (!configPath) {
+      return { configPath: null, state: 'not_installed', error: null };
+    }
+    if (!existsSync(configPath)) {
+      return { configPath, state: 'not_installed', error: null };
+    }
+    try {
+      const raw = readFileSync(configPath, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return {
+          configPath,
+          state: 'config_error',
+          error: 'Antigravity MCP 配置文件根节点不是 JSON 对象',
+        };
+      }
+      const root = parsed as Record<string, unknown>;
+      if (root.mcpServers === undefined) {
+        return { configPath, state: 'not_installed', error: null };
+      }
+      if (
+        typeof root.mcpServers !== 'object' ||
+        root.mcpServers === null ||
+        Array.isArray(root.mcpServers)
+      ) {
+        return {
+          configPath,
+          state: 'config_error',
+          error: 'Antigravity MCP 配置文件中 mcpServers 字段格式无效',
+        };
+      }
+      const servers = root.mcpServers as Record<string, unknown>;
+      const entry = servers[MCP_SERVER_CONFIG_KEY];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { configPath, state: 'not_installed', error: null };
+      }
+      const rec = entry as Record<string, unknown>;
+      const expectedScript = this.mcpBridgeScriptPath;
+      const actualCommand = typeof rec.command === 'string' ? rec.command.trim() : '';
+      const actualArgs = Array.isArray(rec.args) ? rec.args : [];
+      const matchesScript = expectedScript !== null && actualArgs[0] === expectedScript;
+      const matchesCommand = actualCommand === this.nodeExecutablePath;
+      return {
+        configPath,
+        state: matchesScript && matchesCommand ? 'installed' : 'outdated',
+        error: null,
+      };
+    } catch {
+      return {
+        configPath,
+        state: 'config_error',
+        error: 'Antigravity MCP 配置文件不是合法 JSON，为保护现有配置已跳过自动写入',
+      };
+    }
+  }
+
   getStatus(): MaintenanceOpenApiStatus {
     const baseUrl = this.running ? `http://127.0.0.1:${this.boundPort}` : null;
+    const agyMcp = this.inspectAntigravityMcpConfig();
     return {
       enabled: this.enabled,
       running: this.running,
@@ -507,17 +652,108 @@ export class MaintenanceOpenApiServer {
       tokenMasked: maskOpenApiToken(this.token),
       discoveryFilePath: this.discoveryFilePath,
       mcpBridgeScriptPath: this.mcpBridgeScriptPath,
+      nodeExecutablePath: this.nodeExecutablePath,
+      antigravityMcpConfigPath: agyMcp.configPath,
+      antigravityMcpState: agyMcp.state,
+      antigravityMcpError: agyMcp.error,
       error: this.lastError,
     };
+  }
+
+  async syncAntigravityMcp(action: 'install' | 'uninstall'): Promise<MaintenanceOpenApiStatus> {
+    return this.enqueue(async () => {
+      if (this.disposed) return this.getStatus();
+      const configPath = this.antigravityMcpConfigPath;
+      if (!configPath) {
+        throw new Error('未配置 Antigravity MCP 配置文件路径');
+      }
+      if (action === 'install' && !this.mcpBridgeScriptPath) {
+        throw new Error('未找到本地 MCP 桥接脚本（maintenance-mcp-bridge.mjs）');
+      }
+
+      let root: Record<string, unknown> = {};
+      let existingMode = 0o600;
+      const fileExists = existsSync(configPath);
+      if (fileExists) {
+        const info = await stat(configPath).catch(() => null);
+        if (info) {
+          existingMode = info.mode & 0o777;
+        }
+        const raw = await readFile(configPath, 'utf8');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          throw new Error(
+            '现有 Antigravity mcp_config.json 不是合法 JSON，为避免覆盖原有配置已取消写入',
+          );
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          throw new Error('现有 Antigravity mcp_config.json 根节点不是 JSON 对象，已取消写入');
+        }
+        root = { ...(parsed as Record<string, unknown>) };
+      } else if (action === 'uninstall') {
+        return this.getStatus();
+      }
+
+      if (
+        root.mcpServers !== undefined &&
+        (typeof root.mcpServers !== 'object' ||
+          root.mcpServers === null ||
+          Array.isArray(root.mcpServers))
+      ) {
+        throw new Error('现有 Antigravity mcp_config.json 中 mcpServers 格式无效，已取消写入');
+      }
+
+      const servers: Record<string, unknown> =
+        root.mcpServers && typeof root.mcpServers === 'object'
+          ? { ...(root.mcpServers as Record<string, unknown>) }
+          : {};
+
+      if (action === 'install') {
+        servers[MCP_SERVER_CONFIG_KEY] = {
+          command: this.nodeExecutablePath,
+          args: [this.mcpBridgeScriptPath!],
+        };
+      } else {
+        delete servers[MCP_SERVER_CONFIG_KEY];
+      }
+
+      const nextRoot: Record<string, unknown> = {
+        ...root,
+        mcpServers: servers,
+      };
+
+      const dir = dirname(configPath);
+      await mkdir(dir, { recursive: true });
+      const tmpPath = `${configPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      try {
+        await writeFile(tmpPath, `${JSON.stringify(nextRoot, null, 2)}\n`, {
+          encoding: 'utf8',
+          mode: existingMode,
+        });
+        await chmod(tmpPath, existingMode).catch(() => undefined);
+        await rename(tmpPath, configPath);
+      } catch (err: unknown) {
+        await unlink(tmpPath).catch(() => undefined);
+        throw err;
+      }
+      return this.getStatus();
+    });
   }
 
   async startIfEnabled(): Promise<MaintenanceOpenApiStatus> {
     return this.enqueue(async () => {
       if (this.disposed) return this.getStatus();
-      await this.ensureTokenLoaded();
-      if (this.enabled) {
-        await this.startServerInternal();
+      if (!this.enabled) {
+        // When disabled, only hydrate an already-stored token silently without generating/writing
+        if (!this.token) {
+          this.token = await this.readStoredToken();
+        }
+        return this.getStatus();
       }
+      await this.ensureTokenLoaded();
+      await this.startServerInternal();
       return this.getStatus();
     });
   }
@@ -792,13 +1028,19 @@ export class MaintenanceOpenApiServer {
   // HTTP Security Gate & Request Dispatch
   // -------------------------------------------------------------------------
 
-  private sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  private sendJson(
+    res: ServerResponse,
+    statusCode: number,
+    body: unknown,
+    extraHeaders?: Record<string, string>,
+  ): void {
     if (res.writableEnded) return;
     const payload = JSON.stringify(body);
     res.writeHead(statusCode, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...(extraHeaders ?? {}),
     });
     res.end(payload);
   }
@@ -808,6 +1050,7 @@ export class MaintenanceOpenApiServer {
     res: ServerResponse,
     allowEmpty: boolean,
     maxBytes: number = DEFAULT_MAX_BODY_BYTES,
+    mode: 'rest' | 'mcp' = 'rest',
   ): Promise<unknown> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -824,12 +1067,26 @@ export class MaintenanceOpenApiServer {
         if (settled) return;
         totalBytes += chunk.length;
         if (totalBytes > maxBytes) {
-          req.pause();
-          this.sendJson(res, 413, {
-            ok: false,
-            error: 'payload_too_large',
-            message: `请求体超过 ${Math.round(maxBytes / 1024)} KB 上限`,
-          });
+          this.sendJson(
+            res,
+            413,
+            mode === 'mcp'
+              ? {
+                  jsonrpc: '2.0',
+                  id: null,
+                  error: {
+                    code: -32600,
+                    message: `Payload too large (exceeds ${Math.round(maxBytes / 1024)} KB limit)`,
+                  },
+                }
+              : {
+                  ok: false,
+                  error: 'payload_too_large',
+                  message: `请求体超过 ${Math.round(maxBytes / 1024)} KB 上限`,
+                },
+            { Connection: 'close' },
+          );
+          req.resume();
           done(undefined);
           return;
         }
@@ -844,33 +1101,63 @@ export class MaintenanceOpenApiServer {
             done({});
             return;
           }
-          this.sendJson(res, 400, {
-            ok: false,
-            error: 'empty_body',
-            message: '请求体不能为空',
-          });
+          this.sendJson(
+            res,
+            400,
+            mode === 'mcp'
+              ? {
+                  jsonrpc: '2.0',
+                  id: null,
+                  error: { code: -32700, message: 'Parse error: empty request body' },
+                }
+              : {
+                  ok: false,
+                  error: 'empty_body',
+                  message: '请求体不能为空',
+                },
+          );
           done(undefined);
           return;
         }
         try {
           done(JSON.parse(raw));
         } catch {
-          this.sendJson(res, 400, {
-            ok: false,
-            error: 'invalid_json',
-            message: '请求体不是合法的 JSON',
-          });
+          this.sendJson(
+            res,
+            400,
+            mode === 'mcp'
+              ? {
+                  jsonrpc: '2.0',
+                  id: null,
+                  error: { code: -32700, message: 'Parse error: invalid JSON' },
+                }
+              : {
+                  ok: false,
+                  error: 'invalid_json',
+                  message: '请求体不是合法的 JSON',
+                },
+          );
           done(undefined);
         }
       });
 
       req.on('error', () => {
         if (settled) return;
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'read_error',
-          message: '读取请求体失败',
-        });
+        this.sendJson(
+          res,
+          400,
+          mode === 'mcp'
+            ? {
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32700, message: 'Parse error: failed reading request body' },
+              }
+            : {
+                ok: false,
+                error: 'read_error',
+                message: '读取请求体失败',
+              },
+        );
         done(undefined);
       });
     });
@@ -983,11 +1270,12 @@ export class MaintenanceOpenApiServer {
           endpoints: {
             health: 'GET /api/v1/open/maintenance/health',
             projects: 'GET /api/v1/open/maintenance/projects',
-            items: 'GET /api/v1/open/maintenance/items?projectId|projectSlug|repoPath&status=open&q=',
+            items: 'GET /api/v1/open/maintenance/items?projectId|projectSlug|repoPath|projectName&status=open&q=',
+            getItem: 'GET /api/v1/open/maintenance/items/:id',
             ingest: 'POST /api/v1/open/maintenance/ingest',
             patchItem: 'PATCH /api/v1/open/maintenance/items/:id',
             deleteItem: 'DELETE /api/v1/open/maintenance/items/:id',
-            standup: 'GET /api/v1/open/maintenance/standup?projectId|projectSlug|repoPath&format=compact',
+            standup: 'GET /api/v1/open/maintenance/standup?projectId|projectSlug|repoPath|projectName&format=compact',
             sync: 'POST /api/v1/open/maintenance/sync',
             mcp: 'POST /mcp (Streamable HTTP JSON-RPC 2.0)',
           },
@@ -1029,6 +1317,20 @@ export class MaintenanceOpenApiServer {
       }
 
       const itemMatch = /^\/api\/v1\/open\/maintenance\/items\/([^/]+)$/.exec(pathname);
+      if (itemMatch && method === 'GET') {
+        let decodedId = '';
+        try {
+          decodedId = decodeURIComponent(itemMatch[1] ?? '');
+        } catch {
+          req.resume();
+          this.sendJson(res, 400, { ok: false, error: 'invalid_item_id', message: '任务 ID 编码无效' });
+          return;
+        }
+        const result = this.executeGetItem(decodedId);
+        this.sendJson(res, result.ok ? 200 : result.statusCode, result.body);
+        return;
+      }
+
       if (itemMatch && method === 'PATCH') {
         let decodedId = '';
         try {
@@ -1082,6 +1384,7 @@ export class MaintenanceOpenApiServer {
           projectId: parsedUrl.searchParams.get('projectId') ?? undefined,
           projectSlug: parsedUrl.searchParams.get('projectSlug') ?? undefined,
           repoPath: parsedUrl.searchParams.get('repoPath') ?? undefined,
+          projectName: parsedUrl.searchParams.get('projectName') ?? undefined,
           format: parsedUrl.searchParams.get('format') ?? undefined,
           todayDate: parsedUrl.searchParams.get('todayDate') ?? undefined,
         });
@@ -1143,26 +1446,81 @@ export class MaintenanceOpenApiServer {
       return;
     }
 
-    const rawBody = await this.readJsonBody(req, res, false, MAX_INGEST_BODY_BYTES);
+    const rawBody = await this.readJsonBody(req, res, false, MAX_INGEST_BODY_BYTES, 'mcp');
     if (rawBody === undefined) return;
 
-    const parsed = JsonRpcRequestSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      this.sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
-      });
+    if (Array.isArray(rawBody)) {
+      if (rawBody.length === 0 || rawBody.length > MAX_MCP_BATCH_SIZE) {
+        this.sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message:
+              rawBody.length === 0
+                ? 'Invalid Request: empty JSON-RPC batch'
+                : `Invalid Request: JSON-RPC batch exceeds max size (${MAX_MCP_BATCH_SIZE})`,
+          },
+        });
+        return;
+      }
+      const responses: Array<Record<string, unknown>> = [];
+      for (const entry of rawBody) {
+        const outcome = await this.processSingleMcpMessage(entry);
+        if (outcome.response !== null) {
+          responses.push(outcome.response);
+        }
+      }
+      if (responses.length === 0) {
+        res.writeHead(202, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      this.sendJson(res, 200, responses);
       return;
+    }
+
+    const outcome = await this.processSingleMcpMessage(rawBody);
+    if (outcome.response === null) {
+      res.writeHead(202, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+    this.sendJson(res, outcome.statusCode, outcome.response);
+  }
+
+  private async processSingleMcpMessage(rawMessage: unknown): Promise<{
+    readonly statusCode: number;
+    readonly response: Record<string, unknown> | null;
+  }> {
+    const rawId =
+      typeof rawMessage === 'object' &&
+      rawMessage !== null &&
+      !Array.isArray(rawMessage) &&
+      'id' in rawMessage &&
+      (typeof (rawMessage as { id?: unknown }).id === 'string' ||
+        typeof (rawMessage as { id?: unknown }).id === 'number' ||
+        (rawMessage as { id?: unknown }).id === null)
+        ? ((rawMessage as { id: string | number | null }).id)
+        : null;
+
+    const parsed = JsonRpcRequestSchema.safeParse(rawMessage);
+    if (!parsed.success) {
+      return {
+        statusCode: 400,
+        response: {
+          jsonrpc: '2.0',
+          id: rawId,
+          error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
+        },
+      };
     }
 
     const { id, method: rpcMethod, params } = parsed.data;
     const isNotification = id === undefined;
 
     if (rpcMethod === 'notifications/initialized' || rpcMethod === 'notifications/cancelled') {
-      res.writeHead(202, { 'Cache-Control': 'no-store' });
-      res.end();
-      return;
+      return { statusCode: 202, response: null };
     }
 
     if (rpcMethod === 'initialize') {
@@ -1176,84 +1534,93 @@ export class MaintenanceOpenApiServer {
       const protocolVersion = MCP_SUPPORTED_PROTOCOL_VERSIONS.has(clientVersion)
         ? clientVersion
         : MCP_DEFAULT_PROTOCOL_VERSION;
-      this.sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: id ?? null,
-        result: {
-          protocolVersion,
-          capabilities: {
-            tools: { listChanged: false },
+      return {
+        statusCode: 200,
+        response: {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            protocolVersion,
+            capabilities: {
+              tools: { listChanged: false },
+            },
+            serverInfo: {
+              name: 'spacefold-maintenance',
+              version: '1.0.0',
+            },
+            instructions: MCP_SERVER_INSTRUCTIONS,
           },
-          serverInfo: {
-            name: 'spacefold-maintenance',
-            version: '1.0.0',
-          },
-          instructions: MCP_SERVER_INSTRUCTIONS,
         },
-      });
-      return;
+      };
     }
 
     if (rpcMethod === 'ping') {
-      this.sendJson(res, 200, { jsonrpc: '2.0', id: id ?? null, result: {} });
-      return;
+      return {
+        statusCode: 200,
+        response: { jsonrpc: '2.0', id: id ?? null, result: {} },
+      };
     }
 
     if (rpcMethod === 'tools/list') {
-      this.sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: id ?? null,
-        result: { tools: MCP_TOOL_DEFINITIONS },
-      });
-      return;
+      return {
+        statusCode: 200,
+        response: {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: { tools: MCP_TOOL_DEFINITIONS },
+        },
+      };
     }
 
     if (rpcMethod === 'tools/call') {
       const callParsed = McpToolsCallParamsSchema.safeParse(params);
       if (!callParsed.success) {
-        this.sendJson(res, 200, {
-          jsonrpc: '2.0',
-          id: id ?? null,
-          error: { code: -32602, message: 'Invalid tools/call parameters' },
-        });
-        return;
+        return {
+          statusCode: 200,
+          response: {
+            jsonrpc: '2.0',
+            id: id ?? null,
+            error: { code: -32602, message: 'Invalid tools/call parameters' },
+          },
+        };
       }
       const toolResult = await this.executeMcpTool(
         callParsed.data.name,
         callParsed.data.arguments ?? {},
       );
       if (isNotification) {
-        res.writeHead(202, { 'Cache-Control': 'no-store' });
-        res.end();
-        return;
+        return { statusCode: 202, response: null };
       }
-      this.sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: id ?? null,
-        result: {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(toolResult.body, null, 2),
-            },
-          ],
-          isError: !toolResult.ok,
+      return {
+        statusCode: 200,
+        response: {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(toolResult.body, null, 2),
+              },
+            ],
+            isError: !toolResult.ok,
+          },
         },
-      });
-      return;
+      };
     }
 
     if (isNotification) {
-      res.writeHead(202, { 'Cache-Control': 'no-store' });
-      res.end();
-      return;
+      return { statusCode: 202, response: null };
     }
 
-    this.sendJson(res, 200, {
-      jsonrpc: '2.0',
-      id: id ?? null,
-      error: { code: -32601, message: `Method not found: ${rpcMethod}` },
-    });
+    return {
+      statusCode: 200,
+      response: {
+        jsonrpc: '2.0',
+        id: id ?? null,
+        error: { code: -32601, message: `Method not found: ${rpcMethod}` },
+      },
+    };
   }
 
   private async executeMcpTool(
@@ -1277,6 +1644,8 @@ export class MaintenanceOpenApiServer {
           q: typeof args.q === 'string' ? args.q : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
         });
+      case 'maintenance_get_item':
+        return this.executeGetItem(typeof args.id === 'string' ? args.id : '');
       case 'maintenance_ingest_issues':
         return this.executeIngest(args);
       case 'maintenance_update_item':
@@ -1286,6 +1655,7 @@ export class MaintenanceOpenApiServer {
           projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
           projectSlug: typeof args.projectSlug === 'string' ? args.projectSlug : undefined,
           repoPath: typeof args.repoPath === 'string' ? args.repoPath : undefined,
+          projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
           format: typeof args.format === 'string' ? args.format : undefined,
           todayDate: typeof args.todayDate === 'string' ? args.todayDate : undefined,
         });
@@ -1304,6 +1674,49 @@ export class MaintenanceOpenApiServer {
   // Shared Domain Operations (Used by both REST Open API & MCP Tools)
   // -------------------------------------------------------------------------
 
+  /**
+   * Resolves a linked Git worktree path (or subdirectory inside one) back to its main
+   * repository root by reading `.git` file `gitdir:` + `commondir` without spawning git.
+   */
+  private async resolveGitWorktreeMainRoot(startPath: string): Promise<string | null> {
+    let cur = await realpath(startPath).catch(() => resolve(startPath));
+    for (let depth = 0; depth < 25; depth += 1) {
+      const dotGitPath = join(cur, '.git');
+      const info = await stat(dotGitPath).catch(() => null);
+      if (info) {
+        if (info.isDirectory()) {
+          return null;
+        }
+        if (info.isFile()) {
+          const content = await readFile(dotGitPath, 'utf8').catch(() => '');
+          const match = /^gitdir:\s*(.+)$/im.exec(content.trim());
+          const rawGitDir = match?.[1]?.trim();
+          if (!rawGitDir) return null;
+          const gitDir = isAbsolute(rawGitDir) ? resolve(rawGitDir) : resolve(cur, rawGitDir);
+          let commonDir: string | null = null;
+          const rawCommon = (await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '')).trim();
+          if (rawCommon.length > 0) {
+            commonDir = isAbsolute(rawCommon) ? resolve(rawCommon) : resolve(gitDir, rawCommon);
+          } else {
+            const wtMatch = /^(.*)[/\\]worktrees[/\\][^/\\]+$/.exec(gitDir);
+            if (wtMatch?.[1]) {
+              commonDir = wtMatch[1];
+            }
+          }
+          if (commonDir && basename(commonDir) === '.git') {
+            const mainRoot = dirname(commonDir);
+            return realpath(mainRoot).catch(() => resolve(mainRoot));
+          }
+          return null;
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return null;
+  }
+
   private async resolveProject(selector: {
     readonly projectId?: string;
     readonly projectSlug?: string;
@@ -1314,7 +1727,7 @@ export class MaintenanceOpenApiServer {
     const direct = this.store.resolveProjectBySelector(selector);
     if (direct) return direct;
 
-    // 2. Canonical realpath matching for symlinked dirs & macOS /var <-> /private/var
+    // 2. Canonical realpath + Git worktree main-root matching (symlinks, /var <-> /private/var, .worktrees)
     const rawRepoPath = selector.repoPath?.trim();
     if (rawRepoPath) {
       const normalizeDir = (p: string): string => {
@@ -1324,6 +1737,15 @@ export class MaintenanceOpenApiServer {
       const canonicalTarget = normalizeDir(
         await realpath(rawRepoPath).catch(() => resolve(rawRepoPath)),
       );
+      const worktreeMainRoot = await this.resolveGitWorktreeMainRoot(rawRepoPath);
+      const candidates = [canonicalTarget];
+      if (worktreeMainRoot) {
+        const normalizedMain = normalizeDir(worktreeMainRoot);
+        if (!candidates.includes(normalizedMain)) {
+          candidates.push(normalizedMain);
+        }
+      }
+
       const summaries = this.store.listProjects();
       let bestProjectId: string | null = null;
       let bestLen = -1;
@@ -1331,13 +1753,15 @@ export class MaintenanceOpenApiServer {
         const canonicalProjRoot = normalizeDir(
           await realpath(proj.repoPath).catch(() => resolve(proj.repoPath)),
         );
-        if (
-          canonicalTarget === canonicalProjRoot ||
-          (canonicalProjRoot !== '/' && canonicalTarget.startsWith(`${canonicalProjRoot}/`))
-        ) {
-          if (canonicalProjRoot.length > bestLen) {
-            bestLen = canonicalProjRoot.length;
-            bestProjectId = proj.id;
+        for (const target of candidates) {
+          if (
+            target === canonicalProjRoot ||
+            (canonicalProjRoot !== '/' && target.startsWith(`${canonicalProjRoot}/`))
+          ) {
+            if (canonicalProjRoot.length > bestLen) {
+              bestLen = canonicalProjRoot.length;
+              bestProjectId = proj.id;
+            }
           }
         }
       }
@@ -1373,6 +1797,7 @@ export class MaintenanceOpenApiServer {
       return { items: [...rawItems], warnings: ['无法访问仓库目录，已跳过文件路径核验'] };
     }
 
+    const repoResolved = resolve(repoPath);
     const warnings: string[] = [];
     const nextItems: unknown[] = [];
 
@@ -1394,12 +1819,12 @@ export class MaintenanceOpenApiServer {
         continue;
       }
 
-      const verified: string[] = [];
+      const verifiedSet = new Set<string>();
       for (const rawFile of list) {
         const cleaned = stripLineFragment(rawFile);
         if (!cleaned || /[\0\r\n]/.test(cleaned)) continue;
         const candidate = isAbsolute(cleaned) ? resolve(cleaned) : resolve(repoReal, cleaned);
-        if (!isPathInsideRoot(candidate, repoReal)) {
+        if (!isPathInsideRoot(candidate, repoReal) && !isPathInsideRoot(candidate, repoResolved)) {
           warnings.push(`已剔除越界路径：${rawFile}`);
           continue;
         }
@@ -1411,20 +1836,57 @@ export class MaintenanceOpenApiServer {
           }
           const st = await stat(targetReal);
           if (st.isFile() || st.isDirectory()) {
-            verified.push(cleaned);
+            const rel = relative(repoReal, targetReal).split(sep).join('/');
+            if (rel.length > 0 && !rel.startsWith('..')) {
+              verifiedSet.add(rel);
+            }
           }
         } catch {
           warnings.push(`仓库中未找到路径：${rawFile}`);
         }
       }
 
+      const { file: _droppedFile, paths: _droppedPaths, ...rest } = rec;
       nextItems.push({
-        ...rec,
-        files: verified,
+        ...rest,
+        files: Array.from(verifiedSet),
       });
     }
 
     return { items: nextItems, warnings: warnings.slice(0, 30) };
+  }
+
+  private executeGetItem(
+    rawId: string,
+  ): { readonly ok: boolean; readonly statusCode: number; readonly body: unknown } {
+    const parsedId = MaintenanceIdSchema.safeParse(rawId);
+    if (!parsedId.success) {
+      return {
+        ok: false,
+        statusCode: 400,
+        body: { ok: false, error: 'invalid_item_id', message: '任务 ID 无效' },
+      };
+    }
+    const item = this.store.getItemById(parsedId.data);
+    if (!item) {
+      return {
+        ok: false,
+        statusCode: 404,
+        body: { ok: false, error: 'item_not_found', message: '任务不存在' },
+      };
+    }
+    const project = this.store.getProjectById(item.projectId);
+    return {
+      ok: true,
+      statusCode: 200,
+      body: {
+        ok: true,
+        item,
+        project: project
+          ? { id: project.id, slug: project.slug, name: project.name, repoPath: project.repoPath }
+          : null,
+      },
+    };
   }
 
   private async executeListItems(params: {
@@ -1467,6 +1929,18 @@ export class MaintenanceOpenApiServer {
         ? Math.max(1, Math.min(200, Math.floor(params.limit)))
         : 50;
 
+    if (!ALLOWED_LIST_STATUS_FILTERS.has(statusFilter)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        body: {
+          ok: false,
+          error: 'invalid_status',
+          message:
+            'status 仅支持 open / all / suspected_fixed / backlog / today / in_progress / done / ignored',
+        },
+      };
+    }
     if (priorityFilter && !MaintenancePrioritySchema.safeParse(priorityFilter).success) {
       return {
         ok: false,
@@ -1765,11 +2239,15 @@ export class MaintenanceOpenApiServer {
     readonly projectId?: string;
     readonly projectSlug?: string;
     readonly repoPath?: string;
+    readonly projectName?: string;
     readonly format?: string;
     readonly todayDate?: string;
   }): Promise<{ readonly ok: boolean; readonly statusCode: number; readonly body: unknown }> {
     const hasSelector = Boolean(
-      params.projectId?.trim() || params.projectSlug?.trim() || params.repoPath?.trim(),
+      params.projectId?.trim() ||
+        params.projectSlug?.trim() ||
+        params.repoPath?.trim() ||
+        params.projectName?.trim(),
     );
     const project = hasSelector ? await this.resolveProject(params) : null;
     if (hasSelector && !project) {

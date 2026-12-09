@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -73,6 +73,7 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
   let repoDir = '';
   let siblingRepoDir = '';
   let discoveryFilePath = '';
+  let antigravityMcpConfigPath = '';
   let store: MaintenanceStore;
   let server: MaintenanceOpenApiServer;
   let mutationEvents: MaintenancePushEvent[];
@@ -87,6 +88,7 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
     await writeFile(join(repoDir, 'packages', 'api', 'webhook.ts'), 'export const ok = true;\n', 'utf8');
 
     discoveryFilePath = join(tempRoot, 'config', 'maintenance-api.json');
+    antigravityMcpConfigPath = join(tempRoot, 'agy-config', 'mcp_config.json');
     mutationEvents = [];
     p0Events = [];
 
@@ -99,6 +101,9 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
       safeStorage: createFakeSafeStorage(true),
       preferredPort: 0,
       discoveryFilePath,
+      mcpBridgeScriptPath: resolve(process.cwd(), 'scripts', 'maintenance-mcp-bridge.mjs'),
+      nodeExecutablePath: process.execPath,
+      antigravityMcpConfigPath,
       onMutation: (ev) => mutationEvents.push(ev),
       onP0Discovered: (proj, items) =>
         p0Events.push({ projectName: proj.name, titles: items.map((i) => i.title) }),
@@ -237,12 +242,33 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
       safeStorage: createFakeSafeStorage(false),
       preferredPort: 0,
       discoveryFilePath: join(tempRoot, 'fail-closed', 'api.json'),
+      antigravityMcpConfigPath: join(tempRoot, 'fail-closed', 'mcp.json'),
     });
     try {
       await expect(failServer.startIfEnabled()).rejects.toThrow(/safeStorage/);
       expect(failServer.getStatus().running).toBe(false);
     } finally {
       await failServer.dispose();
+    }
+
+    // When disabled in SQLite settings, startIfEnabled must NOT write/fail on safeStorage
+    store.setSetting('open_api_enabled', '0');
+    const disabledServer = new MaintenanceOpenApiServer({
+      store,
+      userDataPath: join(tempRoot, 'disabled-no-keychain'),
+      safeStorage: createFakeSafeStorage(false),
+      preferredPort: 0,
+      discoveryFilePath: join(tempRoot, 'disabled-no-keychain', 'api.json'),
+      antigravityMcpConfigPath: join(tempRoot, 'disabled-no-keychain', 'mcp.json'),
+    });
+    try {
+      const disabledStatus = await disabledServer.startIfEnabled();
+      expect(disabledStatus.enabled).toBe(false);
+      expect(disabledStatus.running).toBe(false);
+      expect(disabledStatus.error).toBeNull();
+    } finally {
+      store.setSetting('open_api_enabled', '1');
+      await disabledServer.dispose();
     }
   });
 
@@ -421,6 +447,9 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
       safeStorage: createFakeSafeStorage(true),
       preferredPort: 0,
       discoveryFilePath,
+      mcpBridgeScriptPath: resolve(process.cwd(), 'scripts', 'maintenance-mcp-bridge.mjs'),
+      nodeExecutablePath: process.execPath,
+      antigravityMcpConfigPath,
     });
     const proj = store.createProject({
       name: 'demo-repo',
@@ -503,6 +532,7 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
       expect(tools.map((t) => t.name)).toEqual([
         'maintenance_list_projects',
         'maintenance_list_items',
+        'maintenance_get_item',
         'maintenance_ingest_issues',
         'maintenance_update_item',
         'maintenance_get_standup',
@@ -576,7 +606,19 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
         focusOverride: undefined,
       });
 
-      // 7. Stop server -> bridge returns helpful JSON-RPC -32001 error cleanly
+      // 7. Batch JSON-RPC request over stdio bridge works cleanly
+      child.stdin.write(
+        `${JSON.stringify([
+          { jsonrpc: '2.0', id: 50, method: 'ping' },
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+        ])}\n`,
+      );
+      const batchRes = (await nextRpcLine()) as unknown as Array<{ id: number; result: unknown }>;
+      expect(Array.isArray(batchRes)).toBe(true);
+      expect(batchRes).toHaveLength(1);
+      expect(batchRes[0]?.id).toBe(50);
+
+      // 8. Stop server -> bridge returns helpful JSON-RPC -32001 error cleanly
       await server.setEnabled(false);
       sendRpc({ jsonrpc: '2.0', id: 6, method: 'ping' });
       const offlineRpc = await nextRpcLine();
@@ -585,5 +627,172 @@ describe('MaintenanceOpenApiServer (Loopback Open API + Streamable HTTP MCP + St
       rl.close();
       child.kill('SIGTERM');
     }
+  });
+
+  it('rejects invalid list status, handles MCP parse/batch/id preservation, matches Git worktrees, normalizes verified absolute paths, and safely syncs Antigravity MCP config', async () => {
+    // Create a linked Git worktree pointing back to repoDir/.git/worktrees/feat-wt
+    await mkdir(join(repoDir, '.git', 'worktrees', 'feat-wt'), { recursive: true });
+    await writeFile(join(repoDir, '.git', 'worktrees', 'feat-wt', 'commondir'), '../..\n', 'utf8');
+    const wtDir = join(tempRoot, '.worktrees', 'demo-feat');
+    await mkdir(join(wtDir, 'packages', 'api'), { recursive: true });
+    await writeFile(
+      join(wtDir, '.git'),
+      `gitdir: ${join(repoDir, '.git', 'worktrees', 'feat-wt')}\n`,
+      'utf8',
+    );
+    // Create an out-of-repo symlink inside repoDir to verify symlink escape guard
+    const outsideSecret = join(tempRoot, 'outside-secret.txt');
+    await writeFile(outsideSecret, 'secret', 'utf8');
+    await symlink(outsideSecret, join(repoDir, 'packages', 'api', 'escape.txt'));
+
+    const proj = store.createProject({
+      name: 'demo-repo',
+      repoPath: repoDir,
+      defaultBranch: 'main',
+    });
+    const status = await server.startIfEnabled();
+    const headers = {
+      Authorization: `Bearer ${status.token!}`,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Invalid status query param fails closed with 400 invalid_status
+    const badStatus = await sendRawHttpRequest({
+      port: status.port,
+      method: 'GET',
+      path: '/api/v1/open/maintenance/items?status=not_a_real_status',
+      headers: { Authorization: `Bearer ${status.token!}` },
+    });
+    expect(badStatus.statusCode).toBe(400);
+    expect((badStatus.json as { error: string }).error).toBe('invalid_status');
+
+    // 2. MCP malformed JSON returns JSON-RPC -32700; invalid request preserves id; batch array works
+    const badMcpJson = await sendRawHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/mcp',
+      headers,
+      body: '{invalid json',
+    });
+    expect(badMcpJson.statusCode).toBe(400);
+    expect((badMcpJson.json as { jsonrpc: string; error: { code: number } }).jsonrpc).toBe('2.0');
+    expect((badMcpJson.json as { error: { code: number } }).error.code).toBe(-32700);
+
+    const invalidMethodWithId = await sendRawHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/mcp',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: '' }),
+    });
+    expect(invalidMethodWithId.statusCode).toBe(400);
+    expect((invalidMethodWithId.json as { id: number; error: { code: number } }).id).toBe(99);
+    expect((invalidMethodWithId.json as { error: { code: number } }).error.code).toBe(-32600);
+
+    const mcpBatch = await sendRawHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/mcp',
+      headers,
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 10, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+      ]),
+    });
+    expect(mcpBatch.statusCode).toBe(200);
+    expect(mcpBatch.json).toEqual([{ jsonrpc: '2.0', id: 10, result: {} }]);
+
+    // 3. Ingest from Git worktree subdirectory + absolute in-repo path normalized to relative + symlink escape stripped
+    const wtIngest = await sendRawHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/api/v1/open/maintenance/ingest',
+      headers,
+      body: JSON.stringify({
+        repoPath: join(wtDir, 'packages', 'api'),
+        verifyFiles: true,
+        items: [
+          {
+            title: '为工单回调增加幂等防重检查',
+            standupLine: '防止工单回调并发重复触发',
+            file: join(repoDir, 'packages', 'api', 'webhook.ts'),
+          },
+          {
+            title: '拦截符号链接越界读取风险',
+            files: ['packages/api/escape.txt', 'packages/api/webhook.ts'],
+          },
+        ],
+      }),
+    });
+    expect(wtIngest.statusCode).toBe(200);
+    const wtBody = wtIngest.json as {
+      ok: boolean;
+      projectId: string;
+      added: number;
+      addedItems: Array<{ id: string; files: string[] }>;
+      warnings: string[];
+    };
+    expect(wtBody.projectId).toBe(proj.id);
+    expect(wtBody.added).toBe(2);
+    // Absolute path normalized to POSIX relative path (never leaking local root)
+    expect(wtBody.addedItems[0]?.files).toEqual(['packages/api/webhook.ts']);
+    // Symlink escaping repo root stripped cleanly with warning
+    expect(wtBody.addedItems[1]?.files).toEqual(['packages/api/webhook.ts']);
+    expect(wtBody.warnings.some((w) => w.includes('符号链接'))).toBe(true);
+
+    // 4. GET /items/:id & GET /standup?projectName=...
+    const itemId = wtBody.addedItems[0]!.id;
+    const getItemRes = await sendRawHttpRequest({
+      port: status.port,
+      method: 'GET',
+      path: `/api/v1/open/maintenance/items/${itemId}`,
+      headers: { Authorization: `Bearer ${status.token!}` },
+    });
+    expect(getItemRes.statusCode).toBe(200);
+    expect((getItemRes.json as { item: { id: string } }).item.id).toBe(itemId);
+
+    const standupByName = await sendRawHttpRequest({
+      port: status.port,
+      method: 'GET',
+      path: '/api/v1/open/maintenance/standup?projectName=demo-repo&format=compact',
+      headers: { Authorization: `Bearer ${status.token!}` },
+    });
+    expect(standupByName.statusCode).toBe(200);
+
+    // 5. One-click Antigravity MCP config install/uninstall preserves existing servers & fails closed on invalid JSON
+    await mkdir(join(tempRoot, 'agy-config'), { recursive: true });
+    await writeFile(
+      antigravityMcpConfigPath,
+      JSON.stringify({ mcpServers: { existingTool: { command: '/usr/bin/env', args: ['tool'] } } }),
+      'utf8',
+    );
+    expect(server.getStatus().antigravityMcpState).toBe('not_installed');
+
+    const installed = await server.syncAntigravityMcp('install');
+    expect(installed.antigravityMcpState).toBe('installed');
+    const writtenConfig = JSON.parse(await readFile(antigravityMcpConfigPath, 'utf8')) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    expect(writtenConfig.mcpServers.existingTool).toEqual({
+      command: '/usr/bin/env',
+      args: ['tool'],
+    });
+    expect(writtenConfig.mcpServers['spacefold-maintenance']).toEqual({
+      command: process.execPath,
+      args: [resolve(process.cwd(), 'scripts', 'maintenance-mcp-bridge.mjs')],
+    });
+
+    const uninstalled = await server.syncAntigravityMcp('uninstall');
+    expect(uninstalled.antigravityMcpState).toBe('not_installed');
+    const afterUninstall = JSON.parse(await readFile(antigravityMcpConfigPath, 'utf8')) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(afterUninstall.mcpServers.existingTool).toBeDefined();
+    expect(afterUninstall.mcpServers['spacefold-maintenance']).toBeUndefined();
+
+    // Fail closed when existing mcp_config.json is malformed JSON
+    await writeFile(antigravityMcpConfigPath, '{ broken json', 'utf8');
+    expect(server.getStatus().antigravityMcpState).toBe('config_error');
+    await expect(server.syncAntigravityMcp('install')).rejects.toThrow(/不是合法 JSON/);
   });
 });

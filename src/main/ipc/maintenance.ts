@@ -13,6 +13,7 @@ import {
   MaintenanceExportJsonInputSchema,
   MaintenanceHandoffAcpInputSchema,
   MaintenanceIdSchema,
+  MaintenanceImportJsonFileInputSchema,
   MaintenanceImportJsonInputSchema,
   MaintenanceListSyncRunsInputSchema,
   MaintenanceOpenRepoFileInputSchema,
@@ -22,6 +23,7 @@ import {
   MaintenanceSetOpenApiEnabledInputSchema,
   MaintenanceSnapshotInputSchema,
   MaintenanceStandupInputSchema,
+  MaintenanceSyncAntigravityMcpInputSchema,
   MaintenanceTriggerSyncInputSchema,
   MaintenanceUpdateProjectInputSchema,
   type ActionResult,
@@ -128,8 +130,9 @@ export async function resolveRepoFileForOpen(
     return { ok: false, message: '仓库根目录不存在或无法访问' };
   }
 
+  const repoResolved = resolve(repoPath);
   const candidate = isAbsolute(cleaned) ? resolve(cleaned) : resolve(repoReal, cleaned);
-  if (!isPathInsideRoot(candidate, repoReal)) {
+  if (!isPathInsideRoot(candidate, repoReal) && !isPathInsideRoot(candidate, repoResolved)) {
     return { ok: false, message: '文件路径超出当前项目仓库范围' };
   }
 
@@ -433,14 +436,14 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
 
   handleTrustedIpc(
     IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_FILE,
-    async (_ev, rawProjectId: unknown): Promise<MaintenanceImportResult> => {
+    async (_ev, rawInput: unknown): Promise<MaintenanceImportResult> => {
       const store = getStore();
       if (!store) {
         return { ok: false, message: '维护看板存储服务尚未初始化' };
       }
-      const parsedId = MaintenanceIdSchema.safeParse(rawProjectId);
-      if (!parsedId.success) {
-        return { ok: false, message: '项目 ID 无效' };
+      const parsed = MaintenanceImportJsonFileInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return { ok: false, message: '项目 ID 或导入参数无效' };
       }
       const dialogOptions: Electron.OpenDialogOptions = {
         title: '导入维护任务清单 JSON',
@@ -472,11 +475,15 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
       } catch {
         return { ok: false, message: '读取 JSON 文件失败' };
       }
-      const result = store.importJsonItems(parsedId.data, rawJson);
-      if (result.ok) {
+      const result = store.importJsonItems(parsed.data.projectId, rawJson, {
+        dedupMode: 'dedupMode' in parsed.data ? parsed.data.dedupMode : undefined,
+        addToToday: 'addToToday' in parsed.data ? parsed.data.addToToday : undefined,
+        defaultSourceKind: ('sourceKind' in parsed.data ? parsed.data.sourceKind : undefined) ?? 'seed',
+      });
+      if (result.ok && result.added + result.updated > 0) {
         container.emitMaintenanceEvent({
           kind: 'items_changed',
-          projectId: parsedId.data,
+          projectId: parsed.data.projectId,
           updatedAt: Date.now(),
         });
       }
@@ -842,6 +849,29 @@ export function registerMaintenanceIpc(container: MainServiceContainer): void {
         return {
           ok: false,
           message: err instanceof Error ? err.message : '重置开放接口 Token 失败',
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.MAINTENANCE_SYNC_ANTIGRAVITY_MCP,
+    async (_ev, rawInput: unknown): Promise<MaintenanceOpenApiStatusResult> => {
+      const openApi = getOpenApi();
+      if (!openApi) {
+        return { ok: false, message: '本地开放接口服务尚未初始化' };
+      }
+      const parsed = MaintenanceSyncAntigravityMcpInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return { ok: false, message: 'Antigravity MCP 同步操作参数无效' };
+      }
+      try {
+        const status = await openApi.syncAntigravityMcp(parsed.data.action);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '写入 Antigravity MCP 配置失败',
         };
       }
     },

@@ -404,10 +404,36 @@ export const MaintenanceTodayPane = memo(function MaintenanceTodayPane({
             {todayStandupPreviewOpen && totalCount > 0 ? (
               <div
                 data-testid="today-standup-preview"
-                className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-2.5"
+                className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-2.5 space-y-1.5"
               >
-                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] text-sf-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-sf-muted">
                   <span>早会文案预览（{activePreset.label}）</span>
+                  <div className="flex items-center gap-0.5 rounded-md border border-[var(--sf-border)] bg-sf-elevated p-0.5" role="group" aria-label="早会预览格式切换">
+                    {STANDUP_PRESETS.map((preset) => {
+                      const shortLabel =
+                        preset.id === 'compact'
+                          ? '简明'
+                          : preset.id === 'detailed'
+                            ? '详细'
+                            : 'Markdown';
+                      const active = standupFormat === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setStandupFormat(preset.id)}
+                          className={`rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                            active
+                              ? 'bg-sf-accent font-medium text-sf-on-accent'
+                              : 'text-sf-muted hover:text-sf-text'
+                          }`}
+                        >
+                          {shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
                 <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11.5px] leading-relaxed text-sf-text/90">
                   {todayStandupPreviewText}

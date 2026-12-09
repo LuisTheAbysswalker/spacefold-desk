@@ -2339,7 +2339,8 @@ describe('Maintenance Board Backend Core', () => {
 
     const originalId = store.listItems({ projectId: project.id })[0]!.id;
 
-    // 2. Re-importing exact same fingerprint WITHOUT standupLine must preserve customized standupLine
+    // 2. Re-importing exact same fingerprint WITHOUT standupLine/priority/category/effort
+    //    must preserve customized standupLine AND existing P0/reliability/S metadata
     const reimport = store.importJsonItems(
       project.id,
       JSON.stringify([
@@ -2348,15 +2349,89 @@ describe('Maintenance Board Backend Core', () => {
           summary: '补充了监控告警建议',
           files: ['src/queue/worker.ts'],
         },
+        // Duplicate of the same existing item within the same batch must be skipped once (not updated twice)
+        {
+          title: '为队列消费增加死信重试上限',
+          summary: '重复的同批次条目',
+          files: ['src/queue/worker.ts'],
+        },
       ]),
     );
     expect(reimport.ok).toBe(true);
     if (reimport.ok) {
       expect(reimport.updated).toBe(1);
+      expect(reimport.skipped).toBe(1);
+      expect(reimport.skippedItems?.[0]?.reason).toBe('batch_duplicate');
     }
-    expect(store.getItemById(originalId)?.standupLine).toBe(
+    const afterReimport = store.getItemById(originalId);
+    expect(afterReimport?.standupLine).toBe(
       '优化消息队列重试上限，避免异常任务拖垮消费吞吐',
     );
+    expect(afterReimport?.priority).toBe('P0');
+    expect(afterReimport?.category).toBe('reliability');
+    expect(afterReimport?.effort).toBe('S');
+
+    // 2b. Re-importing exact backlog match with addToToday: true promotes it to Today
+    const promotedRes = store.importJsonItems(
+      project.id,
+      JSON.stringify([
+        {
+          title: '为队列消费增加死信重试上限',
+          files: ['src/queue/worker.ts'],
+        },
+      ]),
+      { addToToday: true },
+    );
+    expect(promotedRes.ok).toBe(true);
+    if (promotedRes.ok) {
+      expect(promotedRes.updated).toBe(1);
+    }
+    expect(store.getItemById(originalId)?.status).toBe('today');
+    expect(store.getItemById(originalId)?.todayDate).toBe(store.getTodayDate());
+    // Move back to backlog so step 3 tests semantic dedup against backlog
+    store.patchItem({ id: originalId, status: 'backlog', todayDate: null });
+
+    // 2c. Prose around ```json fence + invalid blank-title entry skipped gracefully
+    const proseWrapped = [
+      '以下是本次扫描发现的待办事项，请审阅：',
+      '```json',
+      JSON.stringify([
+        { title: '   ' },
+        {
+          title: '为配置热加载增加原子切换锁',
+          files: ['src/config/loader.ts'],
+        },
+      ]),
+      '```',
+      '如需继续排查请告知。',
+    ].join('\n');
+    const proseDryRun = store.importJsonItems(project.id, proseWrapped, { dryRun: true });
+    expect(proseDryRun.ok).toBe(true);
+    if (proseDryRun.ok) {
+      expect(proseDryRun.added).toBe(1);
+      expect(proseDryRun.skipped).toBe(1);
+      expect(proseDryRun.skippedItems?.[0]?.reason).toBe('invalid');
+    }
+
+    // 2d. dedupMode: 'off' forces insertion with suffixed fingerprint instead of deduping
+    const offRes = store.importJsonItems(
+      project.id,
+      JSON.stringify([
+        {
+          title: '为队列消费增加死信重试上限',
+          files: ['src/queue/worker.ts'],
+        },
+      ]),
+      { dedupMode: 'off' },
+    );
+    expect(offRes.ok).toBe(true);
+    if (offRes.ok) {
+      expect(offRes.added).toBe(1);
+      expect(offRes.updated).toBe(0);
+      expect(offRes.addedItems?.[0]?.id).not.toBe(originalId);
+      // Clean up forced duplicate before step 3
+      store.deleteItem(offRes.addedItems![0]!.id);
+    }
 
     // 3. Semantic duplicate + batch duplicate + dryRun preview
     const dryRunRes = store.importJsonItems(
@@ -2392,11 +2467,12 @@ describe('Maintenance Board Backend Core', () => {
     // Dry run must not write anything
     expect(store.listItems({ projectId: project.id })).toHaveLength(1);
 
-    // 4. Batch patch items atomically
+    // 4. Batch patch items atomically + reopening stale yesterday done item directly to today updates todayDate
     const secondItem = store.createItem({
       projectId: project.id,
       title: '第二条疑似已解决任务',
-      status: 'backlog',
+      status: 'today',
+      todayDate: '2026-01-01',
     });
     const batch = store.batchPatchItems([originalId, secondItem.id], {
       status: 'done',
@@ -2405,6 +2481,11 @@ describe('Maintenance Board Backend Core', () => {
     expect(batch.updatedCount).toBe(2);
     expect(store.getItemById(originalId)?.status).toBe('done');
     expect(store.getItemById(secondItem.id)?.status).toBe('done');
+
+    const reopenedToday = store.patchItem({ id: secondItem.id, status: 'today' });
+    expect(reopenedToday?.status).toBe('today');
+    expect(reopenedToday?.todayDate).toBe(store.getTodayDate());
+    store.patchItem({ id: secondItem.id, status: 'done' });
 
     // 5. Privacy-safe JSON export excludes local repoPath
     const exported = store.exportProjectItemsJson(project.id, true);

@@ -118,6 +118,14 @@ export const MaintenanceImportSkippedItemSchema = z.object({
 });
 export type MaintenanceImportSkippedItem = z.infer<typeof MaintenanceImportSkippedItemSchema>;
 
+export const MaintenanceAntigravityMcpStateSchema = z.enum([
+  'installed',
+  'outdated',
+  'not_installed',
+  'config_error',
+]);
+export type MaintenanceAntigravityMcpState = z.infer<typeof MaintenanceAntigravityMcpStateSchema>;
+
 export const MaintenanceOpenApiStatusSchema = z.object({
   enabled: z.boolean(),
   running: z.boolean(),
@@ -129,6 +137,10 @@ export const MaintenanceOpenApiStatusSchema = z.object({
   tokenMasked: z.string().nullable(),
   discoveryFilePath: z.string(),
   mcpBridgeScriptPath: z.string().nullable(),
+  nodeExecutablePath: z.string().optional(),
+  antigravityMcpConfigPath: z.string().nullable().optional(),
+  antigravityMcpState: MaintenanceAntigravityMcpStateSchema.optional(),
+  antigravityMcpError: z.string().nullable().optional(),
   error: z.string().nullable(),
 });
 export type MaintenanceOpenApiStatus = z.infer<typeof MaintenanceOpenApiStatusSchema>;
@@ -656,6 +668,24 @@ export const MaintenanceStandupInputSchema = z.object({
 });
 export type MaintenanceStandupInput = z.input<typeof MaintenanceStandupInputSchema>;
 
+export const MaintenanceImportJsonFileInputSchema = z.union([
+  MaintenanceIdSchema.transform((projectId) => ({ projectId })),
+  z.object({
+    projectId: MaintenanceIdSchema,
+    dedupMode: MaintenanceImportDedupModeSchema.optional(),
+    addToToday: z.boolean().optional(),
+    sourceKind: MaintenanceSourceKindSchema.optional(),
+  }),
+]);
+export type MaintenanceImportJsonFileInput =
+  | string
+  | {
+      readonly projectId: string;
+      readonly dedupMode?: MaintenanceImportDedupMode;
+      readonly addToToday?: boolean;
+      readonly sourceKind?: MaintenanceSourceKind;
+    };
+
 export const MaintenanceImportJsonInputSchema = z.object({
   projectId: MaintenanceIdSchema,
   rawJson: z.string().min(2, 'JSON 内容不能为空').max(5 * 1024 * 1024, 'JSON 内容超过 5 MB 上限'),
@@ -683,6 +713,13 @@ export const MaintenanceSetOpenApiEnabledInputSchema = z.object({
 });
 export type MaintenanceSetOpenApiEnabledInput = z.input<
   typeof MaintenanceSetOpenApiEnabledInputSchema
+>;
+
+export const MaintenanceSyncAntigravityMcpInputSchema = z.object({
+  action: z.enum(['install', 'uninstall']),
+});
+export type MaintenanceSyncAntigravityMcpInput = z.input<
+  typeof MaintenanceSyncAntigravityMcpInputSchema
 >;
 
 export const MaintenanceTriggerSyncInputSchema = z.object({
@@ -852,7 +889,7 @@ export interface SpacefoldDeskMaintenanceApi {
   updateProject: (input: MaintenanceUpdateProjectInput) => Promise<MaintenanceProjectResult>;
   deleteProject: (projectId: string) => Promise<ActionResult>;
   pickRepoDir: () => Promise<MaintenancePickRepoResult>;
-  importJsonFile: (projectId: string) => Promise<MaintenanceImportResult>;
+  importJsonFile: (input: MaintenanceImportJsonFileInput) => Promise<MaintenanceImportResult>;
   importJsonText: (input: MaintenanceImportJsonInput) => Promise<MaintenanceImportResult>;
   exportJson: (input: MaintenanceExportJsonInput) => Promise<MaintenanceExportJsonResult>;
   createItem: (input: MaintenanceCreateItemInput) => Promise<MaintenanceItemResult>;
@@ -873,6 +910,9 @@ export interface SpacefoldDeskMaintenanceApi {
     input: MaintenanceSetOpenApiEnabledInput,
   ) => Promise<MaintenanceOpenApiStatusResult>;
   rotateOpenApiToken: () => Promise<MaintenanceOpenApiStatusResult>;
+  syncAntigravityMcp: (
+    input: MaintenanceSyncAntigravityMcpInput,
+  ) => Promise<MaintenanceOpenApiStatusResult>;
   getLinearKeyStatus: () => Promise<MaintenanceLinearKeyStatusResult>;
   setLinearKey: (input: MaintenanceSetLinearKeyInput) => Promise<MaintenanceLinearKeyStatusResult>;
   getLinearAuthStatus: () => Promise<MaintenanceLinearAuthResult>;

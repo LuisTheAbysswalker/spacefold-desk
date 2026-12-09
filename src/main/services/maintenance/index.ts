@@ -14,10 +14,12 @@ export {
 } from './store';
 export {
   MaintenanceOpenApiServer,
+  defaultAntigravityMcpConfigPath,
   defaultOpenApiDiscoveryPath,
   isAllowedOpenApiHostHeader,
   maskOpenApiToken,
   resolveMaintenanceMcpBridgeScriptPath,
+  resolveNodeExecutablePath,
   type MaintenanceOpenApiServerOptions,
   type MaintenanceOpenApiSyncTriggerLike,
 } from './open-api-server';
