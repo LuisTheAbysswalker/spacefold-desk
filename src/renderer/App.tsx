@@ -1768,6 +1768,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     tailscaleState={engines.tailscaleState}
                     daemonInfo={engines.daemonInfo}
                     rustDeskStatus={engines.rustDeskStatus}
+                    rustDeskAccessConfig={engines.rustDeskAccessConfig}
                     slackListenerState={slackListenerState}
                     slackDoctorState={slackDoctor.state}
                     slackDoctorCheckedAt={slackDoctor.checkedAt}
@@ -1775,6 +1776,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     onChangeSection={setSettingsSection}
                     busyDaemonAction={engines.busyDaemonAction}
                     busyRustDeskAction={engines.busyRustDeskAction}
+                    busyRustDeskAccessConfig={engines.busyRustDeskAccessConfig}
                     onChangeTheme={handleChangeTheme}
                     onChangeSshFontSize={handleChangeSshFontSize}
                     onRefreshAll={handleRefreshSettingsAll}
@@ -1785,6 +1787,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     onInstallEmbeddedRustDeskHost={engines.handleInstallEmbeddedRustDeskHost}
                     onRestartRustDeskHost={engines.handleRestartRustDeskHost}
                     onUninstallEmbeddedRustDeskHost={engines.handleUninstallEmbeddedRustDeskHost}
+                    onUpdateRustDeskAccessConfig={engines.handleUpdateRustDeskAccessConfig}
                     onOpenMacPrivacySettings={engines.handleOpenMacPrivacySettings}
                     onRevealRustDeskHostInFinder={engines.handleRevealRustDeskHostInFinder}
                     onRunSlackDoctor={handleRunSlackDoctor}

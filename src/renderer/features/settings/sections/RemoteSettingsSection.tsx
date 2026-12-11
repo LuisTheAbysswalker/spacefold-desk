@@ -1,8 +1,11 @@
-import type { ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import type {
   MacPrivacyPane,
+  RustDeskAccessConfig,
   RustDeskStatus,
   TailscaleState,
+  UpdateRustDeskAccessConfigInput,
+  UpdateRustDeskAccessConfigResult,
 } from '../../../../shared/types';
 import {
   CosmicIcon,
@@ -12,15 +15,50 @@ import {
 } from '../../../components/ui';
 import { formatRustDeskEngineLabel } from '../../../lib/bridge';
 
+const TAILNET_IPV4_CIDR = '100.64.0.0/10';
+
+function isValidWhitelistToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return false;
+  if (!/^[0-9a-fA-F.:/]+$/.test(trimmed)) return false;
+  const slashIdx = trimmed.indexOf('/');
+  const addr = slashIdx === -1 ? trimmed : trimmed.slice(0, slashIdx);
+  const prefixRaw = slashIdx === -1 ? null : trimmed.slice(slashIdx + 1);
+  if (slashIdx !== -1 && trimmed.indexOf('/', slashIdx + 1) !== -1) return false;
+
+  const isV4 =
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(addr) && addr.split('.').every((p) => Number(p) <= 255);
+  const isV6 = addr.includes(':') && /^[0-9a-fA-F:]+$/.test(addr);
+  if (!isV4 && !isV6) return false;
+  if (prefixRaw === null) return true;
+  if (!/^\d{1,3}$/.test(prefixRaw)) return false;
+  const prefix = Number(prefixRaw);
+  return isV4 ? prefix >= 0 && prefix <= 32 : prefix >= 0 && prefix <= 128;
+}
+
+function isTailnetIpv4Literal(ip: string): boolean {
+  const match = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+  if (!match) return false;
+  const b = Number(match[1]);
+  const c = Number(match[2]);
+  const d = Number(match[3]);
+  return b >= 64 && b <= 127 && c <= 255 && d <= 255;
+}
+
 export interface RemoteSettingsSectionProps {
   readonly rustDeskStatus: RustDeskStatus | null;
+  readonly rustDeskAccessConfig?: RustDeskAccessConfig | null;
   readonly tailscaleState: TailscaleState | { readonly status: 'loading' };
   readonly refreshing: boolean;
   readonly busyRustDeskAction: boolean;
+  readonly busyRustDeskAccessConfig?: boolean;
   readonly onRefresh: () => Promise<void>;
   readonly onInstallEmbeddedRustDeskHost: () => Promise<void>;
   readonly onRestartRustDeskHost: () => Promise<void>;
   readonly onRequestUninstallEmbeddedRustDeskHost: () => void;
+  readonly onUpdateRustDeskAccessConfig?: (
+    input: UpdateRustDeskAccessConfigInput,
+  ) => Promise<UpdateRustDeskAccessConfigResult>;
   readonly onOpenMacPrivacySettings: (pane: MacPrivacyPane) => Promise<void>;
   readonly onRevealRustDeskHostInFinder?: () => Promise<void>;
 }
@@ -117,16 +155,128 @@ function renderPermissionCell(
 
 export function RemoteSettingsSection({
   rustDeskStatus,
+  rustDeskAccessConfig,
   tailscaleState,
   refreshing,
   busyRustDeskAction,
+  busyRustDeskAccessConfig = false,
   onRefresh,
   onInstallEmbeddedRustDeskHost,
   onRestartRustDeskHost,
   onRequestUninstallEmbeddedRustDeskHost,
+  onUpdateRustDeskAccessConfig,
   onOpenMacPrivacySettings,
   onRevealRustDeskHostInFinder,
 }: RemoteSettingsSectionProps): ReactElement {
+  const [directServerDraft, setDirectServerDraft] = useState<boolean>(
+    rustDeskAccessConfig?.directServerEnabled ?? false,
+  );
+  const [whitelistDraft, setWhitelistDraft] = useState<string[]>(
+    rustDeskAccessConfig?.ipWhitelist ?? [],
+  );
+  const [newEntryInput, setNewEntryInput] = useState<string>('');
+  const [inputError, setInputError] = useState<string | null>(null);
+
+  const savedDirectServer = rustDeskAccessConfig?.directServerEnabled ?? false;
+  const savedWhitelistKey = (rustDeskAccessConfig?.ipWhitelist ?? []).join(',');
+
+  useEffect(() => {
+    if (!rustDeskAccessConfig) return;
+    setDirectServerDraft(rustDeskAccessConfig.directServerEnabled);
+    setWhitelistDraft([...rustDeskAccessConfig.ipWhitelist]);
+    setInputError(null);
+  }, [rustDeskAccessConfig, savedDirectServer, savedWhitelistKey]);
+
+  const tailnetPeers = useMemo(
+    () => (tailscaleState.status === 'ready' ? tailscaleState.peers : []),
+    [tailscaleState],
+  );
+
+  const peerLabelByIp = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const peer of tailnetPeers) {
+      if (peer.ip) {
+        map.set(peer.ip, peer.hostName);
+      }
+    }
+    return map;
+  }, [tailnetPeers]);
+
+  const hasTailnetCidr = whitelistDraft.includes(TAILNET_IPV4_CIDR);
+  const accessDirty = Boolean(
+    rustDeskAccessConfig &&
+      (directServerDraft !== rustDeskAccessConfig.directServerEnabled ||
+        whitelistDraft.join(',') !== rustDeskAccessConfig.ipWhitelist.join(',')),
+  );
+
+  const addWhitelistEntries = useCallback((rawText: string): void => {
+    const tokens = rawText
+      .split(/[\s,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (tokens.length === 0) return;
+
+    const invalid = tokens.find((token) => !isValidWhitelistToken(token));
+    if (invalid) {
+      setInputError(`格式无效：${invalid}（请输入合法 IPv4 / IPv6 或 CIDR，如 100.64.0.0/10）`);
+      return;
+    }
+
+    setInputError(null);
+    setWhitelistDraft((prev) => {
+      const next = [...prev];
+      for (const token of tokens) {
+        if (!next.includes(token)) {
+          next.push(token);
+        }
+      }
+      return next;
+    });
+    setNewEntryInput('');
+  }, []);
+
+  const removeWhitelistEntry = useCallback((target: string): void => {
+    setInputError(null);
+    setWhitelistDraft((prev) => prev.filter((item) => item !== target));
+  }, []);
+
+  const handleResetAccessDraft = useCallback((): void => {
+    if (!rustDeskAccessConfig) return;
+    setDirectServerDraft(rustDeskAccessConfig.directServerEnabled);
+    setWhitelistDraft([...rustDeskAccessConfig.ipWhitelist]);
+    setNewEntryInput('');
+    setInputError(null);
+  }, [rustDeskAccessConfig]);
+
+  const handleSaveAccessConfig = useCallback(async (): Promise<void> => {
+    if (!onUpdateRustDeskAccessConfig) return;
+    const finalWhitelist = [...whitelistDraft];
+    const pendingText = newEntryInput.trim();
+    if (pendingText.length > 0) {
+      const tokens = pendingText
+        .split(/[\s,;]+/)
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      const invalid = tokens.find((token) => !isValidWhitelistToken(token));
+      if (invalid) {
+        setInputError(`格式无效：${invalid}（请输入合法 IPv4 / IPv6 或 CIDR，如 100.64.0.0/10）`);
+        return;
+      }
+      for (const token of tokens) {
+        if (!finalWhitelist.includes(token)) {
+          finalWhitelist.push(token);
+        }
+      }
+      setWhitelistDraft(finalWhitelist);
+      setNewEntryInput('');
+    }
+    setInputError(null);
+    await onUpdateRustDeskAccessConfig({
+      directServerEnabled: directServerDraft,
+      ipWhitelist: finalWhitelist,
+    });
+  }, [directServerDraft, newEntryInput, onUpdateRustDeskAccessConfig, whitelistDraft]);
+
   const rdEmbeddedRunning =
     rustDeskStatus?.engine === 'embedded-host' && Boolean(rustDeskStatus.port21118Listening);
   const rdEmbeddedInstalled = Boolean(rustDeskStatus?.embeddedDaemonInstalled);
@@ -259,6 +409,236 @@ export function RemoteSettingsSection({
             ) : null}
           </div>
         </GlassCard>
+
+        {/* Direct IP access & IP whitelist management (RustDesk2.toml) */}
+        {rustDeskAccessConfig && onUpdateRustDeskAccessConfig ? (
+          <GlassCard variant="recessed" padding="sm">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-medium text-sf-text">直连访问与 IP 白名单</p>
+                  <StatusPill
+                    tone={whitelistDraft.length > 0 ? 'emerald' : 'neutral'}
+                    indicator="dot"
+                    size="sm"
+                  >
+                    {whitelistDraft.length > 0
+                      ? `白名单已启用（${whitelistDraft.length} 项）`
+                      : '未限制来源 IP'}
+                  </StatusPill>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-sf-text">
+                  <input
+                    type="checkbox"
+                    aria-label="开启 21118 直连 IP 访问"
+                    checked={directServerDraft}
+                    disabled={busyRustDeskAccessConfig}
+                    onChange={(e) => setDirectServerDraft(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-current"
+                  />
+                  <span>开启直连 IP 访问（:21118）</span>
+                </label>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-sf-muted">
+                控制哪些设备 IP 或网段允许通过 <code className="font-mono text-sf-text">:21118</code>{' '}
+                直连本机远控核心。若手机更换包名或重登导致 Tailnet IP 变动，可在此一键放行新节点，或直接放行整个{' '}
+                <code className="font-mono text-sf-text">{TAILNET_IPV4_CIDR}</code> 私有网段。
+              </p>
+
+              {/* Quick allow Tailnet CIDR & discovered Tailscale peers */}
+              <div className="space-y-1.5">
+                <p className="text-[10.5px] font-medium text-sf-muted">快捷放行 Tailnet</p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busyRustDeskAccessConfig || hasTailnetCidr}
+                    onClick={() => addWhitelistEntries(TAILNET_IPV4_CIDR)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                      hasTailnetCidr
+                        ? 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald'
+                        : 'border-[var(--sf-border)] bg-sf-elevated text-sf-text hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft'
+                    }`}
+                  >
+                    <span>
+                      {hasTailnetCidr
+                        ? `✓ 已放行整个 Tailnet (${TAILNET_IPV4_CIDR})`
+                        : `+ 放行整个 Tailnet (${TAILNET_IPV4_CIDR})`}
+                    </span>
+                  </button>
+
+                  {tailnetPeers.map((peer) => {
+                    if (!peer.ip) return null;
+                    const exactIncluded = whitelistDraft.includes(peer.ip);
+                    const coveredByCidr = hasTailnetCidr && isTailnetIpv4Literal(peer.ip);
+                    const covered = exactIncluded || coveredByCidr;
+                    return (
+                      <button
+                        key={peer.id}
+                        type="button"
+                        disabled={busyRustDeskAccessConfig || exactIncluded}
+                        onClick={() => addWhitelistEntries(peer.ip)}
+                        title={
+                          exactIncluded
+                            ? '该节点 IP 已在白名单中'
+                            : coveredByCidr
+                              ? '已由 100.64.0.0/10 覆盖，也可点击单独加入'
+                              : `将 ${peer.hostName} (${peer.ip}) 加入白名单`
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                          covered
+                            ? 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald'
+                            : 'border-[var(--sf-border)] bg-sf-elevated text-sf-text hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            peer.online ? 'bg-sf-emerald' : 'bg-sf-muted/50'
+                          }`}
+                        />
+                        <span>
+                          {exactIncluded ? '✓ ' : '+ '}
+                          {peer.hostName}
+                        </span>
+                        <span className="font-mono text-[10.5px] opacity-85">{peer.ip}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Manual IP / CIDR input */}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="添加远控白名单 IP 或 CIDR"
+                  value={newEntryInput}
+                  disabled={busyRustDeskAccessConfig}
+                  onChange={(e) => {
+                    setNewEntryInput(e.target.value);
+                    if (inputError) setInputError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      addWhitelistEntries(newEntryInput);
+                    }
+                  }}
+                  placeholder="手动输入 IPv4 / IPv6 或 CIDR（如 100.64.0.10，支持逗号分隔）"
+                  className="sf-input h-8 min-w-[220px] flex-1 rounded-lg px-2.5 font-mono text-xs placeholder:font-sans"
+                />
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="plus"
+                  disabled={busyRustDeskAccessConfig || newEntryInput.trim().length === 0}
+                  onClick={() => addWhitelistEntries(newEntryInput)}
+                >
+                  添加到白名单
+                </SpacefoldButton>
+              </div>
+
+              {inputError ? (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-2.5 py-1.5 text-[11px] text-sf-crimson"
+                >
+                  {inputError}
+                </p>
+              ) : null}
+
+              {/* Configured whitelist entries */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-medium text-sf-muted">
+                    当前允许列表（留空则不限制来源 IP）
+                  </span>
+                  {whitelistDraft.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={busyRustDeskAccessConfig}
+                      onClick={() => {
+                        setInputError(null);
+                        setWhitelistDraft([]);
+                      }}
+                      className="text-[11px] text-sf-muted transition-colors hover:text-sf-text"
+                    >
+                      清空列表
+                    </button>
+                  ) : null}
+                </div>
+
+                {whitelistDraft.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-[var(--sf-border)] bg-sf-surface px-3 py-2 text-[11px] text-sf-muted">
+                    当前未配置 IP 白名单，任意可访问 :21118 端口的来源 IP 均可发起连接（仍需远控密码或确认）。
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {whitelistDraft.map((entry) => {
+                      const peerName = peerLabelByIp.get(entry);
+                      const hint =
+                        entry === TAILNET_IPV4_CIDR
+                          ? 'Tailnet 全网段'
+                          : peerName
+                            ? peerName
+                            : null;
+                      return (
+                        <span
+                          key={entry}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--sf-border)] bg-sf-elevated py-0.5 pl-2 pr-1 text-[11px] text-sf-text"
+                        >
+                          <code className="font-mono">{entry}</code>
+                          {hint ? (
+                            <span className="text-[10px] text-sf-muted">· {hint}</span>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={busyRustDeskAccessConfig}
+                            aria-label={`移除白名单 ${entry}`}
+                            onClick={() => removeWhitelistEntry(entry)}
+                            className="rounded p-0.5 text-sf-muted transition-colors hover:bg-sf-recessed hover:text-sf-text"
+                          >
+                            <CosmicIcon glyph="closeX" size={11} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Footer: config path + save/reload */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] pt-2.5">
+                <span className="min-w-0 truncate font-mono text-[10.5px] text-sf-muted">
+                  配置文件：{rustDeskAccessConfig.configPath}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {accessDirty ? (
+                    <SpacefoldButton
+                      variant="ghost"
+                      size="xs"
+                      disabled={busyRustDeskAccessConfig}
+                      onClick={handleResetAccessDraft}
+                    >
+                      还原
+                    </SpacefoldButton>
+                  ) : null}
+                  <SpacefoldButton
+                    variant="primary"
+                    size="xs"
+                    icon="checkMark"
+                    loading={busyRustDeskAccessConfig}
+                    disabled={!accessDirty && newEntryInput.trim().length === 0}
+                    onClick={() => void handleSaveAccessConfig()}
+                  >
+                    保存并立即生效
+                  </SpacefoldButton>
+                </div>
+              </div>
+            </div>
+          </GlassCard>
+        ) : null}
 
         {rustDeskStatus ? (
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-sf-muted">

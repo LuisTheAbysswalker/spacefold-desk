@@ -904,6 +904,61 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     await waitFor(() => expect(onOpenPrivacy).toHaveBeenCalledWith('accessibility'));
   });
 
+  it('manages RustDesk direct-server toggle and IP whitelist with Tailnet quick-allow, validation, and live reload save', async () => {
+    const onUpdateAccess = vi.fn(async (input) => ({
+      ok: true as const,
+      config: {
+        directServerEnabled: input.directServerEnabled ?? true,
+        ipWhitelist: input.ipWhitelist ?? [],
+        configPath: '/Users/demo/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml',
+        fileExists: true,
+      },
+      reloaded: true,
+    }));
+
+    render(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'remote',
+          rustDeskStatus: SAMPLE_RUSTDESK_EMBEDDED,
+          rustDeskAccessConfig: {
+            directServerEnabled: true,
+            ipWhitelist: ['100.64.0.50'],
+            configPath: '/Users/demo/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml',
+            fileExists: true,
+          },
+          onUpdateRustDeskAccessConfig: onUpdateAccess,
+        })}
+      />,
+    );
+
+    expect(screen.getByText('直连访问与 IP 白名单')).toBeInTheDocument();
+    expect(screen.getByText('100.64.0.50')).toBeInTheDocument();
+
+    // Rejects invalid manual input with inline alert
+    const input = screen.getByLabelText('添加远控白名单 IP 或 CIDR');
+    fireEvent.change(input, { target: { value: 'invalid-host' } });
+    fireEvent.click(screen.getByRole('button', { name: '添加到白名单' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('格式无效：invalid-host');
+
+    // Adds valid IP manually and clicks Tailnet CIDR quick-allow
+    fireEvent.change(input, { target: { value: '100.64.0.88' } });
+    fireEvent.click(screen.getByRole('button', { name: '添加到白名单' }));
+    fireEvent.click(screen.getByRole('button', { name: /\+ 放行整个 Tailnet/ }));
+
+    // Removes old stale IP
+    fireEvent.click(screen.getByRole('button', { name: '移除白名单 100.64.0.50' }));
+
+    // Saves & reloads
+    fireEvent.click(screen.getByRole('button', { name: '保存并立即生效' }));
+    await waitFor(() =>
+      expect(onUpdateAccess).toHaveBeenCalledWith({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.88', '100.64.0.0/10'],
+      }),
+    );
+  });
+
   it('allows viewing default ~/.config/slack-mcp/.env, saving custom path, picking a file, and resetting to default', async () => {
     const onSaveSlackEnvPath = vi.fn(async () => undefined);
     const onPickSlackEnvFile = vi.fn(async () => ({

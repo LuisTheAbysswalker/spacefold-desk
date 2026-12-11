@@ -3,12 +3,16 @@ import { z } from 'zod';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
   MacPrivacyPaneSchema,
+  UpdateRustDeskAccessConfigInputSchema,
   type ActionResult,
+  type RustDeskAccessConfig,
   type RustDeskLaunchResult,
   type RustDeskStatus,
+  type UpdateRustDeskAccessConfigResult,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
 import { validateExternalUrl } from '../services/net-validation';
+import { defaultRustDeskConfigPath } from '../services/rustdesk';
 import { handleTrustedIpc } from './origin-guard';
 
 const NonEmptyStringSchema = z.string().trim().min(1).max(256);
@@ -34,6 +38,38 @@ export function registerRustDeskIpc(container: MainServiceContainer): void {
     }
     return container.rustDeskService.getStatus();
   });
+
+  handleTrustedIpc(
+    IPC_CHANNELS.RUSTDESK_GET_ACCESS_CONFIG,
+    async (): Promise<RustDeskAccessConfig> => {
+      if (!container.rustDeskService) {
+        return {
+          directServerEnabled: false,
+          ipWhitelist: [],
+          configPath: defaultRustDeskConfigPath(),
+          fileExists: false,
+        };
+      }
+      return container.rustDeskService.getAccessConfig();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.RUSTDESK_UPDATE_ACCESS_CONFIG,
+    async (_ev, rawInput: unknown): Promise<UpdateRustDeskAccessConfigResult> => {
+      const parsed = UpdateRustDeskAccessConfigInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? '远控访问配置参数无效',
+        };
+      }
+      if (!container.rustDeskService) {
+        return { ok: false, message: 'RustDesk 服务未初始化' };
+      }
+      return container.rustDeskService.updateAccessConfig(parsed.data);
+    },
+  );
 
   handleTrustedIpc(
     IPC_CHANNELS.RUSTDESK_LAUNCH,

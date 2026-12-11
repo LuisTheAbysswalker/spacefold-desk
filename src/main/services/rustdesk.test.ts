@@ -1,6 +1,8 @@
 import { existsSync, statSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type AddressInfo } from 'node:net';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildInstallHostShellScript,
@@ -15,8 +17,12 @@ import {
   LEGACY_SERVER_LABEL,
   LEGACY_SERVICE_LABEL,
   MAC_PRIVACY_PANE_URLS,
+  normalizeRustDeskWhitelistEntry,
+  parseRustDesk2TomlAccessConfig,
   probeTcpPort,
   RustDeskService,
+  TAILNET_IPV4_CIDR,
+  updateRustDesk2TomlOptions,
 } from './rustdesk';
 
 const EMBEDDED_EXE = `${EMBEDDED_HOST_APP}/Contents/MacOS/RustDesk`;
@@ -501,5 +507,145 @@ describe('RustDeskService outbound launch & macOS privacy settings', () => {
     expect(chmodParentIdx).toBeGreaterThan(chownParentIdx);
     expect(chownAppIdx).toBeGreaterThan(dittoIdx);
     expect(chmodAppIdx).toBeGreaterThan(chownAppIdx);
+  });
+});
+
+describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)', () => {
+  it('strictly validates IPv4, IPv6, and CIDR whitelist entries while rejecting invalid syntax', () => {
+    expect(normalizeRustDeskWhitelistEntry(' 100.64.0.10 ')).toBe('100.64.0.10');
+    expect(normalizeRustDeskWhitelistEntry('100.64.0.0/10')).toBe('100.64.0.0/10');
+    expect(normalizeRustDeskWhitelistEntry('fd7a:115c:a1e0::1')).toBe('fd7a:115c:a1e0::1');
+    expect(normalizeRustDeskWhitelistEntry('fd7a:115c:a1e0::/48')).toBe('fd7a:115c:a1e0::/48');
+
+    expect(normalizeRustDeskWhitelistEntry('')).toBeNull();
+    expect(normalizeRustDeskWhitelistEntry('100.64.0.0/33')).toBeNull();
+    expect(normalizeRustDeskWhitelistEntry('fd7a::/129')).toBeNull();
+    expect(normalizeRustDeskWhitelistEntry("100.64.0.1'")).toBeNull();
+    expect(normalizeRustDeskWhitelistEntry('example.com')).toBeNull();
+    expect(normalizeRustDeskWhitelistEntry('100.64.0.1\n100.64.0.2')).toBeNull();
+  });
+
+  it('parses and losslessly updates RustDesk2.toml [options] without touching other sections or keys', () => {
+    const initial = [
+      "rendezvous_server = 'rs.example.com:21116'",
+      'nat_type = 2',
+      "unlock_pin = ''",
+      '',
+      '[options]',
+      "av1-test = 'Y'",
+      "local-ip-addr = '192.168.1.50'",
+      "whitelist = '100.64.0.10, 100.64.0.11'",
+      "direct-server = 'Y'",
+      '',
+      '[other]',
+      "keep = 'untouched'",
+      '',
+    ].join('\n');
+
+    expect(parseRustDesk2TomlAccessConfig(initial)).toEqual({
+      directServerEnabled: true,
+      ipWhitelist: ['100.64.0.10', '100.64.0.11'],
+    });
+
+    const updated = updateRustDesk2TomlOptions(initial, {
+      directServerEnabled: true,
+      ipWhitelist: ['100.64.0.10', TAILNET_IPV4_CIDR],
+    });
+    expect(updated).toContain("rendezvous_server = 'rs.example.com:21116'");
+    expect(updated).toContain("av1-test = 'Y'");
+    expect(updated).toContain("local-ip-addr = '192.168.1.50'");
+    expect(updated).toContain("whitelist = '100.64.0.10,100.64.0.0/10'");
+    expect(updated).toContain("direct-server = 'Y'");
+    expect(updated).toContain("[other]\nkeep = 'untouched'");
+
+    // Clearing whitelist & disabling direct-server removes those two keys cleanly
+    const cleared = updateRustDesk2TomlOptions(updated, {
+      directServerEnabled: false,
+      ipWhitelist: [],
+    });
+    expect(cleared).not.toContain('whitelist =');
+    expect(cleared).not.toContain('direct-server =');
+    expect(cleared).toContain("av1-test = 'Y'");
+    expect(parseRustDesk2TomlAccessConfig(cleared)).toEqual({
+      directServerEnabled: false,
+      ipWhitelist: [],
+    });
+
+    // Appends [options] section when missing
+    const created = updateRustDesk2TomlOptions("nat_type = 2\n", {
+      directServerEnabled: true,
+      ipWhitelist: [TAILNET_IPV4_CIDR],
+    });
+    expect(created).toContain('[options]');
+    expect(parseRustDesk2TomlAccessConfig(created)).toEqual({
+      directServerEnabled: true,
+      ipWhitelist: [TAILNET_IPV4_CIDR],
+    });
+  });
+
+  it('reads/writes real RustDesk2.toml atomically, reloads user LaunchAgent without sudo, and fails closed on invalid IP', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-rd-access-'));
+    try {
+      const cfgPath = join(dir, 'RustDesk2.toml');
+      await writeFile(
+        cfgPath,
+        "nat_type = 2\n\n[options]\nav1-test = 'Y'\nwhitelist = '100.64.0.2'\ndirect-server = 'Y'\n",
+        { encoding: 'utf8', mode: 0o600 },
+      );
+
+      const runCommand = vi.fn(async () => ({ stdout: '', stderr: '' }));
+      const service = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        getUid: () => 501,
+        fileExists: async (p) =>
+          p === EMBEDDED_EXE ||
+          p === EMBEDDED_SERVICE_PLIST_PATH ||
+          p === EMBEDDED_SERVER_PLIST_PATH,
+        checkServiceRunning: async () => true,
+        probePort21118: async () => true,
+        runCommand,
+        sleep: async () => undefined,
+      });
+
+      const initial = await service.getAccessConfig();
+      expect(initial).toEqual({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.2'],
+        configPath: cfgPath,
+        fileExists: true,
+      });
+
+      // Fail closed on invalid IP/CIDR — never touches file or reloads
+      const bad = await service.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.2', 'not-an-ip'],
+      });
+      expect(bad.ok).toBe(false);
+      expect(runCommand).not.toHaveBeenCalled();
+
+      // Valid save updates RustDesk2.toml atomically & triggers user-space launchctl kickstart
+      const saved = await service.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.2', '100.64.0.99', '100.64.0.2'],
+      });
+      expect(saved.ok).toBe(true);
+      if (saved.ok) {
+        expect(saved.reloaded).toBe(true);
+        expect(saved.config.ipWhitelist).toEqual(['100.64.0.2', '100.64.0.99']);
+      }
+      expect(runCommand).toHaveBeenCalledWith(
+        '/bin/launchctl',
+        ['kickstart', '-k', `gui/501/${EMBEDDED_SERVER_LABEL}`],
+        10_000,
+      );
+
+      const onDisk = await readFile(cfgPath, 'utf8');
+      expect(onDisk).toContain("av1-test = 'Y'");
+      expect(onDisk).toContain("whitelist = '100.64.0.2,100.64.0.99'");
+      expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

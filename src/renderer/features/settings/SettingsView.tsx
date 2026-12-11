@@ -13,6 +13,7 @@ import type {
   MobileCompanionStatus,
   MobilePairingResult,
   PickSlackEnvFileResult,
+  RustDeskAccessConfig,
   RustDeskStatus,
   SlackAgyConfigInput,
   SlackDoctorResult,
@@ -21,6 +22,8 @@ import type {
   TailscaleDaemonInfo,
   TailscaleState,
   ThemeMode,
+  UpdateRustDeskAccessConfigInput,
+  UpdateRustDeskAccessConfigResult,
 } from '../../../shared/types';
 import {
   CosmicIcon,
@@ -42,6 +45,7 @@ export interface SettingsViewProps {
   readonly tailscaleState: TailscaleState | { readonly status: 'loading' };
   readonly daemonInfo: TailscaleDaemonInfo | null;
   readonly rustDeskStatus: RustDeskStatus | null;
+  readonly rustDeskAccessConfig?: RustDeskAccessConfig | null;
   readonly slackListenerState: SlackListenerState;
   readonly slackDoctorState?: AsyncState<SlackDoctorResult> | { readonly status: 'idle' };
   readonly slackDoctorCheckedAt?: number | null;
@@ -49,6 +53,7 @@ export interface SettingsViewProps {
   readonly onChangeSection?: (section: SettingsSection) => void;
   readonly busyDaemonAction: boolean;
   readonly busyRustDeskAction: boolean;
+  readonly busyRustDeskAccessConfig?: boolean;
   readonly onChangeTheme: (theme: ThemeMode) => Promise<void>;
   readonly onChangeSshFontSize?: (size: number) => Promise<void>;
   readonly onRefreshAll: () => Promise<void>;
@@ -59,6 +64,9 @@ export interface SettingsViewProps {
   readonly onInstallEmbeddedRustDeskHost: () => Promise<void>;
   readonly onRestartRustDeskHost: () => Promise<void>;
   readonly onUninstallEmbeddedRustDeskHost: () => Promise<void>;
+  readonly onUpdateRustDeskAccessConfig?: (
+    input: UpdateRustDeskAccessConfigInput,
+  ) => Promise<UpdateRustDeskAccessConfigResult>;
   readonly onOpenMacPrivacySettings: (pane: MacPrivacyPane) => Promise<void>;
   readonly onRevealRustDeskHostInFinder?: () => Promise<void>;
   readonly onRunSlackDoctor: () => Promise<SlackDoctorResult>;
@@ -227,13 +235,16 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
         return (
           <RemoteSettingsSection
             rustDeskStatus={props.rustDeskStatus}
+            rustDeskAccessConfig={props.rustDeskAccessConfig}
             tailscaleState={props.tailscaleState}
             refreshing={refreshing}
             busyRustDeskAction={props.busyRustDeskAction}
+            busyRustDeskAccessConfig={props.busyRustDeskAccessConfig}
             onRefresh={handleRefresh}
             onInstallEmbeddedRustDeskHost={props.onInstallEmbeddedRustDeskHost}
             onRestartRustDeskHost={props.onRestartRustDeskHost}
             onRequestUninstallEmbeddedRustDeskHost={() => setConfirmUninstallRdOpen(true)}
+            onUpdateRustDeskAccessConfig={props.onUpdateRustDeskAccessConfig}
             onOpenMacPrivacySettings={props.onOpenMacPrivacySettings}
             onRevealRustDeskHostInFinder={props.onRevealRustDeskHostInFinder}
           />

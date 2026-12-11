@@ -320,6 +320,43 @@ export const RustDeskLaunchResultSchema = z.discriminatedUnion('ok', [
 ]);
 export type RustDeskLaunchResult = z.infer<typeof RustDeskLaunchResultSchema>;
 
+export const RustDeskAccessConfigSchema = z.object({
+  directServerEnabled: z.boolean(),
+  ipWhitelist: z.array(z.string()),
+  configPath: z.string(),
+  fileExists: z.boolean(),
+});
+export type RustDeskAccessConfig = z.infer<typeof RustDeskAccessConfigSchema>;
+
+export const UpdateRustDeskAccessConfigInputSchema = z
+  .object({
+    directServerEnabled: z.boolean().optional(),
+    ipWhitelist: z.array(z.string().max(128)).max(128).optional(),
+  })
+  .refine(
+    (value) => value.directServerEnabled !== undefined || value.ipWhitelist !== undefined,
+    '至少需要更新一项远控访问配置',
+  );
+export type UpdateRustDeskAccessConfigInput = z.infer<
+  typeof UpdateRustDeskAccessConfigInputSchema
+>;
+
+export const UpdateRustDeskAccessConfigResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    config: RustDeskAccessConfigSchema,
+    reloaded: z.boolean(),
+    warning: z.string().optional(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+  }),
+]);
+export type UpdateRustDeskAccessConfigResult = z.infer<
+  typeof UpdateRustDeskAccessConfigResultSchema
+>;
+
 // ---------------------------------------------------------------------------
 // Port Forwarding / Tunnels
 // ---------------------------------------------------------------------------
@@ -1641,6 +1678,10 @@ export interface SpacefoldDeskApi {
 
   // RustDesk & Managed Embedded Host
   getRustDeskStatus: () => Promise<RustDeskStatus>;
+  getRustDeskAccessConfig: () => Promise<RustDeskAccessConfig>;
+  updateRustDeskAccessConfig: (
+    input: UpdateRustDeskAccessConfigInput,
+  ) => Promise<UpdateRustDeskAccessConfigResult>;
   launchRustDesk: (ip: string) => Promise<RustDeskLaunchResult>;
   installEmbeddedRustDeskHost: () => Promise<ActionResult>;
   uninstallEmbeddedRustDeskHost: () => Promise<ActionResult>;

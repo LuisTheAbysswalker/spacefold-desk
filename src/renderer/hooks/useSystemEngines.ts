@@ -3,10 +3,13 @@ import type {
   ActiveTunnel,
   MacPrivacyPane,
   OpenPortInput,
+  RustDeskAccessConfig,
   RustDeskStatus,
   SpacefoldDeskApi,
   TailscaleDaemonInfo,
   TailscalePeer,
+  UpdateRustDeskAccessConfigInput,
+  UpdateRustDeskAccessConfigResult,
 } from '../../shared/types';
 import type { StatusTone } from '../components/ui';
 import type { PeerPingStatus, TailscaleViewState } from '../features/devices/DevicesView';
@@ -34,6 +37,7 @@ export interface UseSystemEnginesResult {
   readonly tailscaleState: TailscaleViewState;
   readonly daemonInfo: TailscaleDaemonInfo | null;
   readonly rustDeskStatus: RustDeskStatus | null;
+  readonly rustDeskAccessConfig: RustDeskAccessConfig | null;
   readonly activeTunnels: readonly ActiveTunnel[];
   readonly pingMap: Readonly<Record<string, PeerPingStatus>>;
   readonly onlinePeers: readonly TailscalePeer[];
@@ -41,6 +45,7 @@ export interface UseSystemEnginesResult {
   readonly pingingAll: boolean;
   readonly busyDaemonAction: boolean;
   readonly busyRustDeskAction: boolean;
+  readonly busyRustDeskAccessConfig: boolean;
   readonly globalSyncBusy: boolean;
   readonly refreshSystemStatus: () => Promise<void>;
   readonly refreshActiveTunnels: () => Promise<void>;
@@ -53,6 +58,9 @@ export interface UseSystemEnginesResult {
   readonly handleInstallEmbeddedRustDeskHost: () => Promise<void>;
   readonly handleRestartRustDeskHost: () => Promise<void>;
   readonly handleUninstallEmbeddedRustDeskHost: () => Promise<void>;
+  readonly handleUpdateRustDeskAccessConfig: (
+    input: UpdateRustDeskAccessConfigInput,
+  ) => Promise<UpdateRustDeskAccessConfigResult>;
   readonly handleOpenMacPrivacySettings: (pane: MacPrivacyPane) => Promise<void>;
   readonly handleRevealRustDeskHostInFinder: () => Promise<void>;
   readonly handleOpenPort: (input: OpenPortInput) => Promise<void>;
@@ -68,12 +76,14 @@ export function useSystemEngines({
   const [tailscaleState, setTailscaleState] = useState<TailscaleViewState>({ status: 'loading' });
   const [daemonInfo, setDaemonInfo] = useState<TailscaleDaemonInfo | null>(null);
   const [rustDeskStatus, setRustDeskStatus] = useState<RustDeskStatus | null>(null);
+  const [rustDeskAccessConfig, setRustDeskAccessConfig] = useState<RustDeskAccessConfig | null>(null);
   const [activeTunnels, setActiveTunnels] = useState<readonly ActiveTunnel[]>([]);
   const [pingMap, setPingMap] = useState<Readonly<Record<string, PeerPingStatus>>>({});
   const [refreshingDevices, setRefreshingDevices] = useState<boolean>(false);
   const [pingingAll, setPingingAll] = useState<boolean>(false);
   const [busyDaemonAction, setBusyDaemonAction] = useState<boolean>(false);
   const [busyRustDeskAction, setBusyRustDeskAction] = useState<boolean>(false);
+  const [busyRustDeskAccessConfig, setBusyRustDeskAccessConfig] = useState<boolean>(false);
 
   const mountedRef = useRef<boolean>(true);
   const lastFocusRefreshAtRef = useRef<number>(0);
@@ -90,10 +100,11 @@ export function useSystemEngines({
     lastFocusRefreshAtRef.current = Date.now();
     setRefreshingDevices(true);
     try {
-      const [tsRes, daemonRes, rdRes, tunnelsRes] = await Promise.allSettled([
+      const [tsRes, daemonRes, rdRes, rdAccessRes, tunnelsRes] = await Promise.allSettled([
         api.getTailscaleStatus(),
         api.getTailscaleDaemonInfo(),
         api.getRustDeskStatus(),
+        api.getRustDeskAccessConfig(),
         api.listActiveTunnels(),
       ]);
 
@@ -115,6 +126,9 @@ export function useSystemEngines({
       }
       if (rdRes.status === 'fulfilled') {
         setRustDeskStatus(rdRes.value);
+      }
+      if (rdAccessRes.status === 'fulfilled') {
+        setRustDeskAccessConfig(rdAccessRes.value);
       }
       if (tunnelsRes.status === 'fulfilled') {
         setActiveTunnels(tunnelsRes.value);
@@ -297,6 +311,45 @@ export function useSystemEngines({
     [api, runEngineAction],
   );
 
+  const handleUpdateRustDeskAccessConfig = useCallback(
+    async (
+      input: UpdateRustDeskAccessConfigInput,
+    ): Promise<UpdateRustDeskAccessConfigResult> => {
+      setBusyRustDeskAccessConfig(true);
+      try {
+        const res = await api.updateRustDeskAccessConfig(input);
+        if (res.ok) {
+          if (mountedRef.current) {
+            setRustDeskAccessConfig(res.config);
+          }
+          if (res.warning) {
+            notify(res.warning, 'amber');
+          } else {
+            notify(
+              res.reloaded
+                ? '已保存远控直连与 IP 白名单，并自动热重载生效'
+                : '已保存远控直连与 IP 白名单配置',
+              'emerald',
+            );
+          }
+          await refreshSystemStatus();
+          return res;
+        }
+        notify(res.message, 'crimson');
+        return res;
+      } catch (error: unknown) {
+        const message = getErrorMessage(error, '保存远控 IP 白名单配置失败');
+        notify(message, 'crimson');
+        return { ok: false, message };
+      } finally {
+        if (mountedRef.current) {
+          setBusyRustDeskAccessConfig(false);
+        }
+      }
+    },
+    [api, notify, refreshSystemStatus],
+  );
+
   const handleOpenMacPrivacySettings = useCallback(
     async (pane: MacPrivacyPane): Promise<void> => {
       try {
@@ -431,6 +484,7 @@ export function useSystemEngines({
     tailscaleState,
     daemonInfo,
     rustDeskStatus,
+    rustDeskAccessConfig,
     activeTunnels,
     pingMap,
     onlinePeers,
@@ -438,6 +492,7 @@ export function useSystemEngines({
     pingingAll,
     busyDaemonAction,
     busyRustDeskAction,
+    busyRustDeskAccessConfig,
     globalSyncBusy,
     refreshSystemStatus,
     refreshActiveTunnels,
@@ -450,6 +505,7 @@ export function useSystemEngines({
     handleInstallEmbeddedRustDeskHost,
     handleRestartRustDeskHost,
     handleUninstallEmbeddedRustDeskHost,
+    handleUpdateRustDeskAccessConfig,
     handleOpenMacPrivacySettings,
     handleRevealRustDeskHostInFinder,
     handleOpenPort,

@@ -22,7 +22,9 @@ import {
   type MobileDropItem,
   type MobileDropSendFilesInput,
   type MobileDropSendTextInput,
+  type RustDeskAccessConfig,
   type RustDeskStatus,
+  type UpdateRustDeskAccessConfigInput,
   type SlackDoctorResult,
   type SlackListenerState,
   type SlackMentionCandidate,
@@ -378,6 +380,24 @@ export function createMockDeskApi(
     setTailscaleConnected: vi.fn(async () => ({ ok: true as const })),
 
     getRustDeskStatus: vi.fn(async () => SAMPLE_RUSTDESK_EMBEDDED),
+    getRustDeskAccessConfig: vi.fn(
+      async (): Promise<RustDeskAccessConfig> => ({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.0/10'],
+        configPath: '/Users/demo/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml',
+        fileExists: true,
+      }),
+    ),
+    updateRustDeskAccessConfig: vi.fn(async (input: UpdateRustDeskAccessConfigInput) => ({
+      ok: true as const,
+      config: {
+        directServerEnabled: input.directServerEnabled ?? true,
+        ipWhitelist: input.ipWhitelist ?? [],
+        configPath: '/Users/demo/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml',
+        fileExists: true,
+      },
+      reloaded: true,
+    })),
     launchRustDesk: vi.fn(async (ip: string) => ({ ok: true as const, target: ip })),
     installEmbeddedRustDeskHost: vi.fn(async () => ({ ok: true as const })),
     uninstallEmbeddedRustDeskHost: vi.fn(async () => ({ ok: true as const })),

@@ -112,8 +112,11 @@ import {
   type OpenPortInput,
   type OpenPortResult,
   type PickSlackEnvFileResult,
+  type RustDeskAccessConfig,
   type RustDeskLaunchResult,
   type RustDeskStatus,
+  type UpdateRustDeskAccessConfigInput,
+  type UpdateRustDeskAccessConfigResult,
   type SavePeerConfigInput,
   type SlackActionResult,
   type SlackAgyConfigInput,
@@ -375,6 +378,12 @@ const api: SpacefoldDeskApi = {
   // RustDesk & Managed Embedded Host
   getRustDeskStatus: (): Promise<RustDeskStatus> =>
     ipcRenderer.invoke(IPC_CHANNELS.RUSTDESK_GET_STATUS),
+  getRustDeskAccessConfig: (): Promise<RustDeskAccessConfig> =>
+    ipcRenderer.invoke(IPC_CHANNELS.RUSTDESK_GET_ACCESS_CONFIG),
+  updateRustDeskAccessConfig: (
+    input: UpdateRustDeskAccessConfigInput,
+  ): Promise<UpdateRustDeskAccessConfigResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.RUSTDESK_UPDATE_ACCESS_CONFIG, input),
   launchRustDesk: (ip: string): Promise<RustDeskLaunchResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.RUSTDESK_LAUNCH, ip),
   installEmbeddedRustDeskHost: (): Promise<ActionResult> =>

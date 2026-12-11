@@ -10,6 +10,8 @@ export const IPC_CHANNELS = {
 
   // RustDesk & OS helpers
   RUSTDESK_GET_STATUS: 'spacefold:rustdesk:get-status',
+  RUSTDESK_GET_ACCESS_CONFIG: 'spacefold:rustdesk:get-access-config',
+  RUSTDESK_UPDATE_ACCESS_CONFIG: 'spacefold:rustdesk:update-access-config',
   RUSTDESK_LAUNCH: 'spacefold:rustdesk:launch',
   RUSTDESK_INSTALL_HOST: 'spacefold:rustdesk:install-host',
   RUSTDESK_UNINSTALL_HOST: 'spacefold:rustdesk:uninstall-host',

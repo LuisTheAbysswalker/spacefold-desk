@@ -1,16 +1,21 @@
-import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
-import { tmpdir } from 'node:os';
+import { createConnection, isIPv4, isIPv6 } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   MacPrivacyPaneSchema,
+  UpdateRustDeskAccessConfigInputSchema,
   type ActionResult,
   type MacPrivacyPane,
+  type RustDeskAccessConfig,
   type RustDeskEngine,
   type RustDeskLaunchResult,
   type RustDeskStatus,
+  type UpdateRustDeskAccessConfigInput,
+  type UpdateRustDeskAccessConfigResult,
 } from '../../shared/types';
 import {
   escapeAppleScriptString,
@@ -66,6 +71,7 @@ export interface RustDeskServiceDeps {
   servicePlistPath?: string;
   serverPlistPath?: string;
   systemAppPaths?: string[];
+  configPath?: string;
   platform?: NodeJS.Platform;
   getUid?: () => number | null;
   fileExists?: (path: string) => Promise<boolean>;
@@ -378,6 +384,261 @@ function extractExecErrorMessage(err: unknown): string {
   return '命令执行失败';
 }
 
+export const TAILNET_IPV4_CIDR = '100.64.0.0/10';
+
+/**
+ * Resolves the user-level RustDesk2.toml path read by SpacefoldHost.app / RustDesk --server.
+ */
+export function defaultRustDeskConfigPath(homeDir: string = homedir()): string {
+  return join(homeDir, 'Library', 'Preferences', 'com.carriez.RustDesk', 'RustDesk2.toml');
+}
+
+/**
+ * Strictly validates a single RustDesk IP whitelist entry (IPv4, IPv6, IPv4 CIDR, or IPv6 CIDR).
+ * Returns the normalized entry or null when invalid.
+ */
+export function normalizeRustDeskWhitelistEntry(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) {
+    return null;
+  }
+  // Reject quotes, spaces, commas, or control characters (TOML injection guard)
+  if (!/^[0-9a-fA-F.:/]+$/.test(trimmed)) {
+    return null;
+  }
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx === -1) {
+    if (isIPv4(trimmed) || isIPv6(trimmed)) {
+      return trimmed;
+    }
+    return null;
+  }
+  if (trimmed.indexOf('/', slashIdx + 1) !== -1) {
+    return null;
+  }
+  const addr = trimmed.slice(0, slashIdx);
+  const prefixRaw = trimmed.slice(slashIdx + 1);
+  if (!/^\d{1,3}$/.test(prefixRaw)) {
+    return null;
+  }
+  const prefix = Number(prefixRaw);
+  if (isIPv4(addr) && prefix >= 0 && prefix <= 32) {
+    return `${addr}/${prefix}`;
+  }
+  if (isIPv6(addr) && prefix >= 0 && prefix <= 128) {
+    return `${addr}/${prefix}`;
+  }
+  return null;
+}
+
+function parseTomlStringValue(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (trimmed.startsWith("'") && trimmed.length >= 2) {
+    const endIdx = trimmed.indexOf("'", 1);
+    if (endIdx !== -1) {
+      return trimmed.slice(1, endIdx);
+    }
+  }
+  if (trimmed.startsWith('"') && trimmed.length >= 2) {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        out += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        return out;
+      }
+      out += ch;
+    }
+    return out;
+  }
+  // Bare value up to optional inline comment
+  const commentIdx = trimmed.indexOf('#');
+  return (commentIdx === -1 ? trimmed : trimmed.slice(0, commentIdx)).trim();
+}
+
+function isTruthyRustDeskOption(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'y' || normalized === '1' || normalized === 'true';
+}
+
+function parseSectionHeader(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[')) return null;
+  const match = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(trimmed);
+  return match?.[1]?.trim() ?? null;
+}
+
+/**
+ * Extracts `direct-server` and `whitelist` from the `[options]` section of `RustDesk2.toml`.
+ */
+export function parseRustDesk2TomlAccessConfig(content: string): {
+  readonly directServerEnabled: boolean;
+  readonly ipWhitelist: string[];
+} {
+  let inOptions = false;
+  let rawDirectServer: string | undefined;
+  let rawWhitelist: string | undefined;
+
+  for (const line of content.split(/\r?\n/)) {
+    const section = parseSectionHeader(line);
+    if (section !== null) {
+      inOptions = section === 'options';
+      continue;
+    }
+    if (!inOptions) continue;
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed
+      .slice(0, eqIdx)
+      .trim()
+      .replace(/^['"]|['"]$/g, '');
+    const value = parseTomlStringValue(trimmed.slice(eqIdx + 1));
+    if (key === 'direct-server') {
+      rawDirectServer = value;
+    } else if (key === 'whitelist') {
+      rawWhitelist = value;
+    }
+  }
+
+  const seen = new Set<string>();
+  const ipWhitelist: string[] = [];
+  for (const part of (rawWhitelist ?? '').split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ipWhitelist.push(trimmed);
+  }
+
+  return {
+    directServerEnabled: isTruthyRustDeskOption(rawDirectServer),
+    ipWhitelist,
+  };
+}
+
+/**
+ * Losslessly updates `direct-server` and/or `whitelist` inside the `[options]` section of
+ * `RustDesk2.toml` while preserving all other sections, keys, and comments verbatim.
+ */
+export function updateRustDesk2TomlOptions(
+  content: string,
+  updates: {
+    readonly directServerEnabled?: boolean;
+    readonly ipWhitelist?: readonly string[];
+  },
+): string {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.length > 0 ? content.split(/\r?\n/) : [];
+  // Drop a single trailing empty element produced by trailing newline; we restore a trailing newline at the end
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  let optionsStart = -1;
+  let optionsEnd = lines.length;
+  for (let i = 0; i < lines.length; i += 1) {
+    const section = parseSectionHeader(lines[i] ?? '');
+    if (section === null) continue;
+    if (optionsStart === -1) {
+      if (section === 'options') {
+        optionsStart = i;
+      }
+    } else {
+      optionsEnd = i;
+      break;
+    }
+  }
+
+  const desiredKeys = new Map<string, string | null>();
+  if (updates.directServerEnabled !== undefined) {
+    desiredKeys.set('direct-server', updates.directServerEnabled ? "direct-server = 'Y'" : null);
+  }
+  if (updates.ipWhitelist !== undefined) {
+    desiredKeys.set(
+      'whitelist',
+      updates.ipWhitelist.length > 0 ? `whitelist = '${updates.ipWhitelist.join(',')}'` : null,
+    );
+  }
+
+  if (desiredKeys.size === 0) {
+    return content;
+  }
+
+  if (optionsStart === -1) {
+    const newOptionLines: string[] = [];
+    for (const replacement of desiredKeys.values()) {
+      if (replacement !== null) {
+        newOptionLines.push(replacement);
+      }
+    }
+    if (newOptionLines.length === 0) {
+      return lines.length > 0 ? `${lines.join(eol)}${eol}` : '';
+    }
+    const prefix = lines.length > 0 ? [...lines, ''] : [];
+    return `${[...prefix, '[options]', ...newOptionLines].join(eol)}${eol}`;
+  }
+
+  const before = lines.slice(0, optionsStart + 1);
+  const body = lines.slice(optionsStart + 1, optionsEnd);
+  const after = lines.slice(optionsEnd);
+
+  const handled = new Set<string>();
+  const nextBody: string[] = [];
+
+  for (const line of body) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) {
+      nextBody.push(line);
+      continue;
+    }
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) {
+      nextBody.push(line);
+      continue;
+    }
+    const key = trimmed
+      .slice(0, eqIdx)
+      .trim()
+      .replace(/^['"]|['"]$/g, '');
+    if (!desiredKeys.has(key)) {
+      nextBody.push(line);
+      continue;
+    }
+    if (handled.has(key)) {
+      // Collapse duplicate occurrences of the managed key
+      continue;
+    }
+    handled.add(key);
+    const replacement = desiredKeys.get(key);
+    if (replacement !== null && replacement !== undefined) {
+      nextBody.push(replacement);
+    }
+  }
+
+  // Insert any newly added keys right before trailing blank lines inside [options]
+  let insertAt = nextBody.length;
+  while (insertAt > 0 && nextBody[insertAt - 1]?.trim() === '') {
+    insertAt -= 1;
+  }
+  const additions: string[] = [];
+  for (const [key, replacement] of desiredKeys.entries()) {
+    if (!handled.has(key) && replacement !== null) {
+      additions.push(replacement);
+    }
+  }
+  if (additions.length > 0) {
+    nextBody.splice(insertAt, 0, ...additions);
+  }
+
+  return `${[...before, ...nextBody, ...after].join(eol)}${eol}`;
+}
+
 /**
  * Manages Spacefold Desk's dual-engine RustDesk remote desktop host & outbound launcher:
  * - Primary engine: Spacefold's self-hosted embedded `SpacefoldHost.app` LaunchDaemon + LaunchAgent
@@ -389,6 +650,7 @@ export class RustDeskService {
   private readonly servicePlistPath: string;
   private readonly serverPlistPath: string;
   private readonly systemAppPaths: string[];
+  private readonly configPath: string;
   private readonly platform: NodeJS.Platform;
   private readonly getUid: () => number | null;
   private readonly fileExists: (path: string) => Promise<boolean>;
@@ -401,6 +663,7 @@ export class RustDeskService {
   private readonly runCommand: NonNullable<RustDeskServiceDeps['runCommand']>;
   private readonly getLocalTailscaleIp: () => Promise<string | null>;
   private readonly sleep: (ms: number) => Promise<void>;
+  private configWriteQueue: Promise<void> = Promise.resolve();
 
   constructor(deps: RustDeskServiceDeps = {}) {
     this.resourcesRuntimeDir =
@@ -409,6 +672,7 @@ export class RustDeskService {
     this.servicePlistPath = deps.servicePlistPath ?? EMBEDDED_SERVICE_PLIST_PATH;
     this.serverPlistPath = deps.serverPlistPath ?? EMBEDDED_SERVER_PLIST_PATH;
     this.systemAppPaths = deps.systemAppPaths ?? DEFAULT_SYSTEM_RUSTDESK_APP_PATHS;
+    this.configPath = deps.configPath ?? defaultRustDeskConfigPath();
     this.platform = deps.platform ?? process.platform;
     this.getUid = deps.getUid ?? defaultGetUid;
     this.fileExists = deps.fileExists ?? defaultFileExists;
@@ -843,5 +1107,176 @@ export class RustDeskService {
       const msg = err instanceof Error ? err.message : '拉起 RustDesk 失败';
       return { ok: false, message: msg };
     }
+  }
+
+  async getAccessConfig(): Promise<RustDeskAccessConfig> {
+    try {
+      const raw = await readFile(this.configPath, 'utf8');
+      const parsed = parseRustDesk2TomlAccessConfig(raw);
+      return {
+        directServerEnabled: parsed.directServerEnabled,
+        ipWhitelist: parsed.ipWhitelist,
+        configPath: this.configPath,
+        fileExists: true,
+      };
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        return {
+          directServerEnabled: false,
+          ipWhitelist: [],
+          configPath: this.configPath,
+          fileExists: false,
+        };
+      }
+      throw err;
+    }
+  }
+
+  async updateAccessConfig(
+    rawInput: UpdateRustDeskAccessConfigInput,
+  ): Promise<UpdateRustDeskAccessConfigResult> {
+    const parsedInput = UpdateRustDeskAccessConfigInputSchema.safeParse(rawInput);
+    if (!parsedInput.success) {
+      return {
+        ok: false,
+        message: parsedInput.error.issues[0]?.message ?? '远控访问配置参数无效',
+      };
+    }
+
+    let normalizedWhitelist: string[] | undefined;
+    if (parsedInput.data.ipWhitelist !== undefined) {
+      const dedup = new Set<string>();
+      normalizedWhitelist = [];
+      for (const rawEntry of parsedInput.data.ipWhitelist) {
+        const trimmed = rawEntry.trim();
+        if (trimmed.length === 0) continue;
+        const valid = normalizeRustDeskWhitelistEntry(trimmed);
+        if (!valid) {
+          return {
+            ok: false,
+            message: `无效的 IP 或 CIDR 网段：${trimmed}（示例：100.64.0.10 或 100.64.0.0/10）`,
+          };
+        }
+        if (!dedup.has(valid)) {
+          dedup.add(valid);
+          normalizedWhitelist.push(valid);
+        }
+      }
+    }
+
+    const executeWrite = async (): Promise<UpdateRustDeskAccessConfigResult> => {
+      let existingContent = '';
+      let existingMode = 0o600;
+      try {
+        existingContent = await readFile(this.configPath, 'utf8');
+        const info = await stat(this.configPath).catch(() => null);
+        if (info) {
+          existingMode = info.mode & 0o777;
+        }
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'ENOENT') {
+          return {
+            ok: false,
+            message: err instanceof Error ? `读取远控配置文件失败：${err.message}` : '读取远控配置文件失败',
+          };
+        }
+      }
+
+      const nextContent = updateRustDesk2TomlOptions(existingContent, {
+        directServerEnabled: parsedInput.data.directServerEnabled,
+        ipWhitelist: normalizedWhitelist,
+      });
+
+      const parentDir = dirname(this.configPath);
+      const tmpPath = `${this.configPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      try {
+        await mkdir(parentDir, { recursive: true, mode: 0o700 });
+        await writeFile(tmpPath, nextContent, { encoding: 'utf8', mode: existingMode });
+        await chmod(tmpPath, existingMode).catch(() => undefined);
+        await rename(tmpPath, this.configPath);
+      } catch (err: unknown) {
+        await unlink(tmpPath).catch(() => undefined);
+        return {
+          ok: false,
+          message: err instanceof Error ? `写入远控配置文件失败：${err.message}` : '写入远控配置文件失败',
+        };
+      }
+
+      const updated = parseRustDesk2TomlAccessConfig(nextContent);
+      const config: RustDeskAccessConfig = {
+        directServerEnabled: updated.directServerEnabled,
+        ipWhitelist: updated.ipWhitelist,
+        configPath: this.configPath,
+        fileExists: true,
+      };
+
+      const reload = await this.reloadUserServerAfterConfigChange(updated.directServerEnabled);
+      return {
+        ok: true,
+        config,
+        reloaded: reload.reloaded,
+        ...(reload.warning ? { warning: reload.warning } : {}),
+      };
+    };
+
+    const run = this.configWriteQueue.then(executeWrite, executeWrite);
+    this.configWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async reloadUserServerAfterConfigChange(
+    expectDirectPort: boolean,
+  ): Promise<{ readonly reloaded: boolean; readonly warning?: string }> {
+    if (this.platform !== 'darwin') {
+      return {
+        reloaded: false,
+        warning: '配置已写入，请在当前平台手动重启远控服务使其生效',
+      };
+    }
+
+    const status = await this.getStatus();
+    const uid = this.getUid();
+    const label =
+      status.engine === 'embedded-host'
+        ? EMBEDDED_SERVER_LABEL
+        : status.engine === 'system'
+          ? LEGACY_SERVER_LABEL
+          : null;
+
+    if (!label || uid === null || !Number.isInteger(uid) || uid < 0) {
+      return {
+        reloaded: false,
+        warning: '配置已写入，启动或安装远控核心后将自动加载新白名单',
+      };
+    }
+
+    try {
+      await this.runCommand('/bin/launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], 10_000);
+    } catch {
+      return {
+        reloaded: false,
+        warning: '配置已写入 RustDesk2.toml，但未能自动热重载远控服务，请点击「重启远控服务」使其生效',
+      };
+    }
+
+    if (expectDirectPort) {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        if (await this.probePort21118().catch(() => false)) {
+          return { reloaded: true };
+        }
+        await this.sleep(500);
+      }
+      return {
+        reloaded: false,
+        warning: '配置已写入并已触发远控服务重载，但 21118 直连端口尚未恢复监听，可稍后点击刷新确认',
+      };
+    }
+
+    return { reloaded: true };
   }
 }
