@@ -327,7 +327,7 @@ export function useSystemEngines({
           } else {
             notify(
               res.reloaded
-                ? '已保存远控直连与 IP 白名单，并自动热重载生效'
+                ? '已保存远控直连与 IP 白名单，并同步至守护生效'
                 : '已保存远控直连与 IP 白名单配置',
               'emerald',
             );

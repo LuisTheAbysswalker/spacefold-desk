@@ -24,6 +24,11 @@ import {
   TAILNET_IPV4_CIDR,
   updateRustDesk2TomlOptions,
 } from './rustdesk';
+import {
+  encodeRustDeskIpcFrame,
+  tryDecodeRustDeskIpcFrame,
+  type RustDeskIpcOptionsAdapter,
+} from './rustdesk-ipc';
 
 const EMBEDDED_EXE = `${EMBEDDED_HOST_APP}/Contents/MacOS/RustDesk`;
 const SYSTEM_EXE = '/Applications/RustDesk.app/Contents/MacOS/RustDesk';
@@ -583,20 +588,57 @@ describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)',
     });
   });
 
-  it('reads/writes real RustDesk2.toml atomically, reloads user LaunchAgent without sudo, and fails closed on invalid IP', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'sf-rd-access-'));
+  it('updates live RustDesk --server via real Unix IPC without restarting launchd (preventing root SyncConfig rollback)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-rd-ipc-svc-'));
+    let ipcServer: ReturnType<typeof createServer> | null = null;
     try {
       const cfgPath = join(dir, 'RustDesk2.toml');
+      const sockPath = join(dir, 'ipc');
+      let daemonOptions: Record<string, string> = {
+        'av1-test': 'Y',
+        whitelist: '100.64.0.2',
+        'direct-server': 'Y',
+      };
       await writeFile(
         cfgPath,
         "nat_type = 2\n\n[options]\nav1-test = 'Y'\nwhitelist = '100.64.0.2'\ndirect-server = 'Y'\n",
         { encoding: 'utf8', mode: 0o600 },
       );
 
+      ipcServer = createServer((socket) => {
+        let buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+        socket.on('data', (chunk: Buffer) => {
+          buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+          while (buf.length > 0) {
+            const decoded = tryDecodeRustDeskIpcFrame(buf);
+            if (!decoded) break;
+            buf = buf.subarray(decoded.bytesConsumed);
+            const msg = JSON.parse(decoded.frame.toString('utf8')) as {
+              t?: string;
+              c?: Record<string, string> | null;
+            };
+            if (msg.t === 'Options' && msg.c === null) {
+              socket.write(encodeRustDeskIpcFrame(JSON.stringify({ t: 'Options', c: daemonOptions })));
+            } else if (msg.t === 'Options' && msg.c && typeof msg.c === 'object') {
+              daemonOptions = { ...msg.c };
+              socket.write(encodeRustDeskIpcFrame(JSON.stringify({ t: 'Options', c: null })));
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        ipcServer!.once('error', reject);
+        ipcServer!.listen(sockPath, () => {
+          ipcServer!.off('error', reject);
+          resolve();
+        });
+      });
+
       const runCommand = vi.fn(async () => ({ stdout: '', stderr: '' }));
       const service = new RustDeskService({
         platform: 'darwin',
         configPath: cfgPath,
+        ipcSocketPaths: [sockPath],
         getUid: () => 501,
         fileExists: async (p) =>
           p === EMBEDDED_EXE ||
@@ -616,7 +658,7 @@ describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)',
         fileExists: true,
       });
 
-      // Fail closed on invalid IP/CIDR — never touches file or reloads
+      // Fail closed on invalid IP/CIDR — never touches IPC or launchctl
       const bad = await service.updateAccessConfig({
         directServerEnabled: true,
         ipWhitelist: ['100.64.0.2', 'not-an-ip'],
@@ -624,7 +666,7 @@ describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)',
       expect(bad.ok).toBe(false);
       expect(runCommand).not.toHaveBeenCalled();
 
-      // Valid save updates RustDesk2.toml atomically & triggers user-space launchctl kickstart
+      // Valid save hot-applies through main IPC without calling launchctl kickstart
       const saved = await service.updateAccessConfig({
         directServerEnabled: true,
         ipWhitelist: ['100.64.0.2', '100.64.0.99', '100.64.0.2'],
@@ -634,11 +676,184 @@ describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)',
         expect(saved.reloaded).toBe(true);
         expect(saved.config.ipWhitelist).toEqual(['100.64.0.2', '100.64.0.99']);
       }
+      expect(runCommand).not.toHaveBeenCalled();
+      expect(daemonOptions).toEqual({
+        'av1-test': 'Y',
+        'direct-server': 'Y',
+        whitelist: '100.64.0.2,100.64.0.99',
+      });
+    } finally {
+      if (ipcServer) {
+        await new Promise<void>((resolve) => ipcServer!.close(() => resolve()));
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries once on initial-sync race, fails closed if daemon reverts persistently, and kickstarts stopped --server before IPC update', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-rd-ipc-race-'));
+    try {
+      const cfgPath = join(dir, 'RustDesk2.toml');
+
+      // Case 1: One-time initial-sync rollback -> second attempt sticks
+      let raceOpts: Record<string, string> = { 'direct-server': 'Y', whitelist: '100.64.0.1' };
+      let setCalls = 0;
+      const raceIpc: RustDeskIpcOptionsAdapter = {
+        getOptions: vi.fn(async () => ({ ...raceOpts })),
+        setOptions: vi.fn(async (next) => {
+          setCalls += 1;
+          if (setCalls >= 2) {
+            raceOpts = { ...next };
+          }
+          return { ok: true as const };
+        }),
+      };
+
+      const raceService = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        ipcClient: raceIpc,
+        getUid: () => 501,
+        fileExists: async (p) =>
+          p === EMBEDDED_EXE ||
+          p === EMBEDDED_SERVICE_PLIST_PATH ||
+          p === EMBEDDED_SERVER_PLIST_PATH,
+        probePort21118: async () => true,
+        sleep: async () => undefined,
+      });
+
+      const recovered = await raceService.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.1', '100.64.0.77'],
+      });
+      expect(recovered.ok).toBe(true);
+      expect(setCalls).toBe(2);
+
+      // Case 2: Persistent overwrite/lock -> fails closed instead of silently claiming success
+      const stuckIpc: RustDeskIpcOptionsAdapter = {
+        getOptions: vi.fn(async () => ({ 'direct-server': 'Y', whitelist: '100.64.0.1' })),
+        setOptions: vi.fn(async () => ({ ok: true as const })),
+      };
+      const stuckService = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        ipcClient: stuckIpc,
+        getUid: () => 501,
+        fileExists: async (p) =>
+          p === EMBEDDED_EXE ||
+          p === EMBEDDED_SERVICE_PLIST_PATH ||
+          p === EMBEDDED_SERVER_PLIST_PATH,
+        probePort21118: async () => true,
+        sleep: async () => undefined,
+      });
+      const failedPersist = await stuckService.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.1', '100.64.0.88'],
+      });
+      expect(failedPersist.ok).toBe(false);
+      if (!failedPersist.ok) {
+        expect(failedPersist.message).toMatch(/未能持久保留/);
+      }
+
+      // Case 3: Stopped --server -> kickstarts LaunchAgent first, waits for initial sync, then updates via IPC
+      let booted = false;
+      let bootOpts: Record<string, string> = { 'direct-server': 'Y', whitelist: '100.64.0.1' };
+      const runCommand = vi.fn(async () => {
+        booted = true;
+        return { stdout: '', stderr: '' };
+      });
+      const bootIpc: RustDeskIpcOptionsAdapter = {
+        getOptions: vi.fn(async () => (booted ? { ...bootOpts } : null)),
+        setOptions: vi.fn(async (next) => {
+          bootOpts = { ...next };
+          return { ok: true as const };
+        }),
+      };
+      const bootService = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        ipcClient: bootIpc,
+        getUid: () => 501,
+        fileExists: async (p) =>
+          p === EMBEDDED_EXE ||
+          p === EMBEDDED_SERVICE_PLIST_PATH ||
+          p === EMBEDDED_SERVER_PLIST_PATH,
+        probePort21118: async () => true,
+        runCommand,
+        sleep: async () => undefined,
+      });
+      const bootSaved = await bootService.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.1', '100.64.0.55'],
+      });
+      expect(bootSaved.ok).toBe(true);
       expect(runCommand).toHaveBeenCalledWith(
         '/bin/launchctl',
         ['kickstart', '-k', `gui/501/${EMBEDDED_SERVER_LABEL}`],
         10_000,
       );
+      expect(bootOpts.whitelist).toBe('100.64.0.1,100.64.0.55');
+
+      // Case 4: Installed macOS daemon with unreachable IPC -> fails closed (never silently writes stale user file)
+      const deadIpc: RustDeskIpcOptionsAdapter = {
+        getOptions: vi.fn(async () => null),
+        setOptions: vi.fn(async () => ({ ok: false as const, unavailable: true, message: 'down' })),
+      };
+      const deadService = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        ipcClient: deadIpc,
+        getUid: () => 501,
+        fileExists: async (p) =>
+          p === EMBEDDED_EXE ||
+          p === EMBEDDED_SERVICE_PLIST_PATH ||
+          p === EMBEDDED_SERVER_PLIST_PATH,
+        runCommand: vi.fn(async () => ({ stdout: '', stderr: '' })),
+        sleep: async () => undefined,
+      });
+      const deadResult = await deadService.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.9'],
+      });
+      expect(deadResult.ok).toBe(false);
+      if (!deadResult.ok) {
+        expect(deadResult.message).toMatch(/无法连接远控核心 IPC/);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes RustDesk2.toml atomically with preserved permissions when no host daemon is installed yet', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sf-rd-offline-'));
+    try {
+      const cfgPath = join(dir, 'RustDesk2.toml');
+      await writeFile(
+        cfgPath,
+        "nat_type = 2\n\n[options]\nav1-test = 'Y'\nwhitelist = '100.64.0.2'\ndirect-server = 'Y'\n",
+        { encoding: 'utf8', mode: 0o600 },
+      );
+
+      const service = new RustDeskService({
+        platform: 'darwin',
+        configPath: cfgPath,
+        getUid: () => 501,
+        fileExists: async () => false,
+        checkServiceRunning: async () => false,
+        probePort21118: async () => false,
+        sleep: async () => undefined,
+      });
+
+      const saved = await service.updateAccessConfig({
+        directServerEnabled: true,
+        ipWhitelist: ['100.64.0.2', '100.64.0.99', '100.64.0.2'],
+      });
+      expect(saved.ok).toBe(true);
+      if (saved.ok) {
+        expect(saved.reloaded).toBe(false);
+        expect(saved.warning).toMatch(/安装并启动远控核心/);
+        expect(saved.config.ipWhitelist).toEqual(['100.64.0.2', '100.64.0.99']);
+      }
 
       const onDisk = await readFile(cfgPath, 'utf8');
       expect(onDisk).toContain("av1-test = 'Y'");

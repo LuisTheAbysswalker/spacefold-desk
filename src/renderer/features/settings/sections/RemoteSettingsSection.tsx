@@ -177,15 +177,18 @@ export function RemoteSettingsSection({
   const [newEntryInput, setNewEntryInput] = useState<string>('');
   const [inputError, setInputError] = useState<string | null>(null);
 
+  const hasAccessConfig = rustDeskAccessConfig !== null;
   const savedDirectServer = rustDeskAccessConfig?.directServerEnabled ?? false;
   const savedWhitelistKey = (rustDeskAccessConfig?.ipWhitelist ?? []).join(',');
 
+  // Depend on primitive config values (not the object reference) so background status refreshes
+  // with unchanged saved values never discard the user's unsaved whitelist draft.
   useEffect(() => {
-    if (!rustDeskAccessConfig) return;
-    setDirectServerDraft(rustDeskAccessConfig.directServerEnabled);
-    setWhitelistDraft([...rustDeskAccessConfig.ipWhitelist]);
+    if (!hasAccessConfig) return;
+    setDirectServerDraft(savedDirectServer);
+    setWhitelistDraft(savedWhitelistKey.length > 0 ? savedWhitelistKey.split(',') : []);
     setInputError(null);
-  }, [rustDeskAccessConfig, savedDirectServer, savedWhitelistKey]);
+  }, [hasAccessConfig, savedDirectServer, savedWhitelistKey]);
 
   const tailnetPeers = useMemo(
     () => (tailscaleState.status === 'ready' ? tailscaleState.peers : []),

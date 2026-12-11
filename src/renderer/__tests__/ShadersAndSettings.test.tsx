@@ -916,7 +916,7 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
       reloaded: true,
     }));
 
-    render(
+    const { rerender } = render(
       <SettingsView
         {...buildSettingsProps({
           activeSection: 'remote',
@@ -945,6 +945,24 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     fireEvent.change(input, { target: { value: '100.64.0.88' } });
     fireEvent.click(screen.getByRole('button', { name: '添加到白名单' }));
     fireEvent.click(screen.getByRole('button', { name: /\+ 放行整个 Tailnet/ }));
+
+    // A background refresh delivering a fresh object reference with identical saved values must NOT wipe unsaved edits
+    rerender(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'remote',
+          rustDeskStatus: SAMPLE_RUSTDESK_EMBEDDED,
+          rustDeskAccessConfig: {
+            directServerEnabled: true,
+            ipWhitelist: ['100.64.0.50'],
+            configPath: '/Users/demo/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml',
+            fileExists: true,
+          },
+          onUpdateRustDeskAccessConfig: onUpdateAccess,
+        })}
+      />,
+    );
+    expect(screen.getByText('100.64.0.88')).toBeInTheDocument();
 
     // Removes old stale IP
     fireEvent.click(screen.getByRole('button', { name: '移除白名单 100.64.0.50' }));

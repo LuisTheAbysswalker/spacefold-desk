@@ -23,6 +23,11 @@ import {
   isValidIpAddress,
   shellSingleQuote,
 } from './net-validation';
+import {
+  createRustDeskIpcClient,
+  resolveRustDeskIpcSocketPaths,
+  type RustDeskIpcOptionsAdapter,
+} from './rustdesk-ipc';
 
 const execFileAsync = promisify(execFile);
 
@@ -72,6 +77,8 @@ export interface RustDeskServiceDeps {
   serverPlistPath?: string;
   systemAppPaths?: string[];
   configPath?: string;
+  ipcSocketPaths?: readonly string[];
+  ipcClient?: RustDeskIpcOptionsAdapter | null;
   platform?: NodeJS.Platform;
   getUid?: () => number | null;
   fileExists?: (path: string) => Promise<boolean>;
@@ -473,6 +480,44 @@ function parseSectionHeader(line: string): string | null {
   return match?.[1]?.trim() ?? null;
 }
 
+function parseWhitelistCsv(raw: string | undefined): string[] {
+  const seen = new Set<string>();
+  const ipWhitelist: string[] = [];
+  for (const part of (raw ?? '').split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ipWhitelist.push(trimmed);
+  }
+  return ipWhitelist;
+}
+
+/**
+ * Extracts `direct-server` and `whitelist` from a live RustDesk IPC `Options` dictionary.
+ */
+export function parseRustDeskOptionsAccessConfig(options: Readonly<Record<string, string>>): {
+  readonly directServerEnabled: boolean;
+  readonly ipWhitelist: string[];
+} {
+  return {
+    directServerEnabled: isTruthyRustDeskOption(options['direct-server']),
+    ipWhitelist: parseWhitelistCsv(options['whitelist']),
+  };
+}
+
+function matchesAccessConfig(
+  actual: { readonly directServerEnabled: boolean; readonly ipWhitelist: readonly string[] },
+  expected: { readonly directServerEnabled: boolean; readonly ipWhitelist: readonly string[] },
+): boolean {
+  if (actual.directServerEnabled !== expected.directServerEnabled) {
+    return false;
+  }
+  if (actual.ipWhitelist.length !== expected.ipWhitelist.length) {
+    return false;
+  }
+  return actual.ipWhitelist.every((entry, idx) => entry === expected.ipWhitelist[idx]);
+}
+
 /**
  * Extracts `direct-server` and `whitelist` from the `[options]` section of `RustDesk2.toml`.
  */
@@ -507,18 +552,9 @@ export function parseRustDesk2TomlAccessConfig(content: string): {
     }
   }
 
-  const seen = new Set<string>();
-  const ipWhitelist: string[] = [];
-  for (const part of (rawWhitelist ?? '').split(',')) {
-    const trimmed = part.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    ipWhitelist.push(trimmed);
-  }
-
   return {
     directServerEnabled: isTruthyRustDeskOption(rawDirectServer),
-    ipWhitelist,
+    ipWhitelist: parseWhitelistCsv(rawWhitelist),
   };
 }
 
@@ -651,6 +687,7 @@ export class RustDeskService {
   private readonly serverPlistPath: string;
   private readonly systemAppPaths: string[];
   private readonly configPath: string;
+  private readonly ipcClient: RustDeskIpcOptionsAdapter | null;
   private readonly platform: NodeJS.Platform;
   private readonly getUid: () => number | null;
   private readonly fileExists: (path: string) => Promise<boolean>;
@@ -675,6 +712,19 @@ export class RustDeskService {
     this.configPath = deps.configPath ?? defaultRustDeskConfigPath();
     this.platform = deps.platform ?? process.platform;
     this.getUid = deps.getUid ?? defaultGetUid;
+    if (deps.ipcClient !== undefined) {
+      this.ipcClient = deps.ipcClient;
+    } else if (deps.ipcSocketPaths !== undefined) {
+      this.ipcClient =
+        deps.ipcSocketPaths.length > 0 ? createRustDeskIpcClient(deps.ipcSocketPaths) : null;
+    } else if (deps.configPath !== undefined) {
+      // Isolated custom configPath callers (e.g. temp-dir tests) do not implicitly hit live host IPC.
+      this.ipcClient = null;
+    } else {
+      const defaultSocketPaths = resolveRustDeskIpcSocketPaths(this.getUid(), this.platform);
+      this.ipcClient =
+        defaultSocketPaths.length > 0 ? createRustDeskIpcClient(defaultSocketPaths) : null;
+    }
     this.fileExists = deps.fileExists ?? defaultFileExists;
     this.checkServiceRunning = deps.checkServiceRunning ?? defaultCheckServiceRunning;
     this.probePort21118 =
@@ -1110,27 +1160,40 @@ export class RustDeskService {
   }
 
   async getAccessConfig(): Promise<RustDeskAccessConfig> {
+    let diskParsed: { readonly directServerEnabled: boolean; readonly ipWhitelist: string[] } | null =
+      null;
+    let fileExists = false;
+
     try {
       const raw = await readFile(this.configPath, 'utf8');
-      const parsed = parseRustDesk2TomlAccessConfig(raw);
-      return {
-        directServerEnabled: parsed.directServerEnabled,
-        ipWhitelist: parsed.ipWhitelist,
-        configPath: this.configPath,
-        fileExists: true,
-      };
+      diskParsed = parseRustDesk2TomlAccessConfig(raw);
+      fileExists = true;
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT') {
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    if (this.ipcClient !== null) {
+      const liveOptions = await this.ipcClient.getOptions().catch(() => null);
+      if (liveOptions !== null) {
+        const parsed = parseRustDeskOptionsAccessConfig(liveOptions);
         return {
-          directServerEnabled: false,
-          ipWhitelist: [],
+          directServerEnabled: parsed.directServerEnabled,
+          ipWhitelist: parsed.ipWhitelist,
           configPath: this.configPath,
-          fileExists: false,
+          fileExists,
         };
       }
-      throw err;
     }
+
+    return {
+      directServerEnabled: diskParsed?.directServerEnabled ?? false,
+      ipWhitelist: diskParsed?.ipWhitelist ?? [],
+      configPath: this.configPath,
+      fileExists,
+    };
   }
 
   async updateAccessConfig(
@@ -1166,6 +1229,58 @@ export class RustDeskService {
     }
 
     const executeWrite = async (): Promise<UpdateRustDeskAccessConfigResult> => {
+      const status = await this.getStatus();
+      const isMacManagedDaemon =
+        this.platform === 'darwin' &&
+        (status.engine === 'embedded-host' || status.engine === 'system');
+
+      // Primary path: update live RustDesk --server through its official main IPC (`Data::Options`).
+      // Directly editing user RustDesk2.toml + restarting `--server` fails on macOS because the root
+      // LaunchDaemon (`service`) immediately overwrites user RustDesk2.toml via `SyncConfig` on boot.
+      // Updating via main IPC mutates `--server` in place, writes user RustDesk2.toml synchronously,
+      // takes effect immediately without restart, and lets `--server`'s background watch loop sync
+      // the new config up to the root `service` daemon cleanly without elevation.
+      if (this.ipcClient !== null) {
+        let liveOptions: Record<string, string> | null;
+        try {
+          liveOptions = await this.ipcClient.getOptions();
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            message:
+              err instanceof Error
+                ? `读取远控核心当前配置失败：${err.message}`
+                : '读取远控核心当前配置失败',
+          };
+        }
+
+        if (liveOptions === null && isMacManagedDaemon) {
+          const started = await this.ensureUserServerIpcReady(status.engine);
+          if (started.ok) {
+            liveOptions = started.options;
+          } else if (started.errorMessage) {
+            return { ok: false, message: started.errorMessage };
+          }
+        }
+
+        if (liveOptions !== null) {
+          return this.applyAccessConfigViaIpc(
+            liveOptions,
+            parsedInput.data.directServerEnabled,
+            normalizedWhitelist,
+          );
+        }
+
+        if (isMacManagedDaemon) {
+          return {
+            ok: false,
+            message:
+              '无法连接远控核心 IPC 通道，当前修改无法持久同步到系统守护。请先点击「重启远控服务」后再保存。',
+          };
+        }
+      }
+
+      // Offline / pre-install / non-macOS / isolated configPath fallback: atomic file write.
       let existingContent = '';
       let existingMode = 0o600;
       try {
@@ -1212,12 +1327,18 @@ export class RustDeskService {
         fileExists: true,
       };
 
-      const reload = await this.reloadUserServerAfterConfigChange(updated.directServerEnabled);
+      const warning =
+        this.platform !== 'darwin'
+          ? '配置已写入，请在当前平台手动重启远控服务使其生效'
+          : isMacManagedDaemon
+            ? '配置已写入本地文件；当前未连接远控核心 IPC，请确认守护配置同步状态'
+            : '配置已写入，安装并启动远控核心后将自动加载新白名单';
+
       return {
         ok: true,
         config,
-        reloaded: reload.reloaded,
-        ...(reload.warning ? { warning: reload.warning } : {}),
+        reloaded: false,
+        warning,
       };
     };
 
@@ -1229,54 +1350,176 @@ export class RustDeskService {
     return run;
   }
 
-  private async reloadUserServerAfterConfigChange(
-    expectDirectPort: boolean,
-  ): Promise<{ readonly reloaded: boolean; readonly warning?: string }> {
-    if (this.platform !== 'darwin') {
-      return {
-        reloaded: false,
-        warning: '配置已写入，请在当前平台手动重启远控服务使其生效',
-      };
+  private async ensureUserServerIpcReady(
+    engine: RustDeskEngine,
+  ): Promise<
+    | { readonly ok: true; readonly options: Record<string, string> }
+    | { readonly ok: false; readonly errorMessage?: string }
+  > {
+    if (this.ipcClient === null) {
+      return { ok: false };
     }
-
-    const status = await this.getStatus();
     const uid = this.getUid();
     const label =
-      status.engine === 'embedded-host'
+      engine === 'embedded-host'
         ? EMBEDDED_SERVER_LABEL
-        : status.engine === 'system'
+        : engine === 'system'
           ? LEGACY_SERVER_LABEL
           : null;
-
     if (!label || uid === null || !Number.isInteger(uid) || uid < 0) {
-      return {
-        reloaded: false,
-        warning: '配置已写入，启动或安装远控核心后将自动加载新白名单',
-      };
+      return { ok: false };
     }
 
     try {
       await this.runCommand('/bin/launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], 10_000);
     } catch {
+      return { ok: false };
+    }
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await this.sleep(500);
+      try {
+        const probed = await this.ipcClient.getOptions();
+        if (probed !== null) {
+          // Wait briefly for `--server`'s initial `wait_initial_config_sync()` (`sync config from root`)
+          // to settle before mutating options so our update is pushed UP to root instead of overwritten.
+          await this.sleep(800);
+          const settled = await this.ipcClient.getOptions();
+          if (settled !== null) {
+            return { ok: true, options: settled };
+          }
+        }
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          errorMessage:
+            err instanceof Error
+              ? `等待远控核心 IPC 就绪失败：${err.message}`
+              : '等待远控核心 IPC 就绪失败',
+        };
+      }
+    }
+
+    return { ok: false };
+  }
+
+  private async applyAccessConfigViaIpc(
+    initialOptions: Record<string, string>,
+    directServerEnabled: boolean | undefined,
+    normalizedWhitelist: string[] | undefined,
+  ): Promise<UpdateRustDeskAccessConfigResult> {
+    if (this.ipcClient === null) {
+      return { ok: false, message: '远控核心 IPC 客户端未初始化' };
+    }
+
+    const initialParsed = parseRustDeskOptionsAccessConfig(initialOptions);
+    const expected = {
+      directServerEnabled: directServerEnabled ?? initialParsed.directServerEnabled,
+      ipWhitelist: normalizedWhitelist ?? initialParsed.ipWhitelist,
+    };
+
+    let currentOptions = { ...initialOptions };
+    let verified = false;
+
+    // Apply & verify persistence across RustDesk's 0.3s root-sync cycle; retry once on initial-sync race.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const nextOptions: Record<string, string> = { ...currentOptions };
+      if (directServerEnabled !== undefined) {
+        if (directServerEnabled) {
+          nextOptions['direct-server'] = 'Y';
+        } else {
+          delete nextOptions['direct-server'];
+        }
+      }
+      if (normalizedWhitelist !== undefined) {
+        if (normalizedWhitelist.length > 0) {
+          nextOptions['whitelist'] = normalizedWhitelist.join(',');
+        } else {
+          delete nextOptions['whitelist'];
+        }
+      }
+
+      const setRes = await this.ipcClient.setOptions(nextOptions);
+      if (!setRes.ok) {
+        return {
+          ok: false,
+          message: `保存远控访问配置失败：${setRes.message}`,
+        };
+      }
+
+      // Allow `--server`'s `sync_and_watch_config_dir` loop (0.3s interval) to flush to root `service`
+      // and catch any unexpected revert from the root daemon.
+      await this.sleep(600);
+
+      let confirmedOptions: Record<string, string> | null;
+      try {
+        confirmedOptions = await this.ipcClient.getOptions();
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message:
+            err instanceof Error
+              ? `校验远控核心配置持久化失败：${err.message}`
+              : '校验远控核心配置持久化失败',
+        };
+      }
+
+      if (
+        confirmedOptions !== null &&
+        matchesAccessConfig(parseRustDeskOptionsAccessConfig(confirmedOptions), expected)
+      ) {
+        verified = true;
+        break;
+      }
+
+      if (confirmedOptions !== null) {
+        currentOptions = { ...confirmedOptions };
+      }
+    }
+
+    if (!verified) {
       return {
-        reloaded: false,
-        warning: '配置已写入 RustDesk2.toml，但未能自动热重载远控服务，请点击「重启远控服务」使其生效',
+        ok: false,
+        message:
+          '远控核心已接收配置但未能持久保留（可能被系统守护覆盖或策略锁定），请重启远控服务后重试',
       };
     }
 
-    if (expectDirectPort) {
+    const fileExists = await access(this.configPath).then(
+      () => true,
+      () => false,
+    );
+    const config: RustDeskAccessConfig = {
+      directServerEnabled: expected.directServerEnabled,
+      ipWhitelist: [...expected.ipWhitelist],
+      configPath: this.configPath,
+      fileExists,
+    };
+
+    // RustDesk's `direct_server` loop polls `direct-server` every <= 1s without needing a restart.
+    if (expected.directServerEnabled) {
       for (let attempt = 0; attempt < 6; attempt += 1) {
         if (await this.probePort21118().catch(() => false)) {
-          return { reloaded: true };
+          return { ok: true, config, reloaded: true };
         }
-        await this.sleep(500);
+        await this.sleep(400);
       }
       return {
+        ok: true,
+        config,
         reloaded: false,
-        warning: '配置已写入并已触发远控服务重载，但 21118 直连端口尚未恢复监听，可稍后点击刷新确认',
+        warning: '配置已同步至远控核心，但 21118 直连端口尚未就绪，可稍后点击刷新确认',
       };
     }
 
-    return { reloaded: true };
+    // When disabling direct-server, briefly wait for `:21118` to close so UI reflects the new state immediately.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (!(await this.probePort21118().catch(() => false))) {
+        break;
+      }
+      await this.sleep(400);
+    }
+
+    return { ok: true, config, reloaded: true };
   }
 }
