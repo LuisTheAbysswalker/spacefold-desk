@@ -975,6 +975,25 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
         ipWhitelist: ['100.64.0.88', '100.64.0.0/10'],
       }),
     );
+
+    // When bundled SpacefoldHost.app version is newer than installed version, surface upgrade pill & button
+    const onInstallUpgrade = vi.fn(async () => undefined);
+    rerender(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'remote',
+          rustDeskStatus: {
+            ...SAMPLE_RUSTDESK_EMBEDDED,
+            installedHostVersion: '1.5.3',
+            bundledHostVersion: '1.5.5',
+          },
+          onInstallEmbeddedRustDeskHost: onInstallUpgrade,
+        })}
+      />,
+    );
+    expect(screen.getByText('可升级至 v1.5.5')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '升级内置核心至 v1.5.5' }));
+    await waitFor(() => expect(onInstallUpgrade).toHaveBeenCalledTimes(1));
   });
 
   it('allows viewing default ~/.config/slack-mcp/.env, saving custom path, picking a file, and resetting to default', async () => {

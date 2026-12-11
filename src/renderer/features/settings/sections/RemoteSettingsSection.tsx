@@ -283,7 +283,15 @@ export function RemoteSettingsSection({
   const rdEmbeddedRunning =
     rustDeskStatus?.engine === 'embedded-host' && Boolean(rustDeskStatus.port21118Listening);
   const rdEmbeddedInstalled = Boolean(rustDeskStatus?.embeddedDaemonInstalled);
-  const showRdInstallButton = !rdEmbeddedRunning;
+  const installedHostVersion = rustDeskStatus?.installedHostVersion ?? null;
+  const bundledHostVersion = rustDeskStatus?.bundledHostVersion ?? null;
+  const hostUpgradeAvailable = Boolean(
+    rdEmbeddedInstalled &&
+      bundledHostVersion &&
+      installedHostVersion &&
+      bundledHostVersion !== installedHostVersion,
+  );
+  const showRdInstallButton = !rdEmbeddedRunning || hostUpgradeAvailable;
   const showRdRestartButton = Boolean(
     rdEmbeddedInstalled ||
       rustDeskStatus?.serviceRunning ||
@@ -322,9 +330,17 @@ export function RemoteSettingsSection({
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <GlassCard variant="recessed" padding="sm">
             <p className="text-[11px] text-sf-muted">当前远控引擎</p>
-            <p className="mt-1.5 text-xs font-semibold text-sf-text">
-              {formatRustDeskEngineLabel(rustDeskStatus?.engine ?? 'none')}
-            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <p className="text-xs font-semibold text-sf-text">
+                {formatRustDeskEngineLabel(rustDeskStatus?.engine ?? 'none')}
+                {installedHostVersion ? ` v${installedHostVersion}` : ''}
+              </p>
+              {hostUpgradeAvailable ? (
+                <StatusPill tone="amber" size="sm">
+                  可升级至 v{bundledHostVersion}
+                </StatusPill>
+              ) : null}
+            </div>
           </GlassCard>
 
           <GlassCard variant="recessed" padding="sm">
@@ -671,7 +687,11 @@ export function RemoteSettingsSection({
               loading={busyRustDeskAction}
               onClick={() => void onInstallEmbeddedRustDeskHost()}
             >
-              {rdEmbeddedInstalled ? '启动 / 修复内置核心' : '安装内置远控核心'}
+              {hostUpgradeAvailable
+                ? `升级内置核心至 v${bundledHostVersion}`
+                : rdEmbeddedInstalled
+                  ? '启动 / 修复内置核心'
+                  : '安装内置远控核心'}
             </SpacefoldButton>
           ) : null}
 

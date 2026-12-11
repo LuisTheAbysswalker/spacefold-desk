@@ -18,6 +18,7 @@ import {
   LEGACY_SERVICE_LABEL,
   MAC_PRIVACY_PANE_URLS,
   normalizeRustDeskWhitelistEntry,
+  parsePlistShortVersion,
   parseRustDesk2TomlAccessConfig,
   probeTcpPort,
   RustDeskService,
@@ -132,6 +133,7 @@ describe('probeTcpPort (real loopback TCP boundary)', () => {
 describe('RustDeskService dual-engine status & permissions', () => {
   it('prefers embedded-host engine when SpacefoldHost.app and both plists are installed', async () => {
     const existing = new Set([
+      BUNDLED_EXE,
       EMBEDDED_EXE,
       EMBEDDED_SERVICE_PLIST_PATH,
       EMBEDDED_SERVER_PLIST_PATH,
@@ -141,6 +143,7 @@ describe('RustDeskService dual-engine status & permissions', () => {
       resourcesRuntimeDir: BUNDLED_RUNTIME_DIR,
       platform: 'darwin',
       fileExists: async (p) => existing.has(p),
+      readBundleVersion: async (p) => (p === BUNDLED_APP ? '1.5.5' : '1.5.3'),
       checkServiceRunning: async () => true,
       probePort21118: async () => true,
       checkMacPermissions: async () => ({
@@ -163,6 +166,8 @@ describe('RustDeskService dual-engine status & permissions', () => {
       screenRecordingGranted: true,
       accessibilityGranted: false,
       directIpHint: '100.64.0.10',
+      installedHostVersion: '1.5.3',
+      bundledHostVersion: '1.5.5',
     });
   });
 
@@ -172,6 +177,7 @@ describe('RustDeskService dual-engine status & permissions', () => {
       resourcesRuntimeDir: BUNDLED_RUNTIME_DIR,
       platform: 'darwin',
       fileExists: async (p) => existing.has(p),
+      readBundleVersion: async () => null,
       checkServiceRunning: async () => true,
       probePort21118: async () => false,
       checkMacPermissions: async () => ({
@@ -194,6 +200,8 @@ describe('RustDeskService dual-engine status & permissions', () => {
       screenRecordingGranted: false,
       accessibilityGranted: true,
       directIpHint: '100.64.0.11',
+      installedHostVersion: null,
+      bundledHostVersion: null,
     });
   });
 
@@ -206,6 +214,7 @@ describe('RustDeskService dual-engine status & permissions', () => {
       resourcesRuntimeDir: BUNDLED_RUNTIME_DIR,
       platform: 'linux',
       fileExists: async () => false,
+      readBundleVersion: async () => null,
       checkServiceRunning: async () => false,
       probePort21118: async () => false,
       checkMacPermissions,
@@ -225,6 +234,8 @@ describe('RustDeskService dual-engine status & permissions', () => {
       screenRecordingGranted: null,
       accessibilityGranted: null,
       directIpHint: '',
+      installedHostVersion: null,
+      bundledHostVersion: null,
     });
     expect(checkMacPermissions).not.toHaveBeenCalled();
   });
@@ -822,6 +833,20 @@ describe('rustdesk access config (RustDesk2.toml IP whitelist & direct-server)',
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('parses CFBundleShortVersionString from macOS XML Info.plist cleanly', () => {
+    const samplePlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.carriez.rustdesk</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.5.5</string>
+</dict>
+</plist>`;
+    expect(parsePlistShortVersion(samplePlist)).toBe('1.5.5');
+    expect(parsePlistShortVersion('<plist><dict></dict></plist>')).toBeNull();
   });
 
   it('writes RustDesk2.toml atomically with preserved permissions when no host daemon is installed yet', async () => {

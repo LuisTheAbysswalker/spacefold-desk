@@ -305,6 +305,8 @@ export const RustDeskStatusSchema = z.object({
   screenRecordingGranted: z.boolean().nullable(),
   accessibilityGranted: z.boolean().nullable(),
   directIpHint: z.string(),
+  installedHostVersion: z.string().nullable().optional(),
+  bundledHostVersion: z.string().nullable().optional(),
 });
 export type RustDeskStatus = z.infer<typeof RustDeskStatusSchema>;
 

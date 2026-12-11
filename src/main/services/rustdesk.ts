@@ -82,6 +82,7 @@ export interface RustDeskServiceDeps {
   platform?: NodeJS.Platform;
   getUid?: () => number | null;
   fileExists?: (path: string) => Promise<boolean>;
+  readBundleVersion?: (appBundlePath: string) => Promise<string | null>;
   checkServiceRunning?: () => Promise<boolean>;
   probePort21118?: () => Promise<boolean>;
   checkMacPermissions?: () => Promise<MacPermissionStatus>;
@@ -391,6 +392,27 @@ function extractExecErrorMessage(err: unknown): string {
   return '命令执行失败';
 }
 
+/**
+ * Extracts `CFBundleShortVersionString` from a macOS XML Info.plist without spawning PlistBuddy.
+ */
+export function parsePlistShortVersion(plistXml: string): string | null {
+  const match =
+    /<key>\s*CFBundleShortVersionString\s*<\/key>\s*<string>\s*([^<\r\n]+?)\s*<\/string>/i.exec(
+      plistXml,
+    );
+  const version = match?.[1]?.trim();
+  return version && version.length > 0 ? version : null;
+}
+
+async function readBundleShortVersion(appBundlePath: string): Promise<string | null> {
+  try {
+    const xml = await readFile(join(appBundlePath, 'Contents', 'Info.plist'), 'utf8');
+    return parsePlistShortVersion(xml);
+  } catch {
+    return null;
+  }
+}
+
 export const TAILNET_IPV4_CIDR = '100.64.0.0/10';
 
 /**
@@ -691,6 +713,7 @@ export class RustDeskService {
   private readonly platform: NodeJS.Platform;
   private readonly getUid: () => number | null;
   private readonly fileExists: (path: string) => Promise<boolean>;
+  private readonly readBundleVersion: (appBundlePath: string) => Promise<string | null>;
   private readonly checkServiceRunning: () => Promise<boolean>;
   private readonly probePort21118: () => Promise<boolean>;
   private readonly checkMacPermissions: () => Promise<MacPermissionStatus>;
@@ -726,6 +749,7 @@ export class RustDeskService {
         defaultSocketPaths.length > 0 ? createRustDeskIpcClient(defaultSocketPaths) : null;
     }
     this.fileExists = deps.fileExists ?? defaultFileExists;
+    this.readBundleVersion = deps.readBundleVersion ?? readBundleShortVersion;
     this.checkServiceRunning = deps.checkServiceRunning ?? defaultCheckServiceRunning;
     this.probePort21118 =
       deps.probePort21118 ??
@@ -835,6 +859,15 @@ export class RustDeskService {
       appPath = this.bundledHostAppPath;
     }
 
+    const [bundledHostVersion, installedHostVersion] = await Promise.all([
+      bundledAppExists ? this.readBundleVersion(this.bundledHostAppPath) : Promise.resolve(null),
+      installedAppExists
+        ? this.readBundleVersion(this.embeddedHostAppPath)
+        : systemAppPath !== null
+          ? this.readBundleVersion(systemAppPath)
+          : Promise.resolve(null),
+    ]);
+
     return {
       engine,
       installed: engine !== 'none',
@@ -847,6 +880,8 @@ export class RustDeskService {
       screenRecordingGranted: permissions.screenRecordingGranted,
       accessibilityGranted: permissions.accessibilityGranted,
       directIpHint: localIp ?? '',
+      installedHostVersion,
+      bundledHostVersion,
     };
   }
 
