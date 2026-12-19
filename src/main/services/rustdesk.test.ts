@@ -171,6 +171,34 @@ describe('RustDeskService dual-engine status & permissions', () => {
     });
   });
 
+  it('flags bundledHostBuildMismatch when bundled and installed share a version string but differ in binary digest', async () => {
+    const existing = new Set([
+      BUNDLED_EXE,
+      EMBEDDED_EXE,
+      EMBEDDED_SERVICE_PLIST_PATH,
+      EMBEDDED_SERVER_PLIST_PATH,
+    ]);
+    const service = new RustDeskService({
+      resourcesRuntimeDir: BUNDLED_RUNTIME_DIR,
+      platform: 'darwin',
+      fileExists: async (p) => existing.has(p),
+      readBundleVersion: async () => '1.5.5',
+      readBundleDigest: async (p) => (p === BUNDLED_APP ? 'sha-nightly' : 'sha-stable'),
+      checkServiceRunning: async () => true,
+      probePort21118: async () => true,
+      checkMacPermissions: async () => ({
+        screenRecordingGranted: true,
+        accessibilityGranted: true,
+      }),
+      getLocalTailscaleIp: async () => '100.64.0.10',
+    });
+
+    const status = await service.getStatus();
+    expect(status.installedHostVersion).toBe('1.5.5');
+    expect(status.bundledHostVersion).toBe('1.5.5');
+    expect(status.bundledHostBuildMismatch).toBe(true);
+  });
+
   it('falls back to system engine when embedded daemon is not installed', async () => {
     const existing = new Set([BUNDLED_EXE, SYSTEM_EXE]);
     const service = new RustDeskService({

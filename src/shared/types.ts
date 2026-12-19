@@ -307,6 +307,7 @@ export const RustDeskStatusSchema = z.object({
   directIpHint: z.string(),
   installedHostVersion: z.string().nullable().optional(),
   bundledHostVersion: z.string().nullable().optional(),
+  bundledHostBuildMismatch: z.boolean().optional(),
 });
 export type RustDeskStatus = z.infer<typeof RustDeskStatusSchema>;
 

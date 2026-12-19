@@ -285,11 +285,18 @@ export function RemoteSettingsSection({
   const rdEmbeddedInstalled = Boolean(rustDeskStatus?.embeddedDaemonInstalled);
   const installedHostVersion = rustDeskStatus?.installedHostVersion ?? null;
   const bundledHostVersion = rustDeskStatus?.bundledHostVersion ?? null;
+  const sameVersionNewBuild = Boolean(
+    rdEmbeddedInstalled &&
+      bundledHostVersion &&
+      installedHostVersion &&
+      bundledHostVersion === installedHostVersion &&
+      rustDeskStatus?.bundledHostBuildMismatch,
+  );
   const hostUpgradeAvailable = Boolean(
     rdEmbeddedInstalled &&
       bundledHostVersion &&
       installedHostVersion &&
-      bundledHostVersion !== installedHostVersion,
+      (bundledHostVersion !== installedHostVersion || rustDeskStatus?.bundledHostBuildMismatch),
   );
   const showRdInstallButton = !rdEmbeddedRunning || hostUpgradeAvailable;
   const showRdRestartButton = Boolean(
@@ -337,7 +344,7 @@ export function RemoteSettingsSection({
               </p>
               {hostUpgradeAvailable ? (
                 <StatusPill tone="amber" size="sm">
-                  可升级至 v{bundledHostVersion}
+                  {sameVersionNewBuild ? '发现新版构建' : `可升级至 v${bundledHostVersion}`}
                 </StatusPill>
               ) : null}
             </div>
@@ -688,7 +695,9 @@ export function RemoteSettingsSection({
               onClick={() => void onInstallEmbeddedRustDeskHost()}
             >
               {hostUpgradeAvailable
-                ? `升级内置核心至 v${bundledHostVersion}`
+                ? sameVersionNewBuild
+                  ? `升级内置核心至 v${bundledHostVersion}（新版构建）`
+                  : `升级内置核心至 v${bundledHostVersion}`
                 : rdEmbeddedInstalled
                   ? '启动 / 修复内置核心'
                   : '安装内置远控核心'}

@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
 import { createConnection, isIPv4, isIPv6 } from 'node:net';
@@ -83,6 +84,7 @@ export interface RustDeskServiceDeps {
   getUid?: () => number | null;
   fileExists?: (path: string) => Promise<boolean>;
   readBundleVersion?: (appBundlePath: string) => Promise<string | null>;
+  readBundleDigest?: (appBundlePath: string) => Promise<string | null>;
   checkServiceRunning?: () => Promise<boolean>;
   probePort21118?: () => Promise<boolean>;
   checkMacPermissions?: () => Promise<MacPermissionStatus>;
@@ -413,6 +415,36 @@ async function readBundleShortVersion(appBundlePath: string): Promise<string | n
   }
 }
 
+interface CachedDigestEntry {
+  size: number;
+  mtimeMs: number;
+  sha256: string;
+}
+
+const bundleDigestCache = new Map<string, CachedDigestEntry>();
+
+async function readBundleBinaryDigest(appBundlePath: string): Promise<string | null> {
+  const exePath = join(appBundlePath, 'Contents', 'MacOS', 'RustDesk');
+  try {
+    const info = await stat(exePath);
+    const cached = bundleDigestCache.get(exePath);
+    if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
+      return cached.sha256;
+    }
+    const sha256 = await new Promise<string>((resolve, reject) => {
+      const hash = createHash('sha256');
+      const stream = createReadStream(exePath);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', reject);
+    });
+    bundleDigestCache.set(exePath, { size: info.size, mtimeMs: info.mtimeMs, sha256 });
+    return sha256;
+  } catch {
+    return null;
+  }
+}
+
 export const TAILNET_IPV4_CIDR = '100.64.0.0/10';
 
 /**
@@ -714,6 +746,7 @@ export class RustDeskService {
   private readonly getUid: () => number | null;
   private readonly fileExists: (path: string) => Promise<boolean>;
   private readonly readBundleVersion: (appBundlePath: string) => Promise<string | null>;
+  private readonly readBundleDigest: (appBundlePath: string) => Promise<string | null>;
   private readonly checkServiceRunning: () => Promise<boolean>;
   private readonly probePort21118: () => Promise<boolean>;
   private readonly checkMacPermissions: () => Promise<MacPermissionStatus>;
@@ -750,6 +783,7 @@ export class RustDeskService {
     }
     this.fileExists = deps.fileExists ?? defaultFileExists;
     this.readBundleVersion = deps.readBundleVersion ?? readBundleShortVersion;
+    this.readBundleDigest = deps.readBundleDigest ?? readBundleBinaryDigest;
     this.checkServiceRunning = deps.checkServiceRunning ?? defaultCheckServiceRunning;
     this.probePort21118 =
       deps.probePort21118 ??
@@ -868,6 +902,23 @@ export class RustDeskService {
           : Promise.resolve(null),
     ]);
 
+    let bundledHostBuildMismatch = false;
+    if (
+      bundledAppExists &&
+      installedAppExists &&
+      bundledHostVersion !== null &&
+      installedHostVersion !== null &&
+      bundledHostVersion === installedHostVersion
+    ) {
+      const [bundledDigest, installedDigest] = await Promise.all([
+        this.readBundleDigest(this.bundledHostAppPath),
+        this.readBundleDigest(this.embeddedHostAppPath),
+      ]);
+      if (bundledDigest !== null && installedDigest !== null && bundledDigest !== installedDigest) {
+        bundledHostBuildMismatch = true;
+      }
+    }
+
     return {
       engine,
       installed: engine !== 'none',
@@ -882,6 +933,7 @@ export class RustDeskService {
       directIpHint: localIp ?? '',
       installedHostVersion,
       bundledHostVersion,
+      ...(bundledHostBuildMismatch ? { bundledHostBuildMismatch: true } : {}),
     };
   }
 
