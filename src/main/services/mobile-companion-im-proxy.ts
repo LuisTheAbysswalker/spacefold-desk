@@ -103,6 +103,11 @@ export interface LocalImBridgeLike {
     attachmentId: string,
     options?: { readonly thumb?: boolean; readonly signal?: AbortSignal },
   ): Promise<LocalImAttachmentStreamResult>;
+  openIntelCoverStream?(
+    topicId: string,
+    itemHash: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImAttachmentStreamResult>;
   search(
     input: LocalImSearchInput,
     options?: { readonly signal?: AbortSignal },
@@ -745,21 +750,14 @@ async function handleMobileCompanionImRequestInner(
     return true;
   }
 
-  // GET /api/v1/im/attachments/:attachmentId(?thumb=1)
-  const attachmentGetMatch = /^\/api\/v1\/im\/attachments\/([^/]+)$/.exec(pathname);
-  if (attachmentGetMatch && method === 'GET') {
-    const active = requireBridgeOr503();
-    if (!active) return true;
-    const attachmentId = decodeImId(attachmentGetMatch[1] ?? '');
-    if (!attachmentId) {
-      sendJson(res, 400, {
-        ok: false,
-        error: 'invalid_attachment_id',
-        message: '附件 ID 无效',
-      });
-      return true;
-    }
-    const thumb = parsedUrl.searchParams.get('thumb') === '1';
+  const streamBinaryFromUpstream = async (
+    openFn: (signal: AbortSignal) => Promise<LocalImAttachmentStreamResult>,
+    options: {
+      readonly errorCode: string;
+      readonly cacheControl: string;
+      readonly includeDisposition: boolean;
+    },
+  ): Promise<void> => {
     const abortController = new AbortController();
     const handleEarlyClientClose = (): void => {
       if (!res.writableFinished) {
@@ -768,19 +766,16 @@ async function handleMobileCompanionImRequestInner(
     };
     res.once('close', handleEarlyClientClose);
 
-    const opened = await active.openAttachmentStream(attachmentId, {
-      thumb,
-      signal: abortController.signal,
-    });
+    const opened = await openFn(abortController.signal);
     res.off('close', handleEarlyClientClose);
 
     if (!opened.ok) {
       if (res.destroyed || res.writableEnded) {
-        return true;
+        return;
       }
       if (opened.statusCode === 401 || opened.statusCode === 403) {
         sendJson(res, 502, UPSTREAM_AUTH_FAILED_BODY);
-        return true;
+        return;
       }
       const status =
         opened.statusCode && opened.statusCode >= 400 && opened.statusCode <= 599
@@ -788,15 +783,15 @@ async function handleMobileCompanionImRequestInner(
           : 502;
       sendJson(res, status, {
         ok: false,
-        error: 'im_attachment_failed',
+        error: options.errorCode,
         message: opened.message,
       });
-      return true;
+      return;
     }
 
     if (res.destroyed || res.writableEnded) {
       opened.abort();
-      return true;
+      return;
     }
 
     const safeContentType = isUnsafeInlineAttachmentMime(opened.mimeType)
@@ -804,11 +799,13 @@ async function handleMobileCompanionImRequestInner(
       : opened.mimeType || 'application/octet-stream';
     const headers: Record<string, string | number> = {
       'Content-Type': safeContentType,
-      'Content-Disposition': buildContentDisposition(opened.name),
       'Content-Security-Policy': 'sandbox',
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'private, max-age=300',
+      'Cache-Control': options.cacheControl,
     };
+    if (options.includeDisposition) {
+      headers['Content-Disposition'] = buildContentDisposition(opened.name);
+    }
     if (opened.contentLength !== undefined) {
       headers['Content-Length'] = opened.contentLength;
     }
@@ -878,6 +875,65 @@ async function handleMobileCompanionImRequestInner(
       opened.stream.on('data', onUpstreamData);
       opened.stream.pipe(res);
     });
+  };
+
+  // GET /api/v1/im/attachments/:attachmentId(?thumb=1)
+  const attachmentGetMatch = /^\/api\/v1\/im\/attachments\/([^/]+)$/.exec(pathname);
+  if (attachmentGetMatch && method === 'GET') {
+    const active = requireBridgeOr503();
+    if (!active) return true;
+    const attachmentId = decodeImId(attachmentGetMatch[1] ?? '');
+    if (!attachmentId) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_attachment_id',
+        message: '附件 ID 无效',
+      });
+      return true;
+    }
+    const thumb = parsedUrl.searchParams.get('thumb') === '1';
+    await streamBinaryFromUpstream(
+      (signal) => active.openAttachmentStream(attachmentId, { thumb, signal }),
+      {
+        errorCode: 'im_attachment_failed',
+        cacheControl: 'private, max-age=300',
+        includeDisposition: true,
+      },
+    );
+    return true;
+  }
+
+  // GET /api/v1/im/intel/covers/:topicId/:itemHash
+  const intelCoverMatch = /^\/api\/v1\/im\/intel\/covers\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (intelCoverMatch && method === 'GET') {
+    const active = requireBridgeOr503();
+    if (!active) return true;
+    const topicId = decodeImId(intelCoverMatch[1] ?? '');
+    const itemHash = decodeImId(intelCoverMatch[2] ?? '');
+    if (!topicId || !itemHash) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_intel_cover_id',
+        message: '情报封面标识无效',
+      });
+      return true;
+    }
+    if (!active.openIntelCoverStream) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'intel_cover_unavailable',
+        message: '当前桥接服务不支持情报封面代理',
+      });
+      return true;
+    }
+    await streamBinaryFromUpstream(
+      (signal) => active.openIntelCoverStream!(topicId, itemHash, { signal }),
+      {
+        errorCode: 'intel_cover_failed',
+        cacheControl: 'private, max-age=3600',
+        includeDisposition: false,
+      },
+    );
     return true;
   }
 

@@ -2088,4 +2088,128 @@ describe('LocalImView', () => {
       expect(screen.getByRole('button', { name: '让主助手排查 →' })).toBeDisabled();
     });
   });
+
+  it('renders rich Bilibili intel cards with spacefold-im-media cover, duration, badge, UP author, metrics, and graceful error fallback', async () => {
+    const harness = createImTestHarness();
+    const onNotify = vi.fn();
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true as const,
+      latestPts: 20,
+      chats: [
+        ...SAMPLE_CHATS,
+        {
+          ...SAMPLE_CHATS[2]!,
+          id: 'channel:intel',
+          title: '情报雷达',
+          subtitle: 'B站热门与 RSS 情报',
+          avatarGlyph: 'radar',
+        },
+      ],
+    });
+    vi.mocked(harness.imApi.getChannelFeed).mockImplementation(async (input) => {
+      if (input.channelId === 'channel:intel') {
+        return {
+          ok: true as const,
+          feed: {
+            kind: 'intel' as const,
+            channelId: 'channel:intel' as const,
+            available: true,
+            topics: [
+              {
+                id: 'bili-hot',
+                name: 'B站热门',
+                description: '热门视频推荐',
+                enabled: true,
+                refreshCron: '0 */2 * * *',
+                refreshCronDescription: '每 2 小时',
+                summaryMode: 'template' as const,
+                fetchCount: 3,
+                cacheHits: 2,
+                latestDigest: null,
+              },
+            ],
+            items: [
+              {
+                itemHash: 'bili-item-hash-1',
+                topicId: 'bili-hot',
+                sourceId: 'b1',
+                sourceLabel: 'B站热门',
+                sourceType: 'bilibili',
+                title: '现代着色器渲染原理拆解',
+                url: 'https://www.bilibili.com/video/BV1demoCover',
+                summary: '手把手讲解现代渲染流水线',
+                author: 'DemoCreator',
+                category: '科技',
+                publishedAt: '2026-12-19T06:00:00.000Z',
+                coverUrl: 'https://i1.hdslb.com/bfs/archive/demo.jpg',
+                metrics: {
+                  views: '125万',
+                  likes: '8.8万',
+                  danmaku: '4320',
+                  duration: '12:34',
+                  badge: '百万播放',
+                },
+                fetchedAt: '2026-12-19T07:00:00.000Z',
+              },
+            ],
+            stats: null,
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        feed: {
+          kind: 'alerts' as const,
+          channelId: 'channel:alerts' as const,
+          available: true,
+          unackedCount: 0,
+          alerts: [],
+          rules: [],
+        },
+      };
+    });
+
+    const { container } = render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('情报雷达')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('情报雷达'));
+
+    await waitFor(() => {
+      expect(screen.getByText('现代着色器渲染原理拆解')).toBeInTheDocument();
+    });
+
+    const img = container.querySelector('img[src="spacefold-im-media://intel-cover/bili-hot/bili-item-hash-1"]');
+    expect(img).not.toBeNull();
+    expect(screen.getByText('12:34')).toBeInTheDocument();
+    expect(screen.getByText('百万播放')).toBeInTheDocument();
+    expect(screen.getByText('UP DemoCreator')).toBeInTheDocument();
+    expect(screen.getByText('▶ 125万')).toBeInTheDocument();
+    expect(screen.getByText('♥ 8.8万')).toBeInTheDocument();
+    expect(screen.getByText('弹 4320')).toBeInTheDocument();
+
+    // Clicking the cover opens the Bilibili video URL
+    fireEvent.click(screen.getByRole('button', { name: '打开封面链接：现代着色器渲染原理拆解' }));
+    expect(harness.api.openExternalUrl).toHaveBeenCalledWith(
+      'https://www.bilibili.com/video/BV1demoCover',
+    );
+
+    // If cover fails to load, card gracefully hides broken <img> while preserving badge & text
+    fireEvent.error(img!);
+    await waitFor(() => {
+      expect(
+        container.querySelector('img[src="spacefold-im-media://intel-cover/bili-hot/bili-item-hash-1"]'),
+      ).toBeNull();
+    });
+    expect(screen.getByText('现代着色器渲染原理拆解')).toBeInTheDocument();
+    expect(screen.getByText('百万播放')).toBeInTheDocument();
+  });
 });

@@ -1,4 +1,4 @@
-import { memo, useCallback, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useState, type ReactElement } from 'react';
 import type {
   LocalImChannelFeed,
   LocalImIntelRawItem,
@@ -14,6 +14,262 @@ import {
 import { ImMarkdownContent } from '../im-markdown';
 import { formatImListTime } from '../im-ui-utils';
 import type { RunChannelActionFn } from './useChannelFeed';
+
+function buildIntelCoverMediaUrl(topicId: string, itemHash: string): string {
+  return `spacefold-im-media://intel-cover/${encodeURIComponent(topicId)}/${encodeURIComponent(itemHash)}`;
+}
+
+function formatCompactCount(raw: string | number | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (!Number.isFinite(raw)) return null;
+  if (raw >= 10_000) {
+    return `${(raw / 10_000).toFixed(1).replace(/\.0$/, '')}万`;
+  }
+  if (raw >= 1_000) {
+    return `${(raw / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(Math.floor(raw));
+}
+
+function getSourceDotClass(sourceType: string): string {
+  switch (sourceType.toLowerCase()) {
+    case 'bilibili':
+      return 'bg-sf-crimson';
+    case 'hackernews':
+      return 'bg-sf-amber';
+    case 'rss':
+    case 'weather':
+    case 'market':
+      return 'bg-sf-emerald';
+    case 'github':
+    default:
+      return 'bg-sf-text';
+  }
+}
+
+interface IntelMetricChip {
+  readonly key: string;
+  readonly label: string;
+}
+
+function buildIntelMetricChips(item: LocalImIntelRawItem): IntelMetricChip[] {
+  const m = item.metrics;
+  if (!m) return [];
+  const chips: IntelMetricChip[] = [];
+
+  const views = formatCompactCount(m.views);
+  if (views) chips.push({ key: 'views', label: `▶ ${views}` });
+
+  const likes = formatCompactCount(m.likes);
+  if (likes) chips.push({ key: 'likes', label: `♥ ${likes}` });
+
+  const danmaku = formatCompactCount(m.danmaku);
+  if (danmaku) chips.push({ key: 'danmaku', label: `弹 ${danmaku}` });
+
+  const rank = formatCompactCount(m.rank);
+  if (rank) chips.push({ key: 'rank', label: `#${rank}` });
+
+  const heat = formatCompactCount(m.heat);
+  if (heat) chips.push({ key: 'heat', label: `热度 ${heat}` });
+
+  const stars = formatCompactCount(m.stars);
+  if (stars) chips.push({ key: 'stars', label: `★ ${stars}` });
+
+  const forks = formatCompactCount(m.forks);
+  if (forks) chips.push({ key: 'forks', label: `⑂ ${forks}` });
+
+  const score = formatCompactCount(m.score);
+  if (score) chips.push({ key: 'score', label: `▲ ${score}` });
+
+  const comments = formatCompactCount(m.comments);
+  if (comments) chips.push({ key: 'comments', label: `评论 ${comments}` });
+
+  return chips;
+}
+
+function formatAuthorLabel(item: LocalImIntelRawItem): string | null {
+  const author = item.author?.trim();
+  if (!author) return null;
+  if (item.sourceType === 'bilibili') return `UP ${author}`;
+  if (item.sourceType === 'github' || item.sourceType === 'hackernews') return `@${author}`;
+  return author;
+}
+
+interface IntelItemCardProps {
+  readonly item: LocalImIntelRawItem;
+  readonly onOpenUrl: (url: string) => void;
+  readonly onAskAssistant: (item: LocalImIntelRawItem) => void;
+}
+
+const IntelItemCard = memo(function IntelItemCard({
+  item,
+  onOpenUrl,
+  onAskAssistant,
+}: IntelItemCardProps): ReactElement {
+  const [coverFailed, setCoverFailed] = useState(false);
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [item.topicId, item.itemHash, item.coverUrl]);
+
+  const hasCover = Boolean(item.coverUrl && item.coverUrl.trim().length > 0 && !coverFailed);
+  const coverSrc = hasCover ? buildIntelCoverMediaUrl(item.topicId, item.itemHash) : null;
+  const duration =
+    typeof item.metrics?.duration === 'string' && item.metrics.duration.trim().length > 0
+      ? item.metrics.duration.trim()
+      : null;
+  const badge =
+    typeof item.metrics?.badge === 'string' && item.metrics.badge.trim().length > 0
+      ? item.metrics.badge.trim()
+      : null;
+  const metricChips = buildIntelMetricChips(item);
+  const authorLabel = formatAuthorLabel(item);
+  const isVideo = item.sourceType === 'bilibili';
+
+  const handleOpen = useCallback((): void => {
+    if (item.url) {
+      onOpenUrl(item.url);
+    }
+  }, [item.url, onOpenUrl]);
+
+  const handleAsk = useCallback((): void => {
+    onAskAssistant(item);
+  }, [item, onAskAssistant]);
+
+  return (
+    <article className="group/card rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] p-3.5 transition-colors hover:border-[var(--sf-border-strong)]">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-stretch">
+        {coverSrc ? (
+          <button
+            type="button"
+            disabled={!item.url}
+            onClick={handleOpen}
+            aria-label={item.url ? `打开封面链接：${item.title}` : item.title}
+            className={`group/cover relative shrink-0 w-full sm:w-[176px] aspect-video overflow-hidden rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed text-left ${
+              item.url ? 'cursor-pointer' : 'cursor-default'
+            }`}
+          >
+            <img
+              src={coverSrc}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              onError={() => setCoverFailed(true)}
+              className="h-full w-full object-cover transition-transform duration-300 group-hover/cover:scale-[1.04]"
+            />
+            {badge ? (
+              <span className="pointer-events-none absolute left-1.5 top-1.5 max-w-[82%] truncate rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                {badge}
+              </span>
+            ) : null}
+            {duration ? (
+              <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white sf-tabular backdrop-blur-sm">
+                {duration}
+              </span>
+            ) : null}
+            {isVideo && item.url ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity duration-200 group-hover/cover:opacity-100"
+              >
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-xs text-white shadow-sm">
+                  ▶
+                </span>
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+
+        <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+          <div className="space-y-1.5">
+            {/* Top meta row */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] font-medium text-sf-text">
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${getSourceDotClass(item.sourceType)}`}
+                />
+                <span>{item.sourceLabel}</span>
+              </span>
+              {item.category ? (
+                <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] text-sf-muted">
+                  {item.category}
+                </span>
+              ) : null}
+              {!coverSrc && badge ? (
+                <span className="rounded border border-sf-amber/30 bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-sf-amber">
+                  {badge}
+                </span>
+              ) : null}
+              <span className="text-[10.5px] text-sf-muted sf-tabular">
+                {formatImListTime(item.publishedAt || item.fetchedAt)}
+              </span>
+            </div>
+
+            {/* Title */}
+            {item.url ? (
+              <button
+                type="button"
+                onClick={handleOpen}
+                className="inline-flex max-w-full items-start gap-1 text-left text-[13.5px] font-semibold leading-snug text-sf-text hover:underline underline-offset-2"
+              >
+                <span className="line-clamp-2">{item.title}</span>
+                <CosmicIcon
+                  glyph="externalLink"
+                  size={11}
+                  className="mt-1 shrink-0 text-sf-muted opacity-75"
+                />
+              </button>
+            ) : (
+              <h4 className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-sf-text">
+                {item.title}
+              </h4>
+            )}
+
+            {/* Summary */}
+            {item.summary ? (
+              <p
+                className={`${
+                  coverSrc ? 'line-clamp-2' : 'line-clamp-3'
+                } text-xs leading-relaxed text-sf-muted`}
+              >
+                {item.summary}
+              </p>
+            ) : null}
+          </div>
+
+          {/* Footer: Author + Metrics + AI action */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-sf-muted sf-tabular">
+              {authorLabel ? (
+                <span className="max-w-[160px] truncate font-medium text-sf-text">
+                  {authorLabel}
+                </span>
+              ) : null}
+              {metricChips.map((chip) => (
+                <span key={chip.key} className="whitespace-nowrap">
+                  {chip.label}
+                </span>
+              ))}
+            </div>
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              icon="sparkle"
+              onClick={handleAsk}
+            >
+              让主助手分析 →
+            </SpacefoldButton>
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+});
 
 export interface ImIntelChannelProps {
   readonly data: Extract<LocalImChannelFeed, { readonly kind: 'intel' }>;
@@ -312,59 +568,14 @@ export const ImIntelChannel = memo(function ImIntelChannel({
                   }
                 />
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   {data.items.map((item) => (
-                    <article
+                    <IntelItemCard
                       key={`${item.topicId}:${item.itemHash}`}
-                      className="rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] px-4 py-3 space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] font-medium text-sf-muted">
-                              {item.sourceLabel}
-                            </span>
-                            {item.category ? (
-                              <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] text-sf-muted">
-                                {item.category}
-                              </span>
-                            ) : null}
-                            <span className="text-[10.5px] text-sf-muted sf-tabular">
-                              {formatImListTime(item.publishedAt || item.fetchedAt)}
-                            </span>
-                          </div>
-                          {item.url ? (
-                            <button
-                              type="button"
-                              onClick={() => onOpenUrl(item.url)}
-                              className="inline-flex items-center gap-1 text-left text-[13px] font-semibold text-sf-text hover:underline underline-offset-2"
-                            >
-                              <span>{item.title}</span>
-                              <CosmicIcon
-                                glyph="externalLink"
-                                size={11}
-                                className="shrink-0 text-sf-muted"
-                              />
-                            </button>
-                          ) : (
-                            <h4 className="text-[13px] font-semibold text-sf-text">{item.title}</h4>
-                          )}
-                        </div>
-                        <SpacefoldButton
-                          variant="ghost"
-                          size="xs"
-                          icon="sparkle"
-                          onClick={() => askAboutIntelItem(item)}
-                        >
-                          让主助手分析 →
-                        </SpacefoldButton>
-                      </div>
-                      {item.summary ? (
-                        <p className="line-clamp-3 text-xs leading-relaxed text-sf-muted">
-                          {item.summary}
-                        </p>
-                      ) : null}
-                    </article>
+                      item={item}
+                      onOpenUrl={onOpenUrl}
+                      onAskAssistant={askAboutIntelItem}
+                    />
                   ))}
                 </div>
               )}

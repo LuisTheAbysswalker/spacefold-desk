@@ -695,6 +695,14 @@ export class LocalImBridgeService {
     return this.transport.openAttachmentStream(attachmentId, options);
   }
 
+  openIntelCoverStream(
+    topicId: string,
+    itemHash: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImAttachmentStreamResult> {
+    return this.transport.openIntelCoverStream(topicId, itemHash, options);
+  }
+
   search(
     input: LocalImSearchInput,
     options?: { readonly signal?: AbortSignal },

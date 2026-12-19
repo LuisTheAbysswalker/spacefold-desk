@@ -168,6 +168,8 @@ export const LocalImIntelRawItemSchema = z.object({
   author: z.string().nullish(),
   category: z.string().nullish(),
   publishedAt: z.string().nullish(),
+  coverUrl: z.string().nullish(),
+  metrics: z.record(z.string(), z.union([z.string(), z.number()])).nullish(),
   fetchedAt: z.string(),
 });
 export type LocalImIntelRawItem = z.infer<typeof LocalImIntelRawItemSchema>;

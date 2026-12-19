@@ -858,6 +858,21 @@ describe('LocalImBridgeService', () => {
         res.end();
         return;
       }
+      if (req.url === '/api/im/v1/intel/covers/bili-hot/hash1234') {
+        res.writeHead(200, {
+          'Content-Type': 'image/webp',
+          'Content-Length': String(thumbBytes.length),
+        });
+        res.end(thumbBytes);
+        return;
+      }
+      if (req.url === '/api/im/v1/intel/covers/bili-hot/badsvg') {
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml',
+        });
+        res.end(Buffer.from('<svg></svg>', 'utf8'));
+        return;
+      }
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ message: 'not found' }));
     });
@@ -946,6 +961,29 @@ describe('LocalImBridgeService', () => {
     ).toBe(400);
     expect(
       (await handler(new Request('spacefold-im-media://attachment/att-img?foo=bar'))).status,
+    ).toBe(400);
+
+    // Intel cover media protocol: streams cached cover & enforces strict path/MIME validation
+    const coverResp = await handler(
+      new Request('spacefold-im-media://intel-cover/bili-hot/hash1234'),
+    );
+    expect(coverResp.status).toBe(200);
+    expect(coverResp.headers.get('content-type')).toBe('image/webp');
+    expect(coverResp.headers.get('content-security-policy')).toBe('sandbox');
+    expect(Buffer.from(await coverResp.arrayBuffer()).equals(thumbBytes)).toBe(true);
+
+    expect(
+      (await handler(new Request('spacefold-im-media://intel-cover/bili-hot/badsvg'))).status,
+    ).toBe(415);
+    expect(
+      (await handler(new Request('spacefold-im-media://intel-cover/..%2Fetc/hash1234'))).status,
+    ).toBe(400);
+    expect(
+      (await handler(new Request('spacefold-im-media://intel-cover/only-one-segment'))).status,
+    ).toBe(400);
+    expect(
+      (await handler(new Request('spacefold-im-media://intel-cover/bili-hot/hash1234?foo=bar')))
+        .status,
     ).toBe(400);
   });
 

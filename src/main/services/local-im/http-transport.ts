@@ -369,21 +369,43 @@ export class LocalImHttpTransport {
     if (!parsedId.success) {
       return { ok: false, message: '附件 ID 无效', statusCode: 400 };
     }
+    const qs = options?.thumb ? '?thumb=1' : '';
+    const path = `/api/im/v1/attachments/${encodeURIComponent(parsedId.data)}${qs}`;
+    return this.openBinaryStreamPath(path, options?.signal, '附件');
+  }
+
+  async openIntelCoverStream(
+    topicId: string,
+    itemHash: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImAttachmentStreamResult> {
+    const parsedTopicId = LocalImIdSchema.safeParse(topicId);
+    const parsedHash = LocalImIdSchema.safeParse(itemHash);
+    if (!parsedTopicId.success || !parsedHash.success) {
+      return { ok: false, message: '情报封面标识无效', statusCode: 400 };
+    }
+    const path = `/api/im/v1/intel/covers/${encodeURIComponent(parsedTopicId.data)}/${encodeURIComponent(parsedHash.data)}`;
+    return this.openBinaryStreamPath(path, options?.signal, '情报封面');
+  }
+
+  private async openBinaryStreamPath(
+    path: string,
+    signal: AbortSignal | undefined,
+    resourceLabel: string,
+  ): Promise<LocalImAttachmentStreamResult> {
     await this.ensureTokenLoaded();
     const ctx = this.getContext();
     if (!ctx.enabled) {
       return { ok: false, message: 'Agent IM 连接已在设置中停用', statusCode: 503 };
     }
-    if (options?.signal?.aborted) {
-      return { ok: false, message: '附件请求已取消', statusCode: 499 };
+    if (signal?.aborted) {
+      return { ok: false, message: `${resourceLabel}请求已取消`, statusCode: 499 };
     }
     const parsedTarget = parseLoopbackTarget(ctx.url);
     if (!parsedTarget.ok) {
       return { ok: false, message: parsedTarget.message, statusCode: 400 };
     }
 
-    const qs = options?.thumb ? '?thumb=1' : '';
-    const path = `/api/im/v1/attachments/${encodeURIComponent(parsedId.data)}${qs}`;
     const reqHeaders: Record<string, string> = {
       Host: parsedTarget.target.hostHeader,
       Accept: '*/*',
@@ -409,8 +431,8 @@ export class LocalImHttpTransport {
 
       const cleanupTracking = (): void => {
         clearHeaderTimeout();
-        if (options?.signal) {
-          options.signal.removeEventListener('abort', onExternalAbort);
+        if (signal) {
+          signal.removeEventListener('abort', onExternalAbort);
         }
         if (req) {
           this.activeRequests.delete(req);
@@ -439,15 +461,15 @@ export class LocalImHttpTransport {
 
       const onExternalAbort = (): void => {
         abortStream();
-        finish({ ok: false, message: '附件请求已取消', statusCode: 499 });
+        finish({ ok: false, message: `${resourceLabel}请求已取消`, statusCode: 499 });
       };
 
-      if (options?.signal) {
-        if (options.signal.aborted) {
-          finish({ ok: false, message: '附件请求已取消', statusCode: 499 });
+      if (signal) {
+        if (signal.aborted) {
+          finish({ ok: false, message: `${resourceLabel}请求已取消`, statusCode: 499 });
           return;
         }
-        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+        signal.addEventListener('abort', onExternalAbort, { once: true });
       }
 
       req = http.request(
