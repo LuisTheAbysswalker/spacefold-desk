@@ -166,7 +166,11 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
 
   useEffect(() => {
     const unsubscribe = api.vault.onEvent((event) => {
-      if (!mountedRef.current || event.type === 'vault_open_main') {
+      if (
+        !mountedRef.current ||
+        event.type === 'vault_open_main' ||
+        event.type === 'vault_git_sync_changed'
+      ) {
         return;
       }
       setStatus(event.status);

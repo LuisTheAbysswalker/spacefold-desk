@@ -20,6 +20,11 @@ export const VAULT_MIN_MASTER_PASSWORD_LENGTH = 8;
 export const VAULT_MAX_MASTER_PASSWORD_LENGTH = 256;
 export const VAULT_DEFAULT_BACKUP_MAX_SNAPSHOTS = 10;
 export const VAULT_MAX_BACKUP_SNAPSHOTS = 50;
+export const VAULT_DEFAULT_GIT_SYNC_BRANCH = 'main';
+export const VAULT_DEFAULT_GIT_SYNC_FILENAME = 'spacefold-vault.sfvault';
+export const VAULT_DEFAULT_GIT_SYNC_POLL_MINUTES = 15;
+export const VAULT_MAX_GIT_SYNC_POLL_MINUTES = 1440;
+export const VAULT_MAX_GIT_REMOTE_URL_LENGTH = 512;
 
 export const VaultCategorySchema = z.enum([
   'system_login',
@@ -79,6 +84,271 @@ export function createDefaultVaultAutoBackupConfig(): VaultAutoBackupConfig {
     maxSnapshots: VAULT_DEFAULT_BACKUP_MAX_SNAPSHOTS,
     lastBackupAt: null,
     lastBackupError: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Private Git Two-Way E2EE Sync Validation & Contracts
+// ---------------------------------------------------------------------------
+
+const CONTROL_CHAR_RE = /[\0-\x1f\x7f]/;
+const GIT_SCP_SSH_URL_RE = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~-]+$/;
+const GIT_SSH_USER_RE = /^[A-Za-z0-9._-]+$/;
+const GIT_URL_PATH_RE = /^\/[A-Za-z0-9._/@~-]+$/;
+const GIT_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+const GIT_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}\.sfvault$/;
+
+export type VaultGitValidationResult<K extends string> =
+  | ({ readonly ok: true } & { readonly [P in K]: string })
+  | { readonly ok: false; readonly message: string };
+
+function isSafeHostname(host: string): boolean {
+  if (host.length === 0 || host.length > 253) {
+    return false;
+  }
+  if (host.startsWith('-') || host.endsWith('-') || host.startsWith('.') || host.endsWith('.')) {
+    return false;
+  }
+  if (host.includes('..')) {
+    return false;
+  }
+  return /^[A-Za-z0-9.-]+$/.test(host);
+}
+
+export function validateVaultGitRemoteUrl(
+  rawUrl: string,
+  options?: { readonly allowLocalForTest?: boolean },
+): VaultGitValidationResult<'url'> {
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl)) {
+    return { ok: false, message: 'Git 仓库地址包含非法控制字符' };
+  }
+  const url = rawUrl.trim();
+  if (url.length === 0) {
+    return { ok: false, message: '请输入 Git 仓库地址' };
+  }
+  if (url.length > VAULT_MAX_GIT_REMOTE_URL_LENGTH) {
+    return { ok: false, message: `Git 仓库地址过长（上限 ${VAULT_MAX_GIT_REMOTE_URL_LENGTH} 字符）` };
+  }
+  if (url.startsWith('-')) {
+    return { ok: false, message: 'Git 仓库地址不能以 "-" 开头' };
+  }
+  if (/\s/.test(url)) {
+    return { ok: false, message: 'Git 仓库地址不能包含空白字符' };
+  }
+  if (url.includes('..') || url.includes('\\')) {
+    return { ok: false, message: 'Git 仓库地址包含非法路径片段' };
+  }
+
+  // Explicitly test-only local bare repo path support (never allows file:// or production local paths)
+  if (options?.allowLocalForTest === true && url.startsWith('/')) {
+    if (url.startsWith('//') || url.includes('://')) {
+      return { ok: false, message: '本地测试仓库路径格式无效' };
+    }
+    return { ok: true, url };
+  }
+
+  if (/^https:\/\//i.test(url)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false, message: 'HTTPS Git 仓库地址格式无效' };
+    }
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, message: '仅支持 https://、ssh:// 或 SCP 风格 SSH 地址' };
+    }
+    const afterScheme = url.slice(8);
+    const slashIdx = afterScheme.indexOf('/');
+    const rawAuthority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+    if (rawAuthority.includes('@') || parsed.username.length > 0 || parsed.password.length > 0) {
+      return {
+        ok: false,
+        message: '出于安全原因，禁止在 HTTPS 仓库地址中内嵌用户名、令牌或密码，请改用 SSH 或系统钥匙串凭据助手',
+      };
+    }
+    if (!isSafeHostname(parsed.hostname)) {
+      return { ok: false, message: 'HTTPS Git 仓库主机名无效' };
+    }
+    if (parsed.search.length > 0 || parsed.hash.length > 0) {
+      return { ok: false, message: 'Git 仓库地址不支持查询参数或哈希片段' };
+    }
+    if (parsed.pathname.length <= 1 || !GIT_URL_PATH_RE.test(parsed.pathname)) {
+      return { ok: false, message: 'HTTPS Git 仓库路径无效' };
+    }
+    return { ok: true, url };
+  }
+
+  if (/^ssh:\/\//i.test(url)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false, message: 'SSH Git 仓库地址格式无效' };
+    }
+    if (parsed.protocol !== 'ssh:') {
+      return { ok: false, message: '仅支持 https://、ssh:// 或 SCP 风格 SSH 地址' };
+    }
+    const afterScheme = url.slice(6);
+    const slashIdx = afterScheme.indexOf('/');
+    const rawAuthority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+    const atIdx = rawAuthority.lastIndexOf('@');
+    if (atIdx >= 0) {
+      const userInfo = rawAuthority.slice(0, atIdx);
+      if (userInfo.includes(':') || !GIT_SSH_USER_RE.test(userInfo) || userInfo.startsWith('-')) {
+        return {
+          ok: false,
+          message: 'SSH 仓库地址禁止内嵌密码，且用户名仅支持字母、数字及 ._-',
+        };
+      }
+    }
+    if (parsed.password.length > 0) {
+      return { ok: false, message: 'SSH 仓库地址禁止内嵌密码' };
+    }
+    if (!isSafeHostname(parsed.hostname)) {
+      return { ok: false, message: 'SSH Git 仓库主机名无效' };
+    }
+    if (parsed.search.length > 0 || parsed.hash.length > 0) {
+      return { ok: false, message: 'Git 仓库地址不支持查询参数或哈希片段' };
+    }
+    if (parsed.pathname.length <= 1 || !GIT_URL_PATH_RE.test(parsed.pathname)) {
+      return { ok: false, message: 'SSH Git 仓库路径无效' };
+    }
+    return { ok: true, url };
+  }
+
+  // SCP-style SSH: e.g. git@github.com:your-name/my-private-vault.git
+  if (GIT_SCP_SSH_URL_RE.test(url) && !url.includes('://')) {
+    const atIdx = url.indexOf('@');
+    const colonIdx = url.indexOf(':', atIdx + 1);
+    const user = url.slice(0, atIdx);
+    const host = url.slice(atIdx + 1, colonIdx);
+    const repoPath = url.slice(colonIdx + 1);
+    if (
+      user.length > 0 &&
+      !user.startsWith('-') &&
+      isSafeHostname(host) &&
+      repoPath.length > 0 &&
+      !repoPath.startsWith('-') &&
+      !repoPath.includes(':')
+    ) {
+      return { ok: true, url };
+    }
+  }
+
+  return {
+    ok: false,
+    message:
+      '不支持的 Git 仓库地址格式：仅允许 SCP 风格 SSH（如 git@host:owner/repo.git）、ssh:// 或无内嵌密码的 https:// 地址',
+  };
+}
+
+export function validateVaultGitBranch(rawBranch: string): VaultGitValidationResult<'branch'> {
+  if (typeof rawBranch !== 'string' || CONTROL_CHAR_RE.test(rawBranch)) {
+    return { ok: false, message: '分支名称包含非法控制字符' };
+  }
+  const branch = rawBranch.trim();
+  if (branch.length === 0) {
+    return { ok: false, message: '分支名称不能为空' };
+  }
+  if (!GIT_BRANCH_RE.test(branch)) {
+    return { ok: false, message: '分支名称仅支持 1–120 位字母、数字及 . _ / -' };
+  }
+  if (
+    branch.startsWith('-') ||
+    branch.startsWith('/') ||
+    branch.endsWith('/') ||
+    branch.startsWith('.') ||
+    branch.endsWith('.') ||
+    branch.includes('..') ||
+    branch.includes('//') ||
+    branch.includes('@{') ||
+    branch.endsWith('.lock')
+  ) {
+    return { ok: false, message: '分支名称不符合 Git ref 安全规范' };
+  }
+  const segments = branch.split('/');
+  for (const seg of segments) {
+    if (seg.length === 0 || seg.startsWith('.') || seg.endsWith('.') || seg.endsWith('.lock')) {
+      return { ok: false, message: '分支名称包含非法路径段' };
+    }
+  }
+  return { ok: true, branch };
+}
+
+export function validateVaultGitFileName(
+  rawFileName: string,
+): VaultGitValidationResult<'fileName'> {
+  if (typeof rawFileName !== 'string' || CONTROL_CHAR_RE.test(rawFileName)) {
+    return { ok: false, message: '密文文件名包含非法控制字符' };
+  }
+  const fileName = rawFileName.trim();
+  if (fileName.length === 0) {
+    return { ok: false, message: '密文文件名不能为空' };
+  }
+  if (fileName.startsWith('.') || fileName.startsWith('-') || fileName.includes('..')) {
+    return { ok: false, message: '密文文件名不能以 "." 或 "-" 开头，且不能包含 ".."' };
+  }
+  if (!GIT_FILENAME_RE.test(fileName)) {
+    return {
+      ok: false,
+      message: '密文文件名须为 1–120 位安全字符并以 .sfvault 结尾（如 spacefold-vault.sfvault）',
+    };
+  }
+  return { ok: true, fileName };
+}
+
+export const VaultGitSyncStateSchema = z.enum([
+  'idle',
+  'syncing',
+  'synced',
+  'offline',
+  'conflict',
+  'error',
+]);
+export type VaultGitSyncState = z.infer<typeof VaultGitSyncStateSchema>;
+
+export const VaultGitSyncConflictKindSchema = z.enum([
+  'vault_id_mismatch',
+  'vault_key_epoch_stale',
+]);
+
+export const VaultGitSyncConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  remoteUrl: z.string().nullable().default(null),
+  branch: z.string().default(VAULT_DEFAULT_GIT_SYNC_BRANCH),
+  fileName: z.string().default(VAULT_DEFAULT_GIT_SYNC_FILENAME),
+  autoSync: z.boolean().default(true),
+  pollIntervalMinutes: z
+    .number()
+    .int()
+    .min(0)
+    .max(VAULT_MAX_GIT_SYNC_POLL_MINUTES)
+    .default(VAULT_DEFAULT_GIT_SYNC_POLL_MINUTES),
+  lastSyncAt: z.number().int().nonnegative().nullable().default(null),
+  lastPushCommit: z.string().nullable().default(null),
+  lastSyncState: VaultGitSyncStateSchema.default('idle'),
+  lastSyncError: z.string().nullable().default(null),
+  conflictKind: VaultGitSyncConflictKindSchema.nullable().default(null),
+  conflictRemoteVaultId: z.string().nullable().default(null),
+  conflictRemoteKeyEpoch: z.number().int().nonnegative().nullable().default(null),
+});
+export type VaultGitSyncConfig = z.infer<typeof VaultGitSyncConfigSchema>;
+
+export function createDefaultVaultGitSyncConfig(): VaultGitSyncConfig {
+  return {
+    enabled: false,
+    remoteUrl: null,
+    branch: VAULT_DEFAULT_GIT_SYNC_BRANCH,
+    fileName: VAULT_DEFAULT_GIT_SYNC_FILENAME,
+    autoSync: true,
+    pollIntervalMinutes: VAULT_DEFAULT_GIT_SYNC_POLL_MINUTES,
+    lastSyncAt: null,
+    lastPushCommit: null,
+    lastSyncState: 'idle',
+    lastSyncError: null,
+    conflictKind: null,
+    conflictRemoteVaultId: null,
+    conflictRemoteKeyEpoch: null,
   };
 }
 
@@ -212,6 +482,10 @@ export const VaultPushEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('vault_open_main'),
   }),
+  z.object({
+    type: z.literal('vault_git_sync_changed'),
+    gitSync: VaultGitSyncConfigSchema,
+  }),
 ]);
 export type VaultPushEvent = z.infer<typeof VaultPushEventSchema>;
 
@@ -265,6 +539,37 @@ export const VaultUpdateBackupConfigInputSchema = z.object({
   maxSnapshots: z.number().int().min(1).max(VAULT_MAX_BACKUP_SNAPSHOTS).optional(),
 });
 export type VaultUpdateBackupConfigInput = z.infer<typeof VaultUpdateBackupConfigInputSchema>;
+
+export const VaultUpdateGitSyncConfigInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  remoteUrl: z.string().max(VAULT_MAX_GIT_REMOTE_URL_LENGTH).nullable().optional(),
+  branch: z.string().max(120).optional(),
+  fileName: z.string().max(140).optional(),
+  autoSync: z.boolean().optional(),
+  pollIntervalMinutes: z
+    .number()
+    .int()
+    .min(0)
+    .max(VAULT_MAX_GIT_SYNC_POLL_MINUTES)
+    .optional(),
+});
+export type VaultUpdateGitSyncConfigInput = z.infer<typeof VaultUpdateGitSyncConfigInputSchema>;
+
+export const VaultGitSyncModeSchema = z.enum(['sync', 'adopt_remote', 'replace_remote']);
+export type VaultGitSyncMode = z.infer<typeof VaultGitSyncModeSchema>;
+
+export const VaultRunGitSyncInputSchema = z
+  .object({
+    mode: VaultGitSyncModeSchema.optional().default('sync'),
+  })
+  .optional();
+export type VaultRunGitSyncInput = z.input<typeof VaultRunGitSyncInputSchema>;
+
+export const VaultTestGitRemoteInputSchema = z.object({
+  remoteUrl: z.string().min(1, '请输入 Git 仓库地址').max(VAULT_MAX_GIT_REMOTE_URL_LENGTH),
+  branch: z.string().max(120).optional().default(VAULT_DEFAULT_GIT_SYNC_BRANCH),
+});
+export type VaultTestGitRemoteInput = z.input<typeof VaultTestGitRemoteInputSchema>;
 
 export const VaultChangeMasterPasswordInputSchema = z.object({
   currentPassword: VaultUnlockPasswordSchema,
@@ -429,6 +734,56 @@ export type VaultRunBackupResult =
       readonly status?: VaultStatusSnapshot;
     };
 
+export type VaultGitSyncConfigResult =
+  | {
+      readonly ok: true;
+      readonly gitSync: VaultGitSyncConfig;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly gitSync?: VaultGitSyncConfig;
+    };
+
+export type VaultTestGitRemoteResult =
+  | {
+      readonly ok: true;
+      readonly remoteReachable: true;
+      readonly branchExists: boolean;
+      readonly headSha: string | null;
+      readonly message: string;
+    }
+  | {
+      readonly ok: false;
+      readonly remoteReachable: false;
+      readonly branchExists: false;
+      readonly headSha: null;
+      readonly message: string;
+    };
+
+export type VaultGitSyncResult =
+  | {
+      readonly ok: true;
+      readonly pulled: boolean;
+      readonly pushed: boolean;
+      readonly merged: boolean;
+      readonly replaced: boolean;
+      readonly commitSha: string | null;
+      readonly gitSync: VaultGitSyncConfig;
+      readonly status?: VaultStatusSnapshot;
+      readonly message: string;
+    }
+  | {
+      readonly ok: false;
+      readonly state: 'offline' | 'conflict' | 'error';
+      readonly conflict?: VaultConflictKind;
+      readonly remoteVaultId?: string;
+      readonly remoteKeyEpoch?: number;
+      readonly gitSync: VaultGitSyncConfig;
+      readonly status?: VaultStatusSnapshot;
+      readonly message: string;
+    };
+
 export interface SpacefoldDeskVaultApi {
   getStatus: () => Promise<VaultStatusSnapshot>;
   createVault: (input: VaultCreateInput) => Promise<VaultStatusResult>;
@@ -446,6 +801,10 @@ export interface SpacefoldDeskVaultApi {
   pickBackupDir: () => Promise<VaultPickBackupDirResult>;
   updateBackupConfig: (input: VaultUpdateBackupConfigInput) => Promise<VaultStatusResult>;
   runBackupNow: () => Promise<VaultRunBackupResult>;
+  getGitSyncStatus: () => Promise<VaultGitSyncConfig>;
+  updateGitSyncConfig: (input: VaultUpdateGitSyncConfigInput) => Promise<VaultGitSyncConfigResult>;
+  testGitSyncRemote: (input: VaultTestGitRemoteInput) => Promise<VaultTestGitRemoteResult>;
+  runGitSyncNow: (input?: VaultRunGitSyncInput) => Promise<VaultGitSyncResult>;
   hideQuickAccess: () => Promise<void>;
   openMainFromQuickAccess: () => Promise<void>;
   onEvent: (listener: (event: VaultPushEvent) => void) => () => void;

@@ -343,6 +343,17 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     await exposedApi.vault.pickBackupDir();
     await exposedApi.vault.updateBackupConfig({ enabled: true, dirPath: '/tmp/backup', maxSnapshots: 5 });
     await exposedApi.vault.runBackupNow();
+    await exposedApi.vault.getGitSyncStatus();
+    await exposedApi.vault.updateGitSyncConfig({
+      enabled: true,
+      remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+      branch: 'main',
+    });
+    await exposedApi.vault.testGitSyncRemote({
+      remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+      branch: 'main',
+    });
+    await exposedApi.vault.runGitSyncNow({ mode: 'sync' });
     await exposedApi.vault.hideQuickAccess();
     await exposedApi.vault.openMainFromQuickAccess();
 
@@ -361,8 +372,21 @@ describe('preload bridge (window.spacefoldDesk)', () => {
       maxSnapshots: 5,
     });
     expect(invokeMock).toHaveBeenNthCalledWith(7, IPC_CHANNELS.VAULT_RUN_BACKUP_NOW);
-    expect(invokeMock).toHaveBeenNthCalledWith(8, IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS);
-    expect(invokeMock).toHaveBeenNthCalledWith(9, IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS);
+    expect(invokeMock).toHaveBeenNthCalledWith(8, IPC_CHANNELS.VAULT_GET_GIT_SYNC_STATUS);
+    expect(invokeMock).toHaveBeenNthCalledWith(9, IPC_CHANNELS.VAULT_UPDATE_GIT_SYNC_CONFIG, {
+      enabled: true,
+      remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+      branch: 'main',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(10, IPC_CHANNELS.VAULT_TEST_GIT_SYNC_REMOTE, {
+      remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+      branch: 'main',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(11, IPC_CHANNELS.VAULT_RUN_GIT_SYNC_NOW, {
+      mode: 'sync',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(12, IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS);
+    expect(invokeMock).toHaveBeenNthCalledWith(13, IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS);
 
     const received: VaultPushEvent[] = [];
     const unsubscribe = exposedApi.vault.onEvent((event) => {
@@ -398,8 +422,27 @@ describe('preload bridge (window.spacefoldDesk)', () => {
         },
       },
     };
+    const validGitSyncEvent: VaultPushEvent = {
+      type: 'vault_git_sync_changed',
+      gitSync: {
+        enabled: true,
+        remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+        branch: 'main',
+        fileName: 'spacefold-vault.sfvault',
+        autoSync: true,
+        pollIntervalMinutes: 15,
+        lastSyncAt: 1_700_000_050_000,
+        lastPushCommit: 'abc1234def56789012345678901234567890abcd',
+        lastSyncState: 'synced',
+        lastSyncError: null,
+        conflictKind: null,
+        conflictRemoteVaultId: null,
+        conflictRemoteKeyEpoch: null,
+      },
+    };
     emitChannel(IPC_CHANNELS.VAULT_EVENT, validStatusEvent);
-    expect(received).toEqual([validStatusEvent]);
+    emitChannel(IPC_CHANNELS.VAULT_EVENT, validGitSyncEvent);
+    expect(received).toEqual([validStatusEvent, validGitSyncEvent]);
 
     unsubscribe();
     expect(listenersByChannel.get(IPC_CHANNELS.VAULT_EVENT)?.size ?? 0).toBe(0);

@@ -216,7 +216,8 @@ export class WindowTrayController {
       channel === IPC_CHANNELS.VAULT_EVENT &&
       this.quickVaultWindow &&
       !this.quickVaultWindow.isDestroyed() &&
-      (!('type' in payload) || payload.type !== 'vault_open_main')
+      (!('type' in payload) ||
+        (payload.type !== 'vault_open_main' && payload.type !== 'vault_git_sync_changed'))
     ) {
       this.quickVaultWindow.webContents.send(channel, payload);
     }

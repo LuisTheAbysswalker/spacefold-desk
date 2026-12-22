@@ -12,14 +12,22 @@ import {
 import {
   VAULT_MIN_MASTER_PASSWORD_LENGTH,
   analyzeVaultHealth,
+  createDefaultVaultGitSyncConfig,
   formatTotpCode,
   getVaultHealthIssueIds,
   type PeerCustomConfig,
   type SpacefoldDeskApi,
   type TailscalePeer,
   type VaultEntryPayload,
+  type VaultGitSyncConfig,
+  type VaultGitSyncConfigResult,
+  type VaultGitSyncMode,
+  type VaultGitSyncResult,
   type VaultStatusSnapshot,
+  type VaultTestGitRemoteInput,
+  type VaultTestGitRemoteResult,
   type VaultUpdateBackupConfigInput,
+  type VaultUpdateGitSyncConfigInput,
   type VaultUpsertEntryInput,
 } from '../../../shared/types';
 import {
@@ -35,7 +43,9 @@ import {
   VaultBackupSettingsModal,
   VaultChangePasswordModal,
   VaultDeleteEntryModal,
+  VaultGitSyncModal,
   VaultImportConflictModal,
+  getGitSyncStateBadge,
 } from './VaultSettingsModals';
 import {
   VAULT_CATEGORY_FILTER_OPTIONS,
@@ -182,6 +192,10 @@ export const VaultView = memo(function VaultView({
   const [deleteTarget, setDeleteTarget] = useState<VaultEntryPayload | null>(null);
   const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
   const [backupSettingsOpen, setBackupSettingsOpen] = useState<boolean>(false);
+  const [gitSync, setGitSync] = useState<VaultGitSyncConfig>(() =>
+    createDefaultVaultGitSyncConfig(),
+  );
+  const [gitSyncModalOpen, setGitSyncModalOpen] = useState<boolean>(false);
   const [importConflict, setImportConflict] = useState<ImportConflictState | null>(null);
 
   const mountedRef = useRef<boolean>(true);
@@ -238,11 +252,15 @@ export const VaultView = memo(function VaultView({
     setLoading(true);
     setLoadError(null);
     try {
-      const nextStatus = await api.vault.getStatus();
+      const [nextStatus, nextGitSync] = await Promise.all([
+        api.vault.getStatus(),
+        api.vault.getGitSyncStatus().catch(() => createDefaultVaultGitSyncConfig()),
+      ]);
       if (!mountedRef.current) {
         return;
       }
       setStatus(nextStatus);
+      setGitSync(nextGitSync);
       if (!setupTouchIdTouched) {
         setSetupEnableTouchId(nextStatus.touchIdAvailable);
       }
@@ -270,6 +288,10 @@ export const VaultView = memo(function VaultView({
   useEffect(() => {
     const unsubscribe = api.vault.onEvent((event) => {
       if (!mountedRef.current || event.type === 'vault_open_main') {
+        return;
+      }
+      if (event.type === 'vault_git_sync_changed') {
+        setGitSync(event.gitSync);
         return;
       }
       const nextStatus = event.status;
@@ -718,6 +740,90 @@ export const VaultView = memo(function VaultView({
     });
   }, [api, onNotify, runExclusive]);
 
+  const handleUpdateGitSyncConfig = useCallback(
+    async (input: VaultUpdateGitSyncConfigInput): Promise<VaultGitSyncConfigResult> => {
+      try {
+        const res = await api.vault.updateGitSyncConfig(input);
+        if (!mountedRef.current) {
+          return res;
+        }
+        if (res.gitSync) {
+          setGitSync(res.gitSync);
+        }
+        if (res.ok) {
+          onNotify('私有 Git 同步配置已更新', 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '更新私有 Git 同步配置失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleTestGitSyncRemote = useCallback(
+    async (input: VaultTestGitRemoteInput): Promise<VaultTestGitRemoteResult> => {
+      try {
+        return await api.vault.testGitSyncRemote(input);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          remoteReachable: false,
+          branchExists: false,
+          headSha: null,
+          message: err instanceof Error ? err.message : '测试 Git 远端仓库连接失败',
+        };
+      }
+    },
+    [api],
+  );
+
+  const handleRunGitSyncNow = useCallback(
+    async (mode: VaultGitSyncMode): Promise<VaultGitSyncResult> => {
+      try {
+        const res = await api.vault.runGitSyncNow({ mode });
+        if (!mountedRef.current) {
+          return res;
+        }
+        setGitSync(res.gitSync);
+        if (res.status) {
+          setStatus(res.status);
+          if (res.status.unlocked) {
+            if (res.ok && res.pulled) {
+              await fetchEntries();
+            }
+          } else {
+            clearUnlockedUiSecrets();
+          }
+        }
+        if (res.ok) {
+          onNotify(res.message, 'emerald');
+        } else {
+          onNotify(res.message, res.state === 'offline' ? 'amber' : 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '执行私有 Git 同步失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return {
+          ok: false,
+          state: 'error',
+          gitSync,
+          message,
+        };
+      }
+    },
+    [api, clearUnlockedUiSecrets, fetchEntries, gitSync, onNotify],
+  );
+
   const toggleRevealCustomField = useCallback((fieldKey: string): void => {
     setRevealedCustomFieldKeys((prev) => {
       const next = new Set(prev);
@@ -837,6 +943,55 @@ export const VaultView = memo(function VaultView({
     );
   }, [countdownLabel, status]);
 
+  const gitSyncPillNode = useMemo(() => {
+    const badge = getGitSyncStateBadge(gitSync.lastSyncState);
+    const label = (() => {
+      if (gitSync.lastSyncState === 'syncing') {
+        return 'Git 同步中';
+      }
+      if (gitSync.lastSyncState === 'conflict') {
+        return 'Git 冲突';
+      }
+      if (gitSync.lastSyncState === 'error') {
+        return 'Git 异常';
+      }
+      if (gitSync.lastSyncState === 'offline') {
+        return 'Git 离线';
+      }
+      if (gitSync.lastSyncState === 'synced') {
+        return gitSync.lastPushCommit
+          ? `Git 已同步 · ${gitSync.lastPushCommit.slice(0, 7)}`
+          : 'Git 已同步';
+      }
+      if (gitSync.enabled && gitSync.remoteUrl) {
+        return 'Git 已启用';
+      }
+      return 'Git 同步';
+    })();
+
+    return (
+      <button
+        type="button"
+        data-testid="vault-git-sync-pill"
+        title={
+          gitSync.remoteUrl
+            ? `私有 Git 仓库：${gitSync.remoteUrl}（点击打开同步设置）`
+            : '配置私有 Git 仓库双向加密同步'
+        }
+        onClick={() => setGitSyncModalOpen(true)}
+        className="inline-flex items-center rounded-full transition-opacity hover:opacity-90"
+      >
+        <StatusPill
+          tone={gitSync.lastSyncState === 'idle' && !gitSync.enabled ? 'neutral' : badge.tone}
+          indicator={gitSync.lastSyncState === 'idle' && !gitSync.enabled ? 'none' : badge.indicator}
+          size="sm"
+        >
+          {label}
+        </StatusPill>
+      </button>
+    );
+  }, [gitSync]);
+
   // ── Loading / Fatal load error ──────────────────────────────────────────
   if (loading && !status) {
     return (
@@ -898,6 +1053,7 @@ export const VaultView = memo(function VaultView({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {gitSyncPillNode}
           {!currentStatus.unlocked ? (
             <SpacefoldButton
               variant="secondary"
@@ -1047,6 +1203,16 @@ export const VaultView = memo(function VaultView({
                     onClick={() => void handleImportEncrypted(false)}
                   >
                     从 .sfvault 恢复
+                  </SpacefoldButton>
+                  <SpacefoldButton
+                    variant="secondary"
+                    size="md"
+                    icon="orbitalSync"
+                    data-testid="vault-git-recover-btn"
+                    disabled={busy}
+                    onClick={() => setGitSyncModalOpen(true)}
+                  >
+                    从私有 Git 仓库恢复
                   </SpacefoldButton>
                 </div>
               </form>
@@ -1376,6 +1542,27 @@ export const VaultView = memo(function VaultView({
 
               <button
                 type="button"
+                data-testid="vault-open-git-sync-btn"
+                disabled={busy}
+                onClick={() => setGitSyncModalOpen(true)}
+                className="flex w-full items-center justify-between rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-2 text-xs transition-colors hover:border-[var(--sf-border-strong)]"
+              >
+                <span className="text-sf-text">私有 Git 同步</span>
+                <StatusPill
+                  tone={getGitSyncStateBadge(gitSync.lastSyncState).tone}
+                  indicator={getGitSyncStateBadge(gitSync.lastSyncState).indicator}
+                  size="sm"
+                >
+                  {gitSync.lastSyncState === 'idle'
+                    ? gitSync.enabled
+                      ? '已开'
+                      : '未开'
+                    : getGitSyncStateBadge(gitSync.lastSyncState).label}
+                </StatusPill>
+              </button>
+
+              <button
+                type="button"
                 data-testid="vault-open-backup-settings-btn"
                 disabled={busy}
                 onClick={() => setBackupSettingsOpen(true)}
@@ -1499,6 +1686,27 @@ export const VaultView = memo(function VaultView({
                 {filteredEntries.length} / {entries.length}
               </span>
             </div>
+
+            {gitSync.lastSyncState === 'conflict' ? (
+              <div
+                role="alert"
+                className="mx-5 mt-3 flex items-center justify-between gap-2 rounded-xl border border-sf-crimson/30 bg-[var(--sf-crimson-soft)] px-3.5 py-2 text-xs text-sf-crimson"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+                  <span className="truncate">
+                    私有 Git 同步冲突：{gitSync.lastSyncError ?? '请手动选择云端或本机版本'}
+                  </span>
+                </div>
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setGitSyncModalOpen(true)}
+                >
+                  解决冲突
+                </SpacefoldButton>
+              </div>
+            ) : null}
 
             {currentStatus.autoBackup.lastBackupError ? (
               <div
@@ -1945,6 +2153,18 @@ export const VaultView = memo(function VaultView({
           onToggleTouchId={handleToggleTouchId}
           onOpenChangePassword={() => setChangePasswordOpen(true)}
           onClose={() => setBackupSettingsOpen(false)}
+        />
+      ) : null}
+
+      {gitSyncModalOpen ? (
+        <VaultGitSyncModal
+          gitSync={gitSync}
+          vaultInitialized={currentStatus.initialized}
+          busy={busy}
+          onUpdateConfig={handleUpdateGitSyncConfig}
+          onTestRemote={handleTestGitSyncRemote}
+          onRunSyncNow={handleRunGitSyncNow}
+          onClose={() => setGitSyncModalOpen(false)}
         />
       ) : null}
 

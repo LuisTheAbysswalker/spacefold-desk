@@ -161,14 +161,21 @@ import {
   type VaultEntriesResult,
   type VaultEntryResult,
   type VaultExportFileResult,
+  type VaultGitSyncConfig,
+  type VaultGitSyncConfigResult,
+  type VaultGitSyncResult,
   type VaultImportFileInput,
   type VaultImportFileResult,
   type VaultPickBackupDirResult,
   type VaultPushEvent,
   type VaultRunBackupResult,
+  type VaultRunGitSyncInput,
   type VaultStatusResult,
   type VaultStatusSnapshot,
+  type VaultTestGitRemoteInput,
+  type VaultTestGitRemoteResult,
   type VaultUpdateBackupConfigInput,
+  type VaultUpdateGitSyncConfigInput,
   type VaultUpsertEntryInput,
 } from '../shared/types';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
@@ -880,6 +887,16 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_UPDATE_BACKUP_CONFIG, input),
     runBackupNow: (): Promise<VaultRunBackupResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_RUN_BACKUP_NOW),
+    getGitSyncStatus: (): Promise<VaultGitSyncConfig> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_GET_GIT_SYNC_STATUS),
+    updateGitSyncConfig: (
+      input: VaultUpdateGitSyncConfigInput,
+    ): Promise<VaultGitSyncConfigResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_UPDATE_GIT_SYNC_CONFIG, input),
+    testGitSyncRemote: (input: VaultTestGitRemoteInput): Promise<VaultTestGitRemoteResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_TEST_GIT_SYNC_REMOTE, input),
+    runGitSyncNow: (input?: VaultRunGitSyncInput): Promise<VaultGitSyncResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_RUN_GIT_SYNC_NOW, input),
     hideQuickAccess: (): Promise<void> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS),
     openMainFromQuickAccess: (): Promise<void> =>

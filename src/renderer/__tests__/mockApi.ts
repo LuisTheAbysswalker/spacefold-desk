@@ -8,6 +8,7 @@ import {
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createDefaultVaultAutoBackupConfig,
+  createDefaultVaultGitSyncConfig,
   type AgyPushEvent,
   type AgyRespondPermissionIpcInput,
   type AgySessionSummary,
@@ -40,6 +41,7 @@ import {
   type TailscaleState,
   type VaultCustomFieldInput,
   type VaultEntryPayload,
+  type VaultGitSyncConfig,
   type VaultPushEvent,
   type VaultStatusSnapshot,
 } from '../../shared/types';
@@ -317,6 +319,7 @@ export function createMockDeskApi(
     autoBackup: createDefaultVaultAutoBackupConfig(),
   };
   let mockVaultStatus: VaultStatusSnapshot = { ...defaultVaultStatus };
+  let mockVaultGitSync: VaultGitSyncConfig = createDefaultVaultGitSyncConfig();
   const mockVaultEntries: VaultEntryPayload[] = [];
   let localImStatus: LocalImStatus = {
     connected: true,
@@ -1407,6 +1410,53 @@ export function createMockDeskApi(
           latestPath: `${dir}/spacefold-vault-latest.sfvault`,
           snapshotPath: `${dir}/spacefold-vault-20261222-120000-r${mockVaultStatus.revision}.sfvault`,
           status: { ...mockVaultStatus },
+        };
+      }),
+      getGitSyncStatus: vi.fn(async () => ({ ...mockVaultGitSync })),
+      updateGitSyncConfig: vi.fn(async (input) => {
+        mockVaultGitSync = {
+          ...mockVaultGitSync,
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          ...(input.remoteUrl !== undefined ? { remoteUrl: input.remoteUrl } : {}),
+          ...(input.branch !== undefined ? { branch: input.branch } : {}),
+          ...(input.fileName !== undefined ? { fileName: input.fileName } : {}),
+          ...(input.autoSync !== undefined ? { autoSync: input.autoSync } : {}),
+          ...(input.pollIntervalMinutes !== undefined
+            ? { pollIntervalMinutes: input.pollIntervalMinutes }
+            : {}),
+        };
+        return { ok: true as const, gitSync: { ...mockVaultGitSync } };
+      }),
+      testGitSyncRemote: vi.fn(async (input) => ({
+        ok: true as const,
+        remoteReachable: true as const,
+        branchExists: true,
+        headSha: 'abc1234def56789012345678901234567890abcd',
+        message: `连接成功，已检测到远端分支 ${input.branch ?? 'main'}（abc1234）`,
+      })),
+      runGitSyncNow: vi.fn(async (input) => {
+        const mode = input?.mode ?? 'sync';
+        const sha = 'abc1234def56789012345678901234567890abcd';
+        mockVaultGitSync = {
+          ...mockVaultGitSync,
+          lastSyncAt: Date.now(),
+          lastPushCommit: sha,
+          lastSyncState: 'synced',
+          lastSyncError: null,
+          conflictKind: null,
+          conflictRemoteVaultId: null,
+          conflictRemoteKeyEpoch: null,
+        };
+        return {
+          ok: true as const,
+          pulled: mode !== 'replace_remote',
+          pushed: mode !== 'adopt_remote',
+          merged: mode !== 'replace_remote',
+          replaced: mode !== 'sync',
+          commitSha: sha,
+          gitSync: { ...mockVaultGitSync },
+          status: { ...mockVaultStatus },
+          message: '已完成私有 Git 双向加密同步',
         };
       }),
       hideQuickAccess: vi.fn(async () => undefined),

@@ -11,22 +11,30 @@ import {
   VaultCreateInputSchema,
   VaultIdSchema,
   VaultImportFileInputSchema,
+  VaultRunGitSyncInputSchema,
   VaultSetTouchIdEnabledInputSchema,
+  VaultTestGitRemoteInputSchema,
   VaultUnlockWithPasswordInputSchema,
   VaultUpdateBackupConfigInputSchema,
+  VaultUpdateGitSyncConfigInputSchema,
   VaultUpsertEntryInputSchema,
   createDefaultVaultAutoBackupConfig,
+  createDefaultVaultGitSyncConfig,
   formatFirstZodIssue,
   type VaultCopySecretResult,
   type VaultDeleteEntryResult,
   type VaultEntriesResult,
   type VaultEntryResult,
   type VaultExportFileResult,
+  type VaultGitSyncConfig,
+  type VaultGitSyncConfigResult,
+  type VaultGitSyncResult,
   type VaultImportFileResult,
   type VaultPickBackupDirResult,
   type VaultRunBackupResult,
   type VaultStatusResult,
   type VaultStatusSnapshot,
+  type VaultTestGitRemoteResult,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
 import { VaultLockedError } from '../services/password-vault';
@@ -65,6 +73,7 @@ function defaultExportFileName(nowMs: number = Date.now()): string {
 
 export function registerVaultIpc(container: MainServiceContainer): void {
   const getVault = () => container.passwordVault;
+  const getGitSync = () => container.vaultGitSync;
 
   handleTrustedIpc(IPC_CHANNELS.VAULT_GET_STATUS, async (): Promise<VaultStatusSnapshot> => {
     const vault = getVault();
@@ -520,6 +529,102 @@ export function registerVaultIpc(container: MainServiceContainer): void {
           status: vault.getStatus(),
         };
       }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_GET_GIT_SYNC_STATUS,
+    async (): Promise<VaultGitSyncConfig> => {
+      const gitSync = getGitSync();
+      return gitSync ? gitSync.getStatus() : createDefaultVaultGitSyncConfig();
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_UPDATE_GIT_SYNC_CONFIG,
+    async (_ev, rawInput: unknown): Promise<VaultGitSyncConfigResult> => {
+      const gitSync = getGitSync();
+      if (!gitSync) {
+        return { ok: false, message: 'Git 同步服务尚未初始化' };
+      }
+      const parsed = VaultUpdateGitSyncConfigInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, 'Git 同步配置参数无效'),
+          gitSync: gitSync.getStatus(),
+        };
+      }
+      try {
+        const next = await gitSync.updateConfig(parsed.data);
+        return { ok: true, gitSync: next };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '更新 Git 同步配置失败'),
+          gitSync: gitSync.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_TEST_GIT_SYNC_REMOTE,
+    async (_ev, rawInput: unknown): Promise<VaultTestGitRemoteResult> => {
+      const gitSync = getGitSync();
+      if (!gitSync) {
+        return {
+          ok: false,
+          remoteReachable: false,
+          branchExists: false,
+          headSha: null,
+          message: 'Git 同步服务尚未初始化',
+        };
+      }
+      const parsed = VaultTestGitRemoteInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          remoteReachable: false,
+          branchExists: false,
+          headSha: null,
+          message: formatFirstZodIssue(parsed.error, '远端仓库测试参数无效'),
+        };
+      }
+      return gitSync.testRemote(parsed.data);
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_RUN_GIT_SYNC_NOW,
+    async (_ev, rawInput?: unknown): Promise<VaultGitSyncResult> => {
+      const gitSync = getGitSync();
+      const vault = getVault();
+      if (!gitSync) {
+        return {
+          ok: false,
+          state: 'error',
+          gitSync: createDefaultVaultGitSyncConfig(),
+          status: vault?.getStatus(),
+          message: 'Git 同步服务尚未初始化',
+        };
+      }
+      const parsed = VaultRunGitSyncInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          state: 'error',
+          gitSync: gitSync.getStatus(),
+          status: vault?.getStatus(),
+          message: formatFirstZodIssue(parsed.error, '同步模式参数无效'),
+        };
+      }
+      const mode = parsed.data?.mode ?? 'sync';
+      const result = await gitSync.syncNow(mode, 'manual');
+      return {
+        ...result,
+        status: vault?.getStatus(),
+      };
     },
   );
 

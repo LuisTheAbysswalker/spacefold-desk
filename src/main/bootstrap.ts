@@ -63,6 +63,7 @@ import { resolveResourceSubdir } from './services/resource-paths';
 import { RustDeskService } from './services/rustdesk';
 import { resolvePtyHelperPath, SshPtyManager, TunnelManager } from './services/ssh-pty';
 import { TailscaleService } from './services/tailscale';
+import { VaultGitSyncService } from './services/vault-git-sync';
 import { loadSlackEnv, redactSlackTokens, type SlackEnvConfig } from './slack/env';
 import { SlackInboxService } from './slack/inbox-service';
 import { SlackSocketListener } from './slack/listener';
@@ -236,6 +237,7 @@ export class MainServiceContainer {
   maintenanceSyncService: MaintenanceSyncService | null = null;
   maintenanceOpenApiServer: MaintenanceOpenApiServer | null = null;
   passwordVault: PasswordVaultService | null = null;
+  vaultGitSync: VaultGitSyncService | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -380,6 +382,7 @@ export class MainServiceContainer {
     this.slackListener?.handleSystemResume();
     this.localImBridge?.handleSystemResume();
     this.maintenanceSyncService?.checkScheduledSyncs();
+    this.vaultGitSync?.handleSystemResume();
     if (this.mobileCompanionServer?.getStatus().enabled) {
       void this.mobileCompanionServer.handleSystemResume().catch(() => undefined);
     }
@@ -553,6 +556,11 @@ export class MainServiceContainer {
     if (this.disposed) return;
     this.maintenanceSyncService?.startScheduler();
     void this.maintenanceOpenApiServer?.startIfEnabled().catch(() => undefined);
+  }
+
+  startVaultGitSync(): void {
+    if (this.disposed) return;
+    this.vaultGitSync?.start();
   }
 
   registerLocalImMediaProtocol(): void {
@@ -997,6 +1005,18 @@ export class MainServiceContainer {
       },
       onVaultUpdated: (meta) => {
         this.mobileCompanionServer?.broadcastVaultUpdated(meta);
+        this.vaultGitSync?.notifyLocalVaultChanged();
+      },
+    });
+
+    this.vaultGitSync = new VaultGitSyncService({
+      userDataPath: this.userDataPath,
+      passwordVault: this.passwordVault,
+      onStatusChanged: (gitSync) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.VAULT_EVENT, {
+          type: 'vault_git_sync_changed',
+          gitSync,
+        });
       },
     });
 
@@ -1125,6 +1145,9 @@ export class MainServiceContainer {
     }
     if (this.mobileCompanionServer) {
       drainTasks.push(this.mobileCompanionServer.dispose());
+    }
+    if (this.vaultGitSync) {
+      drainTasks.push(this.vaultGitSync.dispose());
     }
     if (this.passwordVault) {
       drainTasks.push(this.passwordVault.drainWrites());

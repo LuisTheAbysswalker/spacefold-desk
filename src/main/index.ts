@@ -133,6 +133,7 @@ function bootstrapMainProcess(): void {
     activeContainer.startMobileCompanionIfEnabled();
     activeContainer.startLocalImBridge();
     activeContainer.startMaintenanceScheduler();
+    activeContainer.startVaultGitSync();
 
     void activeContainer
       .initSlackRuntime(false)

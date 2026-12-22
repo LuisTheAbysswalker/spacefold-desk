@@ -3,8 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createDefaultVaultAutoBackupConfig,
+  createDefaultVaultGitSyncConfig,
   generateTotpCode,
   type VaultEntryPayload,
+  type VaultGitSyncConfig,
   type VaultStatusSnapshot,
 } from '../../shared/types';
 import { VaultQuickAccessView } from '../features/vault/VaultQuickAccessApp';
@@ -449,6 +451,142 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
     fireEvent.click(screen.getByRole('button', { name: '立即备份' }));
     await waitFor(() => {
       expect(harness.api.vault.runBackupNow).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('supports disaster recovery from Private Git repo on uninitialized screen and transitions to Locked screen', async () => {
+    const notify = vi.fn();
+    const recoveredStatus = makeStatus({
+      initialized: true,
+      unlocked: false,
+      vaultId: 'vault-recovered-1',
+      keyEpoch: 1,
+      revision: 5,
+      entryCount: 4,
+      updatedAt: 1_700_000_050_000,
+    });
+    const syncedGitConfig: VaultGitSyncConfig = {
+      ...createDefaultVaultGitSyncConfig(),
+      enabled: true,
+      remoteUrl: 'git@github.com:your-name/my-private-vault.git',
+      lastSyncAt: 1_700_000_050_000,
+      lastPushCommit: '1234567890abcdef1234567890abcdef12345678',
+      lastSyncState: 'synced',
+    };
+
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => makeStatus());
+    harness.api.vault.runGitSyncNow = vi.fn(async () => ({
+      ok: true as const,
+      pulled: true,
+      pushed: false,
+      merged: true,
+      replaced: false,
+      commitSha: syncedGitConfig.lastPushCommit,
+      gitSync: syncedGitConfig,
+      status: recoveredStatus,
+      message: '已从私有 Git 仓库拉取并合并最新加密凭据',
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-git-recover-btn')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('vault-git-recover-btn'));
+    expect(await screen.findByRole('dialog', { name: '私有 Git 仓库双向加密同步' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Git 仓库地址'), {
+      target: { value: 'git@github.com:your-name/my-private-vault.git' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+    await waitFor(() => {
+      expect(harness.api.vault.testGitSyncRemote).toHaveBeenCalledWith({
+        remoteUrl: 'git@github.com:your-name/my-private-vault.git',
+        branch: 'main',
+      });
+      expect(screen.getByText(/连接成功/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '立即双向同步' }));
+    await waitFor(() => {
+      expect(harness.api.vault.updateGitSyncConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          remoteUrl: 'git@github.com:your-name/my-private-vault.git',
+        }),
+      );
+      expect(harness.api.vault.runGitSyncNow).toHaveBeenCalledWith({ mode: 'sync' });
+      expect(screen.getByText('解锁 Spacefold 密码库')).toBeInTheDocument();
+    });
+  });
+
+  it('updates header Git sync pill live on push events and renders conflict resolution controls', async () => {
+    const notify = vi.fn();
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-local-1',
+      keyEpoch: 1,
+      revision: 2,
+      entryCount: 1,
+      lockAt: Date.now() + 300_000,
+    });
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedStatus,
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-git-sync-pill')).toBeInTheDocument();
+    });
+
+    // Push live conflict status event from main process
+    act(() => {
+      harness.emitVaultEvent({
+        type: 'vault_git_sync_changed',
+        gitSync: {
+          ...createDefaultVaultGitSyncConfig(),
+          enabled: true,
+          remoteUrl: 'git@example.com:your-name/my-private-vault.git',
+          lastSyncState: 'conflict',
+          lastSyncError: '检测到远端与本机密码库标识不一致（vaultId 不匹配）',
+          conflictKind: 'vault_id_mismatch',
+          conflictRemoteVaultId: 'remote-vault-9999',
+          conflictRemoteKeyEpoch: 2,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-git-sync-pill')).toHaveTextContent('Git 冲突');
+    });
+
+    fireEvent.click(screen.getByTestId('vault-git-sync-pill'));
+    expect(await screen.findByTestId('vault-git-sync-conflict-banner')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '采用云端库（覆盖本机）' }));
+    await waitFor(() => {
+      expect(harness.api.vault.runGitSyncNow).toHaveBeenCalledWith({ mode: 'adopt_remote' });
     });
   });
 });
