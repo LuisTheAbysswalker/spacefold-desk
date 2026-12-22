@@ -32,6 +32,7 @@ import {
 import { AgyAcpBridgeService, type AcpChildProcessLike } from './agy-acp-bridge';
 import { AgyDesktopHistoryService } from './agy-desktop-history';
 import { LocalImBridgeService } from './local-im-bridge';
+import { PasswordVaultService } from './password-vault';
 import {
   SlackInboxService,
   type SlackInboxApiLike,
@@ -4097,5 +4098,262 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     await new Promise((r) => setTimeout(r, 120));
     const fastWindowProbes = tokenProbes - probesAfterWake;
     expect(fastWindowProbes).toBeGreaterThan(idleWindowProbes);
+  });
+
+  it('serves GET /api/v1/vault, POST /api/v1/vault/sync (adopt, LWW, 409 mismatch, replace, epoch stale), SSE vault_updated, and suppresses concealed vault clipboard sync', async () => {
+    const dir = await makeTempDir();
+    const mobileDir = await makeTempDir();
+    const otherDir = await makeTempDir();
+    let clock = 1_700_005_000_000;
+    let clipText = 'initial-normal-text';
+
+    const clipboardAdapter: BridgeClipboardAdapter = {
+      getChangeToken: () => `tok:${clipText}`,
+      readText: () => clipText,
+      writeText: (text: string) => {
+        clipText = text;
+      },
+      readImage: () => null,
+      writeImage: () => ({ ok: false, message: 'unsupported' }),
+    };
+
+    let companionRef: MobileCompanionServer | null = null;
+    const desktopVault = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+      clipboard: {
+        readText: () => clipText,
+        writeText: (text: string) => {
+          clipText = text;
+        },
+        clear: () => {
+          clipText = '';
+        },
+      },
+      onVaultUpdated: (meta) => {
+        companionRef?.broadcastVaultUpdated(meta);
+      },
+    });
+    const mobileVault = new PasswordVaultService({
+      userDataPath: mobileDir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+    const otherVault = new PasswordVaultService({
+      userDataPath: otherDir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+
+    try {
+      const { server } = createHarness(dir, {
+        passwordVault: desktopVault,
+        clipboardAdapter,
+        clipboardPollIntervalMs: 15,
+      });
+      companionRef = server;
+
+      const status = await server.setEnabled(true);
+      const pair = await server.createPairingSession();
+      if (!pair.ok) throw new Error('expected pairing ok');
+      const pairRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/pair',
+        body: { code: pair.pairing.code, deviceName: 'Vault Phone' },
+      });
+      const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
+
+      const bridgeSse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+      const slackSse = await openSseConnection(status.port, token, '/api/v1/slack/events');
+      sseConns.push(bridgeSse, slackSse);
+      await bridgeSse.waitForText(': connected');
+      await slackSse.waitForText(': connected');
+
+      // 1. Unauthenticated GET /api/v1/vault is rejected with 401
+      const unauthRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/vault',
+      });
+      expect(unauthRes.status).toBe(401);
+
+      // 2. Authenticated GET /api/v1/vault before init returns available: false
+      const emptyGet = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/vault',
+        token,
+      });
+      expect(emptyGet.status).toBe(200);
+      expect(emptyGet.body).toEqual({ ok: true, available: false, envelope: null });
+
+      // 3. Mobile creates vault + entry and pushes to empty desktop -> adopt + SSE vault_updated!
+      await mobileVault.createVault({ masterPassword: 'Sync-Master-Password!' });
+      clock += 100;
+      await mobileVault.upsertEntry({
+        id: 'entry-m1',
+        title: 'Mobile Box',
+        category: 'ssh',
+        username: 'ubuntu',
+        password: 'Mobile-Secret-Value-1!',
+      });
+
+      const offsetBeforeAdopt = bridgeSse.chunks.join('').length;
+      const adoptSync = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/sync',
+        token,
+        body: { envelope: mobileVault.getEnvelope() },
+      });
+      expect(adoptSync.status).toBe(200);
+      const adoptBody = z
+        .object({
+          ok: z.literal(true),
+          merged: z.boolean(),
+          replaced: z.boolean(),
+          envelope: z.object({
+            vaultId: z.string(),
+            keyEpoch: z.number(),
+            revision: z.number(),
+            entries: z.array(z.unknown()),
+          }),
+        })
+        .parse(adoptSync.body);
+      expect(adoptBody.merged).toBe(true);
+      expect(adoptBody.replaced).toBe(false);
+      expect(adoptBody.envelope.entries).toHaveLength(1);
+
+      await bridgeSse.waitForText('event: vault_updated');
+      const vaultSseChunk = bridgeSse.chunks.join('').slice(offsetBeforeAdopt);
+      expect(vaultSseChunk).toContain('event: vault_updated');
+      expect(vaultSseChunk).toContain(adoptBody.envelope.vaultId);
+      // Zero plaintext secrets in SSE payload, and never duplicated to legacy /api/v1/slack/events
+      expect(vaultSseChunk).not.toContain('Mobile-Secret-Value-1!');
+      expect(slackSse.chunks.join('')).not.toContain('vault_updated');
+
+      // 4. Desktop adds entry-d1 while mobile adds entry-m2 -> LWW merge via /api/v1/vault/sync
+      await desktopVault.unlockWithPassword('Sync-Master-Password!');
+      clock += 100;
+      await desktopVault.upsertEntry({
+        id: 'entry-d1',
+        title: 'Desktop Lock',
+        category: 'system_login',
+        username: 'lu',
+        password: 'Desktop-Lock-Secret-2!',
+      });
+      clock += 100;
+      await mobileVault.upsertEntry({
+        id: 'entry-m2',
+        title: 'Mobile Sudo',
+        category: 'sudo',
+        username: 'root',
+        password: 'Mobile-Sudo-Secret-3!',
+      });
+
+      const lwwSync = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/sync',
+        token,
+        body: { envelope: mobileVault.getEnvelope() },
+      });
+      expect(lwwSync.status).toBe(200);
+      const lwwBody = z
+        .object({
+          ok: z.literal(true),
+          merged: z.literal(true),
+          replaced: z.literal(false),
+          envelope: z.object({ entries: z.array(z.unknown()), revision: z.number() }),
+        })
+        .parse(lwwSync.body);
+      expect(lwwBody.envelope.entries).toHaveLength(3);
+
+      // 5. Desktop rotates master password (keyEpoch = 2) -> stale mobile envelope (keyEpoch = 1) gets 409!
+      const staleMobileEnv = mobileVault.getEnvelope();
+      await desktopVault.changeMasterPassword('Sync-Master-Password!', 'Rotated-Master-2026!');
+      const staleSync = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/sync',
+        token,
+        body: { envelope: staleMobileEnv },
+      });
+      expect(staleSync.status).toBe(409);
+      const staleBody = z
+        .object({
+          ok: z.literal(false),
+          error: z.literal('vault_key_epoch_stale'),
+          conflict: z.literal('vault_key_epoch_stale'),
+          envelope: z.object({ keyEpoch: z.literal(2) }),
+        })
+        .parse(staleSync.body);
+      expect(staleBody.envelope.keyEpoch).toBe(2);
+
+      // 6. Different vaultId gets 409 vault_id_mismatch; replace: true succeeds with 200
+      await otherVault.createVault({ masterPassword: 'Another-Vault-Password!' });
+      const mismatchSync = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/sync',
+        token,
+        body: { envelope: otherVault.getEnvelope() },
+      });
+      expect(mismatchSync.status).toBe(409);
+      const mismatchBody = z
+        .object({
+          ok: z.literal(false),
+          error: z.literal('vault_id_mismatch'),
+          conflict: z.literal('vault_id_mismatch'),
+          remoteVaultId: z.string(),
+          remoteKeyEpoch: z.literal(2),
+        })
+        .parse(mismatchSync.body);
+      expect(mismatchBody.remoteVaultId).toBe(desktopVault.getStatus().vaultId);
+
+      const replaceSync = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/sync',
+        token,
+        body: { envelope: otherVault.getEnvelope(), replace: true },
+      });
+      expect(replaceSync.status).toBe(200);
+      const replaceBody = z
+        .object({
+          ok: z.literal(true),
+          replaced: z.literal(true),
+          envelope: z.object({ vaultId: z.string() }),
+        })
+        .parse(replaceSync.body);
+      expect(replaceBody.envelope.vaultId).toBe(otherVault.getStatus().vaultId);
+
+      // 7. Concealed password copied on desktop MUST NOT leak via GET /api/v1/bridge/clipboard or SSE
+      desktopVault.copySecretWithAutoClear('Never-Sync-This-Secret-999!', 30_000);
+      await new Promise((r) => setTimeout(r, 60));
+      const clipRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/bridge/clipboard',
+        token,
+      });
+      expect(clipRes.status).toBe(200);
+      expect(clipRes.rawText).not.toContain('Never-Sync-This-Secret-999!');
+      expect(bridgeSse.chunks.join('')).not.toContain('Never-Sync-This-Secret-999!');
+    } finally {
+      desktopVault.dispose();
+      mobileVault.dispose();
+      otherVault.dispose();
+      await Promise.all([
+        desktopVault.drainWrites(),
+        mobileVault.drainWrites(),
+        otherVault.drainWrites(),
+      ]);
+    }
   });
 });

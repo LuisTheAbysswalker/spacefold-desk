@@ -19,9 +19,11 @@ import {
   MaintenancePushEventSchema,
   type SpacefoldDeskMaintenanceApi,
 } from './maintenance-types';
+import { type SpacefoldDeskVaultApi } from './vault-types';
 
 export * from './local-im-types';
 export * from './maintenance-types';
+export * from './vault-types';
 
 export function formatFirstZodIssue(error: z.ZodError, fallback = 'invalid'): string {
   const issue = error.issues[0];
@@ -37,6 +39,7 @@ export const NavTabSchema = z.enum([
   'slack',
   'im',
   'maintenance',
+  'vault',
   'settings',
 ]);
 export type NavTab = z.infer<typeof NavTabSchema>;
@@ -1802,6 +1805,9 @@ export interface SpacefoldDeskApi {
 
   // Universal Maintenance Board (Multi-Repo Backlog, Today & Standup)
   readonly maintenance: SpacefoldDeskMaintenanceApi;
+
+  // Unified E2EE Password Vault
+  readonly vault: SpacefoldDeskVaultApi;
 
   // Preferences & window
   getPreferences: () => Promise<DeskPreferences>;

@@ -36,6 +36,9 @@ import {
   type TailscaleDaemonInfo,
   type TailscalePeer,
   type TailscaleState,
+  type VaultEntryPayload,
+  type VaultPushEvent,
+  type VaultStatusSnapshot,
 } from '../../shared/types';
 
 export const SAMPLE_SELF_PEER: TailscalePeer = {
@@ -269,6 +272,7 @@ export interface MockDeskHarness {
   readonly emitAgyEvent: (event: AgyPushEvent) => void;
   readonly emitLocalImEvent: (event: LocalImPushEvent) => void;
   readonly emitMaintenanceEvent: (event: MaintenancePushEvent) => void;
+  readonly emitVaultEvent: (event: VaultPushEvent) => void;
   readonly getLastSshSessionId: () => string | null;
 }
 
@@ -291,7 +295,24 @@ export function createMockDeskApi(
   const agyListeners = new Set<(event: AgyPushEvent) => void>();
   const localImListeners = new Set<(event: LocalImPushEvent) => void>();
   const maintenanceListeners = new Set<(event: MaintenancePushEvent) => void>();
+  const vaultListeners = new Set<(event: VaultPushEvent) => void>();
   const desktopUpdateListeners = new Set<(event: DesktopUpdatePushEvent) => void>();
+  const defaultVaultStatus: VaultStatusSnapshot = {
+    initialized: false,
+    unlocked: false,
+    vaultId: null,
+    keyEpoch: 0,
+    revision: 0,
+    entryCount: 0,
+    updatedAt: null,
+    autoLockSeconds: 300,
+    lockAt: null,
+    touchIdAvailable: true,
+    touchIdEnabled: false,
+    biometricSealed: false,
+  };
+  let mockVaultStatus: VaultStatusSnapshot = { ...defaultVaultStatus };
+  const mockVaultEntries: VaultEntryPayload[] = [];
   let localImStatus: LocalImStatus = {
     connected: true,
     enabled: true,
@@ -1207,6 +1228,132 @@ export function createMockDeskApi(
         };
       }),
     },
+    vault: {
+      getStatus: vi.fn(async () => ({ ...mockVaultStatus })),
+      createVault: vi.fn(async (input) => {
+        const nowMs = Date.now();
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          initialized: true,
+          unlocked: true,
+          vaultId: 'vault-mock-1',
+          keyEpoch: 1,
+          revision: 1,
+          entryCount: 0,
+          updatedAt: nowMs,
+          lockAt: nowMs + 300_000,
+          touchIdEnabled: Boolean(input.enableTouchId && mockVaultStatus.touchIdAvailable),
+          biometricSealed: Boolean(input.enableTouchId && mockVaultStatus.touchIdAvailable),
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      unlockWithPassword: vi.fn(async () => {
+        const nowMs = Date.now();
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          unlocked: true,
+          lockAt: nowMs + 300_000,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      unlockWithTouchId: vi.fn(async () => {
+        const nowMs = Date.now();
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          unlocked: true,
+          lockAt: nowMs + 300_000,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      lock: vi.fn(async () => {
+        mockVaultStatus = { ...mockVaultStatus, unlocked: false, lockAt: null };
+        return { ...mockVaultStatus };
+      }),
+      setTouchIdEnabled: vi.fn(async (enabled) => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          touchIdEnabled: enabled && mockVaultStatus.touchIdAvailable,
+          biometricSealed: enabled && mockVaultStatus.touchIdAvailable,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      listEntries: vi.fn(async () => ({
+        ok: true as const,
+        entries: [...mockVaultEntries],
+        status: { ...mockVaultStatus },
+      })),
+      upsertEntry: vi.fn(async (input) => {
+        const nowMs = Date.now();
+        const entry: VaultEntryPayload = {
+          id: input.id ?? `entry-${mockVaultEntries.length + 1}`,
+          title: input.title,
+          category: input.category ?? 'general',
+          username: input.username ?? '',
+          password: input.password,
+          peerIds: input.peerIds ?? [],
+          peerHosts: input.peerHosts ?? [],
+          notes: input.notes ?? '',
+          autoSubmit: input.autoSubmit ?? true,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        const idx = mockVaultEntries.findIndex((item) => item.id === entry.id);
+        if (idx >= 0) {
+          mockVaultEntries[idx] = entry;
+        } else {
+          mockVaultEntries.unshift(entry);
+        }
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          revision: mockVaultStatus.revision + 1,
+          entryCount: mockVaultEntries.length,
+          updatedAt: nowMs,
+        };
+        return { ok: true as const, entry, status: { ...mockVaultStatus } };
+      }),
+      deleteEntry: vi.fn(async (entryId) => {
+        const idx = mockVaultEntries.findIndex((item) => item.id === entryId);
+        if (idx >= 0) {
+          mockVaultEntries.splice(idx, 1);
+        }
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          revision: mockVaultStatus.revision + 1,
+          entryCount: mockVaultEntries.length,
+          updatedAt: Date.now(),
+        };
+        return { ok: true as const, id: entryId, status: { ...mockVaultStatus } };
+      }),
+      changeMasterPassword: vi.fn(async () => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          keyEpoch: mockVaultStatus.keyEpoch + 1,
+          revision: mockVaultStatus.revision + 1,
+          updatedAt: Date.now(),
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      copySecret: vi.fn(async () => ({
+        ok: true as const,
+        clearAfterMs: 30_000,
+      })),
+      exportEncryptedFile: vi.fn(async () => ({
+        ok: true as const,
+        filePath: '/tmp/spacefold-vault.sfvault',
+        entryCount: mockVaultEntries.length,
+      })),
+      importEncryptedFile: vi.fn(async () => ({
+        ok: false as const,
+        canceled: true,
+        message: '已取消导入',
+      })),
+      onEvent: vi.fn((listener: (event: VaultPushEvent) => void) => {
+        vaultListeners.add(listener);
+        return () => {
+          vaultListeners.delete(listener);
+        };
+      }),
+    },
     ...overrides,
   };
 
@@ -1239,6 +1386,11 @@ export function createMockDeskApi(
     },
     emitMaintenanceEvent: (event) => {
       for (const listener of maintenanceListeners) {
+        listener(event);
+      }
+    },
+    emitVaultEvent: (event) => {
+      for (const listener of vaultListeners) {
         listener(event);
       }
     },

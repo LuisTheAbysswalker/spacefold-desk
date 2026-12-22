@@ -42,7 +42,8 @@ export type CosmicGlyph =
   | 'clipboard'
   | 'fileUpload'
   | 'agentIm'
-  | 'maintenanceBoard';
+  | 'maintenanceBoard'
+  | 'keyVault';
 
 export interface CosmicIconProps {
   readonly glyph: CosmicGlyph;
@@ -790,6 +791,38 @@ function renderGlyph(glyph: CosmicGlyph): ReactElement {
             y2="14.6"
             strokeWidth={GUIDE_STROKE}
             strokeOpacity={0.68}
+          />
+        </>
+      );
+
+    case 'keyVault':
+      return (
+        <>
+          <rect x="4.2" y="3.8" width="15.6" height="16.4" rx="3.2" />
+          <circle
+            cx="12"
+            cy="11.2"
+            r="4.6"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={GUIDE_OPACITY}
+          />
+          <circle cx="12" cy="10.3" r="1.65" />
+          <line x1="12" y1="12.0" x2="12" y2="15.2" />
+          <line
+            x1="4.2"
+            y1="8.2"
+            x2="6.0"
+            y2="8.2"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={0.65}
+          />
+          <line
+            x1="4.2"
+            y1="15.8"
+            x2="6.0"
+            y2="15.8"
+            strokeWidth={GUIDE_STROKE}
+            strokeOpacity={0.65}
           />
         </>
       );

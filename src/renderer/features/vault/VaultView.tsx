@@ -1,0 +1,1492 @@
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
+import {
+  VAULT_MIN_MASTER_PASSWORD_LENGTH,
+  type PeerCustomConfig,
+  type SpacefoldDeskApi,
+  type TailscalePeer,
+  type VaultEntryPayload,
+  type VaultStatusSnapshot,
+  type VaultUpsertEntryInput,
+} from '../../../shared/types';
+import {
+  CosmicIcon,
+  EmptyErrorState,
+  GlassCard,
+  SpacefoldButton,
+  StatusPill,
+  type StatusTone,
+} from '../../components/ui';
+import { VaultEntryModal } from './VaultEntryModal';
+import {
+  VaultChangePasswordModal,
+  VaultDeleteEntryModal,
+  VaultImportConflictModal,
+} from './VaultSettingsModals';
+import {
+  VAULT_CATEGORY_FILTER_OPTIONS,
+  VAULT_CATEGORY_LABEL_MAP,
+  VAULT_CATEGORY_TONE_MAP,
+  doesEntryMatchPeer,
+  evaluatePasswordStrength,
+  filterVaultEntries,
+  formatRemainingCountdown,
+  formatVaultUpdatedTime,
+  resolveVaultPeerLabel,
+  type VaultCategoryFilter,
+} from './vault-ui-utils';
+
+export interface VaultViewProps {
+  readonly api: SpacefoldDeskApi;
+  readonly isActive?: boolean;
+  readonly peers: readonly TailscalePeer[];
+  readonly peerConfigs: Readonly<Record<string, PeerCustomConfig>>;
+  readonly onNotify: (message: string, tone: StatusTone) => void;
+}
+
+interface ImportConflictState {
+  readonly remoteVaultId?: string;
+  readonly remoteKeyEpoch?: number;
+}
+
+function EyeIcon({ visible }: { readonly visible: boolean }): ReactElement {
+  return (
+    <svg
+      width={14}
+      height={14}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path d="M2.5 12s3.8-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.8 6.5-9.5 6.5S2.5 12 2.5 12Z" />
+      <circle cx="12" cy="12" r="2.7" />
+      {visible ? <line x1="4" y1="20" x2="20" y2="4" /> : null}
+    </svg>
+  );
+}
+
+function StrengthMeter({ password }: { readonly password: string }): ReactElement {
+  const info = evaluatePasswordStrength(password);
+  const fillClass =
+    info.tone === 'crimson'
+      ? 'bg-sf-crimson'
+      : info.tone === 'amber'
+        ? 'bg-sf-amber'
+        : info.tone === 'emerald'
+          ? 'bg-sf-emerald'
+          : 'bg-sf-muted/30';
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-sf-muted">主密码强度</span>
+        <StatusPill tone={info.tone} indicator="none" size="sm">
+          {info.label}
+        </StatusPill>
+      </div>
+      <div className="grid grid-cols-4 gap-1.5">
+        {[1, 2, 3, 4].map((step) => (
+          <div
+            key={step}
+            className={`h-1 rounded-full transition-colors ${
+              info.score >= step ? fillClass : 'bg-sf-recessed'
+            }`}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export const VaultView = memo(function VaultView({
+  api,
+  isActive = true,
+  peers,
+  peerConfigs,
+  onNotify,
+}: VaultViewProps): ReactElement {
+  const [status, setStatus] = useState<VaultStatusSnapshot | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [entries, setEntries] = useState<VaultEntryPayload[]>([]);
+  const [entriesError, setEntriesError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+
+  // Uninitialized setup form
+  const [setupPassword, setSetupPassword] = useState<string>('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState<string>('');
+  const [setupEnableTouchId, setSetupEnableTouchId] = useState<boolean>(false);
+  const [setupTouchIdTouched, setSetupTouchIdTouched] = useState<boolean>(false);
+
+  // Locked form
+  const [unlockPassword, setUnlockPassword] = useState<string>('');
+
+  // Unlocked filter & visibility state
+  const [categoryFilter, setCategoryFilter] = useState<VaultCategoryFilter>('all');
+  const [peerFilterId, setPeerFilterId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [revealedIds, setRevealedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  // Modals
+  const [entryModalTarget, setEntryModalTarget] = useState<
+    { readonly open: false } | { readonly open: true; readonly entry: VaultEntryPayload | null }
+  >({ open: false });
+  const [deleteTarget, setDeleteTarget] = useState<VaultEntryPayload | null>(null);
+  const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
+  const [importConflict, setImportConflict] = useState<ImportConflictState | null>(null);
+
+  const mountedRef = useRef<boolean>(true);
+  const inFlightRef = useRef<boolean>(false);
+  const entriesReqSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearUnlockedUiSecrets = useCallback((): void => {
+    setEntries([]);
+    setEntriesError(null);
+    setRevealedIds(new Set());
+    setEntryModalTarget({ open: false });
+    setDeleteTarget(null);
+    setChangePasswordOpen(false);
+  }, []);
+
+  const fetchEntries = useCallback(async (): Promise<void> => {
+    const reqSeq = ++entriesReqSeqRef.current;
+    try {
+      const res = await api.vault.listEntries();
+      if (!mountedRef.current || entriesReqSeqRef.current !== reqSeq) {
+        return;
+      }
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        setEntries(res.entries);
+        setEntriesError(null);
+      } else {
+        if (res.locked) {
+          clearUnlockedUiSecrets();
+        } else {
+          setEntriesError(res.message);
+        }
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current || entriesReqSeqRef.current !== reqSeq) {
+        return;
+      }
+      setEntriesError(err instanceof Error ? err.message : '加载密码库条目失败');
+    }
+  }, [api, clearUnlockedUiSecrets]);
+
+  const hydrateStatus = useCallback(async (): Promise<void> => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const nextStatus = await api.vault.getStatus();
+      if (!mountedRef.current) {
+        return;
+      }
+      setStatus(nextStatus);
+      if (!setupTouchIdTouched) {
+        setSetupEnableTouchId(nextStatus.touchIdAvailable);
+      }
+      if (nextStatus.unlocked) {
+        await fetchEntries();
+      } else {
+        clearUnlockedUiSecrets();
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setLoadError(err instanceof Error ? err.message : '无法获取密码库状态');
+    } finally {
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [api, clearUnlockedUiSecrets, fetchEntries, setupTouchIdTouched]);
+
+  useEffect(() => {
+    void hydrateStatus();
+  }, [hydrateStatus]);
+
+  useEffect(() => {
+    const unsubscribe = api.vault.onEvent((event) => {
+      if (!mountedRef.current) {
+        return;
+      }
+      const nextStatus = event.status;
+      setStatus(nextStatus);
+      if (!nextStatus.unlocked) {
+        clearUnlockedUiSecrets();
+        return;
+      }
+      if (event.type === 'vault_updated') {
+        void fetchEntries();
+      }
+    });
+    return unsubscribe;
+  }, [api, clearUnlockedUiSecrets, fetchEntries]);
+
+  // 1-second auto-lock countdown ticker only while active and unlocked
+  const lockAt = status?.unlocked ? status.lockAt : null;
+  useEffect(() => {
+    if (!isActive || lockAt === null) {
+      return undefined;
+    }
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isActive, lockAt]);
+
+  const countdownLabel = useMemo(
+    () => formatRemainingCountdown(lockAt, nowMs),
+    [lockAt, nowMs],
+  );
+
+  const runExclusive = useCallback(
+    async <T,>(task: () => Promise<T>): Promise<T | null> => {
+      if (inFlightRef.current) {
+        return null;
+      }
+      inFlightRef.current = true;
+      setBusy(true);
+      setActionError(null);
+      try {
+        return await task();
+      } finally {
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setBusy(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleCreateVault = useCallback(
+    async (event: FormEvent): Promise<void> => {
+      event.preventDefault();
+      if (setupPassword.length < VAULT_MIN_MASTER_PASSWORD_LENGTH) {
+        setActionError(`主密码至少需要 ${VAULT_MIN_MASTER_PASSWORD_LENGTH} 位字符`);
+        return;
+      }
+      if (setupPassword !== setupConfirmPassword) {
+        setActionError('两次输入的主密码不一致');
+        return;
+      }
+      await runExclusive(async () => {
+        const res = await api.vault.createVault({
+          masterPassword: setupPassword,
+          enableTouchId: Boolean(status?.touchIdAvailable && setupEnableTouchId),
+        });
+        if (!mountedRef.current) return;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          setSetupPassword('');
+          setSetupConfirmPassword('');
+          setEntries([]);
+          setEntriesError(null);
+          onNotify('端到端加密密码库已初始化并解锁', 'emerald');
+        } else {
+          setActionError(res.message);
+        }
+      });
+    },
+    [api, onNotify, runExclusive, setupConfirmPassword, setupEnableTouchId, setupPassword, status?.touchIdAvailable],
+  );
+
+  const handleUnlockWithPassword = useCallback(
+    async (event: FormEvent): Promise<void> => {
+      event.preventDefault();
+      if (unlockPassword.length === 0) {
+        setActionError('请输入主密码');
+        return;
+      }
+      await runExclusive(async () => {
+        const res = await api.vault.unlockWithPassword(unlockPassword);
+        if (!mountedRef.current) return;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          setUnlockPassword('');
+          await fetchEntries();
+          onNotify('密码库已解锁', 'emerald');
+        } else {
+          setActionError(res.message);
+        }
+      });
+    },
+    [api, fetchEntries, onNotify, runExclusive, unlockPassword],
+  );
+
+  const handleUnlockWithTouchId = useCallback(async (): Promise<void> => {
+    await runExclusive(async () => {
+      const res = await api.vault.unlockWithTouchId();
+      if (!mountedRef.current) return;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        setUnlockPassword('');
+        await fetchEntries();
+        onNotify('已通过 Touch ID 解锁密码库', 'emerald');
+      } else {
+        setActionError(res.message);
+      }
+    });
+  }, [api, fetchEntries, onNotify, runExclusive]);
+
+  const handleLockVault = useCallback(async (): Promise<void> => {
+    await runExclusive(async () => {
+      const nextStatus = await api.vault.lock();
+      if (!mountedRef.current) return;
+      setStatus(nextStatus);
+      clearUnlockedUiSecrets();
+      onNotify('密码库已锁定并清零内存密钥', 'neutral');
+    });
+  }, [api, clearUnlockedUiSecrets, onNotify, runExclusive]);
+
+  const handleToggleTouchId = useCallback(async (): Promise<void> => {
+    if (!status) return;
+    const nextEnabled = !status.touchIdEnabled;
+    await runExclusive(async () => {
+      const res = await api.vault.setTouchIdEnabled(nextEnabled);
+      if (!mountedRef.current) return;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        onNotify(nextEnabled ? '已启用 Touch ID 快捷解锁' : '已关闭 Touch ID 快捷解锁', 'emerald');
+      } else {
+        setActionError(res.message);
+        onNotify(res.message, 'crimson');
+      }
+    });
+  }, [api, onNotify, runExclusive, status]);
+
+  const handleUpsertEntry = useCallback(
+    async (input: VaultUpsertEntryInput): Promise<boolean> => {
+      let succeeded = false;
+      await runExclusive(async () => {
+        const res = await api.vault.upsertEntry(input);
+        if (!mountedRef.current) return;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          succeeded = true;
+          setEntries((prev) => {
+            const exists = prev.some((item) => item.id === res.entry.id);
+            const updated = exists
+              ? prev.map((item) => (item.id === res.entry.id ? res.entry : item))
+              : [res.entry, ...prev];
+            return [...updated].sort((a, b) => b.updatedAt - a.updatedAt);
+          });
+          onNotify(input.id ? '凭据已重新加密保存' : '新凭据已加密入库', 'emerald');
+        } else {
+          if (res.locked) {
+            clearUnlockedUiSecrets();
+          }
+          setActionError(res.message);
+          onNotify(res.message, 'crimson');
+        }
+      });
+      return succeeded;
+    },
+    [api, clearUnlockedUiSecrets, onNotify, runExclusive],
+  );
+
+  const handleConfirmDelete = useCallback(async (): Promise<void> => {
+    if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
+    await runExclusive(async () => {
+      const res = await api.vault.deleteEntry(targetId);
+      if (!mountedRef.current) return;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        setEntries((prev) => prev.filter((item) => item.id !== targetId));
+        setRevealedIds((prev) => {
+          if (!prev.has(targetId)) return prev;
+          const next = new Set(prev);
+          next.delete(targetId);
+          return next;
+        });
+        setDeleteTarget(null);
+        onNotify('凭据密文已擦除并写入同步墓碑', 'neutral');
+      } else {
+        if (res.locked) {
+          clearUnlockedUiSecrets();
+        }
+        setActionError(res.message);
+        onNotify(res.message, 'crimson');
+      }
+    });
+  }, [api, clearUnlockedUiSecrets, deleteTarget, onNotify, runExclusive]);
+
+  const handleChangeMasterPassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<boolean> => {
+      let succeeded = false;
+      await runExclusive(async () => {
+        const res = await api.vault.changeMasterPassword({ currentPassword, newPassword });
+        if (!mountedRef.current) return;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          succeeded = true;
+          onNotify('主密码已更新，全部条目已完成新纪元重加密', 'emerald');
+        } else {
+          setActionError(res.message);
+          onNotify(res.message, 'crimson');
+        }
+      });
+      return succeeded;
+    },
+    [api, onNotify, runExclusive],
+  );
+
+  const handleCopyPassword = useCallback(
+    async (entry: VaultEntryPayload): Promise<void> => {
+      try {
+        const res = await api.vault.copySecret({ text: entry.password });
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          const secs = Math.round(res.clearAfterMs / 1000);
+          onNotify(`已复制「${entry.title}」密码（${secs} 秒后自动清空剪贴板）`, 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (err: unknown) {
+        onNotify(err instanceof Error ? err.message : '复制密码失败', 'crimson');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleCopyUsername = useCallback(
+    async (username: string): Promise<void> => {
+      if (!username) return;
+      try {
+        const res = await api.copyToClipboard(username);
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          onNotify('用户名已复制到剪贴板', 'neutral');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (err: unknown) {
+        onNotify(err instanceof Error ? err.message : '复制用户名失败', 'crimson');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleExportEncrypted = useCallback(async (): Promise<void> => {
+    await runExclusive(async () => {
+      const res = await api.vault.exportEncryptedFile();
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        onNotify(`已导出加密备份（${res.entryCount} 条凭据）`, 'emerald');
+      } else if (!res.canceled) {
+        setActionError(res.message);
+        onNotify(res.message, 'crimson');
+      }
+    });
+  }, [api, onNotify, runExclusive]);
+
+  const handleImportEncrypted = useCallback(
+    async (replace = false): Promise<void> => {
+      await runExclusive(async () => {
+        const res = await api.vault.importEncryptedFile(replace ? { replace: true } : undefined);
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          setImportConflict(null);
+          setStatus(res.status);
+          if (res.status.unlocked) {
+            await fetchEntries();
+          } else {
+            clearUnlockedUiSecrets();
+          }
+          onNotify(
+            res.replaced
+              ? '已覆盖导入加密密码库，请使用对应主密码解锁'
+              : res.merged
+                ? '已成功合并加密备份'
+                : '本地密码库已是最新，无需合并变更',
+            'emerald',
+          );
+        } else if (res.conflict === 'vault_id_mismatch') {
+          setImportConflict({
+            remoteVaultId: res.remoteVaultId,
+            remoteKeyEpoch: res.remoteKeyEpoch,
+          });
+        } else if (!res.canceled) {
+          setActionError(res.message);
+          onNotify(res.message, 'crimson');
+        }
+      });
+    },
+    [api, clearUnlockedUiSecrets, fetchEntries, onNotify, runExclusive],
+  );
+
+  const toggleRevealPassword = useCallback((entryId: string): void => {
+    setRevealedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryId)) {
+        next.delete(entryId);
+      } else {
+        next.add(entryId);
+      }
+      return next;
+    });
+  }, []);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<VaultCategoryFilter, number> = {
+      all: entries.length,
+      system_login: 0,
+      sudo: 0,
+      ssh: 0,
+      general: 0,
+    };
+    for (const item of entries) {
+      counts[item.category] += 1;
+    }
+    return counts;
+  }, [entries]);
+
+  const peerCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const peer of peers) {
+      let count = 0;
+      for (const entry of entries) {
+        if (doesEntryMatchPeer(entry, peer, peerConfigs)) {
+          count += 1;
+        }
+      }
+      map.set(peer.id, count);
+    }
+    return map;
+  }, [entries, peerConfigs, peers]);
+
+  const filteredEntries = useMemo(
+    () =>
+      filterVaultEntries(entries, {
+        category: categoryFilter,
+        peerFilterId,
+        query: deferredSearchQuery,
+        peers,
+        peerConfigs,
+      }),
+    [categoryFilter, deferredSearchQuery, entries, peerConfigs, peerFilterId, peers],
+  );
+
+  const statusPillNode = useMemo(() => {
+    if (!status) {
+      return (
+        <StatusPill tone="neutral" indicator="orb">
+          读取中
+        </StatusPill>
+      );
+    }
+    if (!status.initialized) {
+      return (
+        <StatusPill tone="amber" indicator="dot">
+          未初始化
+        </StatusPill>
+      );
+    }
+    if (!status.unlocked) {
+      return (
+        <StatusPill tone="neutral" indicator="dot">
+          已锁定 · {status.entryCount} 条凭据
+        </StatusPill>
+      );
+    }
+    return (
+      <StatusPill tone="emerald" indicator="pulse">
+        已解锁 · {status.entryCount} 条{countdownLabel ? ` · ${countdownLabel} 后自动锁` : ''}
+      </StatusPill>
+    );
+  }, [countdownLabel, status]);
+
+  // ── Loading / Fatal load error ──────────────────────────────────────────
+  if (loading && !status) {
+    return (
+      <div className="flex h-full w-full flex-col bg-sf-surface">
+        <div className="flex flex-1 items-center justify-center px-6">
+          <EmptyErrorState
+            kind="loading"
+            variant="bare"
+            title="正在读取密码库状态…"
+            description="正在校验本地加密信封与 Touch ID 钥匙串可用性。"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError && !status) {
+    return (
+      <div className="flex h-full w-full flex-col bg-sf-surface">
+        <div className="flex flex-1 items-center justify-center px-6">
+          <EmptyErrorState
+            kind="error"
+            variant="bare"
+            glyph="keyVault"
+            title="无法读取密码库状态"
+            description={loadError}
+            actions={
+              <SpacefoldButton variant="primary" size="sm" onClick={() => void hydrateStatus()}>
+                重试读取
+              </SpacefoldButton>
+            }
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const currentStatus = status!;
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-sf-surface text-sf-text">
+      {/* Unified Edge-to-Edge Top Workspace Header */}
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)] px-5 py-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--sf-border)] bg-sf-elevated text-sf-text">
+            <CosmicIcon glyph="keyVault" size={16} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="truncate text-sm font-semibold tracking-tight text-sf-text">
+                端到端加密密码库
+              </h2>
+              {statusPillNode}
+            </div>
+            <p className="mt-0.5 truncate text-[11px] text-sf-muted">
+              PBKDF2-SHA256 (600,000) · AES-256-GCM · 桌面与移动端零明文同步
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {!currentStatus.unlocked ? (
+            <SpacefoldButton
+              variant="secondary"
+              size="sm"
+              icon="fileUpload"
+              disabled={busy}
+              onClick={() => void handleImportEncrypted(false)}
+            >
+              导入 .sfvault
+            </SpacefoldButton>
+          ) : (
+            <>
+              <SpacefoldButton
+                variant="primary"
+                size="sm"
+                icon="plus"
+                disabled={busy}
+                onClick={() => setEntryModalTarget({ open: true, entry: null })}
+              >
+                新增凭据
+              </SpacefoldButton>
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="daemonShield"
+                disabled={busy}
+                onClick={() => void handleLockVault()}
+              >
+                立即锁定
+              </SpacefoldButton>
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* State 1: Uninitialized — Edge-to-Edge Dual-Pane Setup */}
+      {!currentStatus.initialized ? (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="flex flex-[58] flex-col justify-center overflow-y-auto px-8 py-8">
+            <div className="w-full max-w-lg space-y-5">
+              <div>
+                <h3 className="text-base font-semibold tracking-tight text-sf-text">
+                  初始化统一加密密码库
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-sf-muted">
+                  设置一条独立主密码，用于派生本地 256 位 AES-GCM 主密钥。磁盘文件与 Tailnet
+                  移动端同步全程仅传输密文，Spacefold 无法找回忘记的主密码。
+                </p>
+              </div>
+
+              {actionError ? (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3.5 py-2.5 text-xs text-sf-crimson"
+                >
+                  <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+                  <span>{actionError}</span>
+                </div>
+              ) : null}
+
+              <form onSubmit={(e) => void handleCreateVault(e)} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vault-setup-password"
+                    className="block text-xs font-medium text-sf-text"
+                  >
+                    主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
+                  </label>
+                  <input
+                    id="vault-setup-password"
+                    type="password"
+                    value={setupPassword}
+                    onChange={(e) => {
+                      setSetupPassword(e.target.value);
+                      setActionError(null);
+                    }}
+                    placeholder="输入高强度主密码"
+                    disabled={busy}
+                    autoComplete="new-password"
+                    className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
+                  />
+                  <StrengthMeter password={setupPassword} />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vault-setup-confirm"
+                    className="block text-xs font-medium text-sf-text"
+                  >
+                    确认主密码
+                  </label>
+                  <input
+                    id="vault-setup-confirm"
+                    type="password"
+                    value={setupConfirmPassword}
+                    onChange={(e) => {
+                      setSetupConfirmPassword(e.target.value);
+                      setActionError(null);
+                    }}
+                    placeholder="再次输入主密码"
+                    disabled={busy}
+                    autoComplete="new-password"
+                    className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
+                  />
+                </div>
+
+                <label
+                  className={`flex items-center justify-between gap-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3.5 py-3 ${
+                    currentStatus.touchIdAvailable ? 'cursor-pointer' : 'opacity-60'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-sf-text">启用 macOS Touch ID 快捷解锁</p>
+                    <p className="mt-0.5 text-[11px] text-sf-muted">
+                      {currentStatus.touchIdAvailable
+                        ? '经系统安全钥匙串（safeStorage）封存派生密钥，支持一键指纹解锁'
+                        : '当前环境不支持 Touch ID 或系统安全钥匙串不可用，将仅使用主密码解锁'}
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={currentStatus.touchIdAvailable && setupEnableTouchId}
+                    disabled={busy || !currentStatus.touchIdAvailable}
+                    onChange={(e) => {
+                      setSetupTouchIdTouched(true);
+                      setSetupEnableTouchId(e.target.checked);
+                    }}
+                    className="h-4 w-4 shrink-0 accent-current"
+                  />
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <SpacefoldButton
+                    variant="primary"
+                    size="md"
+                    icon="keyVault"
+                    loading={busy}
+                    type="submit"
+                  >
+                    创建加密密码库
+                  </SpacefoldButton>
+                  <SpacefoldButton
+                    variant="secondary"
+                    size="md"
+                    icon="fileUpload"
+                    disabled={busy}
+                    onClick={() => void handleImportEncrypted(false)}
+                  >
+                    从 .sfvault 恢复
+                  </SpacefoldButton>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <aside className="flex flex-[42] flex-col justify-center border-l border-[var(--sf-border-subtle)] bg-sf-recessed px-8 py-8">
+            <div className="space-y-4">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
+                零信任端到端安全模型
+              </p>
+              <GlassCard variant="recessed" padding="md" className="space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CosmicIcon glyph="daemonShield" size={16} className="mt-0.5 shrink-0 text-sf-text" />
+                  <div>
+                    <p className="text-xs font-medium text-sf-text">磁盘与网络全程密文</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-sf-muted">
+                      每条凭据绑定 vaultId / keyEpoch / entryId AAD 与独立 12 字节随机 IV；删除条目即刻擦除密文写入墓碑。
+                    </p>
+                  </div>
+                </div>
+              </GlassCard>
+              <GlassCard variant="recessed" padding="md" className="space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CosmicIcon glyph="deviceMobile" size={16} className="mt-0.5 shrink-0 text-sf-text" />
+                  <div>
+                    <p className="text-xs font-medium text-sf-text">移动端远控锁屏直输</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-sf-muted">
+                      通过 Tailnet 伴侣自动执行密文 LWW 合并，无需桌面解锁即可同步；手机端逐字注入纯键盘事件，绝不碰剪贴板。
+                    </p>
+                  </div>
+                </div>
+              </GlassCard>
+              <GlassCard variant="recessed" padding="md" className="space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CosmicIcon glyph="snoozeClock" size={16} className="mt-0.5 shrink-0 text-sf-text" />
+                  <div>
+                    <p className="text-xs font-medium text-sf-text">自动上锁与内存清零</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-sf-muted">
+                      空闲 5 分钟自动上锁并执行 Buffer.fill(0) 抹除主密钥；桌面复制密码 30 秒后自动清空剪贴板且绝不外泄至伴侣同步。
+                    </p>
+                  </div>
+                </div>
+              </GlassCard>
+            </div>
+          </aside>
+        </div>
+      ) : null}
+
+      {/* State 2: Locked — Edge-to-Edge Dual-Pane Unlock */}
+      {currentStatus.initialized && !currentStatus.unlocked ? (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="flex flex-[58] flex-col justify-center overflow-y-auto px-8 py-8">
+            <div className="w-full max-w-md space-y-5">
+              <div>
+                <h3 className="text-base font-semibold tracking-tight text-sf-text">
+                  解锁 Spacefold 密码库
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-sf-muted">
+                  当前共保存 {currentStatus.entryCount} 条加密凭据。解锁后将在{' '}
+                  {Math.round(currentStatus.autoLockSeconds / 60)} 分钟无操作后自动上锁。
+                </p>
+              </div>
+
+              {actionError ? (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3.5 py-2.5 text-xs text-sf-crimson"
+                >
+                  <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+                  <span>{actionError}</span>
+                </div>
+              ) : null}
+
+              {currentStatus.touchIdAvailable && currentStatus.biometricSealed ? (
+                <div className="space-y-2 rounded-xl border border-[var(--sf-border-strong)] bg-sf-elevated p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-semibold text-sf-text">Touch ID 快捷解锁</p>
+                      <p className="mt-0.5 text-[11px] text-sf-muted">
+                        已绑定当前密钥纪元 v{currentStatus.keyEpoch}
+                      </p>
+                    </div>
+                    <SpacefoldButton
+                      variant="primary"
+                      size="md"
+                      icon="quantumKey"
+                      loading={busy}
+                      onClick={() => void handleUnlockWithTouchId()}
+                    >
+                      使用 Touch ID 解锁
+                    </SpacefoldButton>
+                  </div>
+                </div>
+              ) : null}
+
+              <form onSubmit={(e) => void handleUnlockWithPassword(e)} className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vault-unlock-password"
+                    className="block text-xs font-medium text-sf-text"
+                  >
+                    主密码解锁
+                  </label>
+                  <input
+                    id="vault-unlock-password"
+                    type="password"
+                    value={unlockPassword}
+                    onChange={(e) => {
+                      setUnlockPassword(e.target.value);
+                      setActionError(null);
+                    }}
+                    placeholder="输入密码库主密码"
+                    disabled={busy}
+                    autoComplete="current-password"
+                    className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <SpacefoldButton
+                    variant={
+                      currentStatus.touchIdAvailable && currentStatus.biometricSealed
+                        ? 'secondary'
+                        : 'primary'
+                    }
+                    size="md"
+                    icon="keyVault"
+                    loading={busy}
+                    type="submit"
+                  >
+                    主密码解锁
+                  </SpacefoldButton>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <aside className="flex flex-[42] flex-col justify-center border-l border-[var(--sf-border-subtle)] bg-sf-recessed px-8 py-8">
+            <div className="space-y-3">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
+                加密信封元数据（仅摘要，零明文）
+              </p>
+              <GlassCard variant="recessed" padding="md" className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">密码库 ID</span>
+                  <span className="font-mono text-sf-text">
+                    {currentStatus.vaultId ? `${currentStatus.vaultId.slice(0, 14)}…` : '—'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">密钥纪元 / 修订号</span>
+                  <span className="font-mono sf-tabular text-sf-text">
+                    v{currentStatus.keyEpoch} · rev {currentStatus.revision}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">有效凭据数</span>
+                  <span className="font-mono sf-tabular text-sf-text">
+                    {currentStatus.entryCount}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">最近更新时间</span>
+                  <span className="font-mono sf-tabular text-sf-text">
+                    {formatVaultUpdatedTime(currentStatus.updatedAt)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">Touch ID 封存</span>
+                  <span className="text-sf-text">
+                    {currentStatus.biometricSealed ? '已启用' : '未启用'}
+                  </span>
+                </div>
+              </GlassCard>
+              <p className="text-[11px] leading-relaxed text-sf-muted">
+                锁定期间移动端仍可经 Tailnet 伴侣执行加密信封同步与 LWW 合并，无需解锁本机。
+              </p>
+            </div>
+          </aside>
+        </div>
+      ) : null}
+
+      {/* State 3: Unlocked — Full-Bleed Dual-Pane Vault Workspace */}
+      {currentStatus.initialized && currentStatus.unlocked ? (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          {/* Left Filter & Vault Security Rail */}
+          <aside className="flex w-[248px] shrink-0 flex-col justify-between overflow-y-auto border-r border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)] p-3.5">
+            <div className="space-y-5">
+              {/* Categories */}
+              <div className="space-y-1">
+                <p className="px-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
+                  凭据分类
+                </p>
+                {VAULT_CATEGORY_FILTER_OPTIONS.map((opt) => {
+                  const active = categoryFilter === opt.id;
+                  const count = categoryCounts[opt.id];
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(opt.id)}
+                      aria-pressed={active}
+                      className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                          : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      <span className="font-mono text-[11px] sf-tabular opacity-75">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Tailnet Peer Filter */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between px-2">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
+                    按 Tailnet 设备筛选
+                  </p>
+                  {peerFilterId !== null ? (
+                    <button
+                      type="button"
+                      onClick={() => setPeerFilterId(null)}
+                      className="text-[10px] text-sf-muted hover:text-sf-text"
+                    >
+                      重置
+                    </button>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPeerFilterId(null)}
+                  aria-pressed={peerFilterId === null}
+                  className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    peerFilterId === null
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                  }`}
+                >
+                  <span>全部设备</span>
+                  <span className="font-mono text-[11px] sf-tabular opacity-75">
+                    {entries.length}
+                  </span>
+                </button>
+                {peers.map((peer) => {
+                  const active = peerFilterId === peer.id;
+                  const count = peerCounts.get(peer.id) ?? 0;
+                  const label = resolveVaultPeerLabel(peer, peerConfigs);
+                  return (
+                    <button
+                      key={peer.id}
+                      type="button"
+                      onClick={() => setPeerFilterId(active ? null : peer.id)}
+                      aria-pressed={active}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text font-medium'
+                          : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            peer.online ? 'bg-sf-emerald' : 'bg-sf-muted/50'
+                          }`}
+                        />
+                        <span className="truncate">{label}</span>
+                      </span>
+                      <span className="font-mono text-[11px] sf-tabular opacity-75">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Bottom Security & Backup Controls */}
+            <div className="mt-5 space-y-2 border-t border-[var(--sf-border-subtle)] pt-3.5">
+              <div className="flex items-center justify-between px-1 text-[11px]">
+                <span className="text-sf-muted">纪元 / 修订</span>
+                <span className="font-mono sf-tabular text-sf-text">
+                  v{currentStatus.keyEpoch} · rev {currentStatus.revision}
+                </span>
+              </div>
+
+              {currentStatus.touchIdAvailable ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleToggleTouchId()}
+                  className="flex w-full items-center justify-between rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-2 text-xs transition-colors hover:border-[var(--sf-border-strong)]"
+                >
+                  <span className="text-sf-text">Touch ID 解锁</span>
+                  <StatusPill
+                    tone={currentStatus.touchIdEnabled ? 'emerald' : 'neutral'}
+                    indicator="dot"
+                    size="sm"
+                  >
+                    {currentStatus.touchIdEnabled ? '已开' : '关闭'}
+                  </StatusPill>
+                </button>
+              ) : null}
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void handleExportEncrypted()}
+                >
+                  导出备份
+                </SpacefoldButton>
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void handleImportEncrypted(false)}
+                >
+                  导入备份
+                </SpacefoldButton>
+              </div>
+
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                icon="quantumKey"
+                disabled={busy}
+                className="w-full"
+                onClick={() => setChangePasswordOpen(true)}
+              >
+                修改主密码
+              </SpacefoldButton>
+            </div>
+          </aside>
+
+          {/* Right Main Credential List Pane */}
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-sf-surface">
+            {/* Search & Action Sub-toolbar */}
+            <div className="flex shrink-0 items-center gap-2.5 border-b border-[var(--sf-border-subtle)] px-5 py-3">
+              <div className="relative flex-1">
+                <CosmicIcon
+                  glyph="search"
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sf-muted"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索标题、用户名、Tailnet 主机名或备注…"
+                  aria-label="搜索密码库凭据"
+                  className="sf-input w-full rounded-xl py-2 pl-9 pr-3 text-xs"
+                />
+              </div>
+              <span className="shrink-0 font-mono text-[11px] sf-tabular text-sf-muted">
+                {filteredEntries.length} / {entries.length}
+              </span>
+            </div>
+
+            {actionError || entriesError ? (
+              <div
+                role="alert"
+                className="mx-5 mt-3 flex items-center justify-between gap-2 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3.5 py-2.5 text-xs text-sf-crimson"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+                  <span className="truncate">{actionError ?? entriesError}</span>
+                </div>
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setActionError(null);
+                    void fetchEntries();
+                  }}
+                >
+                  重试
+                </SpacefoldButton>
+              </div>
+            ) : null}
+
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              {entries.length === 0 ? (
+                <div className="flex h-full items-center justify-center">
+                  <EmptyErrorState
+                    kind="empty"
+                    variant="bare"
+                    glyph="keyVault"
+                    title="密码库尚无凭据条目"
+                    description="添加系统锁屏、sudo 或 SSH 密码并绑定 Tailnet 设备，手机端远控时即可一键安全输密。"
+                    actions={
+                      <SpacefoldButton
+                        variant="primary"
+                        size="sm"
+                        icon="plus"
+                        onClick={() => setEntryModalTarget({ open: true, entry: null })}
+                      >
+                        新增第一条凭据
+                      </SpacefoldButton>
+                    }
+                  />
+                </div>
+              ) : filteredEntries.length === 0 ? (
+                <div className="flex h-full items-center justify-center">
+                  <EmptyErrorState
+                    kind="empty"
+                    variant="bare"
+                    glyph="search"
+                    title="没有匹配的凭据"
+                    description="请尝试清除搜索关键词或切换分类与设备筛选。"
+                    actions={
+                      <SpacefoldButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setCategoryFilter('all');
+                          setPeerFilterId(null);
+                        }}
+                      >
+                        清除全部筛选
+                      </SpacefoldButton>
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                  {filteredEntries.map((entry) => {
+                    const isRevealed = revealedIds.has(entry.id);
+                    const matchedPeers = peers.filter((peer) =>
+                      doesEntryMatchPeer(entry, peer, peerConfigs),
+                    );
+                    const unmatchedHosts = entry.peerHosts.filter((host) => {
+                      const low = host.trim().toLowerCase();
+                      return !matchedPeers.some(
+                        (peer) =>
+                          peer.ip.toLowerCase() === low ||
+                          peer.hostName.toLowerCase() === low ||
+                          resolveVaultPeerLabel(peer, peerConfigs).toLowerCase() === low,
+                      );
+                    });
+
+                    return (
+                      <article
+                        key={entry.id}
+                        data-testid={`vault-entry-card-${entry.id}`}
+                        className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--sf-border)] bg-sf-elevated p-4 transition-colors hover:border-[var(--sf-border-strong)]"
+                      >
+                        <div className="space-y-2.5">
+                          {/* Card Header */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <StatusPill
+                                  tone={VAULT_CATEGORY_TONE_MAP[entry.category]}
+                                  indicator="none"
+                                  size="sm"
+                                >
+                                  {VAULT_CATEGORY_LABEL_MAP[entry.category]}
+                                </StatusPill>
+                                {entry.autoSubmit ? (
+                                  <span className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
+                                    自动回车
+                                  </span>
+                                ) : null}
+                              </div>
+                              <h4 className="truncate text-[13px] font-semibold text-sf-text">
+                                {entry.title}
+                              </h4>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <SpacefoldButton
+                                variant="ghost"
+                                size="xs"
+                                icon="stylusEdit"
+                                aria-label={`编辑 ${entry.title}`}
+                                disabled={busy}
+                                onClick={() => setEntryModalTarget({ open: true, entry })}
+                              />
+                              <SpacefoldButton
+                                variant="ghost"
+                                size="xs"
+                                icon="trash"
+                                aria-label={`删除 ${entry.title}`}
+                                disabled={busy}
+                                onClick={() => setDeleteTarget(entry)}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Bound Device Pills */}
+                          {matchedPeers.length > 0 || unmatchedHosts.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {matchedPeers.map((peer) => (
+                                <span
+                                  key={peer.id}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--sf-border)] bg-sf-recessed px-2 py-0.5 text-[10px] text-sf-text"
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      peer.online ? 'bg-sf-emerald' : 'bg-sf-muted/50'
+                                    }`}
+                                  />
+                                  <span>{resolveVaultPeerLabel(peer, peerConfigs)}</span>
+                                </span>
+                              ))}
+                              {unmatchedHosts.map((host) => (
+                                <span
+                                  key={host}
+                                  className="inline-flex items-center rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 font-mono text-[10px] text-sf-muted"
+                                >
+                                  {host}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* Username & Password Fields */}
+                          <div className="space-y-1.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5">
+                            {entry.username ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 flex items-center gap-2 text-xs">
+                                  <span className="shrink-0 text-[11px] text-sf-muted">账号</span>
+                                  <span className="truncate font-mono text-sf-text">
+                                    {entry.username}
+                                  </span>
+                                </div>
+                                <SpacefoldButton
+                                  variant="ghost"
+                                  size="xs"
+                                  icon="holoCopy"
+                                  aria-label={`复制 ${entry.title} 用户名`}
+                                  onClick={() => void handleCopyUsername(entry.username)}
+                                />
+                              </div>
+                            ) : null}
+
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex items-center gap-2 text-xs">
+                                <span className="shrink-0 text-[11px] text-sf-muted">密码</span>
+                                <span
+                                  data-testid={`vault-password-value-${entry.id}`}
+                                  className="truncate font-mono text-sf-text"
+                                >
+                                  {isRevealed ? entry.password : '••••••••••••'}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    isRevealed
+                                      ? `隐藏 ${entry.title} 密码`
+                                      : `显示 ${entry.title} 密码`
+                                  }
+                                  onClick={() => toggleRevealPassword(entry.id)}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
+                                >
+                                  <EyeIcon visible={isRevealed} />
+                                </button>
+                                <SpacefoldButton
+                                  variant="secondary"
+                                  size="xs"
+                                  icon="holoCopy"
+                                  aria-label={`复制 ${entry.title} 密码`}
+                                  onClick={() => void handleCopyPassword(entry)}
+                                >
+                                  复制
+                                </SpacefoldButton>
+                              </div>
+                            </div>
+                          </div>
+
+                          {entry.notes ? (
+                            <p className="line-clamp-2 text-[11px] leading-relaxed text-sf-muted">
+                              {entry.notes}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="flex items-center justify-between border-t border-[var(--sf-border-subtle)] pt-2 text-[10px] text-sf-muted sf-tabular">
+                          <span>更新于 {formatVaultUpdatedTime(entry.updatedAt)}</span>
+                          <span className="font-mono">AES-256-GCM</span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Modals */}
+      {entryModalTarget.open ? (
+        <VaultEntryModal
+          entry={entryModalTarget.entry}
+          peers={peers}
+          peerConfigs={peerConfigs}
+          busy={busy}
+          onSubmit={handleUpsertEntry}
+          onClose={() => setEntryModalTarget({ open: false })}
+        />
+      ) : null}
+
+      {deleteTarget ? (
+        <VaultDeleteEntryModal
+          entry={deleteTarget}
+          busy={busy}
+          onConfirm={handleConfirmDelete}
+          onClose={() => setDeleteTarget(null)}
+        />
+      ) : null}
+
+      {changePasswordOpen ? (
+        <VaultChangePasswordModal
+          busy={busy}
+          onSubmit={handleChangeMasterPassword}
+          onClose={() => setChangePasswordOpen(false)}
+        />
+      ) : null}
+
+      {importConflict ? (
+        <VaultImportConflictModal
+          remoteVaultId={importConflict.remoteVaultId}
+          remoteKeyEpoch={importConflict.remoteKeyEpoch}
+          busy={busy}
+          onConfirmReplace={() => handleImportEncrypted(true)}
+          onClose={() => setImportConflict(null)}
+        />
+      ) : null}
+    </div>
+  );
+});

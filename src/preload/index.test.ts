@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
-import type { SlackPushEvent, SpacefoldDeskApi, SshSessionEvent } from '../shared/types';
+import type {
+  SlackPushEvent,
+  SpacefoldDeskApi,
+  SshSessionEvent,
+  VaultPushEvent,
+} from '../shared/types';
 
 type RegisteredListener = (_event: unknown, payload: unknown) => void;
 
@@ -325,5 +330,57 @@ describe('preload bridge (window.spacefoldDesk)', () => {
         vi.stubGlobal('window', originalWindow);
       }
     }
+  });
+
+  it('routes vault namespace invoke calls and multiplexes Zod-validated vault push events', async () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    invokeMock.mockResolvedValue({ ok: true });
+    await exposedApi.vault.getStatus();
+    await exposedApi.vault.unlockWithPassword('Master-1234!');
+    await exposedApi.vault.setTouchIdEnabled(true);
+    await exposedApi.vault.deleteEntry('entry-1');
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.VAULT_GET_STATUS);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, {
+      masterPassword: 'Master-1234!',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, IPC_CHANNELS.VAULT_SET_TOUCH_ID_ENABLED, {
+      enabled: true,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(4, IPC_CHANNELS.VAULT_DELETE_ENTRY, 'entry-1');
+
+    const received: VaultPushEvent[] = [];
+    const unsubscribe = exposedApi.vault.onEvent((event) => {
+      received.push(event);
+    });
+
+    // Malformed payloads are dropped
+    emitChannel(IPC_CHANNELS.VAULT_EVENT, null);
+    emitChannel(IPC_CHANNELS.VAULT_EVENT, { type: 'bogus' });
+    expect(received).toHaveLength(0);
+
+    const validStatusEvent: VaultPushEvent = {
+      type: 'vault_status_changed',
+      status: {
+        initialized: true,
+        unlocked: false,
+        vaultId: 'vault-1',
+        keyEpoch: 1,
+        revision: 2,
+        entryCount: 3,
+        updatedAt: 1_700_000_000_000,
+        autoLockSeconds: 300,
+        lockAt: null,
+        touchIdAvailable: true,
+        touchIdEnabled: true,
+        biometricSealed: true,
+      },
+    };
+    emitChannel(IPC_CHANNELS.VAULT_EVENT, validStatusEvent);
+    expect(received).toEqual([validStatusEvent]);
+
+    unsubscribe();
+    expect(listenersByChannel.get(IPC_CHANNELS.VAULT_EVENT)?.size ?? 0).toBe(0);
   });
 });

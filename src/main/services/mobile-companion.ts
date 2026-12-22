@@ -40,6 +40,8 @@ import {
   SlackReplyAssistToneSchema,
   SlackTodoFilterSchema,
   SlackTodoStatusSchema,
+  VAULT_MAX_SYNC_BODY_BYTES,
+  VaultSyncRequestBodySchema,
   createEmptySlackCounts,
   formatFirstZodIssue,
   type ActionResult,
@@ -83,6 +85,9 @@ import {
   type SlackReplyAssistResult,
   type SlackSyncHours,
   type SlackTodoCounts,
+  type VaultEnvelope,
+  type VaultSyncResult,
+  type VaultUpdatedMeta,
 } from '../../shared/types';
 import { redactSlackTokens } from '../slack/env';
 import type {
@@ -711,6 +716,15 @@ export interface AgyDesktopHistoryLike {
 
 export type { LocalImBridgeLike, MobileCompanionMaintenanceServiceLike };
 
+export interface PasswordVaultCompanionLike {
+  getEnvelope(): VaultEnvelope | null;
+  syncEnvelope(
+    incoming: VaultEnvelope | null,
+    options?: { readonly replace?: boolean },
+  ): Promise<VaultSyncResult>;
+  isClipboardTextConcealed?(text: string): boolean;
+}
+
 export interface MobileCompanionServerOptions {
   readonly userDataPath: string;
   readonly mobileUpdatesDir?: string;
@@ -721,6 +735,7 @@ export interface MobileCompanionServerOptions {
   readonly agyDesktopHistory?: AgyDesktopHistoryLike;
   readonly localImBridge?: LocalImBridgeLike;
   readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
+  readonly passwordVault?: PasswordVaultCompanionLike;
   readonly agyFallbackHomeDir?: string;
   readonly clipboardAdapter?: BridgeClipboardAdapter;
   readonly openExternalUrl?: (url: string) => Promise<void>;
@@ -820,6 +835,7 @@ export class MobileCompanionServer {
   private readonly agyDesktopHistory?: AgyDesktopHistoryLike;
   private readonly localImBridge?: LocalImBridgeLike;
   private readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
+  private readonly passwordVault?: PasswordVaultCompanionLike;
   private readonly agyFallbackHomeDir: string;
   private readonly ownsMacPowerControl: boolean;
   private readonly clipboardAdapter: BridgeClipboardAdapter;
@@ -898,6 +914,7 @@ export class MobileCompanionServer {
     this.agyDesktopHistory = options.agyDesktopHistory;
     this.localImBridge = options.localImBridge;
     this.maintenanceService = options.maintenanceService;
+    this.passwordVault = options.passwordVault;
     this.agyFallbackHomeDir = options.agyFallbackHomeDir ?? homedir();
     this.clipboardAdapter = options.clipboardAdapter ?? createNoopClipboardAdapter();
     this.openExternalUrlFn = options.openExternalUrl ?? (async () => undefined);
@@ -1304,6 +1321,20 @@ export class MobileCompanionServer {
     this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
   }
 
+  broadcastVaultUpdated(meta: VaultUpdatedMeta): void {
+    if (this.disposed || !this.hasBridgeSseClient()) {
+      return;
+    }
+    const payload = `event: vault_updated\ndata: ${JSON.stringify({
+      vaultId: meta.vaultId,
+      keyEpoch: meta.keyEpoch,
+      revision: meta.revision,
+      updatedAt: meta.updatedAt,
+    })}\n\n`;
+    // Broadcast opaque vault revision metadata strictly onto /api/v1/bridge/events (zero secrets)
+    this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
+  }
+
   listDrops(): MobileDropItem[] {
     return this.dropStore.listItems();
   }
@@ -1331,6 +1362,9 @@ export class MobileCompanionServer {
     }
     const trimmed = text.trim();
     if (trimmed.length > 0) {
+      if (this.passwordVault?.isClipboardTextConcealed?.(text)) {
+        return { ok: false, message: '当前剪贴板为密码库敏感内容，已禁止同步发送' };
+      }
       return this.sendDesktopTextDrop({ text: trimmed });
     }
 
@@ -1733,6 +1767,15 @@ export class MobileCompanionServer {
       text = '';
     }
     if (text.length > 0) {
+      if (this.passwordVault?.isClipboardTextConcealed?.(text)) {
+        const concealedSnapshot: ClipboardSnapshot = {
+          kind: 'empty',
+          fingerprint: 'empty',
+        };
+        this.cachedClipboardProbeToken = probeToken;
+        this.cachedClipboardSnapshot = concealedSnapshot;
+        return concealedSnapshot;
+      }
       const textBytes = Buffer.byteLength(text, 'utf8');
       const clampedText = clampUtf8Text(text, MAX_CLIPBOARD_TEXT_BYTES);
       const snapshot: ClipboardSnapshot = {
@@ -3273,6 +3316,89 @@ export class MobileCompanionServer {
       if (handled) {
         return;
       }
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified E2EE Password Vault Sync Endpoints (`/api/v1/vault*`)
+    // -----------------------------------------------------------------------
+    if (pathname === '/api/v1/vault' && method === 'GET') {
+      if (!this.passwordVault) {
+        this.sendJson(res, 503, {
+          ok: false,
+          error: 'vault_unavailable',
+          message: '密码库服务尚未初始化',
+        });
+        return;
+      }
+      const envelope = this.passwordVault.getEnvelope();
+      this.sendJson(res, 200, {
+        ok: true,
+        available: envelope !== null,
+        envelope,
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/vault/sync' && method === 'POST') {
+      if (!this.passwordVault) {
+        req.resume();
+        this.sendJson(res, 503, {
+          ok: false,
+          error: 'vault_unavailable',
+          message: '密码库服务尚未初始化',
+        });
+        return;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false, VAULT_MAX_SYNC_BODY_BYTES);
+      if (body === undefined) return;
+      const parsed = VaultSyncRequestBodySchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `密码库同步参数无效: ${formatFirstZodIssue(parsed.error)}`,
+        });
+        return;
+      }
+      const syncResult = await this.passwordVault.syncEnvelope(parsed.data.envelope, {
+        replace: parsed.data.replace === true,
+      });
+      if (syncResult.ok) {
+        this.sendJson(res, 200, {
+          ok: true,
+          envelope: syncResult.envelope,
+          merged: syncResult.merged,
+          replaced: syncResult.replaced,
+        });
+        return;
+      }
+      if ('conflict' in syncResult) {
+        if (syncResult.conflict === 'vault_id_mismatch') {
+          this.sendJson(res, 409, {
+            ok: false,
+            error: 'vault_id_mismatch',
+            conflict: 'vault_id_mismatch',
+            remoteVaultId: syncResult.remoteVaultId,
+            remoteKeyEpoch: syncResult.remoteKeyEpoch,
+            message: syncResult.message,
+          });
+          return;
+        }
+        this.sendJson(res, 409, {
+          ok: false,
+          error: 'vault_key_epoch_stale',
+          conflict: 'vault_key_epoch_stale',
+          envelope: syncResult.envelope,
+          message: syncResult.message,
+        });
+        return;
+      }
+      this.sendJson(res, 400, {
+        ok: false,
+        error: syncResult.error,
+        message: syncResult.message,
+      });
+      return;
     }
 
     this.sendJson(res, 404, {

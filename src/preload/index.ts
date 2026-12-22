@@ -7,6 +7,7 @@ import {
   MobileBridgePushEventSchema,
   SlackPushEventSchema,
   SshSessionEventSchema,
+  VaultPushEventSchema,
   type ActionResult,
   type ActiveTunnel,
   type AgyPushEvent,
@@ -152,6 +153,20 @@ import {
   type TailscaleState,
   type ThemeMode,
   type UpsertPortPresetInput,
+  type VaultChangeMasterPasswordInput,
+  type VaultCopySecretInput,
+  type VaultCopySecretResult,
+  type VaultCreateInput,
+  type VaultDeleteEntryResult,
+  type VaultEntriesResult,
+  type VaultEntryResult,
+  type VaultExportFileResult,
+  type VaultImportFileInput,
+  type VaultImportFileResult,
+  type VaultPushEvent,
+  type VaultStatusResult,
+  type VaultStatusSnapshot,
+  type VaultUpsertEntryInput,
 } from '../shared/types';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
 
@@ -343,6 +358,27 @@ const handleMaintenanceIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unkn
       entry.fn(event);
     } catch {
       // Isolate individual listener errors so other Maintenance Board subscribers stay healthy
+    }
+  }
+};
+
+interface VaultListenerEntry {
+  readonly fn: (event: VaultPushEvent) => void;
+}
+
+const vaultEventListeners = new Set<VaultListenerEntry>();
+
+const handleVaultIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): void => {
+  const parsed = VaultPushEventSchema.safeParse(rawPayload);
+  if (!parsed.success) {
+    return;
+  }
+  const event = parsed.data;
+  for (const entry of Array.from(vaultEventListeners)) {
+    try {
+      entry.fn(event);
+    } catch {
+      // Isolate individual listener errors so other Vault subscribers stay healthy
     }
   }
 };
@@ -800,6 +836,54 @@ const api: SpacefoldDeskApi = {
         maintenanceEventListeners.delete(entry);
         if (maintenanceEventListeners.size === 0) {
           ipcRenderer.removeListener(IPC_CHANNELS.MAINTENANCE_EVENT, handleMaintenanceIpcEvent);
+        }
+      };
+    },
+  },
+
+  // Unified E2EE Password Vault
+  vault: {
+    getStatus: (): Promise<VaultStatusSnapshot> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_GET_STATUS),
+    createVault: (input: VaultCreateInput): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_CREATE, input),
+    unlockWithPassword: (masterPassword: string): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, { masterPassword }),
+    unlockWithTouchId: (): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_UNLOCK_TOUCH_ID),
+    lock: (): Promise<VaultStatusSnapshot> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_LOCK),
+    setTouchIdEnabled: (enabled: boolean): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_SET_TOUCH_ID_ENABLED, { enabled }),
+    listEntries: (): Promise<VaultEntriesResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_LIST_ENTRIES),
+    upsertEntry: (input: VaultUpsertEntryInput): Promise<VaultEntryResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_UPSERT_ENTRY, input),
+    deleteEntry: (entryId: string): Promise<VaultDeleteEntryResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_DELETE_ENTRY, entryId),
+    changeMasterPassword: (
+      input: VaultChangeMasterPasswordInput,
+    ): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_CHANGE_MASTER_PASSWORD, input),
+    copySecret: (input: VaultCopySecretInput): Promise<VaultCopySecretResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_COPY_SECRET, input),
+    exportEncryptedFile: (): Promise<VaultExportFileResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_EXPORT_ENCRYPTED_FILE),
+    importEncryptedFile: (input?: VaultImportFileInput): Promise<VaultImportFileResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_IMPORT_ENCRYPTED_FILE, input),
+    onEvent: (listener: (event: VaultPushEvent) => void): (() => void) => {
+      const entry: VaultListenerEntry = { fn: listener };
+      if (vaultEventListeners.size === 0) {
+        ipcRenderer.on(IPC_CHANNELS.VAULT_EVENT, handleVaultIpcEvent);
+      }
+      vaultEventListeners.add(entry);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        vaultEventListeners.delete(entry);
+        if (vaultEventListeners.size === 0) {
+          ipcRenderer.removeListener(IPC_CHANNELS.VAULT_EVENT, handleVaultIpcEvent);
         }
       };
     },

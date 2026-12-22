@@ -1,4 +1,13 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+} from 'react';
 import { DEFAULT_SLACK_ENV_DISPLAY_PATH, type SlackSyncHours } from '../shared/constants';
 import {
   DEFAULT_DESK_PREFERENCES,
@@ -69,6 +78,11 @@ const LazyMaintenanceBoardView = lazy(() =>
     default: m.MaintenanceBoardView,
   })),
 );
+const LazyVaultView = lazy(() =>
+  import('./features/vault/VaultView').then((m) => ({
+    default: m.VaultView,
+  })),
+);
 const LazySettingsView = lazy(() =>
   import('./features/settings/SettingsView').then((m) => ({
     default: m.SettingsView,
@@ -103,13 +117,14 @@ const PRIMARY_NAV_ITEMS: readonly NavItemSpec[] = [
   { id: 'slack', label: 'Slack 收件箱', glyph: 'slackInbox', shortcut: '⌘3' },
   { id: 'im', label: 'Agent IM', glyph: 'agentIm', shortcut: '⌘4' },
   { id: 'maintenance', label: '维护看板', glyph: 'maintenanceBoard', shortcut: '⌘5' },
+  { id: 'vault', label: '密码库', glyph: 'keyVault', shortcut: '⌘6' },
 ];
 
 const SETTINGS_NAV_ITEM: NavItemSpec = {
   id: 'settings',
   label: '系统设置',
   glyph: 'astrolabe',
-  shortcut: '⌘6',
+  shortcut: '⌘7',
 };
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'spacefold-desk:sidebar-collapsed';
@@ -193,6 +208,8 @@ function navTabTitle(tab: NavTab): string {
       return 'Agent IM 协作中心';
     case 'maintenance':
       return '工程维护看板';
+    case 'vault':
+      return 'Spacefold 密码库';
     case 'settings':
       return '系统与核心守护设置';
     default:
@@ -249,6 +266,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [hasVisitedSlack, setHasVisitedSlack] = useState<boolean>(false);
   const [hasVisitedIm, setHasVisitedIm] = useState<boolean>(false);
   const [hasVisitedMaintenance, setHasVisitedMaintenance] = useState<boolean>(false);
+  const [hasVisitedVault, setHasVisitedVault] = useState<boolean>(false);
   const [imUnreadTotal, setImUnreadTotal] = useState<number>(0);
   const [imConnected, setImConnected] = useState<boolean>(false);
   const [imFocusTarget, setImFocusTarget] = useState<ImFocusTarget | null>(null);
@@ -417,6 +435,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       if (nextTab === 'maintenance') {
         setHasVisitedMaintenance(true);
       }
+      if (nextTab === 'vault') {
+        setHasVisitedVault(true);
+      }
       if (nextTab === activeTabRef.current) {
         return;
       }
@@ -472,6 +493,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         event.preventDefault();
         navigateToTabRef.current('maintenance');
       } else if (event.key === '6') {
+        event.preventDefault();
+        navigateToTabRef.current('vault');
+      } else if (event.key === '7') {
         event.preventDefault();
         navigateToTabRef.current('settings');
       } else if (
@@ -1350,6 +1374,22 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     setFocusTodoId(null);
   }, []);
 
+  const vaultPeers = useMemo<readonly TailscalePeer[]>(() => {
+    if (engines.tailscaleState.status !== 'ready') {
+      return [];
+    }
+    const list: TailscalePeer[] = [];
+    if (engines.tailscaleState.self) {
+      list.push(engines.tailscaleState.self);
+    }
+    for (const peer of engines.tailscaleState.peers) {
+      if (!list.some((existing) => existing.id === peer.id)) {
+        list.push(peer);
+      }
+    }
+    return list;
+  }, [engines.tailscaleState]);
+
   const badgeForTab = (
     tab: NavTab,
   ): { readonly value: number; readonly emphasize: boolean } | null => {
@@ -1370,6 +1410,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         return activeTab !== 'maintenance' && maintenanceBadgeCount > 0
           ? { value: maintenanceBadgeCount, emphasize: true }
           : null;
+      case 'vault':
+        return null;
       case 'settings':
         return null;
       default:
@@ -1743,6 +1785,38 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                       onOpenExternalUrl={handleOpenExternalUrl}
                       onNotify={notify}
                       onBadgeCountChange={setMaintenanceBadgeCount}
+                    />
+                  </Suspense>
+                </SpacefoldErrorBoundary>
+              </div>
+            ) : null}
+
+            {/* Lazy-load VaultView on first visit and keep alive via CSS hidden */}
+            {hasVisitedVault || activeTab === 'vault' ? (
+              <div
+                data-testid="vault-keepalive-container"
+                className={activeTab === 'vault' ? 'h-full w-full' : 'hidden'}
+                aria-hidden={activeTab !== 'vault' || undefined}
+              >
+                <SpacefoldErrorBoundary title="密码库视图渲染异常">
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full flex-col items-center justify-center bg-sf-surface px-6 py-5">
+                        <EmptyErrorState
+                          kind="loading"
+                          variant="bare"
+                          title="正在加载 Spacefold 密码库…"
+                          description="正在按需初始化端到端加密凭据工作区。"
+                        />
+                      </div>
+                    }
+                  >
+                    <LazyVaultView
+                      api={api}
+                      isActive={activeTab === 'vault'}
+                      peers={vaultPeers}
+                      peerConfigs={preferences.peerConfigs}
+                      onNotify={notify}
                     />
                   </Suspense>
                 </SpacefoldErrorBoundary>

@@ -1,0 +1,231 @@
+import type { PeerCustomConfig, TailscalePeer, VaultCategory, VaultEntryPayload } from '../../../shared/types';
+import type { StatusTone } from '../../components/ui';
+
+export type VaultCategoryFilter = 'all' | VaultCategory;
+
+export interface VaultCategoryOption {
+  readonly id: VaultCategoryFilter;
+  readonly label: string;
+  readonly shortLabel: string;
+}
+
+export const VAULT_CATEGORY_FILTER_OPTIONS: readonly VaultCategoryOption[] = [
+  { id: 'all', label: '全部凭据', shortLabel: '全部' },
+  { id: 'system_login', label: '系统登录', shortLabel: '系统登录' },
+  { id: 'sudo', label: 'sudo 提权', shortLabel: 'sudo' },
+  { id: 'ssh', label: 'SSH 登录', shortLabel: 'SSH' },
+  { id: 'general', label: '通用密码', shortLabel: '通用' },
+];
+
+export const VAULT_ENTRY_CATEGORY_OPTIONS: readonly {
+  readonly id: VaultCategory;
+  readonly label: string;
+}[] = [
+  { id: 'system_login', label: '系统登录' },
+  { id: 'sudo', label: 'sudo' },
+  { id: 'ssh', label: 'SSH' },
+  { id: 'general', label: '通用' },
+];
+
+export const VAULT_CATEGORY_LABEL_MAP: Readonly<Record<VaultCategory, string>> = {
+  system_login: '系统登录',
+  sudo: 'sudo',
+  ssh: 'SSH',
+  general: '通用',
+};
+
+export const VAULT_CATEGORY_TONE_MAP: Readonly<Record<VaultCategory, StatusTone>> = {
+  system_login: 'emerald',
+  sudo: 'amber',
+  ssh: 'neutral',
+  general: 'neutral',
+};
+
+export interface PasswordStrengthInfo {
+  readonly score: 0 | 1 | 2 | 3 | 4;
+  readonly label: string;
+  readonly tone: StatusTone;
+}
+
+export function evaluatePasswordStrength(password: string): PasswordStrengthInfo {
+  if (password.length === 0) {
+    return { score: 0, label: '未输入', tone: 'neutral' };
+  }
+  let score = 0;
+  if (password.length >= 8) score += 1;
+  if (password.length >= 14) score += 1;
+  const variety =
+    Number(/[a-z]/.test(password)) +
+    Number(/[A-Z]/.test(password)) +
+    Number(/\d/.test(password)) +
+    Number(/[^A-Za-z0-9]/.test(password));
+  if (variety >= 3) score += 1;
+  if (variety >= 4 && password.length >= 12) score += 1;
+
+  if (score <= 1) {
+    return { score: 1, label: '较弱', tone: 'crimson' };
+  }
+  if (score === 2) {
+    return { score: 2, label: '一般', tone: 'amber' };
+  }
+  if (score === 3) {
+    return { score: 3, label: '强', tone: 'emerald' };
+  }
+  return { score: 4, label: '极强', tone: 'emerald' };
+}
+
+const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const LOWER_CHARS = 'abcdefghijkmnopqrstuvwxyz';
+const DIGIT_CHARS = '23456789';
+const SYMBOL_CHARS = '!@#$%^&*-_=+';
+const ALL_PASSWORD_CHARS = `${UPPER_CHARS}${LOWER_CHARS}${DIGIT_CHARS}${SYMBOL_CHARS}`;
+
+function randomIndex(max: number): number {
+  if (max <= 1) return 0;
+  const webCrypto = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto : undefined;
+  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const limit = Math.floor(0x1_0000_0000 / max) * max;
+    const buf = new Uint32Array(1);
+    while (true) {
+      webCrypto.getRandomValues(buf);
+      const val = buf[0] ?? 0;
+      if (val < limit) {
+        return val % max;
+      }
+    }
+  }
+  return Math.floor(Math.random() * max);
+}
+
+/**
+ * Generates a high-entropy password guaranteed to contain uppercase, lowercase, digit, and symbol.
+ */
+export function generateStrongPassword(length = 20): string {
+  const targetLen = Math.max(12, Math.min(64, Math.floor(length)));
+  const chars: string[] = [
+    UPPER_CHARS[randomIndex(UPPER_CHARS.length)] ?? 'A',
+    LOWER_CHARS[randomIndex(LOWER_CHARS.length)] ?? 'a',
+    DIGIT_CHARS[randomIndex(DIGIT_CHARS.length)] ?? '7',
+    SYMBOL_CHARS[randomIndex(SYMBOL_CHARS.length)] ?? '!',
+  ];
+  while (chars.length < targetLen) {
+    chars.push(ALL_PASSWORD_CHARS[randomIndex(ALL_PASSWORD_CHARS.length)] ?? 'X');
+  }
+  // Fisher-Yates shuffle
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = randomIndex(i + 1);
+    const tmp = chars[i]!;
+    chars[i] = chars[j]!;
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+export function formatRemainingCountdown(lockAt: number | null, nowMs: number): string | null {
+  if (lockAt === null) {
+    return null;
+  }
+  const remainingSec = Math.max(0, Math.ceil((lockAt - nowMs) / 1000));
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatVaultUpdatedTime(tsMs: number | null): string {
+  if (tsMs === null || !Number.isFinite(tsMs) || tsMs <= 0) {
+    return '—';
+  }
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(tsMs));
+  } catch {
+    return new Date(tsMs).toLocaleString();
+  }
+}
+
+export function resolveVaultPeerLabel(
+  peer: TailscalePeer,
+  peerConfigs: Readonly<Record<string, PeerCustomConfig>>,
+): string {
+  const customAlias = peerConfigs[peer.ip]?.alias?.trim();
+  if (customAlias && customAlias.length > 0) {
+    return customAlias;
+  }
+  const host = peer.hostName.trim();
+  return host.length > 0 ? host : peer.ip;
+}
+
+export function doesEntryMatchPeer(
+  entry: VaultEntryPayload,
+  peer: TailscalePeer,
+  peerConfigs: Readonly<Record<string, PeerCustomConfig>>,
+): boolean {
+  if (entry.peerIds.includes(peer.id)) {
+    return true;
+  }
+  const normalizedHosts = new Set(entry.peerHosts.map((h) => h.trim().toLowerCase()));
+  const candidates = [
+    peer.ip,
+    ...peer.allIps,
+    peer.hostName,
+    peer.dnsName.replace(/\.$/, ''),
+    peerConfigs[peer.ip]?.alias ?? '',
+  ];
+  for (const candidate of candidates) {
+    const norm = candidate.trim().toLowerCase();
+    if (norm.length > 0 && normalizedHosts.has(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function filterVaultEntries(
+  entries: readonly VaultEntryPayload[],
+  options: {
+    readonly category: VaultCategoryFilter;
+    readonly peerFilterId: string | null;
+    readonly query: string;
+    readonly peers: readonly TailscalePeer[];
+    readonly peerConfigs: Readonly<Record<string, PeerCustomConfig>>;
+  },
+): VaultEntryPayload[] {
+  const targetPeer =
+    options.peerFilterId !== null
+      ? options.peers.find((peer) => peer.id === options.peerFilterId) ?? null
+      : null;
+  const q = options.query.trim().toLowerCase();
+
+  return entries.filter((entry) => {
+    if (options.category !== 'all' && entry.category !== options.category) {
+      return false;
+    }
+    if (targetPeer && !doesEntryMatchPeer(entry, targetPeer, options.peerConfigs)) {
+      return false;
+    }
+    if (q.length > 0) {
+      const boundPeerNames = options.peers
+        .filter((peer) => doesEntryMatchPeer(entry, peer, options.peerConfigs))
+        .map((peer) => `${resolveVaultPeerLabel(peer, options.peerConfigs)} ${peer.hostName} ${peer.ip}`);
+      const haystack = [
+        entry.title,
+        entry.username,
+        entry.notes,
+        VAULT_CATEGORY_LABEL_MAP[entry.category],
+        ...entry.peerHosts,
+        ...entry.peerIds,
+        ...boundPeerNames,
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(q)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}

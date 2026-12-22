@@ -13,6 +13,7 @@ import { registerRustDeskIpc } from './ipc/rustdesk';
 import { registerSlackIpc } from './ipc/slack';
 import { registerSshAndTunnelIpc } from './ipc/ssh';
 import { registerTailscaleIpc } from './ipc/tailscale';
+import { registerVaultIpc } from './ipc/vault';
 import { WindowTrayController } from './window-tray';
 
 function registerAllIpcHandlers(container: MainServiceContainer): void {
@@ -24,6 +25,7 @@ function registerAllIpcHandlers(container: MainServiceContainer): void {
   registerLocalImIpc(container);
   registerMaintenanceIpc(container);
   registerDesktopUpdaterIpc(container);
+  registerVaultIpc(container);
   registerPreferencesIpc(container);
 }
 

@@ -27,6 +27,7 @@ import {
   type SlackTodoItem,
   type SshSessionEvent,
   type ThemeMode,
+  type VaultPushEvent,
 } from '../shared/types';
 import { isTrustedIpcUrl, parseTrustedDevServerOrigin } from './ipc/origin-guard';
 import { validateExternalUrl } from './services/net-validation';
@@ -192,7 +193,8 @@ export class WindowTrayController {
       | AgyPushEvent
       | DesktopUpdatePushEvent
       | LocalImPushEvent
-      | MaintenancePushEvent,
+      | MaintenancePushEvent
+      | VaultPushEvent,
   ): void {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       this.mainWindow.webContents.send(channel, payload);

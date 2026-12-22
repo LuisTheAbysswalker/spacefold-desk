@@ -160,6 +160,22 @@ export const IPC_CHANNELS = {
   MAINTENANCE_HANDOFF_ACP: 'spacefold:maintenance:handoff-acp',
   MAINTENANCE_EVENT: 'spacefold:maintenance:event',
 
+  // Unified E2EE Password Vault
+  VAULT_GET_STATUS: 'spacefold:vault:get-status',
+  VAULT_CREATE: 'spacefold:vault:create',
+  VAULT_UNLOCK_PASSWORD: 'spacefold:vault:unlock-password',
+  VAULT_UNLOCK_TOUCH_ID: 'spacefold:vault:unlock-touch-id',
+  VAULT_LOCK: 'spacefold:vault:lock',
+  VAULT_SET_TOUCH_ID_ENABLED: 'spacefold:vault:set-touch-id-enabled',
+  VAULT_LIST_ENTRIES: 'spacefold:vault:list-entries',
+  VAULT_UPSERT_ENTRY: 'spacefold:vault:upsert-entry',
+  VAULT_DELETE_ENTRY: 'spacefold:vault:delete-entry',
+  VAULT_CHANGE_MASTER_PASSWORD: 'spacefold:vault:change-master-password',
+  VAULT_COPY_SECRET: 'spacefold:vault:copy-secret',
+  VAULT_EXPORT_ENCRYPTED_FILE: 'spacefold:vault:export-encrypted-file',
+  VAULT_IMPORT_ENCRYPTED_FILE: 'spacefold:vault:import-encrypted-file',
+  VAULT_EVENT: 'spacefold:vault:event',
+
   // Preferences
   PREFS_GET: 'spacefold:prefs:get',
   PREFS_SET_THEME: 'spacefold:prefs:set-theme',

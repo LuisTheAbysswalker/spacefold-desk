@@ -55,6 +55,7 @@ import {
   type MobileCompanionSlackPreferences,
 } from './services/mobile-companion';
 import { MobileDropStore, defaultMobileDropStorageDir } from './services/mobile-drop-store';
+import { PasswordVaultService } from './services/password-vault';
 import { PreferencesStore } from './services/preferences';
 import { resolveResourceSubdir } from './services/resource-paths';
 import { RustDeskService } from './services/rustdesk';
@@ -232,6 +233,7 @@ export class MainServiceContainer {
   maintenanceLinearOAuth: LinearOAuthService | null = null;
   maintenanceSyncService: MaintenanceSyncService | null = null;
   maintenanceOpenApiServer: MaintenanceOpenApiServer | null = null;
+  passwordVault: PasswordVaultService | null = null;
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -872,6 +874,31 @@ export class MainServiceContainer {
           }
         : undefined;
 
+    this.passwordVault = new PasswordVaultService({
+      userDataPath: this.userDataPath,
+      safeStorage,
+      canPromptTouchId: () =>
+        process.platform === 'darwin' &&
+        typeof systemPreferences.canPromptTouchID === 'function' &&
+        systemPreferences.canPromptTouchID(),
+      promptTouchId: (reason) => systemPreferences.promptTouchID(reason),
+      clipboard: {
+        readText: () => clipboard.readText(),
+        writeText: (text: string) => {
+          clipboard.writeText(text);
+        },
+        clear: () => {
+          clipboard.clear();
+        },
+      },
+      onEvent: (event) => {
+        this.windowTray.sendToRenderer(IPC_CHANNELS.VAULT_EVENT, event);
+      },
+      onVaultUpdated: (meta) => {
+        this.mobileCompanionServer?.broadcastVaultUpdated(meta);
+      },
+    });
+
     this.mobileCompanionServer = new MobileCompanionServer({
       userDataPath: this.userDataPath,
       dropStore,
@@ -881,6 +908,7 @@ export class MainServiceContainer {
       agyDesktopHistory: this.agyDesktopHistory,
       localImBridge: this.localImBridge,
       maintenanceService: maintenanceCompanionAdapter,
+      passwordVault: this.passwordVault,
       clipboardAdapter: createElectronClipboardAdapter(),
       openExternalUrl: (url) => shell.openExternal(url),
       onBridgeEvent: (event) => {
@@ -997,6 +1025,9 @@ export class MainServiceContainer {
     if (this.mobileCompanionServer) {
       drainTasks.push(this.mobileCompanionServer.dispose());
     }
+    if (this.passwordVault) {
+      drainTasks.push(this.passwordVault.drainWrites());
+    }
     if (this.slackListener) {
       drainTasks.push(this.slackListener.stopAndDrain(Math.max(200, timeoutMs - 200)));
     }
@@ -1018,6 +1049,7 @@ export class MainServiceContainer {
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
+    this.passwordVault?.dispose();
     this.sshPtyManager?.disposeAll();
     this.tunnelManager?.disposeAll();
 

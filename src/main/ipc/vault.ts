@@ -1,0 +1,444 @@
+import { dialog } from 'electron';
+import { randomBytes } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { IPC_CHANNELS } from '../../shared/ipc-channels';
+import {
+  VAULT_DEFAULT_AUTO_LOCK_SECONDS,
+  VAULT_MAX_SYNC_BODY_BYTES,
+  VaultChangeMasterPasswordInputSchema,
+  VaultCopySecretInputSchema,
+  VaultCreateInputSchema,
+  VaultIdSchema,
+  VaultImportFileInputSchema,
+  VaultSetTouchIdEnabledInputSchema,
+  VaultUnlockWithPasswordInputSchema,
+  VaultUpsertEntryInputSchema,
+  formatFirstZodIssue,
+  type VaultCopySecretResult,
+  type VaultDeleteEntryResult,
+  type VaultEntriesResult,
+  type VaultEntryResult,
+  type VaultExportFileResult,
+  type VaultImportFileResult,
+  type VaultStatusResult,
+  type VaultStatusSnapshot,
+} from '../../shared/types';
+import type { MainServiceContainer } from '../bootstrap';
+import { VaultLockedError } from '../services/password-vault';
+import { handleTrustedIpc } from './origin-guard';
+
+function unavailableVaultStatus(): VaultStatusSnapshot {
+  return {
+    initialized: false,
+    unlocked: false,
+    vaultId: null,
+    keyEpoch: 0,
+    revision: 0,
+    entryCount: 0,
+    updatedAt: null,
+    autoLockSeconds: VAULT_DEFAULT_AUTO_LOCK_SECONDS,
+    lockAt: null,
+    touchIdAvailable: false,
+    touchIdEnabled: false,
+    biometricSealed: false,
+  };
+}
+
+function formatVaultError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  return fallback;
+}
+
+function defaultExportFileName(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `spacefold-vault-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}.sfvault`;
+}
+
+export function registerVaultIpc(container: MainServiceContainer): void {
+  const getVault = () => container.passwordVault;
+
+  handleTrustedIpc(IPC_CHANNELS.VAULT_GET_STATUS, async (): Promise<VaultStatusSnapshot> => {
+    const vault = getVault();
+    return vault ? vault.getStatus() : unavailableVaultStatus();
+  });
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_CREATE,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultCreateInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '初始化参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.createVault(parsed.data);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '创建密码库失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_UNLOCK_PASSWORD,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultUnlockWithPasswordInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '请输入主密码'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.unlockWithPassword(parsed.data.masterPassword);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '主密码解锁失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_UNLOCK_TOUCH_ID,
+    async (): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      try {
+        const status = await vault.unlockWithTouchId();
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, 'Touch ID 解锁失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(IPC_CHANNELS.VAULT_LOCK, async (): Promise<VaultStatusSnapshot> => {
+    const vault = getVault();
+    return vault ? vault.lock() : unavailableVaultStatus();
+  });
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_SET_TOUCH_ID_ENABLED,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultSetTouchIdEnabledInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, 'Touch ID 配置参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.setTouchIdEnabled(parsed.data.enabled);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '更新 Touch ID 快捷解锁失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(IPC_CHANNELS.VAULT_LIST_ENTRIES, async (): Promise<VaultEntriesResult> => {
+    const vault = getVault();
+    if (!vault) {
+      return { ok: false, message: '密码库服务尚未初始化' };
+    }
+    try {
+      const entries = vault.listEntries();
+      return { ok: true, entries, status: vault.getStatus() };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        message: formatVaultError(err, '读取密码库条目失败'),
+        locked: err instanceof VaultLockedError,
+        status: vault.getStatus(),
+      };
+    }
+  });
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_UPSERT_ENTRY,
+    async (_ev, rawInput: unknown): Promise<VaultEntryResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultUpsertEntryInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '凭据条目参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const entry = await vault.upsertEntry(parsed.data);
+        return { ok: true, entry, status: vault.getStatus() };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '保存凭据条目失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_DELETE_ENTRY,
+    async (_ev, rawEntryId: unknown): Promise<VaultDeleteEntryResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultIdSchema.safeParse(rawEntryId);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '凭据 ID 无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        await vault.deleteEntry(parsed.data);
+        return { ok: true, id: parsed.data, status: vault.getStatus() };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '删除凭据条目失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_CHANGE_MASTER_PASSWORD,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultChangeMasterPasswordInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '修改主密码参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.changeMasterPassword(
+          parsed.data.currentPassword,
+          parsed.data.newPassword,
+        );
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '修改主密码失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_COPY_SECRET,
+    async (_ev, rawInput: unknown): Promise<VaultCopySecretResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultCopySecretInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '复制参数无效'),
+        };
+      }
+      try {
+        const res = vault.copySecretWithAutoClear(parsed.data.text, parsed.data.ttlMs);
+        return { ok: true, clearAfterMs: res.clearAfterMs };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '复制敏感内容失败'),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_EXPORT_ENCRYPTED_FILE,
+    async (): Promise<VaultExportFileResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      let encryptedJson: string;
+      try {
+        encryptedJson = vault.exportEncryptedJson();
+      } catch (err: unknown) {
+        return { ok: false, message: formatVaultError(err, '导出加密备份失败') };
+      }
+
+      const saveOptions: Electron.SaveDialogOptions = {
+        title: '导出 Spacefold 加密密码库备份',
+        buttonLabel: '导出加密文件',
+        defaultPath: defaultExportFileName(),
+        filters: [{ name: 'Spacefold 加密密码库 (.sfvault)', extensions: ['sfvault'] }],
+      };
+      const mainWindow = container.windowTray.getMainWindow();
+      const picked = mainWindow
+        ? await dialog.showSaveDialog(mainWindow, saveOptions)
+        : await dialog.showSaveDialog(saveOptions);
+
+      if (picked.canceled || !picked.filePath || picked.filePath.trim().length === 0) {
+        return { ok: false, canceled: true, message: '已取消导出' };
+      }
+      const targetPath = picked.filePath.trim();
+      const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      try {
+        await mkdir(dirname(targetPath), { recursive: true });
+        await writeFile(tmpPath, encryptedJson, { encoding: 'utf8', mode: 0o600 });
+        await chmod(tmpPath, 0o600);
+        await rename(tmpPath, targetPath);
+        return {
+          ok: true,
+          filePath: targetPath,
+          entryCount: vault.getStatus().entryCount,
+        };
+      } catch (err: unknown) {
+        await unlink(tmpPath).catch(() => undefined);
+        return {
+          ok: false,
+          message: formatVaultError(err, '写入加密备份文件失败'),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_IMPORT_ENCRYPTED_FILE,
+    async (_ev, rawInput?: unknown): Promise<VaultImportFileResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultImportFileInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '导入参数无效'),
+        };
+      }
+
+      const openOptions: Electron.OpenDialogOptions = {
+        title: '导入 Spacefold 加密密码库 (.sfvault)',
+        buttonLabel: '导入加密备份',
+        properties: ['openFile'],
+        filters: [{ name: 'Spacefold 加密密码库', extensions: ['sfvault', 'json'] }],
+      };
+      const mainWindow = container.windowTray.getMainWindow();
+      const picked = mainWindow
+        ? await dialog.showOpenDialog(mainWindow, openOptions)
+        : await dialog.showOpenDialog(openOptions);
+
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true, message: '已取消导入' };
+      }
+      const filePath = picked.filePaths[0]?.trim() ?? '';
+      if (filePath.length === 0) {
+        return { ok: false, canceled: true, message: '已取消导入' };
+      }
+
+      const info = await stat(filePath).catch(() => null);
+      if (!info || !info.isFile()) {
+        return { ok: false, message: '所选备份文件不可读取或非常规文件' };
+      }
+      if (info.size > VAULT_MAX_SYNC_BODY_BYTES) {
+        return { ok: false, message: '密码库备份文件超过 2 MB 安全上限' };
+      }
+
+      let rawJson: string;
+      try {
+        rawJson = await readFile(filePath, 'utf8');
+      } catch {
+        return { ok: false, message: '读取加密备份文件失败' };
+      }
+
+      const result = await vault.importEncryptedJson(rawJson, {
+        replace: parsed.data?.replace === true,
+      });
+
+      if (result.ok) {
+        return {
+          ok: true,
+          merged: result.merged,
+          replaced: result.replaced,
+          status: vault.getStatus(),
+        };
+      }
+      if ('conflict' in result) {
+        if (result.conflict === 'vault_id_mismatch') {
+          return {
+            ok: false,
+            conflict: 'vault_id_mismatch',
+            remoteVaultId: result.remoteVaultId,
+            remoteKeyEpoch: result.remoteKeyEpoch,
+            message: result.message,
+          };
+        }
+        return {
+          ok: false,
+          conflict: 'vault_key_epoch_stale',
+          message: result.message,
+        };
+      }
+      return {
+        ok: false,
+        message: result.message,
+      };
+    },
+  );
+}
