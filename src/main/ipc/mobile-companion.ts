@@ -2,13 +2,10 @@ import { shell } from 'electron';
 import { z } from 'zod';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
-  AgyRespondPermissionIpcInputSchema,
   MacKeepAwakeInputSchema,
   MobileDropSendFilesInputSchema,
   MobileDropSendTextInputSchema,
   type ActionResult,
-  type AgySessionSummary,
-  type AgyStatus,
   type MacSystemStatusResult,
   type MobileCompanionStatus,
   type MobileDropActionResult,
@@ -22,7 +19,6 @@ import { handleTrustedIpc } from './origin-guard';
 const BooleanInputSchema = z.boolean();
 const DeviceIdInputSchema = z.string().trim().min(1).max(128);
 const DropIdInputSchema = z.string().trim().min(1).max(80);
-const AgySessionIdInputSchema = z.string().trim().min(1).max(128);
 
 function requireMobileCompanionServer(container: MainServiceContainer) {
   const server = container.mobileCompanionServer;
@@ -217,76 +213,6 @@ export function registerMobileCompanionIpc(container: MainServiceContainer): voi
         return { ok: false, message: '电源控制服务尚未初始化' };
       }
       return powerControl.wakeDisplay();
-    },
-  );
-
-  // Antigravity Remote (Desktop monitoring & permission approval)
-  handleTrustedIpc(
-    IPC_CHANNELS.AGY_GET_STATUS,
-    async (): Promise<AgyStatus> => {
-      const bridge = container.agyAcpBridge;
-      if (!bridge) {
-        return {
-          available: false,
-          version: null,
-          activeCount: 0,
-          waitingPermissionCount: 0,
-          workspaces: [],
-          availableModels: [],
-          availableModes: [],
-        };
-      }
-      return bridge.getStatus();
-    },
-  );
-
-  handleTrustedIpc(
-    IPC_CHANNELS.AGY_LIST_SESSIONS,
-    async (): Promise<AgySessionSummary[]> => {
-      const bridge = container.agyAcpBridge;
-      if (!bridge) {
-        return [];
-      }
-      return bridge.listDesktopMonitorSessions();
-    },
-  );
-
-  handleTrustedIpc(
-    IPC_CHANNELS.AGY_CANCEL_SESSION,
-    async (_ev, rawSessionId: unknown): Promise<ActionResult> => {
-      const parsed = AgySessionIdInputSchema.safeParse(rawSessionId);
-      if (!parsed.success) {
-        return { ok: false, message: 'AGY 会话 ID 无效' };
-      }
-      const bridge = container.agyAcpBridge;
-      if (!bridge) {
-        return { ok: false, message: 'AGY 远程操控服务尚未初始化' };
-      }
-      const res = await bridge.cancelSession(parsed.data);
-      return res.ok ? { ok: true } : { ok: false, message: res.message };
-    },
-  );
-
-  handleTrustedIpc(
-    IPC_CHANNELS.AGY_RESPOND_PERMISSION,
-    async (_ev, rawInput: unknown): Promise<ActionResult> => {
-      const parsed = AgyRespondPermissionIpcInputSchema.safeParse(rawInput);
-      if (!parsed.success) {
-        return {
-          ok: false,
-          message: parsed.error.issues[0]?.message ?? 'AGY 权限审批参数无效',
-        };
-      }
-      const bridge = container.agyAcpBridge;
-      if (!bridge) {
-        return { ok: false, message: 'AGY 远程操控服务尚未初始化' };
-      }
-      const res = await bridge.respondPermission(
-        parsed.data.sessionId,
-        parsed.data.permissionId,
-        parsed.data.decision,
-      );
-      return res.ok ? { ok: true } : { ok: false, message: res.message };
     },
   );
 }

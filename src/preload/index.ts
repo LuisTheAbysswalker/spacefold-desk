@@ -1,19 +1,13 @@
 import * as electron from 'electron';
 import type { IpcRendererEvent } from 'electron';
 import {
-  AgyPushEventSchema,
   DesktopUpdatePushEventSchema,
-  MaintenancePushEventSchema,
   MobileBridgePushEventSchema,
   SlackPushEventSchema,
   SshSessionEventSchema,
   VaultPushEventSchema,
   type ActionResult,
   type ActiveTunnel,
-  type AgyPushEvent,
-  type AgyRespondPermissionIpcInput,
-  type AgySessionSummary,
-  type AgyStatus,
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
@@ -64,45 +58,7 @@ import {
   type MacKeepAwakeInput,
   type MacPrivacyPane,
   type MacSystemStatusResult,
-  type MaintenanceBatchPatchItemsInput,
-  type MaintenanceBatchPatchResult,
-  type MaintenanceCarryoverInput,
-  type MaintenanceCarryoverResult,
-  type MaintenanceCreateItemInput,
-  type MaintenanceCreateProjectInput,
-  type MaintenanceExportJsonInput,
-  type MaintenanceExportJsonResult,
-  type MaintenanceHandoffAcpInput,
-  type MaintenanceHandoffAcpResult,
-  type MaintenanceImportJsonFileInput,
-  type MaintenanceImportJsonInput,
-  type MaintenanceImportResult,
-  type MaintenanceItemResult,
-  type MaintenanceLinearAuthResult,
-  type MaintenanceLinearKeyStatusResult,
-  type MaintenanceLinearTeamsResult,
-  type MaintenanceListSyncRunsInput,
-  type MaintenanceOpenApiStatusResult,
-  type MaintenanceOpenRepoFileInput,
-  type MaintenancePatchItemInput,
-  type MaintenancePickRepoResult,
-  type MaintenanceProjectResult,
-  type MaintenancePushEvent,
-  type MaintenanceReorderTodayInput,
-  type MaintenanceSetLinearKeyInput,
-  type MaintenanceSetOpenApiEnabledInput,
-  type MaintenanceSnapshotInput,
-  type MaintenanceSnapshotResult,
-  type MaintenanceStandupInput,
-  type MaintenanceStandupResult,
-  type MaintenanceSyncAntigravityMcpInput,
-  type MaintenanceSyncProgressResult,
-  type MaintenanceSyncRunsResult,
-  type MaintenanceTriggerSyncInput,
-  type MaintenanceTriggerSyncResult,
-  type MaintenanceUpdateProjectInput,
   type MobileBridgePushEvent,
-  type ProjectSummary,
   type MobileCompanionStatus,
   type MobileDropActionResult,
   type MobileDropBatchSendResult,
@@ -269,27 +225,6 @@ const handleSlackIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): 
   }
 };
 
-interface AgyListenerEntry {
-  readonly fn: (event: AgyPushEvent) => void;
-}
-
-const agyEventListeners = new Set<AgyListenerEntry>();
-
-const handleAgyIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): void => {
-  const parsed = AgyPushEventSchema.safeParse(rawPayload);
-  if (!parsed.success) {
-    return;
-  }
-  const event = parsed.data;
-  for (const entry of Array.from(agyEventListeners)) {
-    try {
-      entry.fn(event);
-    } catch {
-      // Isolate individual listener errors so other AGY subscribers stay healthy
-    }
-  }
-};
-
 interface LocalImListenerEntry {
   readonly fn: (event: LocalImPushEvent) => void;
 }
@@ -347,27 +282,6 @@ const handleLocalImIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown)
       entry.fn(rawPayload);
     } catch {
       // Isolate individual listener errors so other Local IM subscribers stay healthy
-    }
-  }
-};
-
-interface MaintenanceListenerEntry {
-  readonly fn: (event: MaintenancePushEvent) => void;
-}
-
-const maintenanceEventListeners = new Set<MaintenanceListenerEntry>();
-
-const handleMaintenanceIpcEvent = (_ipcEvent: IpcRendererEvent, rawPayload: unknown): void => {
-  const parsed = MaintenancePushEventSchema.safeParse(rawPayload);
-  if (!parsed.success) {
-    return;
-  }
-  const event = parsed.data;
-  for (const entry of Array.from(maintenanceEventListeners)) {
-    try {
-      entry.fn(event);
-    } catch {
-      // Isolate individual listener errors so other Maintenance Board subscribers stay healthy
     }
   }
 };
@@ -601,32 +515,6 @@ const api: SpacefoldDeskApi = {
     };
   },
 
-  // Antigravity Remote (Desktop monitoring & permission approval)
-  getAgyStatus: (): Promise<AgyStatus> =>
-    ipcRenderer.invoke(IPC_CHANNELS.AGY_GET_STATUS),
-  listAgySessions: (): Promise<AgySessionSummary[]> =>
-    ipcRenderer.invoke(IPC_CHANNELS.AGY_LIST_SESSIONS),
-  cancelAgySession: (sessionId: string): Promise<ActionResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS.AGY_CANCEL_SESSION, sessionId),
-  respondAgyPermission: (input: AgyRespondPermissionIpcInput): Promise<ActionResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS.AGY_RESPOND_PERMISSION, input),
-  onAgyEvent: (listener: (event: AgyPushEvent) => void): (() => void) => {
-    const entry: AgyListenerEntry = { fn: listener };
-    if (agyEventListeners.size === 0) {
-      ipcRenderer.on(IPC_CHANNELS.AGY_EVENT, handleAgyIpcEvent);
-    }
-    agyEventListeners.add(entry);
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      agyEventListeners.delete(entry);
-      if (agyEventListeners.size === 0) {
-        ipcRenderer.removeListener(IPC_CHANNELS.AGY_EVENT, handleAgyIpcEvent);
-      }
-    };
-  },
-
   // Desktop Self-Updater
   getDesktopUpdateStatus: (): Promise<DesktopUpdateStatus> =>
     ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_UPDATE_GET_STATUS),
@@ -752,100 +640,6 @@ const api: SpacefoldDeskApi = {
         localImEventListeners.delete(entry);
         if (localImEventListeners.size === 0) {
           ipcRenderer.removeListener(IPC_CHANNELS.IM_EVENT, handleLocalImIpcEvent);
-        }
-      };
-    },
-  },
-
-  // Universal Maintenance Board (Multi-Repo Backlog, Today & Standup)
-  maintenance: {
-    getSnapshot: (input?: MaintenanceSnapshotInput): Promise<MaintenanceSnapshotResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_SNAPSHOT, input),
-    listProjects: (): Promise<ProjectSummary[]> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LIST_PROJECTS),
-    createProject: (input: MaintenanceCreateProjectInput): Promise<MaintenanceProjectResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CREATE_PROJECT, input),
-    updateProject: (input: MaintenanceUpdateProjectInput): Promise<MaintenanceProjectResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_UPDATE_PROJECT, input),
-    deleteProject: (projectId: string): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_DELETE_PROJECT, projectId),
-    pickRepoDir: (): Promise<MaintenancePickRepoResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_PICK_REPO_DIR),
-    importJsonFile: (input: MaintenanceImportJsonFileInput): Promise<MaintenanceImportResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_FILE, input),
-    importJsonText: (input: MaintenanceImportJsonInput): Promise<MaintenanceImportResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_IMPORT_JSON_TEXT, input),
-    exportJson: (input: MaintenanceExportJsonInput): Promise<MaintenanceExportJsonResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_EXPORT_JSON, input),
-    createItem: (input: MaintenanceCreateItemInput): Promise<MaintenanceItemResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CREATE_ITEM, input),
-    patchItem: (input: MaintenancePatchItemInput): Promise<MaintenanceItemResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_PATCH_ITEM, input),
-    batchPatchItems: (
-      input: MaintenanceBatchPatchItemsInput,
-    ): Promise<MaintenanceBatchPatchResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_BATCH_PATCH_ITEMS, input),
-    deleteItem: (itemId: string): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_DELETE_ITEM, itemId),
-    reorderToday: (input: MaintenanceReorderTodayInput): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_REORDER_TODAY, input),
-    carryoverItems: (input: MaintenanceCarryoverInput): Promise<MaintenanceCarryoverResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CARRYOVER_ITEMS, input),
-    getStandupText: (input?: MaintenanceStandupInput): Promise<MaintenanceStandupResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_STANDUP_TEXT, input),
-    triggerSync: (input: MaintenanceTriggerSyncInput): Promise<MaintenanceTriggerSyncResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_TRIGGER_SYNC, input),
-    cancelSync: (projectId: string): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_CANCEL_SYNC, projectId),
-    listSyncRuns: (input: MaintenanceListSyncRunsInput): Promise<MaintenanceSyncRunsResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LIST_SYNC_RUNS, input),
-    getSyncProgress: (projectId: string): Promise<MaintenanceSyncProgressResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_SYNC_PROGRESS, projectId),
-    getOpenApiStatus: (): Promise<MaintenanceOpenApiStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_OPEN_API_STATUS),
-    setOpenApiEnabled: (
-      input: MaintenanceSetOpenApiEnabledInput,
-    ): Promise<MaintenanceOpenApiStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SET_OPEN_API_ENABLED, input),
-    rotateOpenApiToken: (): Promise<MaintenanceOpenApiStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_ROTATE_OPEN_API_TOKEN),
-    syncAntigravityMcp: (
-      input: MaintenanceSyncAntigravityMcpInput,
-    ): Promise<MaintenanceOpenApiStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SYNC_ANTIGRAVITY_MCP, input),
-    getLinearKeyStatus: (): Promise<MaintenanceLinearKeyStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_GET_LINEAR_KEY_STATUS),
-    setLinearKey: (
-      input: MaintenanceSetLinearKeyInput,
-    ): Promise<MaintenanceLinearKeyStatusResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_SET_LINEAR_KEY, input),
-    getLinearAuthStatus: (): Promise<MaintenanceLinearAuthResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_AUTH_STATUS),
-    startLinearOAuth: (): Promise<MaintenanceLinearAuthResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_START),
-    cancelLinearOAuth: (): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_OAUTH_CANCEL),
-    disconnectLinear: (): Promise<MaintenanceLinearAuthResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_DISCONNECT),
-    listLinearTeams: (): Promise<MaintenanceLinearTeamsResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_LINEAR_LIST_TEAMS),
-    openRepoFile: (input: MaintenanceOpenRepoFileInput): Promise<ActionResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_OPEN_REPO_FILE, input),
-    handoffToAcp: (input: MaintenanceHandoffAcpInput): Promise<MaintenanceHandoffAcpResult> =>
-      ipcRenderer.invoke(IPC_CHANNELS.MAINTENANCE_HANDOFF_ACP, input),
-    onEvent: (listener: (event: MaintenancePushEvent) => void): (() => void) => {
-      const entry: MaintenanceListenerEntry = { fn: listener };
-      if (maintenanceEventListeners.size === 0) {
-        ipcRenderer.on(IPC_CHANNELS.MAINTENANCE_EVENT, handleMaintenanceIpcEvent);
-      }
-      maintenanceEventListeners.add(entry);
-      let active = true;
-      return () => {
-        if (!active) return;
-        active = false;
-        maintenanceEventListeners.delete(entry);
-        if (maintenanceEventListeners.size === 0) {
-          ipcRenderer.removeListener(IPC_CHANNELS.MAINTENANCE_EVENT, handleMaintenanceIpcEvent);
         }
       };
     },

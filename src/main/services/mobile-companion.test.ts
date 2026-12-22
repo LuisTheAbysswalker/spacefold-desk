@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import {
   createServer,
@@ -11,15 +10,12 @@ import {
 } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { PassThrough } from 'node:stream';
-import { pathToFileURL } from 'node:url';
+import type { PassThrough } from 'node:stream';
 import { z } from 'zod';
 import {
-  AgyDirectoryListingSchema,
-  AgySessionDetailSchema,
-  AgyStatusSchema,
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
+  MacFsDirectoryListingSchema,
+  MacFsFilePreviewSchema,
   SlackActionResultSchema,
   SlackContextResultSchema,
   SlackListResultSchema,
@@ -29,9 +25,8 @@ import {
   type SlackPushEvent,
   type SlackSyncHours,
 } from '../../shared/types';
-import { AgyAcpBridgeService, type AcpChildProcessLike } from './agy-acp-bridge';
-import { AgyDesktopHistoryService } from './agy-desktop-history';
 import { LocalImBridgeService } from './local-im-bridge';
+import { MacFsBrowserService } from './mac-fs-browser';
 import { PasswordVaultService } from './password-vault';
 import {
   SlackInboxService,
@@ -2732,167 +2727,35 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     expect(macPowerControl.dispose).not.toHaveBeenCalled();
   });
 
-  it('serves /api/v1/agy/* REST endpoints and forwards AGY SSE events over /api/v1/bridge/events', async () => {
+  it('serves canonical /api/v1/fs/* and legacy /api/v1/agy/fs/* endpoints via MacFsBrowserService while returning 404 for removed legacy routes', async () => {
     const dir = await makeTempDir();
-    const agyBaseDir = join(dir, 'agy-home');
-    const wsDir = join(dir, 'workspace-demo');
-    await mkdir(agyBaseDir, { recursive: true });
-    await mkdir(wsDir, { recursive: true });
+    const fakeHome = join(dir, 'home');
+    const outsideDir = join(dir, 'outside');
+    const userDataDir = join(dir, 'user-data');
+    const repoDir = join(fakeHome, 'Github', 'demo-repo');
+    await Promise.all([
+      mkdir(join(repoDir, '.git'), { recursive: true }),
+      mkdir(outsideDir, { recursive: true }),
+      mkdir(userDataDir, { recursive: true }),
+    ]);
+    const sourceFile = join(repoDir, 'app.ts');
+    const secretEnv = join(repoDir, '.env');
+    const binFile = join(repoDir, 'blob.bin');
+    const outsideFile = join(outsideDir, 'outside.txt');
+    const escapeLink = join(repoDir, 'escape-dir');
+    await Promise.all([
+      writeFile(sourceFile, 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'utf8'),
+      writeFile(secretEnv, 'API_SECRET=topsecret', 'utf8'),
+      writeFile(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])),
+      writeFile(outsideFile, 'blocked', 'utf8'),
+      symlink(outsideDir, escapeLink),
+    ]);
 
-    // Seed read-only desktop history fixture
-    const desktopConvId = '99999999-9999-4999-8999-999999999999';
-    const desktopDb = new DatabaseSync(join(agyBaseDir, 'conversation_summaries.db'));
-    desktopDb.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL DEFAULT '',
-        preview TEXT NOT NULL DEFAULT '',
-        step_count INTEGER NOT NULL DEFAULT 0,
-        last_modified_time DATETIME NOT NULL,
-        workspace_uris TEXT NOT NULL DEFAULT '[]',
-        status TEXT NOT NULL DEFAULT '',
-        parent_conversation_id TEXT NOT NULL DEFAULT ''
-      );
-    `);
-    desktopDb
-      .prepare(
-        `INSERT INTO conversation_summaries (
-          conversation_id, title, preview, step_count, last_modified_time,
-          workspace_uris, status, parent_conversation_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, '')`,
-      )
-      .run(
-        desktopConvId,
-        'Desktop Debug Session',
-        'Investigated bridge logs',
-        2,
-        '2026-12-07 09:00:00+00:00',
-        JSON.stringify([pathToFileURL(wsDir).href]),
-        'CASCADE_RUN_STATUS_IDLE',
-      );
-    desktopDb.close();
-
-    const transcriptDir = join(agyBaseDir, 'brain', desktopConvId, '.system_generated', 'logs');
-    await mkdir(transcriptDir, { recursive: true });
-    await writeFile(
-      join(transcriptDir, 'transcript.jsonl'),
-      [
-        JSON.stringify({
-          step_index: 0,
-          type: 'USER_INPUT',
-          content: '<USER_REQUEST>Check bridge auth</USER_REQUEST><ADDITIONAL_METADATA>ts</ADDITIONAL_METADATA>',
-        }),
-        JSON.stringify({
-          step_index: 1,
-          type: 'PLANNER_RESPONSE',
-          content: 'Bridge auth verified.',
-          thinking: 'Looking at bearer check.',
-        }),
-      ].join('\n') + '\n',
-      'utf8',
-    );
-
-    const desktopHistory = new AgyDesktopHistoryService({ baseDir: agyBaseDir });
-
-    // Fake ACP child process wired into real AgyAcpBridgeService
-    const WireObjSchema = z.record(z.string(), z.unknown());
-    let createdCount = 0;
-    const promptRpcRef: { current: { id: unknown; sessionId: string } | null } = { current: null };
-    const acpChildRef: {
-      current:
-        | (EventEmitter & AcpChildProcessLike & { emitLine: (p: Record<string, unknown>) => void })
-        | null;
-    } = { current: null };
-    const receivedPromptTexts: string[] = [];
-
-    let serverRef: MobileCompanionServer | null = null;
-    const acpBridge = new AgyAcpBridgeService({
-      homeDir: wsDir,
-      probeVersion: async () => '1.5.25',
-      listDesktopWorkspaces: () => desktopHistory.listRecentWorkspaces(),
-      onEvent: (event) => {
-        serverRef?.broadcastAgyEvent(event);
-      },
-      spawnProcess: () => {
-        const ee = new EventEmitter();
-        const stdin = new PassThrough();
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        let lineBuf = '';
-        const emitLine = (payload: Record<string, unknown>): void => {
-          stdout.write(`${JSON.stringify(payload)}\n`);
-        };
-        stdin.on('data', (chunk: Buffer | string) => {
-          lineBuf += chunk.toString();
-          const lines = lineBuf.split(/\r?\n/);
-          lineBuf = lines.pop() ?? '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            const parsed = WireObjSchema.parse(JSON.parse(trimmed));
-            if (parsed.method === 'initialize') {
-              emitLine({
-                jsonrpc: '2.0',
-                id: parsed.id,
-                result: { protocolVersion: 1, agentInfo: { version: '1.5.25' } },
-              });
-            } else if (parsed.method === 'session/list') {
-              emitLine({ jsonrpc: '2.0', id: parsed.id, result: { sessions: [] } });
-            } else if (parsed.method === 'session/new') {
-              createdCount += 1;
-              emitLine({
-                jsonrpc: '2.0',
-                id: parsed.id,
-                result: {
-                  sessionId: `acp-sess-${createdCount}`,
-                  models: {
-                    currentModelId: 'gemini-4-neon-high',
-                    availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }],
-                  },
-                  modes: {
-                    currentModeId: 'default',
-                    availableModes: [
-                      { id: 'default', name: 'Default', description: '' },
-                      { id: 'auto', name: 'Auto', description: '' },
-                    ],
-                  },
-                },
-              });
-            } else if (parsed.method === 'session/set_mode' || parsed.method === 'session/set_model') {
-              emitLine({ jsonrpc: '2.0', id: parsed.id, result: {} });
-            } else if (parsed.method === 'session/prompt') {
-              const paramsObj = WireObjSchema.parse(parsed.params);
-              const sid = String(paramsObj.sessionId ?? '');
-              const blocks = Array.isArray(paramsObj.prompt) ? paramsObj.prompt : [];
-              for (const b of blocks) {
-                const blockObj = WireObjSchema.safeParse(b);
-                if (blockObj.success && blockObj.data.type === 'text' && typeof blockObj.data.text === 'string') {
-                  receivedPromptTexts.push(blockObj.data.text);
-                }
-              }
-              promptRpcRef.current = { id: parsed.id, sessionId: sid };
-            }
-          }
-        });
-        const child = Object.assign(ee, {
-          stdin,
-          stdout,
-          stderr,
-          kill: () => true,
-          emitLine,
-        });
-        acpChildRef.current = child;
-        return child;
-      },
-    });
-
-    const { server } = createHarness(dir, {
-      agyAcpBridge: acpBridge,
-      agyDesktopHistory: desktopHistory,
-      agyFallbackHomeDir: wsDir,
+    const macFsBrowser = new MacFsBrowserService({ homeDir: fakeHome, userDataDir });
+    const { server } = createHarness(userDataDir, {
+      macFsBrowser,
       clipboardPollIntervalMs: 0,
     });
-    serverRef = server;
 
     const status = await server.setEnabled(true);
     const pair = await server.createPairingSession();
@@ -2901,221 +2764,144 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       port: status.port,
       method: 'POST',
       path: '/api/v1/pair',
-      body: { code: pair.pairing.code, deviceName: 'AGY Phone' },
+      body: { code: pair.pairing.code, deviceName: 'IM Phone' },
     });
     const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
 
-    // 1. All /api/v1/agy/* routes enforce Bearer auth
-    for (const [method, path] of [
-      ['GET', '/api/v1/agy/status'],
-      ['GET', '/api/v1/agy/fs/dirs'],
-      ['GET', '/api/v1/agy/sessions'],
-      ['POST', '/api/v1/agy/sessions'],
-      ['GET', `/api/v1/agy/desktop/${desktopConvId}/messages`],
-    ] as const) {
-      const unauth = await sendHttpRequest({ port: status.port, method, path });
+    // 1. Canonical and legacy FS routes enforce Bearer auth
+    for (const path of [
+      '/api/v1/fs/dirs',
+      '/api/v1/fs/file?path=~/Github/demo-repo/app.ts',
+      '/api/v1/agy/fs/dirs',
+      '/api/v1/agy/fs/file?path=~/Github/demo-repo/app.ts',
+    ]) {
+      const unauth = await sendHttpRequest({ port: status.port, method: 'GET', path });
       expect(unauth.status).toBe(401);
     }
 
-    // 1b. GET /api/v1/agy/fs/dirs lists within home and blocks outside paths with 403
-    const dirsRes = await sendHttpRequest({
-      port: status.port,
-      method: 'GET',
-      path: '/api/v1/agy/fs/dirs',
-      token,
-    });
-    expect(dirsRes.status).toBe(200);
-    const parsedDirs = AgyDirectoryListingSchema.parse(dirsRes.body);
-    expect(parsedDirs.parentPath).toBeNull();
+    // 2. Canonical GET /api/v1/fs/dirs and legacy alias GET /api/v1/agy/fs/dirs return identical JSON
+    const [canonicalDirsRes, legacyDirsRes] = await Promise.all([
+      sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: `/api/v1/fs/dirs?path=${encodeURIComponent('~/Github')}`,
+        token,
+      }),
+      sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: `/api/v1/agy/fs/dirs?path=${encodeURIComponent('~/Github')}`,
+        token,
+      }),
+    ]);
+    expect(canonicalDirsRes.status).toBe(200);
+    expect(legacyDirsRes.status).toBe(200);
+    expect(legacyDirsRes.body).toEqual(canonicalDirsRes.body);
+    const parsedDirs = MacFsDirectoryListingSchema.parse(canonicalDirsRes.body);
+    expect(parsedDirs.entries.map((e) => e.name)).toEqual(['demo-repo']);
+    expect(parsedDirs.entries[0]?.isGitRepo).toBe(true);
 
-    const outsideDirsRes = await sendHttpRequest({
-      port: status.port,
-      method: 'GET',
-      path: `/api/v1/agy/fs/dirs?path=${encodeURIComponent('/etc')}`,
-      token,
-    });
-    expect(outsideDirsRes.status).toBe(403);
-
-    // 2. GET /api/v1/agy/status
-    const agyStatusRes = await sendHttpRequest({
-      port: status.port,
-      method: 'GET',
-      path: '/api/v1/agy/status',
-      token,
-    });
-    expect(agyStatusRes.status).toBe(200);
-    const parsedAgyStatus = AgyStatusSchema.parse(agyStatusRes.body);
-    expect(parsedAgyStatus.available).toBe(true);
-    expect(parsedAgyStatus.version).toBe('1.5.25');
-    expect(parsedAgyStatus.workspaces.some((w) => w.path === wsDir)).toBe(true);
-
-    // 3. Non-prompt route keeps strict 256 KB body limit
-    const oversizedCreate = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: '/api/v1/agy/sessions',
-      token,
-      body: { cwd: wsDir, extra: 'x'.repeat(300 * 1024) },
-    });
-    expect(oversizedCreate.status).toBe(413);
-
-    // 4. POST /api/v1/agy/sessions creates interactive ACP session
-    const createRes = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: '/api/v1/agy/sessions',
-      token,
-      body: { cwd: wsDir },
-    });
-    expect(createRes.status).toBe(200);
-    const sessionDetail = AgySessionDetailSchema.parse(createRes.body);
-    expect(sessionDetail.sessionId).toBe('acp-sess-1');
-
-    // 5. Subscribe to existing /api/v1/bridge/events SSE stream
-    const sse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
-    expect(sse.statusCode).toBe(200);
-
-    // 6. POST /api/v1/agy/sessions/:id/prompt accepts > 256KB body (16MB cap) and enforces 409 busy guard
-    const largeImageBase64 = Buffer.alloc(300 * 1024, 0xab).toString('base64');
-    const promptRes = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: `/api/v1/agy/sessions/${sessionDetail.sessionId}/prompt`,
-      token,
-      body: {
-        text: 'Analyze screenshot',
-        images: [{ dataBase64: largeImageBase64, mimeType: 'image/png' }],
-      },
-    });
-    expect(promptRes.status).toBe(200);
-
-    const busyRes = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: `/api/v1/agy/sessions/${sessionDetail.sessionId}/prompt`,
-      token,
-      body: { text: 'Concurrent call' },
-    });
-    expect(busyRes.status).toBe(409);
-
-    // Emit streaming delta + permission request -> delivered over /api/v1/bridge/events SSE!
-    acpChildRef.current?.emitLine({
-      jsonrpc: '2.0',
-      method: 'session/update',
-      params: {
-        sessionId: sessionDetail.sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'Working on it...' },
-        },
-      },
-    });
-    await sse.waitForText('event: agy_message_delta');
-    await sse.waitForText('Working on it...');
-
-    acpChildRef.current?.emitLine({
-      jsonrpc: '2.0',
-      id: 'perm-http-1',
-      method: 'session/request_permission',
-      params: {
-        sessionId: sessionDetail.sessionId,
-        toolCall: { toolCallId: 'tc-http', name: 'bash', kind: 'execute', title: 'Run build' },
-        options: [
-          { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
-          { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
-        ],
-      },
-    });
-    await sse.waitForText('event: agy_permission_requested');
-
-    const detailDuringPerm = await sendHttpRequest({
-      port: status.port,
-      method: 'GET',
-      path: `/api/v1/agy/sessions/${sessionDetail.sessionId}`,
-      token,
-    });
-    const parsedDuringPerm = AgySessionDetailSchema.parse(detailDuringPerm.body);
-    const permId = parsedDuringPerm.pendingPermissions[0]?.permissionId;
-    expect(permId).toBeTruthy();
-
-    const permRespond = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: `/api/v1/agy/sessions/${sessionDetail.sessionId}/permissions/${permId}`,
-      token,
-      body: { decision: 'switch_auto' },
-    });
-    expect(permRespond.status).toBe(200);
-    expect(permRespond.body).toMatchObject({ ok: true, decision: 'switch_auto', modeId: 'auto' });
-    await sse.waitForText('event: agy_permission_resolved');
-
-    // Finish turn -> agy_turn_finished SSE arrives
-    if (promptRpcRef.current) {
-      acpChildRef.current?.emitLine({
-        jsonrpc: '2.0',
-        id: promptRpcRef.current.id,
-        result: { stopReason: 'end_turn' },
+    // Traversal / outside-home / symlink escape fail closed with 403
+    for (const blockedPath of ['/etc', escapeLink]) {
+      const blockedRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: `/api/v1/fs/dirs?path=${encodeURIComponent(blockedPath)}`,
+        token,
       });
+      expect(blockedRes.status).toBe(403);
+      expect(ErrorBodySchema.parse(blockedRes.body).error).toBe('path_outside_home');
     }
-    await sse.waitForText('event: agy_turn_finished');
 
-    // 7. GET /api/v1/agy/sessions returns interactive + desktop
-    const sessionsRes = await sendHttpRequest({
+    // 3. Canonical GET /api/v1/fs/file and legacy alias GET /api/v1/agy/fs/file return identical JSON
+    const fileQuery = `path=${encodeURIComponent('~/Github/demo-repo/app.ts')}&startLine=2&endLine=3`;
+    const [canonicalFileRes, legacyFileRes] = await Promise.all([
+      sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: `/api/v1/fs/file?${fileQuery}`,
+        token,
+      }),
+      sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: `/api/v1/agy/fs/file?${fileQuery}`,
+        token,
+      }),
+    ]);
+    expect(canonicalFileRes.status).toBe(200);
+    expect(legacyFileRes.status).toBe(200);
+    expect(legacyFileRes.body).toEqual(canonicalFileRes.body);
+    const parsedFile = MacFsFilePreviewSchema.parse(canonicalFileRes.body);
+    expect(parsedFile.fileName).toBe('app.ts');
+    expect(parsedFile.language).toBe('typescript');
+    expect(parsedFile.startLine).toBe(2);
+    expect(parsedFile.endLine).toBe(3);
+
+    // Invalid line query -> 400, secret -> 403, binary -> 415
+    const badLineRes = await sendHttpRequest({
       port: status.port,
       method: 'GET',
-      path: '/api/v1/agy/sessions?source=all',
+      path: `/api/v1/fs/file?path=${encodeURIComponent(sourceFile)}&startLine=abc`,
       token,
     });
-    expect(sessionsRes.status).toBe(200);
-    expect(sessionsRes.body).toMatchObject({
-      ok: true,
-      desktopTotal: 1,
-    });
+    expect(badLineRes.status).toBe(400);
 
-    // 8. GET /api/v1/agy/desktop/:id/messages & bad UUID guard
-    const badDesktopRes = await sendHttpRequest({
+    const secretRes = await sendHttpRequest({
       port: status.port,
       method: 'GET',
-      path: '/api/v1/agy/desktop/not-a-uuid/messages',
+      path: `/api/v1/fs/file?path=${encodeURIComponent(secretEnv)}`,
       token,
     });
-    expect(badDesktopRes.status).toBe(400);
+    expect(secretRes.status).toBe(403);
+    expect(ErrorBodySchema.parse(secretRes.body).error).toBe('sensitive_file_blocked');
 
-    const desktopMsgsRes = await sendHttpRequest({
+    const binRes = await sendHttpRequest({
       port: status.port,
       method: 'GET',
-      path: `/api/v1/agy/desktop/${desktopConvId}/messages?limit=10`,
+      path: `/api/v1/agy/fs/file?path=${encodeURIComponent(binFile)}`,
       token,
     });
-    expect(desktopMsgsRes.status).toBe(200);
-    expect(desktopMsgsRes.body).toMatchObject({
-      ok: true,
-      conversationId: desktopConvId,
-      hasMore: false,
-    });
+    expect(binRes.status).toBe(415);
+    expect(ErrorBodySchema.parse(binRes.body).error).toBe('binary_file_not_supported');
 
-    // 9. POST /api/v1/agy/desktop/:id/fork creates new interactive session and sends handoff context
-    const forkRes = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: `/api/v1/agy/desktop/${desktopConvId}/fork`,
-      token,
-      body: { prompt: 'Continue fixing SSE reconnect' },
-    });
-    expect(forkRes.status).toBe(200);
-    expect(forkRes.body).toMatchObject({
-      ok: true,
-      sessionId: 'acp-sess-2',
-      forkedFromConversationId: desktopConvId,
-      initialPromptSent: true,
-    });
-    const lastForkPrompt = receivedPromptTexts[receivedPromptTexts.length - 1] ?? '';
-    expect(lastForkPrompt).toContain('Desktop Debug Session');
-    expect(lastForkPrompt).toContain('Continue fixing SSE reconnect');
+    // 4. Removed AGY ACP / Desktop History routes return 404
+    for (const [method, path] of [
+      ['GET', '/api/v1/agy/status'],
+      ['GET', '/api/v1/agy/sessions'],
+      ['POST', '/api/v1/agy/sessions'],
+      ['GET', '/api/v1/agy/desktop/99999999-9999-4999-8999-999999999999/messages'],
+    ] as const) {
+      const removedRes = await sendHttpRequest({ port: status.port, method, path, token });
+      expect(removedRes.status).toBe(404);
+    }
 
-    sse.close();
-    acpBridge.dispose();
     await server.dispose();
+
+    // 5. Omitting macFsBrowser fails closed with 503 fs_unavailable on both canonical and legacy routes
+    const { server: unconfiguredServer } = createHarness(userDataDir, {
+      clipboardPollIntervalMs: 0,
+    });
+    const unconfiguredStatus = await unconfiguredServer.setEnabled(true);
+    const unconfiguredDirs = await sendHttpRequest({
+      port: unconfiguredStatus.port,
+      method: 'GET',
+      path: '/api/v1/fs/dirs',
+      token,
+    });
+    expect(unconfiguredDirs.status).toBe(503);
+    expect(ErrorBodySchema.parse(unconfiguredDirs.body).error).toBe('fs_unavailable');
+
+    const unconfiguredLegacyFile = await sendHttpRequest({
+      port: unconfiguredStatus.port,
+      method: 'GET',
+      path: `/api/v1/agy/fs/file?path=${encodeURIComponent(sourceFile)}`,
+      token,
+    });
+    expect(unconfiguredLegacyFile.status).toBe(503);
+    expect(ErrorBodySchema.parse(unconfiguredLegacyFile.body).error).toBe('fs_unavailable');
+
+    await unconfiguredServer.dispose();
   });
 
   it('enforces CSRF/Host/Content-Type guards, SSE channel filtering, GET /slack/todos/:id, Range 206, and clipboard token caching', async () => {
@@ -3345,30 +3131,33 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       desktopBridgeEvents.filter((e) => e.type === 'preferences_updated').length,
     ).toBeGreaterThan(prefsEventsAfterAgy);
 
-    // 4. SSE channel filtering: /slack/events does NOT receive agy_*, /bridge/events receives both
+    // 4. SSE channel filtering: /slack/events does NOT receive im_*, /bridge/events receives both
     const slackSse = await openSseConnection(status.port, token, '/api/v1/slack/events');
     const bridgeSse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
     expect(
       desktopBridgeEvents.some((e) => e.type === 'companion_status_changed' && e.connectedClients === 2),
     ).toBe(true);
 
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 's1',
-      messageId: 'm1',
-      role: 'assistant',
-      channel: 'text',
-      delta: 'ONLY_ON_BRIDGE',
-      updatedAt: Date.now(),
+    server.broadcastImEvent({
+      type: 'im_status',
+      status: {
+        connected: true,
+        enabled: true,
+        url: 'http://127.0.0.1:4199',
+        hasToken: false,
+        latestPts: 987654,
+        unreadTotal: 0,
+        activeRunsCount: 0,
+      },
     });
     server.broadcastSlackEvent({
       type: 'todos_updated',
       counts: { pending: 1, snoozed: 0, replied: 0, done: 0, ignored: 0, total: 1 },
     });
 
-    await bridgeSse.waitForText('ONLY_ON_BRIDGE');
+    await bridgeSse.waitForText('987654');
     await slackSse.waitForText('"type":"todos_updated"');
-    expect(slackSse.chunks.join('')).not.toContain('ONLY_ON_BRIDGE');
+    expect(slackSse.chunks.join('')).not.toContain('987654');
 
     // 5. Clipboard change token prevents repeated readImage() across multiple poll ticks & GET image
     await new Promise((r) => setTimeout(r, 120));
@@ -3902,147 +3691,6 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     resFinishedOrClosed = true;
     await proxyPromise;
     expect(resFinishedOrClosed).toBe(true);
-  });
-
-  it('coalesces rapid agy_message_delta SSE bursts and strictly flushes before non-delta events and dispose', async () => {
-    const dir = await makeTempDir();
-    const { server } = createHarness(dir, {
-      clipboardPollIntervalMs: 0,
-      agyDeltaCoalesceMs: 60,
-    });
-    const status = await server.setEnabled(true);
-    const pair = await server.createPairingSession();
-    if (!pair.ok) throw new Error('expected pairing ok');
-    const pairRes = await sendHttpRequest({
-      port: status.port,
-      method: 'POST',
-      path: '/api/v1/pair',
-      body: { code: pair.pairing.code, deviceName: 'Coalesce Phone' },
-    });
-    const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
-
-    const sse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
-    sseConns.push(sse);
-    await sse.waitForText(': connected');
-
-    const parseSseFrames = (raw: string): Array<{ event: string; data: Record<string, unknown> }> =>
-      raw
-        .split('\n\n')
-        .map((block) => block.trim())
-        .filter((block) => block.startsWith('event:'))
-        .map((block) => {
-          const lines = block.split('\n');
-          const eventName = lines[0]!.replace(/^event:\s*/, '');
-          const dataLine = lines.find((l) => l.startsWith('data:')) ?? 'data: {}';
-          return {
-            event: eventName,
-            data: JSON.parse(dataLine.replace(/^data:\s*/, '')) as Record<string, unknown>,
-          };
-        });
-
-    // 1. Burst of 8 rapid text deltas within <5ms coalesces into a single SSE frame
-    const now = Date.now();
-    const parts = ['Hel', 'lo', ', ', 'Sp', 'ace', 'fo', 'ld', '!'];
-    for (let i = 0; i < parts.length; i += 1) {
-      server.broadcastAgyEvent({
-        type: 'agy_message_delta',
-        sessionId: 'sess-c1',
-        messageId: 'msg-1',
-        role: 'assistant',
-        channel: 'text',
-        delta: parts[i]!,
-        updatedAt: now + i,
-      });
-    }
-    await sse.waitForText('Hello, Spacefold!');
-    const framesAfterBurst1 = parseSseFrames(sse.chunks.join(''));
-    expect(framesAfterBurst1).toHaveLength(1);
-    expect(framesAfterBurst1[0]).toMatchObject({
-      event: 'agy_message_delta',
-      data: {
-        sessionId: 'sess-c1',
-        messageId: 'msg-1',
-        channel: 'text',
-        delta: 'Hello, Spacefold!',
-      },
-    });
-
-    // 2. Thinking deltas -> text deltas -> agy_turn_finished sent synchronously MUST preserve exact order
-    const offsetBeforeOrdered = sse.chunks.join('').length;
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 'sess-c1',
-      messageId: 'msg-2',
-      role: 'assistant',
-      channel: 'thinking',
-      delta: 'Step 1. ',
-      updatedAt: now + 100,
-    });
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 'sess-c1',
-      messageId: 'msg-2',
-      role: 'assistant',
-      channel: 'thinking',
-      delta: 'Step 2.',
-      updatedAt: now + 101,
-    });
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 'sess-c1',
-      messageId: 'msg-2',
-      role: 'assistant',
-      channel: 'text',
-      delta: 'Final ',
-      updatedAt: now + 102,
-    });
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 'sess-c1',
-      messageId: 'msg-2',
-      role: 'assistant',
-      channel: 'text',
-      delta: 'answer.',
-      updatedAt: now + 103,
-    });
-    server.broadcastAgyEvent({
-      type: 'agy_turn_finished',
-      sessionId: 'sess-c1',
-      sessionTitle: 'Coalesce test',
-      messageId: 'msg-2',
-      stopReason: 'end_turn',
-      error: null,
-      previewText: 'Final answer.',
-      usage: null,
-      activeCount: 0,
-      waitingPermissionCount: 0,
-      finishedAt: now + 104,
-    });
-
-    await sse.waitForText('event: agy_turn_finished');
-    const orderedFrames = parseSseFrames(sse.chunks.join('').slice(offsetBeforeOrdered));
-    expect(orderedFrames.map((f) => `${f.event}:${String(f.data.channel ?? '')}`)).toEqual([
-      'agy_message_delta:thinking',
-      'agy_message_delta:text',
-      'agy_turn_finished:',
-    ]);
-    expect(orderedFrames[0]?.data.delta).toBe('Step 1. Step 2.');
-    expect(orderedFrames[1]?.data.delta).toBe('Final answer.');
-
-    // 3. Buffered delta flushes cleanly on dispose() with zero lost characters
-    const offsetBeforeDispose = sse.chunks.join('').length;
-    server.broadcastAgyEvent({
-      type: 'agy_message_delta',
-      sessionId: 'sess-c1',
-      messageId: 'msg-3',
-      role: 'assistant',
-      channel: 'text',
-      delta: 'flushed-on-dispose',
-      updatedAt: now + 200,
-    });
-    await server.dispose();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(sse.chunks.join('').slice(offsetBeforeDispose)).toContain('flushed-on-dispose');
   });
 
   it('backs off idle clipboard polling after 15 unchanged ticks and immediately resets on change', async () => {

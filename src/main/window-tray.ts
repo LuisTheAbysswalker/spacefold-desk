@@ -16,10 +16,8 @@ import {
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createEmptySlackCounts,
-  type AgyPushEvent,
   type DesktopUpdatePushEvent,
   type LocalImPushEvent,
-  type MaintenancePushEvent,
   type MobileBridgePushEvent,
   type MobileDropFileAction,
   type MobileDropItem,
@@ -203,10 +201,8 @@ export class WindowTrayController {
       | SshSessionEvent
       | SlackPushEvent
       | MobileBridgePushEvent
-      | AgyPushEvent
       | DesktopUpdatePushEvent
       | LocalImPushEvent
-      | MaintenancePushEvent
       | VaultPushEvent,
   ): void {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {

@@ -11,11 +11,6 @@ import {
 } from 'react';
 import {
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
-  type AgyPendingPermission,
-  type AgyPermissionDecision,
-  type AgyPushEvent,
-  type AgySessionSummary,
-  type AgyStatus,
   type MobileBridgePushEvent,
   type MobileCompanionStatus,
   type MobileDropItem,
@@ -26,7 +21,6 @@ import {
   CosmicIcon,
   EmptyErrorState,
   SpacefoldButton,
-  SpacefoldOrb,
   StatusPill,
   type CosmicGlyph,
   type StatusTone,
@@ -368,163 +362,6 @@ const DropHistoryRow = memo(function DropHistoryRow({
   );
 });
 
-function upsertAgySessions(
-  existing: readonly AgySessionSummary[],
-  incoming: AgySessionSummary,
-): readonly AgySessionSummary[] {
-  const rest = existing.filter((item) => item.sessionId !== incoming.sessionId);
-  return [incoming, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
-}
-
-function upsertPendingPermission(
-  existing: readonly AgyPendingPermission[],
-  incoming: AgyPendingPermission,
-): readonly AgyPendingPermission[] {
-  const rest = existing.filter((item) => item.permissionId !== incoming.permissionId);
-  return [...rest, incoming].sort((a, b) => a.createdAt - b.createdAt);
-}
-
-interface AgySessionCardProps {
-  readonly session: AgySessionSummary;
-  readonly permissions: readonly AgyPendingPermission[];
-  readonly canceling: boolean;
-  readonly respondingPermissionIds: ReadonlySet<string>;
-  readonly onCancelSession: (sessionId: string) => Promise<void> | void;
-  readonly onRespondPermission: (
-    sessionId: string,
-    permissionId: string,
-    decision: AgyPermissionDecision,
-  ) => Promise<void> | void;
-}
-
-const AgyActiveSessionCard = memo(function AgyActiveSessionCard({
-  session,
-  permissions,
-  canceling,
-  respondingPermissionIds,
-  onCancelSession,
-  onRespondPermission,
-}: AgySessionCardProps): ReactElement {
-  const isWaitingPermission =
-    session.status === 'waiting_permission' ||
-    session.pendingPermissionCount > 0 ||
-    permissions.length > 0;
-  const displayTitle = session.title.trim() || session.workspaceName.trim() || 'AGY 会话';
-
-  const handleCancelClick = useCallback((): void => {
-    void onCancelSession(session.sessionId);
-  }, [onCancelSession, session.sessionId]);
-
-  return (
-    <li
-      data-testid={`mobile-agy-session-${session.sessionId}`}
-      className={`rounded-xl border p-2.5 space-y-2 ${
-        isWaitingPermission
-          ? 'border-sf-amber/30 bg-[var(--sf-amber-soft)]'
-          : 'border-[var(--sf-border)] bg-sf-recessed'
-      }`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-start gap-2">
-          <span className="mt-0.5 shrink-0">
-            <SpacefoldOrb size={14} tone={isWaitingPermission ? 'amber' : 'emerald'} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <p title={displayTitle} className="truncate text-xs font-medium text-sf-text">
-                {displayTitle}
-              </p>
-              <StatusPill tone={isWaitingPermission ? 'amber' : 'emerald'} indicator="none">
-                {isWaitingPermission ? '待审批' : '运行中'}
-              </StatusPill>
-            </div>
-            <p className="mt-0.5 truncate font-mono text-[10.5px] text-sf-muted">
-              {session.workspaceName}
-              {session.modelId ? ` · ${session.modelId}` : ''}
-            </p>
-          </div>
-        </div>
-
-        <SpacefoldButton
-          variant="danger"
-          size="xs"
-          icon="closeX"
-          loading={canceling}
-          aria-label={`中止 AGY 会话 ${displayTitle}`}
-          onClick={handleCancelClick}
-        >
-          中止
-        </SpacefoldButton>
-      </div>
-
-      {permissions.length > 0 ? (
-        <div className="space-y-1.5">
-          {permissions.map((perm) => {
-            const busy = respondingPermissionIds.has(perm.permissionId);
-            const preview = perm.commandPreview.trim() || perm.toolName.trim();
-            return (
-              <div
-                key={perm.permissionId}
-                data-testid={`mobile-agy-perm-${perm.permissionId}`}
-                className="rounded-lg border border-[var(--sf-border)] bg-sf-surface p-2 space-y-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-[11px] font-medium text-sf-text">
-                    {perm.title || perm.toolName}
-                  </p>
-                  {preview ? (
-                    <p
-                      title={preview}
-                      className="mt-0.5 line-clamp-2 break-all font-mono text-[10.5px] leading-snug text-sf-muted"
-                    >
-                      {preview}
-                    </p>
-                  ) : null}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <SpacefoldButton
-                    variant="primary"
-                    size="xs"
-                    loading={busy}
-                    disabled={canceling}
-                    onClick={() =>
-                      void onRespondPermission(session.sessionId, perm.permissionId, 'allow_once')
-                    }
-                  >
-                    允许本次
-                  </SpacefoldButton>
-                  <SpacefoldButton
-                    variant="secondary"
-                    size="xs"
-                    disabled={busy || canceling}
-                    onClick={() =>
-                      void onRespondPermission(session.sessionId, perm.permissionId, 'allow_session')
-                    }
-                  >
-                    本会话始终允许
-                  </SpacefoldButton>
-                  <SpacefoldButton
-                    variant="danger"
-                    size="xs"
-                    disabled={busy || canceling}
-                    onClick={() =>
-                      void onRespondPermission(session.sessionId, perm.permissionId, 'deny')
-                    }
-                  >
-                    拒绝
-                  </SpacefoldButton>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : isWaitingPermission ? (
-        <p className="text-[11px] text-sf-amber">等待权限审批请求同步…</p>
-      ) : null}
-    </li>
-  );
-});
-
 export const MobileBridgePopover = memo(function MobileBridgePopover({
   api,
   companionStatus,
@@ -538,7 +375,6 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
   const openRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const listReqSeqRef = useRef<number>(0);
-  const agyReqSeqRef = useRef<number>(0);
   const dragDepthRef = useRef<number>(0);
 
   // Synchronous in-flight locks hosted in always-mounted parent so closing/reopening never drops locks
@@ -548,21 +384,12 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
   const refreshingRef = useRef<boolean>(false);
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const revealingIdsRef = useRef<Set<string>>(new Set());
-  const cancelingAgyIdsRef = useRef<Set<string>>(new Set());
-  const respondingPermIdsRef = useRef<Set<string>>(new Set());
 
   const [open, setOpen] = useState<boolean>(false);
   const [dropsState, setDropsState] = useState<DropsListState>({ status: 'idle' });
   const [unreadIds, setUnreadIds] = useState<readonly string[]>([]);
   const [draftText, setDraftText] = useState<string>('');
   const [isDragActive, setIsDragActive] = useState<boolean>(false);
-  const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
-  const [agySessions, setAgySessions] = useState<readonly AgySessionSummary[]>([]);
-  const agySessionsRef = useRef<readonly AgySessionSummary[]>(agySessions);
-  agySessionsRef.current = agySessions;
-  const [agyPendingBySession, setAgyPendingBySession] = useState<
-    Readonly<Record<string, readonly AgyPendingPermission[]>>
-  >({});
 
   const [sendingClipboard, setSendingClipboard] = useState<boolean>(false);
   const [sendingFiles, setSendingFiles] = useState<boolean>(false);
@@ -570,8 +397,6 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [revealingIds, setRevealingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [cancelingAgyIds, setCancelingAgyIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [respondingPermIds, setRespondingPermIds] = useState<ReadonlySet<string>>(() => new Set());
 
   openRef.current = open;
 
@@ -720,337 +545,6 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
     [api, onNotify],
   );
 
-  const loadAgyMonitor = useCallback(async (): Promise<void> => {
-    const reqSeq = ++agyReqSeqRef.current;
-    try {
-      const [statusRes, sessionsRes] = await Promise.allSettled([
-        api.getAgyStatus(),
-        api.listAgySessions(),
-      ]);
-      if (!mountedRef.current || agyReqSeqRef.current !== reqSeq) {
-        return;
-      }
-      if (statusRes.status === 'fulfilled') {
-        setAgyStatus(statusRes.value);
-      }
-      if (sessionsRes.status === 'fulfilled') {
-        const sorted = [...sessionsRes.value].sort((a, b) => b.updatedAt - a.updatedAt);
-        setAgySessions(sorted);
-        setAgyPendingBySession((prev) => {
-          const next: Record<string, readonly AgyPendingPermission[]> = {};
-          for (const session of sorted) {
-            if (session.pendingPermissions !== undefined) {
-              if (session.pendingPermissions.length > 0) {
-                next[session.sessionId] = session.pendingPermissions;
-              }
-            } else if (session.pendingPermissionCount > 0 && prev[session.sessionId]?.length) {
-              next[session.sessionId] = prev[session.sessionId]!;
-            }
-          }
-          return next;
-        });
-      }
-    } catch {
-      // Non-fatal: AGY monitor remains gracefully collapsed if unavailable
-    }
-  }, [api]);
-
-  const handleRespondAgyPermission = useCallback(
-    async (
-      sessionId: string,
-      permissionId: string,
-      decision: AgyPermissionDecision,
-    ): Promise<void> => {
-      if (respondingPermIdsRef.current.has(permissionId)) {
-        return;
-      }
-      respondingPermIdsRef.current.add(permissionId);
-      setRespondingPermIds(new Set(respondingPermIdsRef.current));
-      try {
-        const res = await api.respondAgyPermission({ sessionId, permissionId, decision });
-        if (!mountedRef.current) {
-          return;
-        }
-        if (res.ok) {
-          setAgyPendingBySession((prev) => {
-            const list = prev[sessionId];
-            if (!list) {
-              return prev;
-            }
-            const remaining = list.filter((item) => item.permissionId !== permissionId);
-            const next = { ...prev };
-            if (remaining.length > 0) {
-              next[sessionId] = remaining;
-            } else {
-              delete next[sessionId];
-            }
-            return next;
-          });
-          setAgySessions((prev) =>
-            prev.map((item) => {
-              if (item.sessionId !== sessionId) {
-                return item;
-              }
-              const nextCount = Math.max(0, item.pendingPermissionCount - 1);
-              return {
-                ...item,
-                pendingPermissionCount: nextCount,
-                pendingPermissions: item.pendingPermissions?.filter(
-                  (p) => p.permissionId !== permissionId,
-                ),
-                status:
-                  nextCount === 0 && item.status === 'waiting_permission'
-                    ? 'running'
-                    : item.status,
-              };
-            }),
-          );
-          const msg =
-            decision === 'allow_once'
-              ? '已允许本次 AGY 权限请求'
-              : decision === 'allow_session'
-                ? '已允许本会话后续 AGY 权限请求'
-                : decision === 'switch_auto'
-                  ? '已切换为自动放行模式'
-                  : '已拒绝 AGY 权限请求';
-          onNotify(msg, decision === 'deny' ? 'neutral' : 'emerald');
-          void loadAgyMonitor();
-        } else {
-          onNotify(res.message, 'crimson');
-        }
-      } catch (error: unknown) {
-        onNotify(getErrorMessage(error, '提交 AGY 权限审批失败'), 'crimson');
-      } finally {
-        respondingPermIdsRef.current.delete(permissionId);
-        if (mountedRef.current) {
-          setRespondingPermIds(new Set(respondingPermIdsRef.current));
-        }
-      }
-    },
-    [api, loadAgyMonitor, onNotify],
-  );
-
-  const handleCancelAgySession = useCallback(
-    async (sessionId: string): Promise<void> => {
-      if (cancelingAgyIdsRef.current.has(sessionId)) {
-        return;
-      }
-      cancelingAgyIdsRef.current.add(sessionId);
-      setCancelingAgyIds(new Set(cancelingAgyIdsRef.current));
-      try {
-        const res = await api.cancelAgySession(sessionId);
-        if (!mountedRef.current) {
-          return;
-        }
-        if (res.ok) {
-          onNotify('已中止该 AGY 活跃会话', 'neutral');
-          void loadAgyMonitor();
-        } else {
-          onNotify(res.message, 'crimson');
-        }
-      } catch (error: unknown) {
-        onNotify(getErrorMessage(error, '中止 AGY 会话失败'), 'crimson');
-      } finally {
-        cancelingAgyIdsRef.current.delete(sessionId);
-        if (mountedRef.current) {
-          setCancelingAgyIds(new Set(cancelingAgyIdsRef.current));
-        }
-      }
-    },
-    [api, loadAgyMonitor, onNotify],
-  );
-
-  // Initial AGY active session snapshot on mount
-  useEffect(() => {
-    void loadAgyMonitor();
-  }, [loadAgyMonitor]);
-
-  // Real-time AGY push subscription (stays active even while popover is closed)
-  useEffect(() => {
-    const unsubscribe = api.onAgyEvent((event: AgyPushEvent) => {
-      switch (event.type) {
-        case 'agy_session_updated': {
-          setAgySessions((prev) => upsertAgySessions(prev, event.session));
-          setAgyStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  activeCount: event.activeCount,
-                  waitingPermissionCount: event.waitingPermissionCount,
-                }
-              : prev,
-          );
-          setAgyPendingBySession((prev) => {
-            if (event.session.pendingPermissions !== undefined) {
-              const next = { ...prev };
-              if (event.session.pendingPermissions.length > 0) {
-                next[event.session.sessionId] = event.session.pendingPermissions;
-              } else {
-                delete next[event.session.sessionId];
-              }
-              return next;
-            }
-            if (event.session.pendingPermissionCount === 0 && event.session.sessionId in prev) {
-              const next = { ...prev };
-              delete next[event.session.sessionId];
-              return next;
-            }
-            return prev;
-          });
-          break;
-        }
-        case 'agy_permission_requested': {
-          setAgyPendingBySession((prev) => ({
-            ...prev,
-            [event.sessionId]: upsertPendingPermission(
-              prev[event.sessionId] ?? [],
-              event.permission,
-            ),
-          }));
-          setAgyStatus((prev) =>
-            prev
-              ? { ...prev, waitingPermissionCount: event.waitingPermissionCount }
-              : prev,
-          );
-          const knownSession = agySessionsRef.current.some(
-            (item) => item.sessionId === event.sessionId,
-          );
-          setAgySessions((prev) => {
-            const exists = prev.some((item) => item.sessionId === event.sessionId);
-            if (!exists) {
-              const synthetic: AgySessionSummary = {
-                sessionId: event.sessionId,
-                title: event.sessionTitle,
-                cwd: '',
-                workspaceName: 'Mobile AGY',
-                updatedAt: event.permission.createdAt,
-                status: 'waiting_permission',
-                modelId: null,
-                modeId: null,
-                pendingPermissionCount: 1,
-                pendingPermissions: [event.permission],
-                alwaysAllowInSession: false,
-                lastError: null,
-              };
-              return upsertAgySessions(prev, synthetic);
-            }
-            return prev.map((item) =>
-              item.sessionId === event.sessionId
-                ? {
-                    ...item,
-                    status: 'waiting_permission',
-                    pendingPermissionCount: Math.max(1, item.pendingPermissionCount),
-                    updatedAt: Math.max(item.updatedAt, event.permission.createdAt),
-                  }
-                : item,
-            );
-          });
-          if (!knownSession) {
-            void loadAgyMonitor();
-          }
-          break;
-        }
-        case 'agy_permission_resolved': {
-          setAgyPendingBySession((prev) => {
-            const list = prev[event.sessionId];
-            if (!list) {
-              return prev;
-            }
-            const remaining = list.filter((item) => item.permissionId !== event.permissionId);
-            const next = { ...prev };
-            if (remaining.length > 0) {
-              next[event.sessionId] = remaining;
-            } else {
-              delete next[event.sessionId];
-            }
-            return next;
-          });
-          setAgyStatus((prev) =>
-            prev
-              ? { ...prev, waitingPermissionCount: event.waitingPermissionCount }
-              : prev,
-          );
-          setAgySessions((prev) =>
-            prev.map((item) => {
-              if (item.sessionId !== event.sessionId) {
-                return item;
-              }
-              const nextCount = Math.max(0, item.pendingPermissionCount - 1);
-              return {
-                ...item,
-                pendingPermissionCount: nextCount,
-                pendingPermissions: item.pendingPermissions?.filter(
-                  (p) => p.permissionId !== event.permissionId,
-                ),
-                status:
-                  nextCount === 0 && item.status === 'waiting_permission'
-                    ? 'running'
-                    : item.status,
-              };
-            }),
-          );
-          break;
-        }
-        case 'agy_turn_finished': {
-          setAgyStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  activeCount: event.activeCount,
-                  waitingPermissionCount: event.waitingPermissionCount,
-                }
-              : prev,
-          );
-          setAgySessions((prev) =>
-            prev.map((item) =>
-              item.sessionId === event.sessionId
-                ? {
-                    ...item,
-                    status: event.error ? 'error' : 'idle',
-                    lastError: event.error,
-                    pendingPermissionCount:
-                      event.waitingPermissionCount === 0 ? 0 : item.pendingPermissionCount,
-                    pendingPermissions:
-                      event.waitingPermissionCount === 0 ? [] : item.pendingPermissions,
-                    updatedAt: event.finishedAt,
-                  }
-                : item,
-            ),
-          );
-          if (event.waitingPermissionCount === 0) {
-            setAgyPendingBySession((prev) => {
-              if (!(event.sessionId in prev)) {
-                return prev;
-              }
-              const next = { ...prev };
-              delete next[event.sessionId];
-              return next;
-            });
-          }
-          break;
-        }
-        case 'agy_message_delta':
-        case 'agy_tool_call': {
-          setAgySessions((prev) => {
-            let changed = false;
-            const next = prev.map((item) => {
-              if (item.sessionId !== event.sessionId || item.status !== 'idle') {
-                return item;
-              }
-              changed = true;
-              return { ...item, status: 'running' as const };
-            });
-            return changed ? next : prev;
-          });
-          break;
-        }
-        default:
-          assertNever(event, 'Unhandled AgyPushEvent');
-      }
-    });
-    return unsubscribe;
-  }, [api, loadAgyMonitor]);
-
   // Real-time mobile bridge push subscription (stays active even while popover is closed)
   useEffect(() => {
     const unsubscribe = api.onMobileBridgeEvent((event: MobileBridgePushEvent) => {
@@ -1124,7 +618,7 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
     return unsubscribe;
   }, [api, handleCopyDrop, handleRevealDropFile, onNotify]);
 
-  // Refresh status, AGY monitor & drops whenever popover opens (or companion transitions to configured while open)
+  // Refresh status & drops whenever popover opens (or companion transitions to configured while open)
   useEffect(() => {
     if (!open) {
       dragDepthRef.current = 0;
@@ -1133,8 +627,7 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
     }
     setUnreadIds([]);
     void onRefreshCompanionStatus();
-    void loadAgyMonitor();
-  }, [open, onRefreshCompanionStatus, loadAgyMonitor]);
+  }, [open, onRefreshCompanionStatus]);
 
   useEffect(() => {
     if (!open || !isCompanionConfigured) {
@@ -1170,9 +663,8 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
       return;
     }
     void onRefreshCompanionStatus();
-    void loadAgyMonitor();
     void loadDrops();
-  }, [loadAgyMonitor, loadDrops, onRefreshCompanionStatus]);
+  }, [loadDrops, onRefreshCompanionStatus]);
 
   const handleSendClipboard = useCallback(async (): Promise<void> => {
     if (sendingClipboardRef.current) {
@@ -1424,46 +916,21 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
     [submitDraftText],
   );
 
-  const activeAgySessions = agySessions.filter((session) => {
-    const perms = agyPendingBySession[session.sessionId] ?? [];
-    return (
-      session.status === 'running' ||
-      session.status === 'waiting_permission' ||
-      session.pendingPermissionCount > 0 ||
-      perms.length > 0
-    );
-  });
-  const agyWaitingPermissionCount = Math.max(
-    agyStatus?.waitingPermissionCount ?? 0,
-    activeAgySessions.reduce((acc, session) => {
-      const perms = agyPendingBySession[session.sessionId] ?? [];
-      return acc + Math.max(session.pendingPermissionCount, perms.length);
-    }, 0),
-  );
-
   const shortcutLabel = formatShortcutLabel(sendClipboardShortcut);
   const unreadCount = unreadIds.length;
   const triggerDot = resolveTriggerStatusDot(companionStatus);
   const triggerAriaLabel =
-    agyWaitingPermissionCount > 0
-      ? `传手机，${agyWaitingPermissionCount} 项 AGY 待审批`
-      : unreadCount > 0
-        ? `传手机，${unreadCount} 条未读新投送`
-        : activeAgySessions.length > 0
-          ? `传手机，${activeAgySessions.length} 个 AGY 活跃会话`
-          : triggerDot
-            ? `传手机，${triggerDot.label}`
-            : '传手机';
+    unreadCount > 0
+      ? `传手机，${unreadCount} 条未读新投送`
+      : triggerDot
+        ? `传手机，${triggerDot.label}`
+        : '传手机';
   const triggerTitle =
-    agyWaitingPermissionCount > 0
-      ? `传手机 · ${agyWaitingPermissionCount} 项移动端 AGY 权限待审批`
-      : unreadCount > 0
-        ? `传手机 · ${unreadCount} 条来自手机的新内容`
-        : activeAgySessions.length > 0
-          ? `传手机 · ${activeAgySessions.length} 个移动端 AGY 会话运行中`
-          : triggerDot
-            ? `传手机 · ${triggerDot.label} · ${shortcutLabel} 全局发剪贴板`
-            : `传手机 · 跨端拖放文件与随手传（${shortcutLabel} 发剪贴板）`;
+    unreadCount > 0
+      ? `传手机 · ${unreadCount} 条来自手机的新内容`
+      : triggerDot
+        ? `传手机 · ${triggerDot.label} · ${shortcutLabel} 全局发剪贴板`
+        : `传手机 · 跨端拖放文件与随手传（${shortcutLabel} 发剪贴板）`;
 
   const trimmedDraft = draftText.trim();
   const draftLooksLikeUrl = trimmedDraft.length > 0 && isHttpUrlText(trimmedDraft);
@@ -1486,22 +953,13 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
       >
         <CosmicIcon glyph="deviceMobile" size={14} className="shrink-0" />
         <span>传手机</span>
-        {agyWaitingPermissionCount > 0 ? (
-          <span
-            data-testid="mobile-bridge-agy-badge"
-            className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-amber px-1 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular"
-          >
-            {agyWaitingPermissionCount > 99 ? '99+' : agyWaitingPermissionCount}
-          </span>
-        ) : unreadCount > 0 ? (
+        {unreadCount > 0 ? (
           <span
             data-testid="mobile-bridge-unread-badge"
             className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sf-emerald px-1 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular"
           >
             {unreadCount > 99 ? '99+' : unreadCount}
           </span>
-        ) : activeAgySessions.length > 0 ? (
-          <SpacefoldOrb size={12} tone="emerald" />
         ) : triggerDot ? (
           <span
             data-testid="mobile-bridge-status-dot"
@@ -1553,48 +1011,6 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
 
           {/* Scrollable Body (prevents 640px window height clipping) */}
           <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-            {/* Compact Mobile AGY Active Sessions Monitor (silently collapses to zero footprint when empty) */}
-            {activeAgySessions.length > 0 ? (
-              <section
-                aria-label="移动端 AGY 活跃会话"
-                data-testid="mobile-agy-active-section"
-                className="mt-3 space-y-2 border-b border-[var(--sf-border-subtle)] pb-3"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <CosmicIcon glyph="antigravity" size={13} className="shrink-0 text-sf-text" />
-                    <span className="truncate text-[11px] font-semibold text-sf-text">
-                      移动端 AGY 活跃会话
-                    </span>
-                  </div>
-                  <StatusPill
-                    tone={agyWaitingPermissionCount > 0 ? 'amber' : 'emerald'}
-                    indicator={agyWaitingPermissionCount > 0 ? 'pulse' : 'dot'}
-                  >
-                    {agyWaitingPermissionCount > 0
-                      ? `${agyWaitingPermissionCount} 项待审批`
-                      : `${activeAgySessions.length} 个运行中`}
-                  </StatusPill>
-                </div>
-                <ul className="space-y-2">
-                  {activeAgySessions.map((session) => {
-                    const perms = agyPendingBySession[session.sessionId] ?? [];
-                    return (
-                      <AgyActiveSessionCard
-                        key={session.sessionId}
-                        session={session}
-                        permissions={perms}
-                        canceling={cancelingAgyIds.has(session.sessionId)}
-                        respondingPermissionIds={respondingPermIds}
-                        onCancelSession={handleCancelAgySession}
-                        onRespondPermission={handleRespondAgyPermission}
-                      />
-                    );
-                  })}
-                </ul>
-              </section>
-            ) : null}
-
             {/* Body: Unconfigured / Loading Companion vs Configured Active Panel */}
           {companionStatus === null ? (
             <EmptyErrorState

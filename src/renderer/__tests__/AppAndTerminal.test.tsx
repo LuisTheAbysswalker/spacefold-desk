@@ -87,8 +87,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
     expect(screen.queryByText(/SSH 会话已断开/)).not.toBeInTheDocument();
 
-    // Cmd+7 switches to modular SettingsView (defaults to 外观与通用)
-    fireEvent.keyDown(window, { key: '7', metaKey: true });
+    // Cmd+, switches to modular SettingsView (defaults to 外观与通用)
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('tablist', { name: '系统设置模块' })).toBeInTheDocument();
     });
@@ -135,12 +135,12 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
     expect(document.body.textContent ?? '').not.toMatch(/xox[a-z]-/i);
 
-    // Switch away to Devices (Cmd+1) and return to Settings (Cmd+7) -> active module & Doctor report persist!
+    // Switch away to Devices (Cmd+1) and return to Settings (Cmd+,) -> active module & Doctor report persist!
     fireEvent.keyDown(window, { key: '1', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
     });
-    fireEvent.keyDown(window, { key: '7', metaKey: true });
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('全部核心检查通过')).toBeInTheDocument();
       expect(screen.queryByText('尚未运行 Slack 收件箱自检')).not.toBeInTheDocument();
@@ -232,7 +232,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     fireEvent.change(replyBox, { target: { value: '草稿内容：今晚 22:00 窗口已确认' } });
     expect(replyBox.value).toBe('草稿内容：今晚 22:00 窗口已确认');
 
-    // Switch away to Devices (Cmd+1) and Settings (Cmd+4) -> Slack stays mounted but hidden
+    // Switch away to Devices (Cmd+1) and Settings (Cmd+,) -> Slack stays mounted but hidden
     fireEvent.keyDown(window, { key: '1', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
@@ -241,7 +241,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     expect(hiddenContainer).toHaveClass('hidden');
     expect(hiddenContainer).toHaveAttribute('aria-hidden', 'true');
 
-    fireEvent.keyDown(window, { key: '7', metaKey: true });
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('tablist', { name: '系统设置模块' })).toBeInTheDocument();
     });
@@ -280,7 +280,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
 
     // Open Settings -> General
-    fireEvent.keyDown(window, { key: '7', metaKey: true });
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
     await waitFor(() => {
       expect(screen.getByRole('radiogroup', { name: '外观主题选择' })).toBeInTheDocument();
     });
@@ -646,7 +646,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     }
   });
 
-  it('suppresses global Cmd+1..7 tab shortcuts while an aria-modal dialog is open', async () => {
+  it('maps Cmd+1..5 and Cmd+, shortcuts (including Vault at Cmd+5 and Settings at Cmd+,) and suppresses them while an aria-modal dialog is open', async () => {
     const harness = createMockDeskApi();
     window.spacefoldDesk = harness.api;
 
@@ -655,18 +655,29 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
       expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
     });
 
+    const nav = screen.getByRole('navigation', { name: '主导航' });
+    expect(within(nav).queryByText('维护看板')).not.toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: /密码库/ })).toHaveTextContent('⌘5');
+    expect(within(nav).getByRole('button', { name: /系统设置/ })).toHaveTextContent('⌘,');
+
+    // Cmd+5 switches to Vault
+    fireEvent.keyDown(window, { key: '5', metaKey: true });
+    await waitFor(() => {
+      expect(screen.getByText('Spacefold 密码库')).toBeInTheDocument();
+    });
+
     const fakeModal = document.createElement('div');
     fakeModal.setAttribute('aria-modal', 'true');
     document.body.appendChild(fakeModal);
     try {
-      fireEvent.keyDown(window, { key: '7', metaKey: true });
-      expect(screen.getByText('Tailnet 设备星图')).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: ',', metaKey: true });
+      expect(screen.getByText('Spacefold 密码库')).toBeInTheDocument();
       expect(screen.queryByText('系统与核心守护设置')).not.toBeInTheDocument();
     } finally {
       fakeModal.remove();
     }
 
-    fireEvent.keyDown(window, { key: '7', metaKey: true });
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('系统与核心守护设置')).toBeInTheDocument();
     });

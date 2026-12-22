@@ -529,164 +529,7 @@ describe('MobileBridgePopover', () => {
     expect(screen.queryByTestId('mobile-bridge-popover')).not.toBeInTheDocument();
   });
 
-  it('silently collapses AGY section when empty, renders live Mobile AGY active sessions with approve/deny/cancel actions, and constrains height', async () => {
-    const onNotify = vi.fn();
-    let currentSessions = [
-      {
-        sessionId: 'agy-sess-1',
-        title: '修复部署脚本',
-        cwd: '/workspace/app',
-        workspaceName: 'spacefold-desk',
-        updatedAt: Date.now(),
-        status: 'waiting_permission' as 'waiting_permission' | 'running' | 'idle',
-        modelId: 'gemini-4-hydrogen',
-        modeId: 'default',
-        pendingPermissionCount: 1,
-        pendingPermissions: [
-          {
-            permissionId: 'perm-1',
-            sessionId: 'agy-sess-1',
-            toolCallId: 'tc-1',
-            toolName: 'run_command',
-            toolKind: 'execute',
-            title: '执行构建命令',
-            commandPreview: 'pnpm test && pnpm build',
-            options: [
-              { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' },
-              { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
-            ],
-            createdAt: Date.now(),
-          },
-        ],
-        alwaysAllowInSession: false,
-        lastError: null,
-      },
-    ];
-    const harness = createMockDeskApi({
-      listAgySessions: vi.fn(async () => currentSessions),
-      respondAgyPermission: vi.fn(async (input) => {
-        currentSessions = currentSessions.map((s) =>
-          s.sessionId === input.sessionId
-            ? {
-                ...s,
-                status: 'running',
-                pendingPermissionCount: 0,
-                pendingPermissions: [],
-              }
-            : s,
-        );
-        return { ok: true as const };
-      }),
-      cancelAgySession: vi.fn(async (sessionId) => {
-        currentSessions = currentSessions.map((s) =>
-          s.sessionId === sessionId
-            ? {
-                ...s,
-                status: 'idle',
-                pendingPermissionCount: 0,
-                pendingPermissions: [],
-              }
-            : s,
-        );
-        return { ok: true as const };
-      }),
-    });
-
-    render(
-      <MobileBridgePopover
-        api={harness.api}
-        companionStatus={PAIRED_ONLINE_STATUS}
-        onRefreshCompanionStatus={vi.fn(async () => {})}
-        onOpenCompanionSettings={vi.fn()}
-        onNotify={onNotify}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId('mobile-bridge-agy-badge')).toHaveTextContent('1');
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /传手机/ }));
-    const popover = await screen.findByTestId('mobile-bridge-popover');
-    expect(popover.className).toContain('max-h-[calc(100vh-64px)]');
-
-    const agySection = screen.getByTestId('mobile-agy-active-section');
-    expect(within(agySection).getByText('移动端 AGY 活跃会话')).toBeInTheDocument();
-    expect(within(agySection).getByText('修复部署脚本')).toBeInTheDocument();
-    expect(within(agySection).getByText('pnpm test && pnpm build')).toBeInTheDocument();
-
-    // One-click approve once
-    fireEvent.click(within(agySection).getByRole('button', { name: '允许本次' }));
-    await waitFor(() => {
-      expect(harness.api.respondAgyPermission).toHaveBeenCalledWith({
-        sessionId: 'agy-sess-1',
-        permissionId: 'perm-1',
-        decision: 'allow_once',
-      });
-    });
-
-    // Live permission request arrives via onAgyEvent -> supports 本会话始终允许 & 拒绝 & 中止
-    act(() => {
-      harness.emitAgyEvent({
-        type: 'agy_permission_requested',
-        sessionId: 'agy-sess-1',
-        sessionTitle: '修复部署脚本',
-        permission: {
-          permissionId: 'perm-2',
-          sessionId: 'agy-sess-1',
-          toolCallId: 'tc-2',
-          toolName: 'edit_file',
-          toolKind: 'edit',
-          title: '修改配置文件',
-          commandPreview: 'edit config.json',
-          options: [],
-          createdAt: Date.now(),
-        },
-        waitingPermissionCount: 1,
-      });
-    });
-
-    expect(screen.getByTestId('mobile-agy-perm-perm-2')).toBeInTheDocument();
-    fireEvent.click(
-      within(screen.getByTestId('mobile-agy-perm-perm-2')).getByRole('button', {
-        name: '本会话始终允许',
-      }),
-    );
-    await waitFor(() => {
-      expect(harness.api.respondAgyPermission).toHaveBeenCalledWith({
-        sessionId: 'agy-sess-1',
-        permissionId: 'perm-2',
-        decision: 'allow_session',
-      });
-    });
-
-    // Cancel active AGY session
-    fireEvent.click(within(agySection).getByRole('button', { name: /中止 AGY 会话/ }));
-    await waitFor(() => {
-      expect(harness.api.cancelAgySession).toHaveBeenCalledWith('agy-sess-1');
-    });
-
-    // Turn finished -> session transitions to idle and AGY section silently collapses
-    act(() => {
-      harness.emitAgyEvent({
-        type: 'agy_turn_finished',
-        sessionId: 'agy-sess-1',
-        sessionTitle: '修复部署脚本',
-        messageId: null,
-        stopReason: 'cancelled',
-        error: null,
-        previewText: '',
-        usage: null,
-        activeCount: 0,
-        waitingPermissionCount: 0,
-        finishedAt: Date.now(),
-      });
-    });
-
-    expect(screen.queryByTestId('mobile-agy-active-section')).not.toBeInTheDocument();
-  });
-
-  it('subscribes App shell to companion_status_changed, preferences_updated, tunnels_updated, and onAgyEvent', async () => {
+  it('subscribes App shell to companion_status_changed, preferences_updated, and tunnels_updated', async () => {
     const harness = createMockDeskApi();
     window.spacefoldDesk = harness.api;
 
@@ -708,23 +551,6 @@ describe('MobileBridgePopover', () => {
       });
       harness.emitMobileBridgeEvent({ type: 'preferences_updated' });
       harness.emitMobileBridgeEvent({ type: 'tunnels_updated' });
-      harness.emitAgyEvent({
-        type: 'agy_permission_requested',
-        sessionId: 'agy-live-1',
-        sessionTitle: '移动端构建任务',
-        permission: {
-          permissionId: 'perm-live-1',
-          sessionId: 'agy-live-1',
-          toolCallId: 'tc-live-1',
-          toolName: 'run_command',
-          toolKind: 'execute',
-          title: '运行测试',
-          commandPreview: 'pnpm test',
-          options: [],
-          createdAt: Date.now(),
-        },
-        waitingPermissionCount: 1,
-      });
     });
 
     await waitFor(() => {
@@ -740,7 +566,6 @@ describe('MobileBridgePopover', () => {
       expect(vi.mocked(harness.api.listActiveTunnels).mock.calls.length).toBeGreaterThan(
         initialTunnelCalls,
       );
-      expect(screen.getByText(/移动端 AGY 待审批/)).toBeInTheDocument();
     });
   });
 });

@@ -15,14 +15,9 @@ import {
   LocalImUrlSchema,
   type SpacefoldDeskImApi,
 } from './local-im-types';
-import {
-  MaintenancePushEventSchema,
-  type SpacefoldDeskMaintenanceApi,
-} from './maintenance-types';
 import { type SpacefoldDeskVaultApi } from './vault-types';
 
 export * from './local-im-types';
-export * from './maintenance-types';
 export * from './vault-health';
 export * from './vault-totp';
 export * from './vault-types';
@@ -40,7 +35,6 @@ export const NavTabSchema = z.enum([
   'terminal',
   'slack',
   'im',
-  'maintenance',
   'vault',
   'settings',
 ]);
@@ -1164,42 +1158,34 @@ export const MobileBridgePushEventSchema = z.discriminatedUnion('type', [
 export type MobileBridgePushEvent = z.infer<typeof MobileBridgePushEventSchema>;
 
 // ---------------------------------------------------------------------------
-// Antigravity Remote Domain (ACP Interactive Sessions & Desktop History)
+// Mac FS Browser Domain (Read-Only Home-Contained Directory & File Preview)
 // ---------------------------------------------------------------------------
 
-export const MAX_AGY_PROMPT_IMAGES = 4;
-export const MAX_AGY_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB decoded per image
-export const MAX_AGY_PROMPT_BODY_BYTES = 16 * 1024 * 1024; // 16 MB JSON body cap (prompt route only)
-export const MAX_AGY_FORK_CONTEXT_CHARS = 6_000;
-
-export const AgyWorkspaceSourceSchema = z.enum(['desktop', 'session', 'home']);
-export type AgyWorkspaceSource = z.infer<typeof AgyWorkspaceSourceSchema>;
-
-export const AgyWorkspaceOptionSchema = z.object({
+export const MacFsQuickRootSchema = z.object({
   path: z.string().min(1),
   name: z.string().min(1),
-  source: AgyWorkspaceSourceSchema,
+  source: z.literal('home'),
 });
-export type AgyWorkspaceOption = z.infer<typeof AgyWorkspaceOptionSchema>;
+export type MacFsQuickRoot = z.infer<typeof MacFsQuickRootSchema>;
 
-export const AgyDirectoryEntrySchema = z.object({
+export const MacFsDirectoryEntrySchema = z.object({
   name: z.string().min(1),
   path: z.string().min(1),
   isGitRepo: z.boolean().default(false),
   updatedAt: z.number().int().nonnegative().default(0),
 });
-export type AgyDirectoryEntry = z.infer<typeof AgyDirectoryEntrySchema>;
+export type MacFsDirectoryEntry = z.infer<typeof MacFsDirectoryEntrySchema>;
 
-export const AgyDirectoryListingSchema = z.object({
+export const MacFsDirectoryListingSchema = z.object({
   currentPath: z.string().min(1),
   parentPath: z.string().nullable(),
   homePath: z.string().min(1),
-  quickRoots: z.array(AgyWorkspaceOptionSchema),
-  entries: z.array(AgyDirectoryEntrySchema),
+  quickRoots: z.array(MacFsQuickRootSchema),
+  entries: z.array(MacFsDirectoryEntrySchema),
 });
-export type AgyDirectoryListing = z.infer<typeof AgyDirectoryListingSchema>;
+export type MacFsDirectoryListing = z.infer<typeof MacFsDirectoryListingSchema>;
 
-export const AgyFilePreviewSchema = z.object({
+export const MacFsFilePreviewSchema = z.object({
   path: z.string().min(1),
   fileName: z.string().min(1),
   content: z.string(),
@@ -1211,369 +1197,11 @@ export const AgyFilePreviewSchema = z.object({
   endLine: z.number().int().positive().nullable().default(null),
   artifactSummary: z.string().nullable().default(null),
 });
-export type AgyFilePreview = z.infer<typeof AgyFilePreviewSchema>;
-
-export const AgyModelOptionSchema = z.object({
-  modelId: z.string().min(1),
-  name: z.string().min(1),
-});
-export type AgyModelOption = z.infer<typeof AgyModelOptionSchema>;
-
-export const AgyModeOptionSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  description: z.string().default(''),
-});
-export type AgyModeOption = z.infer<typeof AgyModeOptionSchema>;
-
-export const AgySessionStatusSchema = z.enum([
-  'idle',
-  'running',
-  'waiting_permission',
-  'error',
-]);
-export type AgySessionStatus = z.infer<typeof AgySessionStatusSchema>;
-
-export const AgyUsageSchema = z.object({
-  usedTokens: z.number().int().nonnegative().nullable().default(null),
-  maxTokens: z.number().int().nonnegative().nullable().default(null),
-  inputTokens: z.number().int().nonnegative().nullable().default(null),
-  outputTokens: z.number().int().nonnegative().nullable().default(null),
-  cachedReadTokens: z.number().int().nonnegative().nullable().default(null),
-  costUsd: z.number().nonnegative().nullable().default(null),
-});
-export type AgyUsage = z.infer<typeof AgyUsageSchema>;
-
-export const AgyToolCallStatusSchema = z.enum([
-  'pending',
-  'in_progress',
-  'completed',
-  'failed',
-]);
-export type AgyToolCallStatus = z.infer<typeof AgyToolCallStatusSchema>;
-
-export const AgyToolCallItemSchema = z.object({
-  toolCallId: z.string().min(1),
-  name: z.string(),
-  title: z.string(),
-  kind: z.string(),
-  status: AgyToolCallStatusSchema,
-  inputPreview: z.string().default(''),
-  outputPreview: z.string().default(''),
-  updatedAt: z.number(),
-});
-export type AgyToolCallItem = z.infer<typeof AgyToolCallItemSchema>;
-
-export const AgyPermissionOptionSchema = z.object({
-  optionId: z.string().min(1),
-  name: z.string(),
-  kind: z.string(),
-});
-export type AgyPermissionOption = z.infer<typeof AgyPermissionOptionSchema>;
-
-export const AgyPermissionDecisionSchema = z.enum([
-  'allow_once',
-  'allow_session',
-  'switch_auto',
-  'deny',
-]);
-export type AgyPermissionDecision = z.infer<typeof AgyPermissionDecisionSchema>;
-
-export const AgyPermissionResolutionSchema = z.enum([
-  'allow_once',
-  'allow_session',
-  'switch_auto',
-  'deny',
-  'cancelled',
-]);
-export type AgyPermissionResolution = z.infer<typeof AgyPermissionResolutionSchema>;
-
-export const AgyPendingPermissionSchema = z.object({
-  permissionId: z.string().min(1),
-  sessionId: z.string().min(1),
-  toolCallId: z.string(),
-  toolName: z.string(),
-  toolKind: z.string(),
-  title: z.string(),
-  commandPreview: z.string(),
-  options: z.array(AgyPermissionOptionSchema),
-  createdAt: z.number(),
-});
-export type AgyPendingPermission = z.infer<typeof AgyPendingPermissionSchema>;
-
-export const AgyMessageRoleSchema = z.enum(['user', 'assistant', 'system']);
-export type AgyMessageRole = z.infer<typeof AgyMessageRoleSchema>;
-
-export const AgyChatMessageSchema = z.object({
-  id: z.string().min(1),
-  role: AgyMessageRoleSchema,
-  text: z.string(),
-  thinking: z.string().default(''),
-  toolCalls: z.array(AgyToolCallItemSchema).default([]),
-  imageCount: z.number().int().nonnegative().default(0),
-  error: z.string().nullable().default(null),
-  createdAt: z.number(),
-  streaming: z.boolean().default(false),
-});
-export type AgyChatMessage = z.infer<typeof AgyChatMessageSchema>;
-
-export const AgySessionSummarySchema = z.object({
-  sessionId: z.string().min(1),
-  title: z.string(),
-  cwd: z.string(),
-  workspaceName: z.string(),
-  updatedAt: z.number(),
-  status: AgySessionStatusSchema,
-  modelId: z.string().nullable(),
-  modeId: z.string().nullable(),
-  pendingPermissionCount: z.number().int().nonnegative(),
-  pendingPermissions: z.array(AgyPendingPermissionSchema).optional(),
-  alwaysAllowInSession: z.boolean(),
-  lastError: z.string().nullable(),
-});
-export type AgySessionSummary = z.infer<typeof AgySessionSummarySchema>;
-
-export const AgySessionDetailSchema = AgySessionSummarySchema.extend({
-  availableModels: z.array(AgyModelOptionSchema),
-  availableModes: z.array(AgyModeOptionSchema),
-  usage: AgyUsageSchema.nullable(),
-  messages: z.array(AgyChatMessageSchema),
-  pendingPermissions: z.array(AgyPendingPermissionSchema),
-});
-export type AgySessionDetail = z.infer<typeof AgySessionDetailSchema>;
-
-export const AgyDesktopSessionSummarySchema = z.object({
-  conversationId: z.string().min(1),
-  title: z.string(),
-  preview: z.string(),
-  stepCount: z.number().int().nonnegative(),
-  lastModifiedAt: z.number(),
-  workspacePaths: z.array(z.string()),
-  workspaceName: z.string(),
-  status: z.string(),
-  pinned: z.boolean().default(false),
-  archived: z.boolean().default(false),
-  isRunning: z.boolean().default(false),
-  readOnly: z.literal(true),
-});
-export type AgyDesktopSessionSummary = z.infer<typeof AgyDesktopSessionSummarySchema>;
-
-export const AgyDesktopToolSummarySchema = z.object({
-  name: z.string(),
-  summary: z.string(),
-});
-export type AgyDesktopToolSummary = z.infer<typeof AgyDesktopToolSummarySchema>;
-
-export const AgyDesktopMessageSchema = z.object({
-  stepIndex: z.number().int().nonnegative(),
-  role: AgyMessageRoleSchema,
-  text: z.string(),
-  thinking: z.string().default(''),
-  toolCalls: z.array(AgyDesktopToolSummarySchema).default([]),
-  error: z.string().nullable().default(null),
-  model: z.string().nullable().default(null),
-  createdAt: z.number().nullable().default(null),
-});
-export type AgyDesktopMessage = z.infer<typeof AgyDesktopMessageSchema>;
-
-export const AgyDesktopMessagesPageSchema = z.object({
-  conversationId: z.string().min(1),
-  title: z.string(),
-  workspacePaths: z.array(z.string()),
-  workspaceName: z.string(),
-  stepCount: z.number().int().nonnegative(),
-  messages: z.array(AgyDesktopMessageSchema),
-  hasMore: z.boolean(),
-  nextBeforeStep: z.number().int().nonnegative().nullable(),
-});
-export type AgyDesktopMessagesPage = z.infer<typeof AgyDesktopMessagesPageSchema>;
-
-export const AgyStatusSchema = z.object({
-  available: z.boolean(),
-  version: z.string().nullable(),
-  activeCount: z.number().int().nonnegative(),
-  waitingPermissionCount: z.number().int().nonnegative(),
-  workspaces: z.array(AgyWorkspaceOptionSchema),
-  availableModels: z.array(AgyModelOptionSchema),
-  availableModes: z.array(AgyModeOptionSchema),
-});
-export type AgyStatus = z.infer<typeof AgyStatusSchema>;
-
-export const AgyPromptImageMimeSchema = z.enum(['image/png', 'image/jpeg', 'image/webp']);
-export type AgyPromptImageMime = z.infer<typeof AgyPromptImageMimeSchema>;
-
-export const AgyPromptImageInputSchema = z.object({
-  dataBase64: z.string().min(1),
-  mimeType: AgyPromptImageMimeSchema,
-});
-export type AgyPromptImageInput = z.infer<typeof AgyPromptImageInputSchema>;
-
-export const AgyCreateSessionInputSchema = z.object({
-  cwd: z
-    .string()
-    .trim()
-    .min(1, '工作区目录不能为空')
-    .max(2048)
-    .refine((v) => !/[\0\r\n]/.test(v), '工作区目录包含非法控制字符'),
-  modelId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .nullish()
-    .transform((v) => v ?? undefined),
-  modeId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .nullish()
-    .transform((v) => v ?? undefined),
-});
-export type AgyCreateSessionInput = z.infer<typeof AgyCreateSessionInputSchema>;
-
-export const AgyPromptInputSchema = z
-  .object({
-    text: z
-      .string()
-      .max(200_000)
-      .nullish()
-      .transform((v) => v ?? ''),
-    images: z
-      .array(AgyPromptImageInputSchema)
-      .max(MAX_AGY_PROMPT_IMAGES, `单次最多上传 ${MAX_AGY_PROMPT_IMAGES} 张图片`)
-      .nullish()
-      .transform((v) => v ?? []),
-  })
-  .refine(
-    (v) => v.text.trim().length > 0 || v.images.length > 0,
-    '消息文本和图片不能同时为空',
-  );
-export type AgyPromptInput = z.infer<typeof AgyPromptInputSchema>;
-
-export const AgySessionConfigInputSchema = z
-  .object({
-    modeId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(64)
-      .nullish()
-      .transform((v) => v ?? undefined),
-    modelId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .nullish()
-      .transform((v) => v ?? undefined),
-    alwaysAllowInSession: z.boolean().optional(),
-  })
-  .refine(
-    (v) =>
-      v.modeId !== undefined ||
-      v.modelId !== undefined ||
-      v.alwaysAllowInSession !== undefined,
-    '至少需要提供一项配置变更',
-  );
-export type AgySessionConfigInput = z.infer<typeof AgySessionConfigInputSchema>;
-
-export const AgyPermissionRespondInputSchema = z.object({
-  decision: AgyPermissionDecisionSchema,
-});
-export type AgyPermissionRespondInput = z.infer<typeof AgyPermissionRespondInputSchema>;
-
-export const AgyRespondPermissionIpcInputSchema = z.object({
-  sessionId: z.string().trim().min(1).max(128),
-  permissionId: z.string().trim().min(1).max(128),
-  decision: AgyPermissionDecisionSchema,
-});
-export type AgyRespondPermissionIpcInput = z.infer<typeof AgyRespondPermissionIpcInputSchema>;
-
-export const AgyForkDesktopInputSchema = z.object({
-  prompt: z
-    .string()
-    .max(40_000)
-    .nullish()
-    .transform((v) => {
-      const trimmed = v?.trim();
-      return trimmed && trimmed.length > 0 ? trimmed : undefined;
-    }),
-  modelId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .nullish()
-    .transform((v) => v ?? undefined),
-  modeId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .nullish()
-    .transform((v) => v ?? undefined),
-});
-export type AgyForkDesktopInput = z.infer<typeof AgyForkDesktopInputSchema>;
-
-export const AgyPushEventSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('agy_session_updated'),
-    session: AgySessionSummarySchema,
-    usage: AgyUsageSchema.nullable().optional(),
-    activeCount: z.number().int().nonnegative(),
-    waitingPermissionCount: z.number().int().nonnegative(),
-  }),
-  z.object({
-    type: z.literal('agy_message_delta'),
-    sessionId: z.string().min(1),
-    messageId: z.string().min(1),
-    role: AgyMessageRoleSchema,
-    channel: z.enum(['text', 'thinking']),
-    delta: z.string(),
-    updatedAt: z.number(),
-  }),
-  z.object({
-    type: z.literal('agy_tool_call'),
-    sessionId: z.string().min(1),
-    messageId: z.string().min(1),
-    toolCall: AgyToolCallItemSchema,
-  }),
-  z.object({
-    type: z.literal('agy_permission_requested'),
-    sessionId: z.string().min(1),
-    sessionTitle: z.string(),
-    permission: AgyPendingPermissionSchema,
-    waitingPermissionCount: z.number().int().nonnegative(),
-  }),
-  z.object({
-    type: z.literal('agy_permission_resolved'),
-    sessionId: z.string().min(1),
-    permissionId: z.string().min(1),
-    decision: AgyPermissionResolutionSchema,
-    waitingPermissionCount: z.number().int().nonnegative(),
-  }),
-  z.object({
-    type: z.literal('agy_turn_finished'),
-    sessionId: z.string().min(1),
-    sessionTitle: z.string(),
-    messageId: z.string().nullable(),
-    stopReason: z.string(),
-    error: z.string().nullable(),
-    previewText: z.string(),
-    usage: AgyUsageSchema.nullable(),
-    activeCount: z.number().int().nonnegative(),
-    waitingPermissionCount: z.number().int().nonnegative(),
-    finishedAt: z.number(),
-  }),
-]);
-export type AgyPushEvent = z.infer<typeof AgyPushEventSchema>;
+export type MacFsFilePreview = z.infer<typeof MacFsFilePreviewSchema>;
 
 export const MobileCompanionSseEventSchema = z.union([
   MobileBridgePushEventSchema,
-  AgyPushEventSchema,
   LocalImPushEventSchema,
-  MaintenancePushEventSchema,
 ]);
 export type MobileCompanionSseEvent = z.infer<typeof MobileCompanionSseEventSchema>;
 
@@ -1790,13 +1418,6 @@ export interface SpacefoldDeskApi {
   getPathForDroppedFile: (file: File) => string | null;
   onMobileBridgeEvent: (listener: (event: MobileBridgePushEvent) => void) => () => void;
 
-  // Antigravity Remote (Desktop monitoring & permission approval)
-  getAgyStatus: () => Promise<AgyStatus>;
-  listAgySessions: () => Promise<AgySessionSummary[]>;
-  cancelAgySession: (sessionId: string) => Promise<ActionResult>;
-  respondAgyPermission: (input: AgyRespondPermissionIpcInput) => Promise<ActionResult>;
-  onAgyEvent: (listener: (event: AgyPushEvent) => void) => () => void;
-
   // Desktop Self-Updater
   getDesktopUpdateStatus: () => Promise<DesktopUpdateStatus>;
   checkDesktopUpdates: () => Promise<DesktopUpdateStatus>;
@@ -1807,9 +1428,6 @@ export interface SpacefoldDeskApi {
 
   // Local Agent IM Bridge (local-im-agent)
   readonly im: SpacefoldDeskImApi;
-
-  // Universal Maintenance Board (Multi-Repo Backlog, Today & Standup)
-  readonly maintenance: SpacefoldDeskMaintenanceApi;
 
   // Unified E2EE Password Vault
   readonly vault: SpacefoldDeskVaultApi;

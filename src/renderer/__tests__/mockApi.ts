@@ -9,10 +9,6 @@ import {
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createDefaultVaultAutoBackupConfig,
   createDefaultVaultGitSyncConfig,
-  type AgyPushEvent,
-  type AgyRespondPermissionIpcInput,
-  type AgySessionSummary,
-  type AgyStatus,
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
@@ -20,7 +16,6 @@ import {
   type LocalImStatus,
   type MacKeepAwakeInput,
   type MacSystemStatus,
-  type MaintenancePushEvent,
   type MobileBridgePushEvent,
   type MobileDropItem,
   type MobileDropSendFilesInput,
@@ -275,22 +270,10 @@ export interface MockDeskHarness {
   readonly emitSshEvent: (event: SshSessionEvent) => void;
   readonly emitSlackEvent: (event: SlackPushEvent) => void;
   readonly emitMobileBridgeEvent: (event: MobileBridgePushEvent) => void;
-  readonly emitAgyEvent: (event: AgyPushEvent) => void;
   readonly emitLocalImEvent: (event: LocalImPushEvent) => void;
-  readonly emitMaintenanceEvent: (event: MaintenancePushEvent) => void;
   readonly emitVaultEvent: (event: VaultPushEvent) => void;
   readonly getLastSshSessionId: () => string | null;
 }
-
-export const SAMPLE_AGY_STATUS: AgyStatus = {
-  available: true,
-  version: '1.0.0',
-  activeCount: 0,
-  waitingPermissionCount: 0,
-  workspaces: [],
-  availableModels: [],
-  availableModes: [],
-};
 
 export function createMockDeskApi(
   overrides: Partial<SpacefoldDeskApi> = {},
@@ -298,9 +281,7 @@ export function createMockDeskApi(
   const sshListeners = new Set<(event: SshSessionEvent) => void>();
   const slackListeners = new Set<(event: SlackPushEvent) => void>();
   const mobileBridgeListeners = new Set<(event: MobileBridgePushEvent) => void>();
-  const agyListeners = new Set<(event: AgyPushEvent) => void>();
   const localImListeners = new Set<(event: LocalImPushEvent) => void>();
-  const maintenanceListeners = new Set<(event: MaintenancePushEvent) => void>();
   const vaultListeners = new Set<(event: VaultPushEvent) => void>();
   const desktopUpdateListeners = new Set<(event: DesktopUpdatePushEvent) => void>();
   const defaultVaultStatus: VaultStatusSnapshot = {
@@ -818,18 +799,6 @@ export function createMockDeskApi(
         mobileBridgeListeners.delete(listener);
       };
     }),
-    getAgyStatus: vi.fn(async (): Promise<AgyStatus> => ({ ...SAMPLE_AGY_STATUS })),
-    listAgySessions: vi.fn(async (): Promise<AgySessionSummary[]> => []),
-    cancelAgySession: vi.fn(async (_sessionId: string) => ({ ok: true as const })),
-    respondAgyPermission: vi.fn(async (_input: AgyRespondPermissionIpcInput) => ({
-      ok: true as const,
-    })),
-    onAgyEvent: vi.fn((listener: (event: AgyPushEvent) => void) => {
-      agyListeners.add(listener);
-      return () => {
-        agyListeners.delete(listener);
-      };
-    }),
     im: {
       getStatus: vi.fn(async () => ({ ...localImStatus })),
       reconnect: vi.fn(async () => ({ ...localImStatus })),
@@ -1014,229 +983,6 @@ export function createMockDeskApi(
         localImListeners.add(listener);
         return () => {
           localImListeners.delete(listener);
-        };
-      }),
-    },
-    maintenance: {
-      getSnapshot: vi.fn(async () => ({
-        ok: true as const,
-        todayDate: '2026-12-09',
-        projects: [],
-        selectedProjectId: null,
-        items: [],
-        todayItems: [],
-        carryoverItems: [],
-        backlogPreview: [],
-        syncActiveProjectIds: [],
-        hasLinearApiKey: false,
-      })),
-      listProjects: vi.fn(async () => []),
-      createProject: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
-      updateProject: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
-      deleteProject: vi.fn(async () => ({ ok: true as const })),
-      pickRepoDir: vi.fn(async () => ({ canceled: true as const })),
-      importJsonFile: vi.fn(async () => ({
-        ok: false as const,
-        canceled: true,
-        message: '已取消导入',
-      })),
-      importJsonText: vi.fn(async (input) => ({
-        ok: true as const,
-        projectId: input.projectId,
-        added: 0,
-        updated: 0,
-        skipped: 0,
-        dryRun: input.dryRun === true,
-        skippedItems: [],
-        previewItems: [],
-      })),
-      exportJson: vi.fn(async (input) => ({
-        ok: true as const,
-        projectId: input.projectId,
-        json: '{\n  "version": 1,\n  "items": []\n}\n',
-        itemCount: 0,
-      })),
-      createItem: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
-      patchItem: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
-      batchPatchItems: vi.fn(async (input) => ({
-        ok: true as const,
-        updatedCount: input.itemIds.length,
-        items: [],
-      })),
-      deleteItem: vi.fn(async () => ({ ok: true as const })),
-      reorderToday: vi.fn(async () => ({ ok: true as const })),
-      carryoverItems: vi.fn(async () => ({ ok: true as const, affectedCount: 0 })),
-      getStandupText: vi.fn(async (input) => ({
-        ok: true as const,
-        format: input?.format ?? ('compact' as const),
-        text: '2026-12-09 今日暂无安排任务',
-        itemCount: 0,
-      })),
-      triggerSync: vi.fn(async () => ({
-        ok: true as const,
-        started: true,
-        message: '已启动增量同步',
-      })),
-      cancelSync: vi.fn(async () => ({ ok: true as const })),
-      listSyncRuns: vi.fn(async () => ({ ok: true as const, runs: [] })),
-      getSyncProgress: vi.fn(async () => ({ ok: true as const, progress: null })),
-      getOpenApiStatus: vi.fn(async () => ({
-        ok: true as const,
-        status: {
-          enabled: true,
-          running: true,
-          host: '127.0.0.1',
-          port: 19489,
-          baseUrl: 'http://127.0.0.1:19489',
-          mcpUrl: 'http://127.0.0.1:19489/mcp',
-          token: 'sfm_mock_token_1234567890abcdef',
-          tokenMasked: 'sfm_mo••••••cdef',
-          discoveryFilePath: '~/.config/spacefold-desk/maintenance-api.json',
-          mcpBridgeScriptPath: '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
-          antigravityMcpConfigPath: '~/.gemini/config/mcp_config.json',
-          antigravityMcpState: 'not_installed' as const,
-          antigravityMcpError: null,
-          error: null,
-        },
-      })),
-      setOpenApiEnabled: vi.fn(async (input) => ({
-        ok: true as const,
-        status: {
-          enabled: input.enabled,
-          running: input.enabled,
-          host: '127.0.0.1',
-          port: 19489,
-          baseUrl: input.enabled ? 'http://127.0.0.1:19489' : null,
-          mcpUrl: input.enabled ? 'http://127.0.0.1:19489/mcp' : null,
-          token: 'sfm_mock_token_1234567890abcdef',
-          tokenMasked: 'sfm_mo••••••cdef',
-          discoveryFilePath: '~/.config/spacefold-desk/maintenance-api.json',
-          mcpBridgeScriptPath: '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
-          antigravityMcpConfigPath: '~/.gemini/config/mcp_config.json',
-          antigravityMcpState: 'not_installed' as const,
-          antigravityMcpError: null,
-          error: null,
-        },
-      })),
-      rotateOpenApiToken: vi.fn(async () => ({
-        ok: true as const,
-        status: {
-          enabled: true,
-          running: true,
-          host: '127.0.0.1',
-          port: 19489,
-          baseUrl: 'http://127.0.0.1:19489',
-          mcpUrl: 'http://127.0.0.1:19489/mcp',
-          token: 'sfm_rotated_token_9876543210fedcba',
-          tokenMasked: 'sfm_ro••••••dcba',
-          discoveryFilePath: '~/.config/spacefold-desk/maintenance-api.json',
-          mcpBridgeScriptPath: '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
-          antigravityMcpConfigPath: '~/.gemini/config/mcp_config.json',
-          antigravityMcpState: 'not_installed' as const,
-          antigravityMcpError: null,
-          error: null,
-        },
-      })),
-      syncAntigravityMcp: vi.fn(async (input) => ({
-        ok: true as const,
-        status: {
-          enabled: true,
-          running: true,
-          host: '127.0.0.1',
-          port: 19489,
-          baseUrl: 'http://127.0.0.1:19489',
-          mcpUrl: 'http://127.0.0.1:19489/mcp',
-          token: 'sfm_mock_token_1234567890abcdef',
-          tokenMasked: 'sfm_mo••••••cdef',
-          discoveryFilePath: '~/.config/spacefold-desk/maintenance-api.json',
-          mcpBridgeScriptPath: '/Applications/Spacefold Desk.app/Contents/Resources/scripts/maintenance-mcp-bridge.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
-          antigravityMcpConfigPath: '~/.gemini/config/mcp_config.json',
-          antigravityMcpState:
-            input.action === 'install' ? ('installed' as const) : ('not_installed' as const),
-          antigravityMcpError: null,
-          error: null,
-        },
-      })),
-      getLinearKeyStatus: vi.fn(async () => ({
-        ok: true as const,
-        hasLinearApiKey: false,
-        status: {
-          connected: false,
-          mode: 'none' as const,
-          accountLabel: null,
-          workspaceName: null,
-          expiresAt: null,
-          pendingOAuth: false,
-        },
-      })),
-      setLinearKey: vi.fn(async (input) => {
-        const connected = Boolean(input.apiKey && input.apiKey.trim().length > 0);
-        return {
-          ok: true as const,
-          hasLinearApiKey: connected,
-          status: {
-            connected,
-            mode: connected ? ('api_key' as const) : ('none' as const),
-            accountLabel: connected ? 'Personal API Key' : null,
-            workspaceName: null,
-            expiresAt: null,
-            pendingOAuth: false,
-          },
-        };
-      }),
-      getLinearAuthStatus: vi.fn(async () => ({
-        ok: true as const,
-        status: {
-          connected: false,
-          mode: 'none' as const,
-          accountLabel: null,
-          workspaceName: null,
-          expiresAt: null,
-          pendingOAuth: false,
-        },
-      })),
-      startLinearOAuth: vi.fn(async () => ({
-        ok: true as const,
-        status: {
-          connected: true,
-          mode: 'oauth' as const,
-          accountLabel: 'Demo Engineer',
-          workspaceName: 'Acme Workspace',
-          expiresAt: null,
-          pendingOAuth: false,
-        },
-        teams: [{ id: 'team-1', key: 'ENG', name: 'Engineering' }],
-      })),
-      cancelLinearOAuth: vi.fn(async () => ({ ok: true as const })),
-      disconnectLinear: vi.fn(async () => ({
-        ok: true as const,
-        status: {
-          connected: false,
-          mode: 'none' as const,
-          accountLabel: null,
-          workspaceName: null,
-          expiresAt: null,
-          pendingOAuth: false,
-        },
-      })),
-      listLinearTeams: vi.fn(async () => ({
-        ok: true as const,
-        teams: [],
-      })),
-      openRepoFile: vi.fn(async () => ({ ok: true as const })),
-      handoffToAcp: vi.fn(async () => ({
-        ok: true as const,
-        sessionId: 'acp-mock-1',
-        promptSent: true,
-      })),
-      onEvent: vi.fn((listener: (event: MaintenancePushEvent) => void) => {
-        maintenanceListeners.add(listener);
-        return () => {
-          maintenanceListeners.delete(listener);
         };
       }),
     },
@@ -1488,18 +1234,8 @@ export function createMockDeskApi(
         listener(event);
       }
     },
-    emitAgyEvent: (event) => {
-      for (const listener of agyListeners) {
-        listener(event);
-      }
-    },
     emitLocalImEvent: (event) => {
       for (const listener of localImListeners) {
-        listener(event);
-      }
-    },
-    emitMaintenanceEvent: (event) => {
-      for (const listener of maintenanceListeners) {
         listener(event);
       }
     },

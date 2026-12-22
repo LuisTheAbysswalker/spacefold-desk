@@ -14,19 +14,13 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { homedir, hostname } from 'node:os';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
-  AgyCreateSessionInputSchema,
   AgyEffortLevelSchema,
-  AgyForkDesktopInputSchema,
-  AgyPermissionRespondInputSchema,
-  AgyPromptInputSchema,
-  AgySessionConfigInputSchema,
   DEFAULT_MOBILE_COMPANION_PORT,
-  MAX_AGY_PROMPT_BODY_BYTES,
   MAX_KEEP_AWAKE_MINUTES,
   MacWindowLayoutSchema,
   MobileDropFileActionSchema,
@@ -45,22 +39,11 @@ import {
   createEmptySlackCounts,
   formatFirstZodIssue,
   type ActionResult,
-  type AgyCreateSessionInput,
-  type AgyDirectoryListing,
   type AgyEffortLevel,
-  type AgyFilePreview,
-  type AgyPermissionDecision,
-  type AgyPromptInput,
-  type AgyPushEvent,
-  type AgySessionConfigInput,
-  type AgySessionDetail,
-  type AgySessionSummary,
-  type AgyStatus,
   type LocalImPushEvent,
   type MobileBridgePushEvent,
   type MobileClipboardKind,
   type MobileClipboardSource,
-  type MaintenancePushEvent,
   type MobileClipboardState,
   type MobileCompanionStatus,
   type MobileDropActionResult,
@@ -90,29 +73,13 @@ import {
   type VaultUpdatedMeta,
 } from '../../shared/types';
 import { redactSlackTokens } from '../slack/env';
-import type {
-  AgyBridgeResult,
-  AgyConfigUpdatedData,
-  AgyPermissionRespondedData,
-  AgyPromptAcceptedData,
-} from './agy-acp-bridge';
-import type {
-  BuildDesktopForkContextResult,
-  GetDesktopMessagesResult,
-  ListDesktopSessionsOptions,
-  ListDesktopSessionsResult,
-} from './agy-desktop-history';
 import { isUnsafeInlineAttachmentMime } from './local-im-bridge';
+import type { MacFsBrowserLike } from './mac-fs-browser';
 import {
   formatImSseEventPayload,
   handleMobileCompanionImRequest,
   type LocalImBridgeLike,
 } from './mobile-companion-im-proxy';
-import {
-  formatMaintenanceSseEventPayload,
-  handleMobileCompanionMaintenanceRequest,
-  type MobileCompanionMaintenanceServiceLike,
-} from './mobile-companion-maintenance-proxy';
 import { MacPowerControl, type MacPowerControlLike } from './mac-power-control';
 import { MacWindowControl, type MacWindowControlLike } from './mac-window-control';
 import {
@@ -207,8 +174,6 @@ const DEFAULT_CLIPBOARD_POLL_MS = 1_000;
 const CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS = 15;
 const CLIPBOARD_POLL_BACKOFF_MULTIPLIER = 3;
 const CLIPBOARD_POLL_MAX_BACKOFF_MS = 5_000;
-const DEFAULT_AGY_DELTA_COALESCING_MS = 50;
-const MAX_COALESCED_AGY_DELTA_CHARS = 64 * 1024;
 const ALLOWED_CLIPBOARD_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_SSE_CLIENTS = 16;
 const MAX_SSE_CLIENTS_PER_DEVICE_CHANNEL = 2;
@@ -662,59 +627,7 @@ interface PendingClipboardRestore {
   readonly previous: PreviousClipboardPayload;
 }
 
-export interface AgyAcpBridgeLike {
-  getStatus(): Promise<AgyStatus>;
-  listDirectories(
-    rawPath?: string,
-  ): Promise<AgyBridgeResult<{ readonly listing: AgyDirectoryListing }>>;
-  readFilePreview(
-    rawPath: string,
-    options?: { readonly startLine?: number; readonly endLine?: number },
-  ): Promise<AgyBridgeResult<{ readonly file: AgyFilePreview }>>;
-  listInteractiveSessions(options?: {
-    readonly signal?: AbortSignal;
-  }): Promise<AgySessionSummary[]>;
-  createSession(
-    input: AgyCreateSessionInput,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>>;
-  getSessionDetail(
-    sessionId: string,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<AgyBridgeResult<{ readonly session: AgySessionDetail }>>;
-  sendPrompt(
-    sessionId: string,
-    input: AgyPromptInput,
-  ): Promise<AgyBridgeResult<AgyPromptAcceptedData>>;
-  cancelSession(
-    sessionId: string,
-  ): Promise<AgyBridgeResult<{ readonly sessionId: string; readonly cancelled: boolean }>>;
-  closeSession(
-    sessionId: string,
-  ): Promise<AgyBridgeResult<{ readonly sessionId: string }>>;
-  updateSessionConfig(
-    sessionId: string,
-    input: AgySessionConfigInput,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<AgyBridgeResult<AgyConfigUpdatedData>>;
-  respondPermission(
-    sessionId: string,
-    permissionId: string,
-    decision: AgyPermissionDecision,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<AgyBridgeResult<AgyPermissionRespondedData>>;
-}
-
-export interface AgyDesktopHistoryLike {
-  listSessions(options?: ListDesktopSessionsOptions): Promise<ListDesktopSessionsResult>;
-  getSessionMessages(
-    conversationId: string,
-    options?: { readonly limit?: number; readonly beforeStep?: number },
-  ): Promise<GetDesktopMessagesResult>;
-  buildForkContext(conversationId: string): Promise<BuildDesktopForkContextResult>;
-}
-
-export type { LocalImBridgeLike, MobileCompanionMaintenanceServiceLike };
+export type { LocalImBridgeLike, MacFsBrowserLike };
 
 export interface PasswordVaultCompanionLike {
   getEnvelope(): VaultEnvelope | null;
@@ -731,12 +644,9 @@ export interface MobileCompanionServerOptions {
   readonly dropStore?: MobileDropStore;
   readonly macWindowControl?: MacWindowControlLike;
   readonly macPowerControl?: MacPowerControlLike;
-  readonly agyAcpBridge?: AgyAcpBridgeLike;
-  readonly agyDesktopHistory?: AgyDesktopHistoryLike;
+  readonly macFsBrowser?: MacFsBrowserLike;
   readonly localImBridge?: LocalImBridgeLike;
-  readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
   readonly passwordVault?: PasswordVaultCompanionLike;
-  readonly agyFallbackHomeDir?: string;
   readonly clipboardAdapter?: BridgeClipboardAdapter;
   readonly openExternalUrl?: (url: string) => Promise<void>;
   readonly onBridgeEvent?: (event: MobileBridgePushEvent) => void;
@@ -745,7 +655,6 @@ export interface MobileCompanionServerOptions {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   readonly clipboardPollIntervalMs?: number;
-  readonly agyDeltaCoalesceMs?: number;
   readonly port?: number;
   readonly enabled?: boolean;
   readonly macName?: string;
@@ -788,23 +697,6 @@ interface SseClientEntry {
   consecutiveDrainTicks: number;
 }
 
-type AgyMessageDeltaEvent = Extract<AgyPushEvent, { readonly type: 'agy_message_delta' }>;
-
-interface PendingAgyDeltaBuffer {
-  readonly sessionId: string;
-  readonly messageId: string;
-  readonly role: AgyMessageDeltaEvent['role'];
-  readonly channel: AgyMessageDeltaEvent['channel'];
-  readonly chunks: string[];
-  charCount: number;
-  updatedAt: number;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-function getAgyEventSessionId(event: AgyPushEvent): string {
-  return event.type === 'agy_session_updated' ? event.session.sessionId : event.sessionId;
-}
-
 class PayloadTooLargeError extends Error {
   constructor(message = '请求体超过 256 KB 上限') {
     super(message);
@@ -831,12 +723,9 @@ export class MobileCompanionServer {
   private readonly dropStore: MobileDropStore;
   private readonly macWindowControl: MacWindowControlLike;
   private readonly macPowerControl: MacPowerControlLike;
-  private readonly agyAcpBridge?: AgyAcpBridgeLike;
-  private readonly agyDesktopHistory?: AgyDesktopHistoryLike;
+  private readonly macFsBrowser?: MacFsBrowserLike;
   private readonly localImBridge?: LocalImBridgeLike;
-  private readonly maintenanceService?: MobileCompanionMaintenanceServiceLike;
   private readonly passwordVault?: PasswordVaultCompanionLike;
-  private readonly agyFallbackHomeDir: string;
   private readonly ownsMacPowerControl: boolean;
   private readonly clipboardAdapter: BridgeClipboardAdapter;
   private readonly openExternalUrlFn: (url: string) => Promise<void>;
@@ -846,7 +735,6 @@ export class MobileCompanionServer {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   private readonly clipboardPollIntervalMs: number;
-  private readonly agyDeltaCoalesceMs: number;
   private readonly configuredPort: number;
   private macName: string;
   private readonly macNameReady: Promise<void>;
@@ -892,7 +780,6 @@ export class MobileCompanionServer {
   private devices = new Map<string, StoredMobileDeviceRecord>();
   private readonly lastUsedPersistedAt = new Map<string, number>();
   private readonly sseClients = new Map<string, SseClientEntry>();
-  private readonly pendingAgyDeltas = new Map<string, PendingAgyDeltaBuffer>();
   private readonly pairRateHits = new Map<string, number[]>();
 
   private lifecycleQueue: Promise<void> = Promise.resolve();
@@ -910,18 +797,14 @@ export class MobileCompanionServer {
     this.macWindowControl = options.macWindowControl ?? new MacWindowControl();
     this.ownsMacPowerControl = options.macPowerControl === undefined;
     this.macPowerControl = options.macPowerControl ?? new MacPowerControl({ now: options.now });
-    this.agyAcpBridge = options.agyAcpBridge;
-    this.agyDesktopHistory = options.agyDesktopHistory;
+    this.macFsBrowser = options.macFsBrowser;
     this.localImBridge = options.localImBridge;
-    this.maintenanceService = options.maintenanceService;
     this.passwordVault = options.passwordVault;
-    this.agyFallbackHomeDir = options.agyFallbackHomeDir ?? homedir();
     this.clipboardAdapter = options.clipboardAdapter ?? createNoopClipboardAdapter();
     this.openExternalUrlFn = options.openExternalUrl ?? (async () => undefined);
     this.onBridgeEvent = options.onBridgeEvent;
     this.onMobileDropReceived = options.onMobileDropReceived;
     this.clipboardPollIntervalMs = options.clipboardPollIntervalMs ?? DEFAULT_CLIPBOARD_POLL_MS;
-    this.agyDeltaCoalesceMs = options.agyDeltaCoalesceMs ?? DEFAULT_AGY_DELTA_COALESCING_MS;
     this.configuredPort = options.port ?? DEFAULT_MOBILE_COMPANION_PORT;
     this.enabled = options.enabled ?? false;
     const explicitMacName = options.macName?.trim();
@@ -1165,141 +1048,6 @@ export class MobileCompanionServer {
     return false;
   }
 
-  private emitAgySseEventNow(event: AgyPushEvent): void {
-    if (!this.hasBridgeSseClient()) {
-      return;
-    }
-    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
-    // Filter AGY streaming events to /api/v1/bridge/events clients only (never duplicate onto /api/v1/slack/events)
-    this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
-  }
-
-  private flushPendingAgyDelta(sessionId: string): boolean {
-    const pending = this.pendingAgyDeltas.get(sessionId);
-    if (!pending) {
-      return false;
-    }
-    this.pendingAgyDeltas.delete(sessionId);
-    clearTimeout(pending.timer);
-    if (!this.hasBridgeSseClient()) {
-      return false;
-    }
-    this.emitAgySseEventNow({
-      type: 'agy_message_delta',
-      sessionId: pending.sessionId,
-      messageId: pending.messageId,
-      role: pending.role,
-      channel: pending.channel,
-      delta: pending.chunks.length === 1 ? pending.chunks[0]! : pending.chunks.join(''),
-      updatedAt: pending.updatedAt,
-    });
-    return true;
-  }
-
-  private async flushAgyDeltasBeforeShutdown(): Promise<void> {
-    let flushedAny = false;
-    for (const sessionId of Array.from(this.pendingAgyDeltas.keys())) {
-      if (this.flushPendingAgyDelta(sessionId)) {
-        flushedAny = true;
-      }
-    }
-    this.clearAllPendingAgyDeltas();
-    if (!flushedAny) {
-      return;
-    }
-    // Gracefully end flushed bridge SSE responses so buffered frames drain to TCP before teardown
-    const bridgeResponses = Array.from(this.sseClients.values())
-      .filter((entry) => entry.channel === 'bridge' && !entry.res.destroyed && !entry.res.writableEnded)
-      .map((entry) => entry.res);
-    if (bridgeResponses.length === 0) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      let remaining = bridgeResponses.length;
-      let done = false;
-      const finish = (): void => {
-        if (done) return;
-        done = true;
-        clearTimeout(guardTimer);
-        resolve();
-      };
-      const guardTimer = setTimeout(finish, 50);
-      guardTimer.unref();
-      const onDone = (): void => {
-        remaining -= 1;
-        if (remaining <= 0) {
-          finish();
-        }
-      };
-      for (const res of bridgeResponses) {
-        try {
-          res.end(onDone);
-        } catch {
-          onDone();
-        }
-      }
-    });
-  }
-
-  private clearAllPendingAgyDeltas(): void {
-    for (const pending of this.pendingAgyDeltas.values()) {
-      clearTimeout(pending.timer);
-    }
-    this.pendingAgyDeltas.clear();
-  }
-
-  broadcastAgyEvent(event: AgyPushEvent): void {
-    if (this.disposed || !this.hasBridgeSseClient()) {
-      return;
-    }
-    if (event.type !== 'agy_message_delta') {
-      this.flushPendingAgyDelta(getAgyEventSessionId(event));
-      this.emitAgySseEventNow(event);
-      return;
-    }
-    if (this.agyDeltaCoalesceMs <= 0) {
-      this.emitAgySseEventNow(event);
-      return;
-    }
-
-    const existing = this.pendingAgyDeltas.get(event.sessionId);
-    if (existing) {
-      if (
-        existing.messageId === event.messageId &&
-        existing.role === event.role &&
-        existing.channel === event.channel
-      ) {
-        existing.chunks.push(event.delta);
-        existing.charCount += event.delta.length;
-        existing.updatedAt = event.updatedAt;
-        if (existing.charCount >= MAX_COALESCED_AGY_DELTA_CHARS) {
-          this.flushPendingAgyDelta(event.sessionId);
-        }
-        return;
-      }
-      // Flush prior message/role/channel buffer before starting a new delta stream
-      this.flushPendingAgyDelta(event.sessionId);
-    }
-
-    const timer = setTimeout(() => {
-      this.flushPendingAgyDelta(event.sessionId);
-    }, this.agyDeltaCoalesceMs);
-    timer.unref();
-    this.pendingAgyDeltas.set(event.sessionId, {
-      sessionId: event.sessionId,
-      messageId: event.messageId,
-      role: event.role,
-      channel: event.channel,
-      chunks: [event.delta],
-      charCount: event.delta.length,
-      updatedAt: event.updatedAt,
-      timer,
-    });
-    if (event.delta.length >= MAX_COALESCED_AGY_DELTA_CHARS) {
-      this.flushPendingAgyDelta(event.sessionId);
-    }
-  }
-
   broadcastImEvent(event: LocalImPushEvent): void {
     if (this.sseClients.size === 0) {
       return;
@@ -1309,15 +1057,6 @@ export class MobileCompanionServer {
       return;
     }
     // Multiplex IM events strictly onto /api/v1/bridge/events clients (never onto /api/v1/slack/events)
-    this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
-  }
-
-  broadcastMaintenanceEvent(event: MaintenancePushEvent): void {
-    if (this.sseClients.size === 0) {
-      return;
-    }
-    const payload = formatMaintenanceSseEventPayload(event);
-    // Multiplex Maintenance Board events strictly onto /api/v1/bridge/events clients
     this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
   }
 
@@ -1535,12 +1274,10 @@ export class MobileCompanionServer {
       this.macPowerControl.dispose();
     }
     this.activePairing = null;
-    await this.flushAgyDeltasBeforeShutdown();
     this.disconnectAllSseClients();
 
     // Wait for any in-flight start/stop lifecycle operation before finalizing server teardown
     await this.lifecycleQueue.catch(() => undefined);
-    this.clearAllPendingAgyDeltas();
     this.disconnectAllSseClients();
 
     const existingServer = this.server;
@@ -2167,7 +1904,6 @@ export class MobileCompanionServer {
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
-    await this.flushAgyDeltasBeforeShutdown();
     this.disconnectAllSseClients();
     const existingServer = this.server;
     this.server = null;
@@ -3289,10 +3025,10 @@ export class MobileCompanionServer {
     }
 
     // -----------------------------------------------------------------------
-    // Antigravity Remote Endpoints (`/api/v1/agy/*`)
+    // Mac FS Browser Endpoints (`/api/v1/fs/*` + legacy `/api/v1/agy/fs/*` aliases)
     // -----------------------------------------------------------------------
-    if (pathname.startsWith('/api/v1/agy/')) {
-      const handled = await this.handleAgyRequest(req, res, method, pathname, parsedUrl);
+    if (pathname.startsWith('/api/v1/fs/') || pathname.startsWith('/api/v1/agy/fs/')) {
+      const handled = await this.handleMacFsRequest(res, method, pathname, parsedUrl);
       if (handled) {
         return;
       }
@@ -3303,16 +3039,6 @@ export class MobileCompanionServer {
     // -----------------------------------------------------------------------
     if (pathname.startsWith('/api/v1/im/')) {
       const handled = await this.handleLocalImRequest(req, res, method, pathname, parsedUrl);
-      if (handled) {
-        return;
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // Maintenance Board Endpoints (`/api/v1/maintenance/*`)
-    // -----------------------------------------------------------------------
-    if (pathname.startsWith('/api/v1/maintenance/')) {
-      const handled = await this.handleMaintenanceRequest(req, res, method, pathname, parsedUrl);
       if (handled) {
         return;
       }
@@ -3448,54 +3174,28 @@ export class MobileCompanionServer {
     };
   }
 
-  private async handleAgyRequest(
-    req: IncomingMessage,
+  private async handleMacFsRequest(
     res: ServerResponse,
     method: string,
     pathname: string,
     parsedUrl: URL,
   ): Promise<boolean> {
-    const { signal, cleanup } = this.createRequestAbortSignal(res);
-    try {
-      return await this.handleAgyRequestWithSignal(req, res, method, pathname, parsedUrl, signal);
-    } finally {
-      cleanup();
-    }
-  }
+    const isDirsRoute =
+      pathname === '/api/v1/fs/dirs' || pathname === '/api/v1/agy/fs/dirs';
+    const isFileRoute =
+      pathname === '/api/v1/fs/file' || pathname === '/api/v1/agy/fs/file';
 
-  private async handleAgyRequestWithSignal(
-    req: IncomingMessage,
-    res: ServerResponse,
-    method: string,
-    pathname: string,
-    parsedUrl: URL,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    if (pathname === '/api/v1/agy/status' && method === 'GET') {
-      if (!this.agyAcpBridge) {
+    if (isDirsRoute && method === 'GET') {
+      if (!this.macFsBrowser) {
         this.sendJson(res, 503, {
           ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const status = await this.agyAcpBridge.getStatus();
-      this.sendJson(res, 200, { ok: true, ...status });
-      return true;
-    }
-
-    if (pathname === '/api/v1/agy/fs/dirs' && method === 'GET') {
-      if (!this.agyAcpBridge) {
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
+          error: 'fs_unavailable',
+          message: 'Mac 文件浏览服务未启用',
         });
         return true;
       }
       const rawPath = parsedUrl.searchParams.get('path') ?? undefined;
-      const result = await this.agyAcpBridge.listDirectories(rawPath);
+      const result = await this.macFsBrowser.listDirectories(rawPath);
       if (!result.ok) {
         this.sendJson(res, result.status, {
           ok: false,
@@ -3508,12 +3208,12 @@ export class MobileCompanionServer {
       return true;
     }
 
-    if (pathname === '/api/v1/agy/fs/file' && method === 'GET') {
-      if (!this.agyAcpBridge) {
+    if (isFileRoute && method === 'GET') {
+      if (!this.macFsBrowser) {
         this.sendJson(res, 503, {
           ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
+          error: 'fs_unavailable',
+          message: 'Mac 文件浏览服务未启用',
         });
         return true;
       }
@@ -3528,7 +3228,7 @@ export class MobileCompanionServer {
         });
         return true;
       }
-      const result = await this.agyAcpBridge.readFilePreview(rawPath, {
+      const result = await this.macFsBrowser.readFilePreview(rawPath, {
         ...(rawStart !== null && rawStart >= 1 ? { startLine: rawStart } : {}),
         ...(rawEnd !== null && rawEnd >= 1 ? { endLine: rawEnd } : {}),
       });
@@ -3541,494 +3241,6 @@ export class MobileCompanionServer {
         return true;
       }
       this.sendJson(res, 200, { ok: true, ...result.file });
-      return true;
-    }
-
-    if (pathname === '/api/v1/agy/sessions' && method === 'GET') {
-      const sourceParam = (parsedUrl.searchParams.get('source') ?? 'all').trim().toLowerCase();
-      if (
-        sourceParam !== 'all' &&
-        sourceParam !== 'interactive' &&
-        sourceParam !== 'desktop'
-      ) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: 'source 参数仅支持 all、interactive 或 desktop',
-        });
-        return true;
-      }
-
-      const rawLimit = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('limit'));
-      const rawOffset = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('offset'));
-      if (rawLimit === 'invalid' || rawOffset === 'invalid') {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: '分页参数 limit / offset 无效',
-        });
-        return true;
-      }
-
-      const q = (parsedUrl.searchParams.get('q') ?? '').trim();
-      const workspace = (parsedUrl.searchParams.get('workspace') ?? '').trim();
-      const limit = rawLimit !== null ? Math.min(100, Math.max(1, rawLimit)) : 30;
-      const offset = rawOffset ?? 0;
-      const includeArchivedRaw = (parsedUrl.searchParams.get('includeArchived') ?? '')
-        .trim()
-        .toLowerCase();
-      const includeArchived = includeArchivedRaw === 'true' || includeArchivedRaw === '1';
-
-      const [interactive, desktopResult] = await Promise.all([
-        sourceParam !== 'desktop' && this.agyAcpBridge
-          ? this.agyAcpBridge.listInteractiveSessions({ signal })
-          : Promise.resolve([]),
-        sourceParam !== 'interactive' && this.agyDesktopHistory
-          ? this.agyDesktopHistory.listSessions({
-              q,
-              ...(workspace.length > 0 ? { workspace } : {}),
-              limit,
-              offset,
-              includeArchived,
-            })
-          : Promise.resolve({ sessions: [], total: 0 }),
-      ]);
-
-      this.sendJson(res, 200, {
-        ok: true,
-        interactive,
-        desktop: desktopResult.sessions,
-        desktopTotal: desktopResult.total,
-      });
-      return true;
-    }
-
-    if (pathname === '/api/v1/agy/sessions' && method === 'POST') {
-      if (!this.agyAcpBridge) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const body = await this.readJsonBodyOrRespond(req, res, false);
-      if (body === undefined) return true;
-      const parsed = AgyCreateSessionInputSchema.safeParse(body);
-      if (!parsed.success) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: `创建会话参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
-        });
-        return true;
-      }
-      const created = await this.agyAcpBridge.createSession(parsed.data, { signal });
-      if (!created.ok) {
-        this.sendJson(res, created.status, {
-          ok: false,
-          error: created.error,
-          message: created.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, { ok: true, ...created.session });
-      return true;
-    }
-
-    const sessionDetailMatch = /^\/api\/v1\/agy\/sessions\/([^/]+)$/.exec(pathname);
-    if (sessionDetailMatch && (method === 'GET' || method === 'DELETE')) {
-      if (!this.agyAcpBridge) {
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const sessionId = this.decodeRouteSegment(sessionDetailMatch[1] ?? '');
-      if (!sessionId) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_session_id',
-          message: '会话 ID 无效',
-        });
-        return true;
-      }
-      if (method === 'DELETE') {
-        req.resume();
-        const closed = await this.agyAcpBridge.closeSession(sessionId);
-        if (!closed.ok) {
-          this.sendJson(res, closed.status, {
-            ok: false,
-            error: closed.error,
-            message: closed.message,
-          });
-          return true;
-        }
-        this.sendJson(res, 200, { ok: true, sessionId: closed.sessionId });
-        return true;
-      }
-      const detail = await this.agyAcpBridge.getSessionDetail(sessionId, { signal });
-      if (!detail.ok) {
-        this.sendJson(res, detail.status, {
-          ok: false,
-          error: detail.error,
-          message: detail.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, { ok: true, ...detail.session });
-      return true;
-    }
-
-    const promptMatch = /^\/api\/v1\/agy\/sessions\/([^/]+)\/prompt$/.exec(pathname);
-    if (promptMatch && method === 'POST') {
-      if (!this.agyAcpBridge) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const sessionId = this.decodeRouteSegment(promptMatch[1] ?? '');
-      if (!sessionId) {
-        req.resume();
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_session_id',
-          message: '会话 ID 无效',
-        });
-        return true;
-      }
-      // Relax JSON body limit to 16 MB ONLY on this image-capable prompt route
-      const body = await this.readJsonBodyOrRespond(req, res, false, MAX_AGY_PROMPT_BODY_BYTES);
-      if (body === undefined) return true;
-      const parsed = AgyPromptInputSchema.safeParse(body);
-      if (!parsed.success) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: `发送消息参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
-        });
-        return true;
-      }
-      const result = await this.agyAcpBridge.sendPrompt(sessionId, parsed.data);
-      if (!result.ok) {
-        this.sendJson(res, result.status, {
-          ok: false,
-          error: result.error,
-          message: result.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, {
-        ok: true,
-        sessionId: result.sessionId,
-        turnId: result.turnId,
-        messageId: result.messageId,
-        status: result.status,
-      });
-      return true;
-    }
-
-    const cancelMatch = /^\/api\/v1\/agy\/sessions\/([^/]+)\/cancel$/.exec(pathname);
-    if (cancelMatch && method === 'POST') {
-      if (!this.agyAcpBridge) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const sessionId = this.decodeRouteSegment(cancelMatch[1] ?? '');
-      if (!sessionId) {
-        req.resume();
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_session_id',
-          message: '会话 ID 无效',
-        });
-        return true;
-      }
-      req.resume();
-      const result = await this.agyAcpBridge.cancelSession(sessionId);
-      if (!result.ok) {
-        this.sendJson(res, result.status, {
-          ok: false,
-          error: result.error,
-          message: result.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, {
-        ok: true,
-        sessionId: result.sessionId,
-        cancelled: result.cancelled,
-      });
-      return true;
-    }
-
-    const configMatch = /^\/api\/v1\/agy\/sessions\/([^/]+)\/config$/.exec(pathname);
-    if (configMatch && method === 'POST') {
-      if (!this.agyAcpBridge) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const sessionId = this.decodeRouteSegment(configMatch[1] ?? '');
-      if (!sessionId) {
-        req.resume();
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_session_id',
-          message: '会话 ID 无效',
-        });
-        return true;
-      }
-      const body = await this.readJsonBodyOrRespond(req, res, false);
-      if (body === undefined) return true;
-      const parsed = AgySessionConfigInputSchema.safeParse(body);
-      if (!parsed.success) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: `会话配置参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
-        });
-        return true;
-      }
-      const result = await this.agyAcpBridge.updateSessionConfig(sessionId, parsed.data, {
-        signal,
-      });
-      if (!result.ok) {
-        this.sendJson(res, result.status, {
-          ok: false,
-          error: result.error,
-          message: result.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, {
-        ok: true,
-        sessionId: result.sessionId,
-        modelId: result.modelId,
-        modeId: result.modeId,
-        alwaysAllowInSession: result.alwaysAllowInSession,
-      });
-      return true;
-    }
-
-    const permMatch = /^\/api\/v1\/agy\/sessions\/([^/]+)\/permissions\/([^/]+)$/.exec(pathname);
-    if (permMatch && method === 'POST') {
-      if (!this.agyAcpBridge) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控服务未启用',
-        });
-        return true;
-      }
-      const sessionId = this.decodeRouteSegment(permMatch[1] ?? '');
-      const permId = this.decodeRouteSegment(permMatch[2] ?? '');
-      if (!sessionId || !permId) {
-        req.resume();
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: '会话或审批 ID 无效',
-        });
-        return true;
-      }
-      const body = await this.readJsonBodyOrRespond(req, res, false);
-      if (body === undefined) return true;
-      const parsed = AgyPermissionRespondInputSchema.safeParse(body);
-      if (!parsed.success) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: `审批决策参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
-        });
-        return true;
-      }
-      const result = await this.agyAcpBridge.respondPermission(
-        sessionId,
-        permId,
-        parsed.data.decision,
-        { signal },
-      );
-      if (!result.ok) {
-        this.sendJson(res, result.status, {
-          ok: false,
-          error: result.error,
-          message: result.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, {
-        ok: true,
-        sessionId: result.sessionId,
-        permissionId: result.permissionId,
-        decision: result.decision,
-        modeId: result.modeId,
-        alwaysAllowInSession: result.alwaysAllowInSession,
-      });
-      return true;
-    }
-
-    const desktopMsgMatch = /^\/api\/v1\/agy\/desktop\/([^/]+)\/messages$/.exec(pathname);
-    if (desktopMsgMatch && method === 'GET') {
-      if (!this.agyDesktopHistory) {
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_history_unavailable',
-          message: '桌面会话历史服务未启用',
-        });
-        return true;
-      }
-      const conversationId = this.decodeRouteSegment(desktopMsgMatch[1] ?? '');
-      if (!conversationId) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_conversation_id',
-          message: '桌面会话 ID 无效',
-        });
-        return true;
-      }
-      const rawLimit = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('limit'));
-      const rawBeforeStep = this.parseNonNegativeIntQuery(parsedUrl.searchParams.get('beforeStep'));
-      if (rawLimit === 'invalid' || rawBeforeStep === 'invalid') {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: '分页参数 limit / beforeStep 无效',
-        });
-        return true;
-      }
-      const result = await this.agyDesktopHistory.getSessionMessages(conversationId, {
-        limit: rawLimit ?? 40,
-        ...(rawBeforeStep !== null ? { beforeStep: rawBeforeStep } : {}),
-      });
-      if (!result.ok) {
-        this.sendJson(res, result.status, {
-          ok: false,
-          error: result.error,
-          message: result.message,
-        });
-        return true;
-      }
-      this.sendJson(res, 200, { ok: true, ...result.page });
-      return true;
-    }
-
-    const desktopForkMatch = /^\/api\/v1\/agy\/desktop\/([^/]+)\/fork$/.exec(pathname);
-    if (desktopForkMatch && method === 'POST') {
-      if (!this.agyAcpBridge || !this.agyDesktopHistory) {
-        req.resume();
-        this.sendJson(res, 503, {
-          ok: false,
-          error: 'agy_unavailable',
-          message: 'AGY 远程操控或桌面历史服务未启用',
-        });
-        return true;
-      }
-      const conversationId = this.decodeRouteSegment(desktopForkMatch[1] ?? '');
-      if (!conversationId) {
-        req.resume();
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_conversation_id',
-          message: '桌面会话 ID 无效',
-        });
-        return true;
-      }
-      const body = await this.readJsonBodyOrRespond(req, res, true);
-      if (body === undefined) return true;
-      const parsed = AgyForkDesktopInputSchema.safeParse(body);
-      if (!parsed.success) {
-        this.sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_request',
-          message: `续聊参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
-        });
-        return true;
-      }
-
-      const forkCtx = await this.agyDesktopHistory.buildForkContext(conversationId);
-      if (!forkCtx.ok) {
-        this.sendJson(res, forkCtx.status, {
-          ok: false,
-          error: forkCtx.error,
-          message: forkCtx.message,
-        });
-        return true;
-      }
-
-      let created = await this.agyAcpBridge.createSession(
-        {
-          cwd: forkCtx.workspacePath ?? this.agyFallbackHomeDir,
-          modelId: parsed.data.modelId,
-          modeId: parsed.data.modeId,
-        },
-        { signal },
-      );
-      // If the historical workspace folder no longer exists on disk, fall back to home dir cleanly
-      if (
-        !signal.aborted &&
-        !created.ok &&
-        created.error === 'invalid_cwd' &&
-        forkCtx.workspacePath !== null
-      ) {
-        created = await this.agyAcpBridge.createSession(
-          {
-            cwd: this.agyFallbackHomeDir,
-            modelId: parsed.data.modelId,
-            modeId: parsed.data.modeId,
-          },
-          { signal },
-        );
-      }
-      if (signal.aborted) {
-        return true;
-      }
-      if (!created.ok) {
-        this.sendJson(res, created.status, {
-          ok: false,
-          error: created.error,
-          message: created.message,
-        });
-        return true;
-      }
-
-      const handoffPrompt = parsed.data.prompt
-        ? `${forkCtx.contextSummary}\n\n---\n用户的新指令：\n${parsed.data.prompt}`
-        : `${forkCtx.contextSummary}\n\n---\n请基于以上桌面会话上下文继续，简要确认当前上下文并等待我的下一步指令。`;
-
-      const promptRes = await this.agyAcpBridge.sendPrompt(created.session.sessionId, {
-        text: handoffPrompt,
-        images: [],
-      });
-
-      const refreshed = await this.agyAcpBridge.getSessionDetail(created.session.sessionId, {
-        signal,
-      });
-      const finalSession = refreshed.ok ? refreshed.session : created.session;
-
-      this.sendJson(res, 200, {
-        ok: true,
-        ...finalSession,
-        forkedFromConversationId: conversationId,
-        initialPromptSent: promptRes.ok,
-      });
       return true;
     }
 
@@ -4052,30 +3264,6 @@ export class MobileCompanionServer {
           this.readJsonBodyOrRespond(r, s, allowEmpty, maxBytes),
         readRawBodyWithLimit: (r, maxBytes, msg) => this.readRawBodyWithLimit(r, maxBytes, msg),
         isPayloadTooLargeError: (err) => err instanceof PayloadTooLargeError,
-      },
-      req,
-      res,
-      method,
-      pathname,
-      parsedUrl,
-    );
-  }
-
-  private handleMaintenanceRequest(
-    req: IncomingMessage,
-    res: ServerResponse,
-    method: string,
-    pathname: string,
-    parsedUrl: URL,
-  ): Promise<boolean> {
-    return handleMobileCompanionMaintenanceRequest(
-      {
-        getService: () => this.maintenanceService ?? null,
-        sendJson: (r, statusCode, body) => this.sendJson(r, statusCode, body),
-        decodeRouteSegment: (raw) => this.decodeRouteSegment(raw),
-        readJsonBodyOrRespond: (r, s, allowEmpty, maxBytes) =>
-          this.readJsonBodyOrRespond(r, s, allowEmpty, maxBytes),
-        now: this.now,
       },
       req,
       res,
@@ -4408,9 +3596,6 @@ export class MobileCompanionServer {
       return;
     }
     this.sseClients.delete(clientId);
-    if (!this.hasBridgeSseClient()) {
-      this.clearAllPendingAgyDeltas();
-    }
     this.syncSseHeartbeatTimer();
     this.syncClipboardPollTimer();
     this.emitCompanionStatusChanged();

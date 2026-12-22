@@ -452,7 +452,7 @@ export function MobileCompanionSettingsSection({
             <GlassCard variant="recessed" padding="sm">
               <p className="text-xs leading-relaxed text-sf-muted">
                 默认关闭。开启后仅在本机 Tailnet（<code className="font-mono text-sf-text">100.64.0.0/10</code>）内网监听{' '}
-                <code className="font-mono text-sf-text">:{mobilePort}</code>，为手机端 Spacefold 提供随手传文件、跨端剪贴板同步、Mac 窗口速切、系统防休眠及 Slack/AGY 协作，严禁监听公网或普通局域网。
+                <code className="font-mono text-sf-text">:{mobilePort}</code>，为手机端 Spacefold 提供随手传文件、跨端剪贴板同步、Mac 窗口速切、系统防休眠及 Slack / Agent IM 协作，严禁监听公网或普通局域网。
               </p>
             </GlassCard>
           ) : null}
