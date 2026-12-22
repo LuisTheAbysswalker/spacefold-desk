@@ -2212,4 +2212,119 @@ describe('LocalImView', () => {
     expect(screen.getByText('现代着色器渲染原理拆解')).toBeInTheDocument();
     expect(screen.getByText('百万播放')).toBeInTheDocument();
   });
+
+  it('renders coverless ranked hot-search intel items with compact rank emblems and suppresses redundant rank boilerplate', async () => {
+    const harness = createImTestHarness();
+    const onNotify = vi.fn();
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true as const,
+      latestPts: 20,
+      chats: [
+        ...SAMPLE_CHATS,
+        {
+          ...SAMPLE_CHATS[2]!,
+          id: 'channel:intel',
+          title: '情报雷达',
+          subtitle: 'B站热门与实时热搜',
+          avatarGlyph: 'radar',
+        },
+      ],
+    });
+    vi.mocked(harness.imApi.getChannelFeed).mockImplementation(async (input) => {
+      if (input.channelId === 'channel:intel') {
+        return {
+          ok: true as const,
+          feed: {
+            kind: 'intel' as const,
+            channelId: 'channel:intel' as const,
+            available: true,
+            topics: [
+              {
+                id: 'bili-hot',
+                name: 'B站每日热门精选',
+                description: '热门视频与实时热搜',
+                enabled: true,
+                refreshCron: '50 11 * * *',
+                refreshCronDescription: '每天 11:50',
+                summaryMode: 'llm' as const,
+                fetchCount: 2,
+                cacheHits: 1,
+                latestDigest: null,
+              },
+            ],
+            items: [
+              {
+                itemHash: 'hot-1',
+                topicId: 'bili-hot',
+                sourceId: 'bili-hotsearch',
+                sourceLabel: 'B站实时热搜',
+                sourceType: 'bilibili',
+                title: '来看年度挚爱想对你说的话',
+                url: 'https://search.bilibili.com/all?keyword=test1',
+                summary: 'B站热搜第 1 名',
+                category: '热搜',
+                metrics: { rank: 1, heat: '367.5万' },
+                fetchedAt: '2026-12-22T02:00:00.000Z',
+              },
+              {
+                itemHash: 'hot-5',
+                topicId: 'bili-hot',
+                sourceId: 'bili-hotsearch',
+                sourceLabel: 'B站实时热搜',
+                sourceType: 'bilibili',
+                title: 'AI 编程新突破',
+                url: 'https://search.bilibili.com/all?keyword=test5',
+                summary: 'B站热搜第 5 名（搜索词：AI编程）',
+                category: '热搜',
+                metrics: { rank: 5, heat: '98.2万' },
+                fetchedAt: '2026-12-22T02:00:00.000Z',
+              },
+            ],
+            stats: null,
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        feed: {
+          kind: 'alerts' as const,
+          channelId: 'channel:alerts' as const,
+          available: true,
+          unackedCount: 0,
+          alerts: [],
+          rules: [],
+        },
+      };
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={onNotify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('情报雷达')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('情报雷达'));
+
+    await waitFor(() => {
+      expect(screen.getByText('来看年度挚爱想对你说的话')).toBeInTheDocument();
+    });
+
+    // Left rank emblems rendered cleanly
+    expect(screen.getByLabelText('热搜第 1 名')).toBeInTheDocument();
+    expect(screen.getByLabelText('热搜第 5 名')).toBeInTheDocument();
+    // Redundant "B站热搜第 1 名" boilerplate suppressed, while extra search-keyword detail is kept
+    expect(screen.queryByText('B站热搜第 1 名')).toBeNull();
+    expect(screen.getByText('B站热搜第 5 名（搜索词：AI编程）')).toBeInTheDocument();
+    // Duplicate "#1" / "#5" footer chips omitted, heat remains visible
+    expect(screen.queryByText('#1')).toBeNull();
+    expect(screen.queryByText('#5')).toBeNull();
+    expect(screen.getByText('热度 367.5万')).toBeInTheDocument();
+    expect(screen.getByText('热度 98.2万')).toBeInTheDocument();
+  });
 });

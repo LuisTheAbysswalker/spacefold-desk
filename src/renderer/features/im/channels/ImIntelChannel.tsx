@@ -51,12 +51,46 @@ function getSourceDotClass(sourceType: string): string {
   }
 }
 
+function parsePositiveRank(raw: string | number | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string'
+        ? Number(raw.trim().replace(/^#/, ''))
+        : Number.NaN;
+  if (!Number.isInteger(num) || num <= 0 || num > 999) {
+    return null;
+  }
+  return num;
+}
+
+function getRankBadgeToneClass(rank: number): string {
+  if (rank === 1) {
+    return 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)] text-sf-crimson';
+  }
+  if (rank <= 3) {
+    return 'border-sf-amber/35 bg-[var(--sf-amber-soft)] text-sf-amber';
+  }
+  return 'border-[var(--sf-border)] bg-[var(--sf-im-inset)] text-sf-text';
+}
+
+function isRedundantRankSummary(summary: string | undefined, rank: number | null): boolean {
+  if (!summary || rank === null) return false;
+  const trimmed = summary.trim();
+  if (!trimmed) return true;
+  return new RegExp(`^(?:B站)?热搜第\\s*${rank}\\s*名$`, 'i').test(trimmed);
+}
+
 interface IntelMetricChip {
   readonly key: string;
   readonly label: string;
 }
 
-function buildIntelMetricChips(item: LocalImIntelRawItem): IntelMetricChip[] {
+function buildIntelMetricChips(
+  item: LocalImIntelRawItem,
+  options?: { readonly omitRank?: boolean },
+): IntelMetricChip[] {
   const m = item.metrics;
   if (!m) return [];
   const chips: IntelMetricChip[] = [];
@@ -70,8 +104,10 @@ function buildIntelMetricChips(item: LocalImIntelRawItem): IntelMetricChip[] {
   const danmaku = formatCompactCount(m.danmaku);
   if (danmaku) chips.push({ key: 'danmaku', label: `弹 ${danmaku}` });
 
-  const rank = formatCompactCount(m.rank);
-  if (rank) chips.push({ key: 'rank', label: `#${rank}` });
+  if (!options?.omitRank) {
+    const rank = formatCompactCount(m.rank);
+    if (rank) chips.push({ key: 'rank', label: `#${rank}` });
+  }
 
   const heat = formatCompactCount(m.heat);
   if (heat) chips.push({ key: 'heat', label: `热度 ${heat}` });
@@ -126,7 +162,10 @@ const IntelItemCard = memo(function IntelItemCard({
     typeof item.metrics?.badge === 'string' && item.metrics.badge.trim().length > 0
       ? item.metrics.badge.trim()
       : null;
-  const metricChips = buildIntelMetricChips(item);
+  const rankNum = parsePositiveRank(item.metrics?.rank);
+  const isRankedCompact = !coverSrc && rankNum !== null;
+  const metricChips = buildIntelMetricChips(item, { omitRank: isRankedCompact });
+  const showSummary = Boolean(item.summary) && !(isRankedCompact && isRedundantRankSummary(item.summary, rankNum));
   const authorLabel = formatAuthorLabel(item);
   const isVideo = item.sourceType === 'bilibili';
 
@@ -141,8 +180,18 @@ const IntelItemCard = memo(function IntelItemCard({
   }, [item, onAskAssistant]);
 
   return (
-    <article className="group/card rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] p-3.5 transition-colors hover:border-[var(--sf-border-strong)]">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-stretch">
+    <article
+      className={`group/card rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)] transition-colors hover:border-[var(--sf-border-strong)] ${
+        isRankedCompact ? 'px-3.5 py-2.5' : 'p-3.5'
+      }`}
+    >
+      <div
+        className={
+          isRankedCompact
+            ? 'flex items-center gap-3'
+            : 'flex flex-col gap-3 sm:flex-row sm:items-stretch'
+        }
+      >
         {coverSrc ? (
           <button
             type="button"
@@ -182,10 +231,24 @@ const IntelItemCard = memo(function IntelItemCard({
               </span>
             ) : null}
           </button>
+        ) : isRankedCompact && rankNum !== null ? (
+          <div
+            aria-label={`热搜第 ${rankNum} 名`}
+            className={`flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-lg border sf-tabular select-none ${getRankBadgeToneClass(
+              rankNum,
+            )}`}
+          >
+            <span className="text-[8.5px] font-semibold uppercase tracking-wider opacity-80">
+              {rankNum <= 3 ? 'TOP' : 'RANK'}
+            </span>
+            <span className="text-[16px] font-bold leading-none mt-0.5">
+              {rankNum}
+            </span>
+          </div>
         ) : null}
 
-        <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
-          <div className="space-y-1.5">
+        <div className={`min-w-0 flex-1 flex flex-col justify-between ${isRankedCompact ? 'gap-1' : 'gap-2'}`}>
+          <div className={isRankedCompact ? 'space-y-1' : 'space-y-1.5'}>
             {/* Top meta row */}
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="inline-flex items-center gap-1.5 rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 text-[10px] font-medium text-sf-text">
@@ -217,7 +280,7 @@ const IntelItemCard = memo(function IntelItemCard({
                 onClick={handleOpen}
                 className="inline-flex max-w-full items-start gap-1 text-left text-[13.5px] font-semibold leading-snug text-sf-text hover:underline underline-offset-2"
               >
-                <span className="line-clamp-2">{item.title}</span>
+                <span className={isRankedCompact ? 'line-clamp-1' : 'line-clamp-2'}>{item.title}</span>
                 <CosmicIcon
                   glyph="externalLink"
                   size={11}
@@ -225,16 +288,20 @@ const IntelItemCard = memo(function IntelItemCard({
                 />
               </button>
             ) : (
-              <h4 className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-sf-text">
+              <h4
+                className={`${
+                  isRankedCompact ? 'line-clamp-1' : 'line-clamp-2'
+                } text-[13.5px] font-semibold leading-snug text-sf-text`}
+              >
                 {item.title}
               </h4>
             )}
 
             {/* Summary */}
-            {item.summary ? (
+            {showSummary ? (
               <p
                 className={`${
-                  coverSrc ? 'line-clamp-2' : 'line-clamp-3'
+                  isRankedCompact ? 'line-clamp-1' : coverSrc ? 'line-clamp-2' : 'line-clamp-3'
                 } text-xs leading-relaxed text-sf-muted`}
               >
                 {item.summary}
@@ -251,7 +318,14 @@ const IntelItemCard = memo(function IntelItemCard({
                 </span>
               ) : null}
               {metricChips.map((chip) => (
-                <span key={chip.key} className="whitespace-nowrap">
+                <span
+                  key={chip.key}
+                  className={`whitespace-nowrap ${
+                    isRankedCompact && chip.key === 'heat'
+                      ? 'font-medium text-sf-amber'
+                      : ''
+                  }`}
+                >
                   {chip.label}
                 </span>
               ))}
