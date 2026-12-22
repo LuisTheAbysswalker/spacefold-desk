@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import type {
   LocalImChannelFeed,
   LocalImIntelRawItem,
@@ -75,11 +75,14 @@ function getRankBadgeToneClass(rank: number): string {
   return 'border-[var(--sf-border)] bg-[var(--sf-im-inset)] text-sf-text';
 }
 
+const REDUNDANT_RANK_SUMMARY_RE = /^(?:B站)?热搜第\s*(\d+)\s*名$/i;
+
 function isRedundantRankSummary(summary: string | undefined, rank: number | null): boolean {
   if (!summary || rank === null) return false;
   const trimmed = summary.trim();
   if (!trimmed) return true;
-  return new RegExp(`^(?:B站)?热搜第\\s*${rank}\\s*名$`, 'i').test(trimmed);
+  const match = REDUNDANT_RANK_SUMMARY_RE.exec(trimmed);
+  return match !== null && match[1] === String(rank);
 }
 
 interface IntelMetricChip {
@@ -590,6 +593,7 @@ export const ImIntelChannel = memo(function ImIntelChannel({
       ? [activeTopic]
       : []
     : data.topics.filter((t) => Boolean(t.latestDigest));
+  const groupedFeedEntries = useMemo(() => groupIntelFeedEntries(data.items), [data.items]);
 
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -825,7 +829,7 @@ export const ImIntelChannel = memo(function ImIntelChannel({
                 />
               ) : (
                 <div className="space-y-2.5">
-                  {groupIntelFeedEntries(data.items).map((entry) =>
+                  {groupedFeedEntries.map((entry) =>
                     entry.kind === 'ranked_group' ? (
                       <IntelRankedBoardCard
                         key={entry.key}

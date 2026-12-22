@@ -3902,4 +3902,200 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     await proxyPromise;
     expect(resFinishedOrClosed).toBe(true);
   });
+
+  it('coalesces rapid agy_message_delta SSE bursts and strictly flushes before non-delta events and dispose', async () => {
+    const dir = await makeTempDir();
+    const { server } = createHarness(dir, {
+      clipboardPollIntervalMs: 0,
+      agyDeltaCoalesceMs: 60,
+    });
+    const status = await server.setEnabled(true);
+    const pair = await server.createPairingSession();
+    if (!pair.ok) throw new Error('expected pairing ok');
+    const pairRes = await sendHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/api/v1/pair',
+      body: { code: pair.pairing.code, deviceName: 'Coalesce Phone' },
+    });
+    const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
+
+    const sse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+    sseConns.push(sse);
+    await sse.waitForText(': connected');
+
+    const parseSseFrames = (raw: string): Array<{ event: string; data: Record<string, unknown> }> =>
+      raw
+        .split('\n\n')
+        .map((block) => block.trim())
+        .filter((block) => block.startsWith('event:'))
+        .map((block) => {
+          const lines = block.split('\n');
+          const eventName = lines[0]!.replace(/^event:\s*/, '');
+          const dataLine = lines.find((l) => l.startsWith('data:')) ?? 'data: {}';
+          return {
+            event: eventName,
+            data: JSON.parse(dataLine.replace(/^data:\s*/, '')) as Record<string, unknown>,
+          };
+        });
+
+    // 1. Burst of 8 rapid text deltas within <5ms coalesces into a single SSE frame
+    const now = Date.now();
+    const parts = ['Hel', 'lo', ', ', 'Sp', 'ace', 'fo', 'ld', '!'];
+    for (let i = 0; i < parts.length; i += 1) {
+      server.broadcastAgyEvent({
+        type: 'agy_message_delta',
+        sessionId: 'sess-c1',
+        messageId: 'msg-1',
+        role: 'assistant',
+        channel: 'text',
+        delta: parts[i]!,
+        updatedAt: now + i,
+      });
+    }
+    await sse.waitForText('Hello, Spacefold!');
+    const framesAfterBurst1 = parseSseFrames(sse.chunks.join(''));
+    expect(framesAfterBurst1).toHaveLength(1);
+    expect(framesAfterBurst1[0]).toMatchObject({
+      event: 'agy_message_delta',
+      data: {
+        sessionId: 'sess-c1',
+        messageId: 'msg-1',
+        channel: 'text',
+        delta: 'Hello, Spacefold!',
+      },
+    });
+
+    // 2. Thinking deltas -> text deltas -> agy_turn_finished sent synchronously MUST preserve exact order
+    const offsetBeforeOrdered = sse.chunks.join('').length;
+    server.broadcastAgyEvent({
+      type: 'agy_message_delta',
+      sessionId: 'sess-c1',
+      messageId: 'msg-2',
+      role: 'assistant',
+      channel: 'thinking',
+      delta: 'Step 1. ',
+      updatedAt: now + 100,
+    });
+    server.broadcastAgyEvent({
+      type: 'agy_message_delta',
+      sessionId: 'sess-c1',
+      messageId: 'msg-2',
+      role: 'assistant',
+      channel: 'thinking',
+      delta: 'Step 2.',
+      updatedAt: now + 101,
+    });
+    server.broadcastAgyEvent({
+      type: 'agy_message_delta',
+      sessionId: 'sess-c1',
+      messageId: 'msg-2',
+      role: 'assistant',
+      channel: 'text',
+      delta: 'Final ',
+      updatedAt: now + 102,
+    });
+    server.broadcastAgyEvent({
+      type: 'agy_message_delta',
+      sessionId: 'sess-c1',
+      messageId: 'msg-2',
+      role: 'assistant',
+      channel: 'text',
+      delta: 'answer.',
+      updatedAt: now + 103,
+    });
+    server.broadcastAgyEvent({
+      type: 'agy_turn_finished',
+      sessionId: 'sess-c1',
+      sessionTitle: 'Coalesce test',
+      messageId: 'msg-2',
+      stopReason: 'end_turn',
+      error: null,
+      previewText: 'Final answer.',
+      usage: null,
+      activeCount: 0,
+      waitingPermissionCount: 0,
+      finishedAt: now + 104,
+    });
+
+    await sse.waitForText('event: agy_turn_finished');
+    const orderedFrames = parseSseFrames(sse.chunks.join('').slice(offsetBeforeOrdered));
+    expect(orderedFrames.map((f) => `${f.event}:${String(f.data.channel ?? '')}`)).toEqual([
+      'agy_message_delta:thinking',
+      'agy_message_delta:text',
+      'agy_turn_finished:',
+    ]);
+    expect(orderedFrames[0]?.data.delta).toBe('Step 1. Step 2.');
+    expect(orderedFrames[1]?.data.delta).toBe('Final answer.');
+
+    // 3. Buffered delta flushes cleanly on dispose() with zero lost characters
+    const offsetBeforeDispose = sse.chunks.join('').length;
+    server.broadcastAgyEvent({
+      type: 'agy_message_delta',
+      sessionId: 'sess-c1',
+      messageId: 'msg-3',
+      role: 'assistant',
+      channel: 'text',
+      delta: 'flushed-on-dispose',
+      updatedAt: now + 200,
+    });
+    await server.dispose();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sse.chunks.join('').slice(offsetBeforeDispose)).toContain('flushed-on-dispose');
+  });
+
+  it('backs off idle clipboard polling after 15 unchanged ticks and immediately resets on change', async () => {
+    const dir = await makeTempDir();
+    let clipText = 'steady-text';
+    let tokenProbes = 0;
+
+    const clipboardAdapter: BridgeClipboardAdapter = {
+      getChangeToken: () => {
+        tokenProbes += 1;
+        return `tok:${clipText}`;
+      },
+      readText: () => clipText,
+      writeText: (text: string) => {
+        clipText = text;
+      },
+      readImage: () => null,
+      writeImage: () => ({ ok: false, message: 'unsupported' }),
+    };
+
+    const { server } = createHarness(dir, {
+      clipboardAdapter,
+      clipboardPollIntervalMs: 12,
+    });
+    const status = await server.setEnabled(true);
+    const pair = await server.createPairingSession();
+    if (!pair.ok) throw new Error('expected pairing ok');
+    const pairRes = await sendHttpRequest({
+      port: status.port,
+      method: 'POST',
+      path: '/api/v1/pair',
+      body: { code: pair.pairing.code, deviceName: 'Backoff Phone' },
+    });
+    const { deviceToken: token } = PairSuccessBodySchema.parse(pairRes.body);
+
+    const sse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+    sseConns.push(sse);
+    await sse.waitForText(': connected');
+
+    // Let 15+ unchanged ticks elapse (~240ms at 12ms/tick) so backoff (3x = 36ms) kicks in
+    await new Promise((r) => setTimeout(r, 260));
+    const probesBeforeIdleWindow = tokenProbes;
+    await new Promise((r) => setTimeout(r, 140));
+    const idleWindowProbes = tokenProbes - probesBeforeIdleWindow;
+    // At backed-off 36ms interval, 140ms allows ~3-4 probes (well below ~11 probes at 12ms)
+    expect(idleWindowProbes).toBeGreaterThanOrEqual(2);
+    expect(idleWindowProbes).toBeLessThanOrEqual(6);
+
+    // Changing clipboard immediately wakes fast polling and broadcasts change
+    clipText = 'woke-up-clipboard';
+    await sse.waitForText('woke-up-clipboard');
+    const probesAfterWake = tokenProbes;
+    await new Promise((r) => setTimeout(r, 120));
+    const fastWindowProbes = tokenProbes - probesAfterWake;
+    expect(fastWindowProbes).toBeGreaterThan(idleWindowProbes);
+  });
 });

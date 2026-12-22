@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   ALL_SYNC_DAYS_OF_WEEK,
@@ -16,15 +16,16 @@ import {
   MaintenancePatchItemBodySchema,
   MaintenancePatchItemInputSchema,
   MaintenancePrioritySchema,
-  MaintenanceResolutionHintSchema,
   MaintenanceSourceKindSchema,
   MaintenanceStandupFormatSchema,
-  MaintenanceSyncActivityEventSchema,
+  MaintenanceSyncActivityKindSchema,
   MaintenanceSyncModeSchema,
   MaintenanceSyncRunStatusSchema,
+  MaintenanceSyncStageSchema,
   MaintenanceSyncStatusSchema,
   MaintenanceTrackerTypeSchema,
   MaintenanceUpdateProjectInputSchema,
+  type MaintenanceAiRunner,
   type MaintenanceBoardSnapshot,
   type MaintenanceCarryoverInput,
   type MaintenanceCategory,
@@ -49,9 +50,11 @@ import {
   type MaintenanceStandupFormat,
   type MaintenanceStandupInput,
   type MaintenanceSyncActivityEvent,
+  type MaintenanceSyncActivityKind,
   type MaintenanceSyncMode,
   type MaintenanceSyncRun,
   type MaintenanceSyncRunStatus,
+  type MaintenanceSyncStage,
   type MaintenanceSyncStatus,
   type MaintenanceTrackerType,
   type MaintenanceUpdateProjectInput,
@@ -95,109 +98,76 @@ function slugifyName(name: string): string {
   return base.length > 0 && /^[a-z0-9]/.test(base) ? base : `proj-${randomUUID().slice(0, 8)}`;
 }
 
-function parseStringArrayJson(raw: string | null | undefined): string[] {
-  if (!raw) return [];
+function parseStringArrayJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') return [];
   try {
     const parsed: unknown = JSON.parse(raw);
-    const checked = z.array(z.string()).safeParse(parsed);
-    return checked.success ? checked.data : [];
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry === 'string') {
+        out.push(entry);
+      }
+    }
+    return out;
   } catch {
     return [];
   }
 }
 
-const ProjectRowSchema = z.object({
-  id: z.string(),
-  slug: z.string(),
-  name: z.string(),
-  repo_path: z.string(),
-  default_branch: z.string(),
-  tracker_type: MaintenanceTrackerTypeSchema,
-  tracker_team_key: z.string().nullable(),
-  ai_runner: MaintenanceAiRunnerSchema,
-  ai_model: z.string().nullable(),
-  review_focus: z.string().nullable(),
-  sync_enabled: z.number(),
-  sync_cron_time: z.string(),
-  sync_cron_times_json: z.string().nullable().optional(),
-  sync_weekdays_only: z.number(),
-  sync_days_of_week_json: z.string().nullable().optional(),
-  last_synced_at: z.string().nullable(),
-  last_synced_commit: z.string().nullable(),
-  last_sync_status: MaintenanceSyncStatusSchema,
-  last_sync_error: z.string().nullable(),
-  created_at: z.string(),
-  updated_at: z.string(),
-});
+const TRACKER_TYPE_SET: ReadonlySet<string> = new Set(MaintenanceTrackerTypeSchema.options);
+const AI_RUNNER_SET: ReadonlySet<string> = new Set(MaintenanceAiRunnerSchema.options);
+const SYNC_STATUS_SET: ReadonlySet<string> = new Set(MaintenanceSyncStatusSchema.options);
+const CATEGORY_SET: ReadonlySet<string> = new Set(MaintenanceCategorySchema.options);
+const PRIORITY_SET: ReadonlySet<string> = new Set(MaintenancePrioritySchema.options);
+const EFFORT_SET: ReadonlySet<string> = new Set(MaintenanceEffortSchema.options);
+const ITEM_STATUS_SET: ReadonlySet<string> = new Set(MaintenanceItemStatusSchema.options);
+const SOURCE_KIND_SET: ReadonlySet<string> = new Set(MaintenanceSourceKindSchema.options);
+const SYNC_MODE_SET: ReadonlySet<string> = new Set(MaintenanceSyncModeSchema.options);
+const SYNC_RUN_STATUS_SET: ReadonlySet<string> = new Set(MaintenanceSyncRunStatusSchema.options);
+const DEEP_AUDIT_LENS_SET: ReadonlySet<string> = new Set(MaintenanceDeepAuditLensSchema.options);
+const SYNC_STAGE_SET: ReadonlySet<string> = new Set(MaintenanceSyncStageSchema.options);
+const SYNC_ACTIVITY_KIND_SET: ReadonlySet<string> = new Set(MaintenanceSyncActivityKindSchema.options);
+const SYNC_ACTIVITY_STATE_SET: ReadonlySet<string> = new Set(['active', 'done', 'error']);
 
-const ProjectSummaryRowSchema = ProjectRowSchema.extend({
-  backlog_count: z.number().int().nonnegative(),
-  today_count: z.number().int().nonnegative(),
-  today_done_count: z.number().int().nonnegative(),
-  suspected_fixed_count: z.number().int().nonnegative(),
-  p0_open_count: z.number().int().nonnegative(),
-});
+type RawSqlRow = Record<string, unknown>;
 
-const ItemRowSchema = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  fingerprint: z.string(),
-  title: z.string(),
-  summary: z.string(),
-  standup_line: z.string(),
-  category: MaintenanceCategorySchema,
-  priority: MaintenancePrioritySchema,
-  effort: MaintenanceEffortSchema,
-  status: MaintenanceItemStatusSchema,
-  resolution_hint: MaintenanceResolutionHintSchema,
-  resolution_commit: z.string().nullable(),
-  resolution_note: z.string().nullable(),
-  dismissed_resolution_commit: z.string().nullable().optional(),
-  dismissed_at_head: z.string().nullable().optional(),
-  today_date: z.string().nullable(),
-  today_order: z.number().int(),
-  files_json: z.string(),
-  tags_json: z.string(),
-  external_issue_key: z.string().nullable(),
-  external_issue_url: z.string().nullable(),
-  conflict_note: z.string().nullable(),
-  pr_url: z.string().nullable(),
-  source_kind: MaintenanceSourceKindSchema,
-  notes: z.string().nullable(),
-  created_at: z.string(),
-  updated_at: z.string(),
-  completed_at: z.string().nullable(),
-});
+function asSqlRow(raw: unknown): RawSqlRow | null {
+  return raw !== null && typeof raw === 'object' ? (raw as RawSqlRow) : null;
+}
 
-const SyncRunRowSchema = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  mode: MaintenanceSyncModeSchema,
-  status: MaintenanceSyncRunStatusSchema,
-  from_commit: z.string().nullable(),
-  to_commit: z.string().nullable(),
-  commits_scanned: z.number().int().nonnegative(),
-  items_added: z.number().int().nonnegative(),
-  items_suspected_fixed: z.number().int().nonnegative(),
-  conflicts_found: z.number().int().nonnegative(),
-  warnings_json: z.string(),
-  error_message: z.string().nullable(),
-  started_at: z.string(),
-  finished_at: z.string().nullable(),
-  audit_lens: z.string().nullable().optional(),
-  focus_override: z.string().nullable().optional(),
-  parent_run_id: z.string().nullable().optional(),
-  round_number: z.number().int().nullable().optional(),
-  ai_runner: z.string().nullable().optional(),
-  ai_model: z.string().nullable().optional(),
-  agent_session_id: z.string().nullable().optional(),
-  added_item_ids_json: z.string().nullable().optional(),
-  activity_log_json: z.string().nullable().optional(),
-});
+function asNullableString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
 
-const MaxOrderRowSchema = z.object({
-  max_order: z.number().nullable(),
-});
+function asStringOrDefault(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asIntOrDefault(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
+function asNonNegIntOrDefault(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : fallback;
+}
+
+function asEnumOrDefault<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  fallback: T,
+): T {
+  return typeof value === 'string' && allowed.has(value) ? (value as T) : fallback;
+}
+
+function asNullableEnum<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+): T | null {
+  return typeof value === 'string' && allowed.has(value) ? (value as T) : null;
+}
 
 const RawImportItemFieldsSchema = z.object({
   title: z.string().max(240).optional(),
@@ -460,107 +430,185 @@ function resolveSyncDaysInput(
   return fallback.length > 0 ? [...fallback] : [...DEFAULT_SYNC_DAYS_OF_WEEK];
 }
 
-function rowToProject(row: z.infer<typeof ProjectRowSchema>): MaintenanceProject {
-  const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
-  const syncDaysOfWeek = parseSyncDaysOfWeek(row.sync_days_of_week_json, row.sync_weekdays_only !== 0);
+function mapRawProjectRow(raw: unknown): MaintenanceProject | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.id !== 'string' ||
+    typeof row.slug !== 'string' ||
+    typeof row.name !== 'string' ||
+    typeof row.repo_path !== 'string'
+  ) {
+    warnInvalidDbRow('project', 'missing required primary columns');
+    return null;
+  }
+  const syncCronTimes = parseSyncCronTimes(
+    asNullableString(row.sync_cron_times_json),
+    asStringOrDefault(row.sync_cron_time, '08:30'),
+  );
+  const syncDaysOfWeek = parseSyncDaysOfWeek(
+    asNullableString(row.sync_days_of_week_json),
+    asIntOrDefault(row.sync_weekdays_only, 1) !== 0,
+  );
   return {
     id: row.id,
     slug: row.slug,
     name: row.name,
     repoPath: row.repo_path,
-    defaultBranch: row.default_branch,
-    trackerType: row.tracker_type,
-    trackerTeamKey: row.tracker_team_key,
-    aiRunner: row.ai_runner,
-    aiModel: row.ai_model,
-    reviewFocus: row.review_focus,
-    syncEnabled: row.sync_enabled !== 0,
+    defaultBranch: asStringOrDefault(row.default_branch, 'main'),
+    trackerType: asEnumOrDefault<MaintenanceTrackerType>(row.tracker_type, TRACKER_TYPE_SET, 'none'),
+    trackerTeamKey: asNullableString(row.tracker_team_key),
+    aiRunner: asEnumOrDefault<MaintenanceAiRunner>(row.ai_runner, AI_RUNNER_SET, 'none'),
+    aiModel: asNullableString(row.ai_model),
+    reviewFocus: asNullableString(row.review_focus),
+    syncEnabled: asIntOrDefault(row.sync_enabled, 1) !== 0,
     syncCronTime: syncCronTimes[0] ?? '08:30',
     syncCronTimes,
     syncWeekdaysOnly: isExactMonToFri(syncDaysOfWeek),
     syncDaysOfWeek,
-    lastSyncedAt: row.last_synced_at,
-    lastSyncedCommit: row.last_synced_commit,
-    lastSyncStatus: row.last_sync_status,
-    lastSyncError: row.last_sync_error,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    lastSyncedAt: asNullableString(row.last_synced_at),
+    lastSyncedCommit: asNullableString(row.last_synced_commit),
+    lastSyncStatus: asEnumOrDefault<MaintenanceSyncStatus>(row.last_sync_status, SYNC_STATUS_SET, 'idle'),
+    lastSyncError: asNullableString(row.last_sync_error),
+    createdAt: asStringOrDefault(row.created_at, ''),
+    updatedAt: asStringOrDefault(row.updated_at, ''),
   };
 }
 
-function rowToProjectSummary(row: z.infer<typeof ProjectSummaryRowSchema>): ProjectSummary {
-  const syncCronTimes = parseSyncCronTimes(row.sync_cron_times_json, row.sync_cron_time);
-  const syncDaysOfWeek = parseSyncDaysOfWeek(row.sync_days_of_week_json, row.sync_weekdays_only !== 0);
+function mapRawProjectSummaryRow(raw: unknown): ProjectSummary | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.id !== 'string' ||
+    typeof row.slug !== 'string' ||
+    typeof row.name !== 'string' ||
+    typeof row.repo_path !== 'string'
+  ) {
+    warnInvalidDbRow('project_summary', 'missing required primary columns');
+    return null;
+  }
+  const syncCronTimes = parseSyncCronTimes(
+    asNullableString(row.sync_cron_times_json),
+    asStringOrDefault(row.sync_cron_time, '08:30'),
+  );
+  const syncDaysOfWeek = parseSyncDaysOfWeek(
+    asNullableString(row.sync_days_of_week_json),
+    asIntOrDefault(row.sync_weekdays_only, 1) !== 0,
+  );
   return {
     id: row.id,
     slug: row.slug,
     name: row.name,
     repoPath: row.repo_path,
-    defaultBranch: row.default_branch,
-    trackerType: row.tracker_type,
-    trackerTeamKey: row.tracker_team_key,
-    aiRunner: row.ai_runner,
-    aiModel: row.ai_model,
-    reviewFocus: row.review_focus,
-    syncEnabled: row.sync_enabled !== 0,
+    defaultBranch: asStringOrDefault(row.default_branch, 'main'),
+    trackerType: asEnumOrDefault<MaintenanceTrackerType>(row.tracker_type, TRACKER_TYPE_SET, 'none'),
+    trackerTeamKey: asNullableString(row.tracker_team_key),
+    aiRunner: asEnumOrDefault<MaintenanceAiRunner>(row.ai_runner, AI_RUNNER_SET, 'none'),
+    aiModel: asNullableString(row.ai_model),
+    reviewFocus: asNullableString(row.review_focus),
+    syncEnabled: asIntOrDefault(row.sync_enabled, 1) !== 0,
     syncCronTime: syncCronTimes[0] ?? '08:30',
     syncCronTimes,
     syncWeekdaysOnly: isExactMonToFri(syncDaysOfWeek),
     syncDaysOfWeek,
-    lastSyncedAt: row.last_synced_at,
-    lastSyncedCommit: row.last_synced_commit,
-    lastSyncStatus: row.last_sync_status,
-    lastSyncError: row.last_sync_error,
-    backlogCount: row.backlog_count,
-    todayCount: row.today_count,
-    todayDoneCount: row.today_done_count,
-    suspectedFixedCount: row.suspected_fixed_count,
-    p0OpenCount: row.p0_open_count,
+    lastSyncedAt: asNullableString(row.last_synced_at),
+    lastSyncedCommit: asNullableString(row.last_synced_commit),
+    lastSyncStatus: asEnumOrDefault<MaintenanceSyncStatus>(row.last_sync_status, SYNC_STATUS_SET, 'idle'),
+    lastSyncError: asNullableString(row.last_sync_error),
+    backlogCount: asNonNegIntOrDefault(row.backlog_count, 0),
+    todayCount: asNonNegIntOrDefault(row.today_count, 0),
+    todayDoneCount: asNonNegIntOrDefault(row.today_done_count, 0),
+    suspectedFixedCount: asNonNegIntOrDefault(row.suspected_fixed_count, 0),
+    p0OpenCount: asNonNegIntOrDefault(row.p0_open_count, 0),
   };
 }
 
-function rowToItem(row: z.infer<typeof ItemRowSchema>): MaintenanceItem {
+function mapRawItemRow(raw: unknown): MaintenanceItem | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.id !== 'string' ||
+    typeof row.project_id !== 'string' ||
+    typeof row.fingerprint !== 'string' ||
+    typeof row.title !== 'string'
+  ) {
+    warnInvalidDbRow('item', 'missing required primary columns');
+    return null;
+  }
+  const resolutionHint: MaintenanceResolutionHint =
+    row.resolution_hint === 'suspected_fixed' ? 'suspected_fixed' : null;
   return {
     id: row.id,
     projectId: row.project_id,
     fingerprint: row.fingerprint,
     title: row.title,
-    summary: row.summary,
-    standupLine: row.standup_line,
-    category: row.category,
-    priority: row.priority,
-    effort: row.effort,
-    status: row.status,
-    resolutionHint: row.resolution_hint,
-    resolutionCommit: row.resolution_commit,
-    resolutionNote: row.resolution_note,
-    todayDate: row.today_date,
-    todayOrder: row.today_order,
+    summary: asStringOrDefault(row.summary, ''),
+    standupLine: asStringOrDefault(row.standup_line, ''),
+    category: asEnumOrDefault<MaintenanceCategory>(row.category, CATEGORY_SET, 'bug'),
+    priority: asEnumOrDefault<MaintenancePriority>(row.priority, PRIORITY_SET, 'P2'),
+    effort: asEnumOrDefault<MaintenanceEffort>(row.effort, EFFORT_SET, 'M'),
+    status: asEnumOrDefault<MaintenanceItemStatus>(row.status, ITEM_STATUS_SET, 'backlog'),
+    resolutionHint,
+    resolutionCommit: asNullableString(row.resolution_commit),
+    resolutionNote: asNullableString(row.resolution_note),
+    todayDate: asNullableString(row.today_date),
+    todayOrder: asIntOrDefault(row.today_order, 0),
     files: parseStringArrayJson(row.files_json),
     tags: parseStringArrayJson(row.tags_json),
-    externalIssueKey: row.external_issue_key,
-    externalIssueUrl: row.external_issue_url,
-    conflictNote: row.conflict_note,
-    prUrl: row.pr_url,
-    sourceKind: row.source_kind,
-    notes: row.notes,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    completedAt: row.completed_at,
+    externalIssueKey: asNullableString(row.external_issue_key),
+    externalIssueUrl: asNullableString(row.external_issue_url),
+    conflictNote: asNullableString(row.conflict_note),
+    prUrl: asNullableString(row.pr_url),
+    sourceKind: asEnumOrDefault<MaintenanceSourceKind>(row.source_kind, SOURCE_KIND_SET, 'manual'),
+    notes: asNullableString(row.notes),
+    createdAt: asStringOrDefault(row.created_at, ''),
+    updatedAt: asStringOrDefault(row.updated_at, ''),
+    completedAt: asNullableString(row.completed_at),
   };
 }
 
-function parseActivityLogJson(raw: string | null | undefined): MaintenanceSyncActivityEvent[] {
-  if (!raw || raw.trim().length === 0) return [];
+function parseActivityLogJson(raw: unknown): MaintenanceSyncActivityEvent[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') return [];
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '[]') return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(trimmed);
     if (!Array.isArray(parsed)) return [];
     const out: MaintenanceSyncActivityEvent[] = [];
-    for (const entry of parsed.slice(0, 100)) {
-      const check = MaintenanceSyncActivityEventSchema.safeParse(entry);
-      if (check.success) {
-        out.push(check.data);
+    const limit = Math.min(parsed.length, 100);
+    for (let i = 0; i < limit; i += 1) {
+      const rec = asSqlRow(parsed[i]);
+      if (
+        !rec ||
+        typeof rec.id !== 'string' ||
+        rec.id.length === 0 ||
+        typeof rec.timestamp !== 'number' ||
+        !Number.isInteger(rec.timestamp) ||
+        rec.timestamp < 0 ||
+        typeof rec.stage !== 'string' ||
+        !SYNC_STAGE_SET.has(rec.stage) ||
+        typeof rec.kind !== 'string' ||
+        !SYNC_ACTIVITY_KIND_SET.has(rec.kind) ||
+        typeof rec.summary !== 'string'
+      ) {
+        continue;
       }
+      const event: MaintenanceSyncActivityEvent = {
+        id: rec.id,
+        timestamp: rec.timestamp,
+        stage: rec.stage as MaintenanceSyncStage,
+        kind: rec.kind as MaintenanceSyncActivityKind,
+        summary: rec.summary,
+        ...(typeof rec.state === 'string' && SYNC_ACTIVITY_STATE_SET.has(rec.state)
+          ? { state: rec.state as 'active' | 'done' | 'error' }
+          : {}),
+        ...(typeof rec.detail === 'string' ? { detail: rec.detail } : {}),
+        ...(typeof rec.toolName === 'string' ? { toolName: rec.toolName } : {}),
+        ...(typeof rec.durationSec === 'number' && Number.isFinite(rec.durationSec) && rec.durationSec >= 0
+          ? { durationSec: rec.durationSec }
+          : {}),
+      };
+      out.push(event);
     }
     return out;
   } catch {
@@ -568,32 +616,41 @@ function parseActivityLogJson(raw: string | null | undefined): MaintenanceSyncAc
   }
 }
 
-function rowToSyncRun(row: z.infer<typeof SyncRunRowSchema>): MaintenanceSyncRun {
-  const lensCheck = row.audit_lens ? MaintenanceDeepAuditLensSchema.safeParse(row.audit_lens) : null;
-  const runnerCheck = row.ai_runner ? MaintenanceAiRunnerSchema.safeParse(row.ai_runner) : null;
+function mapRawSyncRunRow(raw: unknown): MaintenanceSyncRun | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.id !== 'string' ||
+    typeof row.project_id !== 'string' ||
+    typeof row.started_at !== 'string'
+  ) {
+    warnInvalidDbRow('sync_run', 'missing required primary columns');
+    return null;
+  }
+  const roundRaw = asIntOrDefault(row.round_number, 1);
   return {
     id: row.id,
     projectId: row.project_id,
-    mode: row.mode,
-    status: row.status,
-    fromCommit: row.from_commit,
-    toCommit: row.to_commit,
-    commitsScanned: row.commits_scanned,
-    itemsAdded: row.items_added,
-    itemsSuspectedFixed: row.items_suspected_fixed,
-    conflictsFound: row.conflicts_found,
+    mode: asEnumOrDefault<MaintenanceSyncMode>(row.mode, SYNC_MODE_SET, 'incremental'),
+    status: asEnumOrDefault<MaintenanceSyncRunStatus>(row.status, SYNC_RUN_STATUS_SET, 'error'),
+    fromCommit: asNullableString(row.from_commit),
+    toCommit: asNullableString(row.to_commit),
+    commitsScanned: asNonNegIntOrDefault(row.commits_scanned, 0),
+    itemsAdded: asNonNegIntOrDefault(row.items_added, 0),
+    itemsSuspectedFixed: asNonNegIntOrDefault(row.items_suspected_fixed, 0),
+    conflictsFound: asNonNegIntOrDefault(row.conflicts_found, 0),
     warnings: parseStringArrayJson(row.warnings_json),
-    errorMessage: row.error_message,
+    errorMessage: asNullableString(row.error_message),
     startedAt: row.started_at,
-    finishedAt: row.finished_at,
-    auditLens: lensCheck?.success ? lensCheck.data : null,
-    focusOverride: row.focus_override ?? null,
-    parentRunId: row.parent_run_id ?? null,
-    roundNumber: row.round_number && row.round_number >= 1 ? row.round_number : 1,
-    aiRunner: runnerCheck?.success ? runnerCheck.data : null,
-    aiModel: row.ai_model ?? null,
-    agentSessionId: row.agent_session_id ?? null,
-    addedItemIds: row.added_item_ids_json ? parseStringArrayJson(row.added_item_ids_json) : [],
+    finishedAt: asNullableString(row.finished_at),
+    auditLens: asNullableEnum<MaintenanceDeepAuditLens>(row.audit_lens, DEEP_AUDIT_LENS_SET),
+    focusOverride: asNullableString(row.focus_override),
+    parentRunId: asNullableString(row.parent_run_id),
+    roundNumber: roundRaw >= 1 ? roundRaw : 1,
+    aiRunner: asNullableEnum<MaintenanceAiRunner>(row.ai_runner, AI_RUNNER_SET),
+    aiModel: asNullableString(row.ai_model),
+    agentSessionId: asNullableString(row.agent_session_id),
+    addedItemIds: parseStringArrayJson(row.added_item_ids_json),
     activityLog: parseActivityLogJson(row.activity_log_json),
   };
 }
@@ -759,9 +816,7 @@ const PROJECT_SUMMARY_SELECT_SQL = `
   LEFT JOIN maintenance_items i ON i.project_id = p.id
 `;
 
-function warnInvalidDbRow(entity: string, err: z.ZodError): void {
-  const first = err.issues[0];
-  const detail = first ? `${first.path.join('.') || '<root>'}: ${first.message}` : err.message;
+function warnInvalidDbRow(entity: string, detail: string): void {
   console.warn(`[maintenance-store] dropping invalid ${entity} row (${detail})`);
 }
 
@@ -776,6 +831,7 @@ export interface ItemResolutionDismissal {
 
 export class MaintenanceStore {
   private readonly db: DatabaseSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
   private readonly nowFn: () => Date;
   private closed = false;
 
@@ -791,6 +847,15 @@ export class MaintenanceStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
+  }
+
+  private getStmt(key: string, sql: string): StatementSync {
+    let stmt = this.stmtCache.get(key);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(key, stmt);
+    }
+    return stmt;
   }
 
   private assertOpen(): void {
@@ -810,6 +875,7 @@ export class MaintenanceStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stmtCache.clear();
     try {
       this.db.close();
     } catch {
@@ -1041,19 +1107,18 @@ export class MaintenanceStore {
 
   listProjects(todayDate: string = this.getTodayDate()): ProjectSummary[] {
     this.assertOpen();
-    const stmt = this.db.prepare(`
-      ${PROJECT_SUMMARY_SELECT_SQL}
+    const stmt = this.getStmt(
+      'list_projects',
+      `${PROJECT_SUMMARY_SELECT_SQL}
       GROUP BY p.id
-      ORDER BY p.created_at ASC
-    `);
+      ORDER BY p.created_at ASC`,
+    );
     const rows = stmt.all(todayDate, todayDate);
     const summaries: ProjectSummary[] = [];
     for (const raw of rows) {
-      const parsed = ProjectSummaryRowSchema.safeParse(raw);
-      if (parsed.success) {
-        summaries.push(rowToProjectSummary(parsed.data));
-      } else {
-        warnInvalidDbRow('project_summary', parsed.error);
+      const mapped = mapRawProjectSummaryRow(raw);
+      if (mapped) {
+        summaries.push(mapped);
       }
     }
     return summaries;
@@ -1061,23 +1126,20 @@ export class MaintenanceStore {
 
   getProjectById(projectId: string): MaintenanceProject | null {
     this.assertOpen();
-    const row = this.db
-      .prepare('SELECT * FROM maintenance_projects WHERE id = ?')
-      .get(projectId);
+    const row = this.getStmt(
+      'get_project_by_id',
+      'SELECT * FROM maintenance_projects WHERE id = ?',
+    ).get(projectId);
     if (!row) return null;
-    const parsed = ProjectRowSchema.safeParse(row);
-    if (!parsed.success) {
-      warnInvalidDbRow('project', parsed.error);
-      return null;
-    }
-    return rowToProject(parsed.data);
+    return mapRawProjectRow(row);
   }
 
   getSetting(key: string): string | null {
     this.assertOpen();
-    const row = this.db
-      .prepare('SELECT value FROM maintenance_settings WHERE key = ?')
-      .get(key);
+    const row = this.getStmt(
+      'get_setting',
+      'SELECT value FROM maintenance_settings WHERE key = ?',
+    ).get(key);
     if (!row || typeof row !== 'object' || !('value' in row) || typeof row.value !== 'string') {
       return null;
     }
@@ -1087,13 +1149,12 @@ export class MaintenanceStore {
   setSetting(key: string, value: string): void {
     this.assertOpen();
     const now = this.nowIso();
-    this.db
-      .prepare(`
-        INSERT INTO maintenance_settings (key, value, updated_at)
+    this.getStmt(
+      'set_setting',
+      `INSERT INTO maintenance_settings (key, value, updated_at)
         VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `)
-      .run(key, value, now);
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(key, value, now);
   }
 
   /**
@@ -1107,12 +1168,15 @@ export class MaintenanceStore {
       return this.getProjectById(id);
     }
 
-    const rows = this.db.prepare('SELECT * FROM maintenance_projects ORDER BY created_at ASC').all();
+    const rows = this.getStmt(
+      'list_all_projects',
+      'SELECT * FROM maintenance_projects ORDER BY created_at ASC',
+    ).all();
     const projects: MaintenanceProject[] = [];
     for (const raw of rows) {
-      const parsed = ProjectRowSchema.safeParse(raw);
-      if (parsed.success) {
-        projects.push(rowToProject(parsed.data));
+      const mapped = mapRawProjectRow(raw);
+      if (mapped) {
+        projects.push(mapped);
       }
     }
     if (projects.length === 0) return null;
@@ -1159,20 +1223,14 @@ export class MaintenanceStore {
     todayDate: string = this.getTodayDate(),
   ): ProjectSummary | null {
     this.assertOpen();
-    const row = this.db
-      .prepare(`
-        ${PROJECT_SUMMARY_SELECT_SQL}
+    const row = this.getStmt(
+      'get_project_summary_by_id',
+      `${PROJECT_SUMMARY_SELECT_SQL}
         WHERE p.id = ?
-        GROUP BY p.id
-      `)
-      .get(todayDate, todayDate, projectId);
+        GROUP BY p.id`,
+    ).get(todayDate, todayDate, projectId);
     if (!row) return null;
-    const parsed = ProjectSummaryRowSchema.safeParse(row);
-    if (!parsed.success) {
-      warnInvalidDbRow('project_summary', parsed.error);
-      return null;
-    }
-    return rowToProjectSummary(parsed.data);
+    return mapRawProjectSummaryRow(row);
   }
 
   createProject(rawInput: MaintenanceCreateProjectInput): ProjectSummary {
@@ -1358,45 +1416,40 @@ export class MaintenanceStore {
 
   getItemById(itemId: string): MaintenanceItem | null {
     this.assertOpen();
-    const row = this.db.prepare('SELECT * FROM maintenance_items WHERE id = ?').get(itemId);
+    const row = this.getStmt(
+      'get_item_by_id',
+      'SELECT * FROM maintenance_items WHERE id = ?',
+    ).get(itemId);
     if (!row) return null;
-    const parsed = ItemRowSchema.safeParse(row);
-    if (!parsed.success) {
-      warnInvalidDbRow('item', parsed.error);
-      return null;
-    }
-    return rowToItem(parsed.data);
+    return mapRawItemRow(row);
   }
 
   listItems(options?: { readonly projectId?: string | null }): MaintenanceItem[] {
     this.assertOpen();
     const rows =
       options?.projectId !== undefined && options.projectId !== null
-        ? this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+        ? this.getStmt(
+            'list_items_by_project',
+            `SELECT * FROM maintenance_items
               WHERE project_id = ?
-              ORDER BY ${PRIORITY_RANK_SQL} ASC, updated_at DESC, created_at DESC
-            `)
-            .all(options.projectId)
-        : this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
-              ORDER BY ${PRIORITY_RANK_SQL} ASC, updated_at DESC, created_at DESC
-            `)
-            .all();
+              ORDER BY ${PRIORITY_RANK_SQL} ASC, updated_at DESC, created_at DESC`,
+          ).all(options.projectId)
+        : this.getStmt(
+            'list_items_all',
+            `SELECT * FROM maintenance_items
+              ORDER BY ${PRIORITY_RANK_SQL} ASC, updated_at DESC, created_at DESC`,
+          ).all();
     return this.parseItemRows(rows);
   }
 
   listActiveProjectItems(projectId: string): MaintenanceItem[] {
     this.assertOpen();
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM maintenance_items
+    const rows = this.getStmt(
+      'list_active_project_items',
+      `SELECT * FROM maintenance_items
         WHERE project_id = ? AND status IN ('backlog', 'today', 'in_progress')
-        ORDER BY ${PRIORITY_RANK_SQL} ASC, created_at ASC
-      `)
-      .all(projectId);
+        ORDER BY ${PRIORITY_RANK_SQL} ASC, created_at ASC`,
+    ).all(projectId);
     return this.parseItemRows(rows);
   }
 
@@ -1417,22 +1470,20 @@ export class MaintenanceStore {
     const doneLimit = Math.max(1, Math.min(100, Math.floor(options.doneLimit ?? 30)));
     const ignoredLimit = Math.max(1, Math.min(100, Math.floor(options.ignoredLimit ?? 30)));
     const active = this.listActiveProjectItems(projectId);
-    const doneRows = this.db
-      .prepare(`
-        SELECT * FROM maintenance_items
+    const doneRows = this.getStmt(
+      'list_project_done_items',
+      `SELECT * FROM maintenance_items
         WHERE project_id = ? AND status = 'done'
         ORDER BY COALESCE(completed_at, updated_at) DESC, created_at DESC
-        LIMIT ?
-      `)
-      .all(projectId, doneLimit);
-    const ignoredRows = this.db
-      .prepare(`
-        SELECT * FROM maintenance_items
+        LIMIT ?`,
+    ).all(projectId, doneLimit);
+    const ignoredRows = this.getStmt(
+      'list_project_ignored_items',
+      `SELECT * FROM maintenance_items
         WHERE project_id = ? AND status = 'ignored'
         ORDER BY updated_at DESC, created_at DESC
-        LIMIT ?
-      `)
-      .all(projectId, ignoredLimit);
+        LIMIT ?`,
+    ).all(projectId, ignoredLimit);
     return {
       active,
       recentlyDone: this.parseItemRows(doneRows),
@@ -1447,20 +1498,18 @@ export class MaintenanceStore {
     this.assertOpen();
     const rows =
       projectId !== null
-        ? this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+        ? this.getStmt(
+            'list_today_items_by_project',
+            `SELECT * FROM maintenance_items
               WHERE project_id = ? AND today_date = ? AND status IN ('today', 'in_progress', 'done')
-              ORDER BY today_order ASC, created_at ASC
-            `)
-            .all(projectId, todayDate)
-        : this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+              ORDER BY today_order ASC, created_at ASC`,
+          ).all(projectId, todayDate)
+        : this.getStmt(
+            'list_today_items_all',
+            `SELECT * FROM maintenance_items
               WHERE today_date = ? AND status IN ('today', 'in_progress', 'done')
-              ORDER BY today_order ASC, created_at ASC
-            `)
-            .all(todayDate);
+              ORDER BY today_order ASC, created_at ASC`,
+          ).all(todayDate);
     return this.parseItemRows(rows);
   }
 
@@ -1471,25 +1520,23 @@ export class MaintenanceStore {
     this.assertOpen();
     const rows =
       projectId !== null
-        ? this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+        ? this.getStmt(
+            'list_carryover_items_by_project',
+            `SELECT * FROM maintenance_items
               WHERE project_id = ?
                 AND status IN ('today', 'in_progress')
                 AND today_date IS NOT NULL
                 AND today_date < ?
-              ORDER BY today_date DESC, today_order ASC, created_at ASC
-            `)
-            .all(projectId, todayDate)
-        : this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+              ORDER BY today_date DESC, today_order ASC, created_at ASC`,
+          ).all(projectId, todayDate)
+        : this.getStmt(
+            'list_carryover_items_all',
+            `SELECT * FROM maintenance_items
               WHERE status IN ('today', 'in_progress')
                 AND today_date IS NOT NULL
                 AND today_date < ?
-              ORDER BY today_date DESC, today_order ASC, created_at ASC
-            `)
-            .all(todayDate);
+              ORDER BY today_date DESC, today_order ASC, created_at ASC`,
+          ).all(todayDate);
     return this.parseItemRows(rows);
   }
 
@@ -1498,42 +1545,40 @@ export class MaintenanceStore {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows =
       projectId !== null
-        ? this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+        ? this.getStmt(
+            'list_backlog_preview_by_project',
+            `SELECT * FROM maintenance_items
               WHERE project_id = ? AND status = 'backlog'
               ORDER BY ${PRIORITY_RANK_SQL} ASC,
                        CASE WHEN resolution_hint = 'suspected_fixed' THEN 0 ELSE 1 END ASC,
                        updated_at DESC
-              LIMIT ?
-            `)
-            .all(projectId, safeLimit)
-        : this.db
-            .prepare(`
-              SELECT * FROM maintenance_items
+              LIMIT ?`,
+          ).all(projectId, safeLimit)
+        : this.getStmt(
+            'list_backlog_preview_all',
+            `SELECT * FROM maintenance_items
               WHERE status = 'backlog'
               ORDER BY ${PRIORITY_RANK_SQL} ASC,
                        CASE WHEN resolution_hint = 'suspected_fixed' THEN 0 ELSE 1 END ASC,
                        updated_at DESC
-              LIMIT ?
-            `)
-            .all(safeLimit);
+              LIMIT ?`,
+          ).all(safeLimit);
     return this.parseItemRows(rows);
   }
 
   private getNextTodayOrder(projectId: string, todayDate: string): number {
-    const raw = this.db
-      .prepare(`
-        SELECT MAX(today_order) AS max_order
+    const raw = this.getStmt(
+      'get_next_today_order',
+      `SELECT MAX(today_order) AS max_order
         FROM maintenance_items
-        WHERE project_id = ? AND today_date = ?
-      `)
-      .get(projectId, todayDate);
-    const parsed = MaxOrderRowSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.max_order === null) {
+        WHERE project_id = ? AND today_date = ?`,
+    ).get(projectId, todayDate);
+    const rec = asSqlRow(raw);
+    const maxOrder = rec?.max_order;
+    if (typeof maxOrder !== 'number' || !Number.isFinite(maxOrder)) {
       return 0;
     }
-    return Math.floor(parsed.data.max_order) + 1;
+    return Math.floor(maxOrder) + 1;
   }
 
   createItem(rawInput: MaintenanceCreateItemInput): MaintenanceItem {
@@ -2501,19 +2546,17 @@ export class MaintenanceStore {
         const existingRaw = selectByFingerprintStmt.get(projectId, fingerprint);
 
         if (existingRaw) {
-          const parsed = ItemRowSchema.safeParse(existingRaw);
-          if (!parsed.success) {
-            warnInvalidDbRow('item', parsed.error);
+          const existing = mapRawItemRow(existingRaw);
+          if (!existing) {
             skippedCount += 1;
             continue;
           }
-          if (PROTECTED_IMPORT_STATUSES.has(parsed.data.status)) {
+          if (PROTECTED_IMPORT_STATUSES.has(existing.status)) {
             skippedCount += 1;
             continue;
           }
           // Existing backlog item: refresh summary/files softly without overwriting user notes,
           // status, or user-customized standupLine (only backfill standupLine when previously uncustomized).
-          const existing = rowToItem(parsed.data);
           const existingUncustomized =
             existing.standupLine.trim().length === 0 ||
             existing.standupLine.trim() === existing.title.trim();
@@ -2550,11 +2593,9 @@ export class MaintenanceStore {
         );
         const insertedRow = selectByIdStmt.get(id);
         if (insertedRow) {
-          const parsedInserted = ItemRowSchema.safeParse(insertedRow);
-          if (parsedInserted.success) {
-            addedItems.push(rowToItem(parsedInserted.data));
-          } else {
-            warnInvalidDbRow('item', parsedInserted.error);
+          const mappedInserted = mapRawItemRow(insertedRow);
+          if (mappedInserted) {
+            addedItems.push(mappedInserted);
           }
         }
       }
@@ -2565,26 +2606,21 @@ export class MaintenanceStore {
 
   getActiveItemDismissals(projectId: string): Map<string, ItemResolutionDismissal> {
     this.assertOpen();
-    const rows = this.db
-      .prepare(`
-        SELECT id, dismissed_resolution_commit, dismissed_at_head
+    const rows = this.getStmt(
+      'get_active_item_dismissals',
+      `SELECT id, dismissed_resolution_commit, dismissed_at_head
         FROM maintenance_items
         WHERE project_id = ?
           AND status IN ('backlog', 'today', 'in_progress')
-          AND (dismissed_resolution_commit IS NOT NULL OR dismissed_at_head IS NOT NULL)
-      `)
-      .all(projectId);
+          AND (dismissed_resolution_commit IS NOT NULL OR dismissed_at_head IS NOT NULL)`,
+    ).all(projectId);
     const map = new Map<string, ItemResolutionDismissal>();
-    const rowSchema = z.object({
-      id: z.string(),
-      dismissed_resolution_commit: z.string().nullable(),
-      dismissed_at_head: z.string().nullable(),
-    });
     for (const raw of rows) {
-      const parsed = rowSchema.parse(raw);
-      map.set(parsed.id, {
-        dismissedCommit: parsed.dismissed_resolution_commit,
-        dismissedAtHead: parsed.dismissed_at_head,
+      const rec = asSqlRow(raw);
+      if (!rec || typeof rec.id !== 'string') continue;
+      map.set(rec.id, {
+        dismissedCommit: asNullableString(rec.dismissed_resolution_commit),
+        dismissedAtHead: asNullableString(rec.dismissed_at_head),
       });
     }
     return map;
@@ -2597,16 +2633,15 @@ export class MaintenanceStore {
   ): boolean {
     this.assertOpen();
     const now = this.nowIso();
-    const res = this.db
-      .prepare(`
-        UPDATE maintenance_items
+    const res = this.getStmt(
+      'mark_item_suspected_fixed',
+      `UPDATE maintenance_items
         SET resolution_hint = 'suspected_fixed',
             resolution_commit = ?,
             resolution_note = ?,
             updated_at = ?
-        WHERE id = ? AND status IN ('backlog', 'today', 'in_progress')
-      `)
-      .run(resolutionCommit.slice(0, 64), resolutionNote.slice(0, 1000), now, itemId);
+        WHERE id = ? AND status IN ('backlog', 'today', 'in_progress')`,
+    ).run(resolutionCommit.slice(0, 64), resolutionNote.slice(0, 1000), now, itemId);
     return Number(res.changes) > 0;
   }
 
@@ -2665,9 +2700,15 @@ export class MaintenanceStore {
         input.aiModel ?? null,
       );
 
-    const row = this.db.prepare('SELECT * FROM maintenance_sync_runs WHERE id = ?').get(id);
-    const parsed = SyncRunRowSchema.parse(row);
-    return rowToSyncRun(parsed);
+    const row = this.getStmt(
+      'get_sync_run_by_id',
+      'SELECT * FROM maintenance_sync_runs WHERE id = ?',
+    ).get(id);
+    const mapped = mapRawSyncRunRow(row);
+    if (!mapped) {
+      throw new Error(`Failed to load created sync run ${id}`);
+    }
+    return mapped;
   }
 
   finishSyncRun(input: FinishSyncRunInput): MaintenanceSyncRun | null {
@@ -2712,16 +2753,12 @@ export class MaintenanceStore {
         input.runId,
       );
 
-    const row = this.db
-      .prepare('SELECT * FROM maintenance_sync_runs WHERE id = ?')
-      .get(input.runId);
+    const row = this.getStmt(
+      'get_sync_run_by_id',
+      'SELECT * FROM maintenance_sync_runs WHERE id = ?',
+    ).get(input.runId);
     if (!row) return null;
-    const parsed = SyncRunRowSchema.safeParse(row);
-    if (!parsed.success) {
-      warnInvalidDbRow('sync_run', parsed.error);
-      return null;
-    }
-    return rowToSyncRun(parsed.data);
+    return mapRawSyncRunRow(row);
   }
 
   private pruneSyncRunsInternal(projectId: string, maxRuns: number): void {
@@ -2754,21 +2791,18 @@ export class MaintenanceStore {
   listSyncRuns(projectId: string, limit: number = 20): MaintenanceSyncRun[] {
     this.assertOpen();
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM maintenance_sync_runs
+    const rows = this.getStmt(
+      'list_sync_runs',
+      `SELECT * FROM maintenance_sync_runs
         WHERE project_id = ?
         ORDER BY started_at DESC
-        LIMIT ?
-      `)
-      .all(projectId, safeLimit);
+        LIMIT ?`,
+    ).all(projectId, safeLimit);
     const runs: MaintenanceSyncRun[] = [];
     for (const raw of rows) {
-      const parsed = SyncRunRowSchema.safeParse(raw);
-      if (parsed.success) {
-        runs.push(rowToSyncRun(parsed.data));
-      } else {
-        warnInvalidDbRow('sync_run', parsed.error);
+      const mapped = mapRawSyncRunRow(raw);
+      if (mapped) {
+        runs.push(mapped);
       }
     }
     return runs;
@@ -2776,16 +2810,12 @@ export class MaintenanceStore {
 
   getSyncRunById(runId: string): MaintenanceSyncRun | null {
     this.assertOpen();
-    const row = this.db
-      .prepare('SELECT * FROM maintenance_sync_runs WHERE id = ?')
-      .get(runId);
+    const row = this.getStmt(
+      'get_sync_run_by_id',
+      'SELECT * FROM maintenance_sync_runs WHERE id = ?',
+    ).get(runId);
     if (!row) return null;
-    const parsed = SyncRunRowSchema.safeParse(row);
-    if (!parsed.success) {
-      warnInvalidDbRow('sync_run', parsed.error);
-      return null;
-    }
-    return rowToSyncRun(parsed.data);
+    return mapRawSyncRunRow(row);
   }
 
   getLatestSyncRun(projectId: string): MaintenanceSyncRun | null {
@@ -2813,14 +2843,13 @@ export class MaintenanceStore {
 
   hasSyncRunSince(projectId: string, sinceIso: string): boolean {
     this.assertOpen();
-    const row = this.db
-      .prepare(`
-        SELECT 1 AS hit
+    const row = this.getStmt(
+      'has_sync_run_since',
+      `SELECT 1 AS hit
         FROM maintenance_sync_runs
         WHERE project_id = ? AND started_at >= ?
-        LIMIT 1
-      `)
-      .get(projectId, sinceIso);
+        LIMIT 1`,
+    ).get(projectId, sinceIso);
     return row !== undefined;
   }
 
@@ -3007,11 +3036,9 @@ export class MaintenanceStore {
   private parseItemRows(rows: readonly unknown[]): MaintenanceItem[] {
     const items: MaintenanceItem[] = [];
     for (const raw of rows) {
-      const parsed = ItemRowSchema.safeParse(raw);
-      if (parsed.success) {
-        items.push(rowToItem(parsed.data));
-      } else {
-        warnInvalidDbRow('item', parsed.error);
+      const mapped = mapRawItemRow(raw);
+      if (mapped) {
+        items.push(mapped);
       }
     }
     return items;

@@ -23,6 +23,14 @@ import {
 export * from './local-im-types';
 export * from './maintenance-types';
 
+export function formatFirstZodIssue(error: z.ZodError, fallback = 'invalid'): string {
+  const issue = error.issues[0];
+  if (!issue) {
+    return fallback;
+  }
+  return issue.path.length > 0 ? `${issue.path.join('.')}: ${issue.message}` : issue.message;
+}
+
 export const NavTabSchema = z.enum([
   'devices',
   'terminal',

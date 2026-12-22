@@ -586,6 +586,187 @@ describe('WebGL2 Shaders, SpacefoldOrb & SpacefoldProgressBar', () => {
     expect(loseContext).toHaveBeenCalledTimes(2);
   });
 
+  it('skips rAF and GPU draws for hidden SpacefoldOrb canvases and resumes immediately when visible', () => {
+    vi.useFakeTimers();
+    const drawArrays = vi.fn();
+    const drawImage = vi.fn();
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let rafSeq = 0;
+
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafSeq += 1;
+      rafCallbacks.set(rafSeq, cb);
+      return rafSeq;
+    });
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      rafCallbacks.delete(id);
+    });
+
+    const observedElements = new Set<Element>();
+    let ioCallback: IntersectionObserverCallback | null = null;
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0];
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb;
+      }
+      observe(target: Element): void {
+        observedElements.add(target);
+      }
+      unobserve(target: Element): void {
+        observedElements.delete(target);
+      }
+      disconnect(): void {
+        observedElements.clear();
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+
+    const fakeGl = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      FLOAT: 0x1406,
+      TRIANGLE_STRIP: 0x0005,
+      COLOR_BUFFER_BIT: 0x4000,
+      SCISSOR_TEST: 0x0c11,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      createBuffer: vi.fn(() => ({})),
+      createVertexArray: vi.fn(() => ({})),
+      bindVertexArray: vi.fn(),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      getAttribLocation: vi.fn(() => 0),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      getUniformLocation: vi.fn(() => ({})),
+      enable: vi.fn(),
+      scissor: vi.fn(),
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      useProgram: vi.fn(),
+      uniform1f: vi.fn(),
+      uniform2f: vi.fn(),
+      uniform4f: vi.fn(),
+      drawArrays,
+      isContextLost: vi.fn(() => false),
+      getExtension: vi.fn(() => ({ loseContext: vi.fn() })),
+      deleteProgram: vi.fn(),
+      deleteShader: vi.fn(),
+      deleteBuffer: vi.fn(),
+      deleteVertexArray: vi.fn(),
+    };
+    const fake2d = {
+      clearRect: vi.fn(),
+      drawImage,
+    };
+
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalIo = globalThis.IntersectionObserver;
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      writable: true,
+      value: (contextId: string) => {
+        if (contextId === 'webgl2') return fakeGl;
+        if (contextId === '2d') return fake2d;
+        return null;
+      },
+    });
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      configurable: true,
+      writable: true,
+      value: MockIntersectionObserver,
+    });
+
+    const emitIntersection = (target: Element, isIntersecting: boolean): void => {
+      ioCallback?.(
+        [{ target, isIntersecting } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    };
+
+    try {
+      // Mount a loading orb in a hidden kept-alive tab (jsdom getClientRects() is empty like display:none)
+      const { container, unmount } = render(
+        <div className="hidden">
+          <SpacefoldOrb size={24} />
+        </div>,
+      );
+
+      const canvas = container.querySelector('canvas[data-orb-mode="webgl2"]');
+      expect(canvas).not.toBeNull();
+      expect(observedElements.has(canvas!)).toBe(true);
+      // Hidden loading orb must NOT render or schedule rAF
+      expect(drawArrays).not.toHaveBeenCalled();
+      expect(rafSpy).not.toHaveBeenCalled();
+
+      // Confirm IntersectionObserver reporting isIntersecting:false keeps rAF idle
+      act(() => {
+        emitIntersection(canvas!, false);
+      });
+      expect(rafSpy).not.toHaveBeenCalled();
+
+      // Tab becomes visible -> immediately renders 1 frame and schedules rAF
+      act(() => {
+        emitIntersection(canvas!, true);
+      });
+      expect(drawArrays).toHaveBeenCalledTimes(1);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+
+      // Stepping one rAF tick renders and reschedules continuous rAF for the visible loading orb
+      const firstId = Array.from(rafCallbacks.keys())[0]!;
+      const firstCb = rafCallbacks.get(firstId)!;
+      rafCallbacks.delete(firstId);
+      act(() => {
+        firstCb(16);
+      });
+      expect(drawArrays).toHaveBeenCalledTimes(2);
+      expect(rafSpy).toHaveBeenCalledTimes(2);
+
+      // Tab hides again -> cancels pending rAF and stops driving frames
+      act(() => {
+        emitIntersection(canvas!, false);
+      });
+      expect(cancelRafSpy).toHaveBeenCalled();
+      expect(rafCallbacks.size).toBe(0);
+
+      const callsAfterHide = rafSpy.mock.calls.length;
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(rafSpy.mock.calls.length).toBe(callsAfterHide);
+
+      unmount();
+      expect(observedElements.size).toBe(0);
+    } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        configurable: true,
+        writable: true,
+        value: originalGetContext,
+      });
+      Object.defineProperty(globalThis, 'IntersectionObserver', {
+        configurable: true,
+        writable: true,
+        value: originalIo,
+      });
+      vi.useRealTimers();
+    }
+  });
+
   it('starts SpacefoldAmbientCanvas blurFrozen when unfocused, repaints 1 frame on theme change, and pauses when covered', async () => {
     vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     const drawArrays = vi.fn();

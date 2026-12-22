@@ -4,7 +4,6 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   createEmptySlackCounts,
-  SlackMessageReactionSchema,
   SlackPickedMentionSchema,
   SlackTodoStatusSchema,
   type SlackMessageReaction,
@@ -16,7 +15,6 @@ import {
   type SlackTodoStatus,
 } from '../../shared/types';
 import {
-  StoredSlackFileAttachmentSchema,
   toPublicSlackFileAttachment,
   type StoredSlackFileAttachment,
 } from './files';
@@ -26,33 +24,7 @@ import {
   type MyReplyWatermarkInput,
 } from './filter';
 
-const TodoRowSchema = z.object({
-  id: z.number(),
-  source: z.string(),
-  channel_id: z.string(),
-  channel_name: z.string(),
-  channel_type: z.string(),
-  message_ts: z.string(),
-  thread_ts: z.string().nullable(),
-  sender_id: z.string(),
-  sender_name: z.string(),
-  sender_avatar_url: z.string().nullable().optional(),
-  bot_id: z.string().nullable().optional(),
-  display_text: z.string(),
-  permalink: z.string().nullable(),
-  has_files: z.number(),
-  files_json: z.string().nullable().optional(),
-  reactions_json: z.string().nullable().optional(),
-  is_deleted: z.number().optional(),
-  edited_at: z.number().nullable().optional(),
-  status: SlackTodoStatusSchema,
-  snoozed_until: z.number().nullable(),
-  reply_ts: z.string().nullable(),
-  reply_text: z.string().nullable(),
-  note: z.string().nullable(),
-  message_created_at: z.number(),
-  updated_at: z.number(),
-});
+const SLACK_TODO_STATUS_SET: ReadonlySet<string> = new Set(SlackTodoStatusSchema.options);
 
 const FilesJsonRowSchema = z.object({
   files_json: z.string().nullable(),
@@ -74,11 +46,6 @@ const TodoDraftRowSchema = z.object({
 
 const IdRowSchema = z.object({
   id: z.number(),
-});
-
-const CountRowSchema = z.object({
-  status: SlackTodoStatusSchema,
-  cnt: z.number(),
 });
 
 const MetaRowSchema = z.object({
@@ -120,23 +87,6 @@ const PendingReconcileRowSchema = z.object({
 const EntityCacheRowSchema = z.object({
   value_json: z.string(),
   expires_at: z.number(),
-});
-
-const SlackUserRowSchema = z.object({
-  user_id: z.string(),
-  display_name: z.string(),
-  real_name: z.string().nullable(),
-  username: z.string().nullable(),
-  avatar_url: z.string().nullable().optional(),
-  is_bot: z.number(),
-  updated_at: z.number(),
-});
-
-const SlackUserGroupRowSchema = z.object({
-  group_id: z.string(),
-  handle: z.string(),
-  name: z.string(),
-  updated_at: z.number(),
 });
 
 const CountOnlyRowSchema = z.object({
@@ -315,21 +265,56 @@ export function parseSnoozeUntil(
   return null;
 }
 
-function parseStoredFilesJson(raw: string | null | undefined): StoredSlackFileAttachment[] {
-  if (!raw || raw.trim().length === 0) {
+type RawSqlRow = Record<string, unknown>;
+
+function asSqlRow(raw: unknown): RawSqlRow | null {
+  return raw !== null && typeof raw === 'object' ? (raw as RawSqlRow) : null;
+}
+
+function asNullableString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function asNullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function parseStoredFilesJson(raw: unknown): StoredSlackFileAttachment[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '[]') {
     return [];
   }
   try {
-    const parsedJson: unknown = JSON.parse(raw);
+    const parsedJson: unknown = JSON.parse(trimmed);
     if (!Array.isArray(parsedJson)) {
       return [];
     }
     const out: StoredSlackFileAttachment[] = [];
     for (const item of parsedJson) {
-      const parsed = StoredSlackFileAttachmentSchema.safeParse(item);
-      if (parsed.success) {
-        out.push(parsed.data);
+      const rec = asSqlRow(item);
+      if (!rec || typeof rec.id !== 'string' || rec.id.length === 0) {
+        continue;
       }
+      const entry: StoredSlackFileAttachment = {
+        id: rec.id,
+        name: typeof rec.name === 'string' ? rec.name : 'attachment',
+        mimetype: typeof rec.mimetype === 'string' ? rec.mimetype : 'application/octet-stream',
+        size:
+          typeof rec.size === 'number' && Number.isInteger(rec.size) && rec.size >= 0
+            ? rec.size
+            : 0,
+        isImage: typeof rec.isImage === 'boolean' ? rec.isImage : false,
+        ...(typeof rec.urlPrivate === 'string' || rec.urlPrivate === null
+          ? { urlPrivate: rec.urlPrivate }
+          : {}),
+        ...(typeof rec.thumbUrl === 'string' || rec.thumbUrl === null
+          ? { thumbUrl: rec.thumbUrl }
+          : {}),
+      };
+      out.push(entry);
     }
     return out;
   } catch {
@@ -337,21 +322,44 @@ function parseStoredFilesJson(raw: string | null | undefined): StoredSlackFileAt
   }
 }
 
-function parseReactionsJson(raw: string | null | undefined): SlackMessageReaction[] {
-  if (!raw || raw.trim().length === 0) {
+function parseReactionsJson(raw: unknown): SlackMessageReaction[] {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '[]') {
     return [];
   }
   try {
-    const parsedJson: unknown = JSON.parse(raw);
+    const parsedJson: unknown = JSON.parse(trimmed);
     if (!Array.isArray(parsedJson)) {
       return [];
     }
     const out: SlackMessageReaction[] = [];
     for (const item of parsedJson) {
-      const parsed = SlackMessageReactionSchema.safeParse(item);
-      if (parsed.success) {
-        out.push(parsed.data);
+      const rec = asSqlRow(item);
+      if (
+        !rec ||
+        typeof rec.emoji !== 'string' ||
+        rec.emoji.length === 0 ||
+        rec.emoji.length > 64 ||
+        typeof rec.count !== 'number' ||
+        !Number.isInteger(rec.count) ||
+        rec.count <= 0
+      ) {
+        continue;
       }
+      if (rec.imageUrl !== undefined) {
+        if (typeof rec.imageUrl !== 'string' || !URL.canParse(rec.imageUrl)) {
+          continue;
+        }
+      }
+      out.push({
+        emoji: rec.emoji,
+        count: rec.count,
+        reactedByMe: typeof rec.reactedByMe === 'boolean' ? rec.reactedByMe : false,
+        ...(typeof rec.imageUrl === 'string' ? { imageUrl: rec.imageUrl } : {}),
+      });
     }
     return out;
   } catch {
@@ -359,54 +367,91 @@ function parseReactionsJson(raw: string | null | undefined): SlackMessageReactio
   }
 }
 
-function mapTodoRow(row: z.infer<typeof TodoRowSchema>): SlackTodoItem {
+function mapRawTodoRow(raw: unknown): SlackTodoItem | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.id !== 'number' ||
+    !Number.isFinite(row.id) ||
+    typeof row.channel_id !== 'string' ||
+    typeof row.message_ts !== 'string'
+  ) {
+    return null;
+  }
   const storedFiles = parseStoredFilesJson(row.files_json);
   // SECURITY: Strip private Slack URLs (urlPrivate, thumbUrl) from all public SlackTodoItem payloads.
   const publicFiles = storedFiles.map(toPublicSlackFileAttachment);
   const reactions = parseReactionsJson(row.reactions_json);
+  const status: SlackTodoStatus =
+    typeof row.status === 'string' && SLACK_TODO_STATUS_SET.has(row.status)
+      ? (row.status as SlackTodoStatus)
+      : 'pending';
 
   return {
     id: row.id,
-    source: row.source,
+    source: typeof row.source === 'string' ? row.source : 'mention',
     channelId: row.channel_id,
-    channelName: row.channel_name,
-    channelType: row.channel_type,
+    channelName: typeof row.channel_name === 'string' ? row.channel_name : '',
+    channelType: typeof row.channel_type === 'string' ? row.channel_type : '',
     messageTs: row.message_ts,
-    threadTs: row.thread_ts,
-    senderId: row.sender_id,
-    senderName: row.sender_name,
-    senderAvatarUrl: row.sender_avatar_url ?? null,
-    botId: row.bot_id ?? null,
-    displayText: row.display_text,
-    permalink: row.permalink,
-    hasFiles: row.has_files !== 0,
+    threadTs: asNullableString(row.thread_ts),
+    senderId: typeof row.sender_id === 'string' ? row.sender_id : '',
+    senderName: typeof row.sender_name === 'string' ? row.sender_name : '',
+    senderAvatarUrl: asNullableString(row.sender_avatar_url),
+    botId: asNullableString(row.bot_id),
+    displayText: typeof row.display_text === 'string' ? row.display_text : '',
+    permalink: asNullableString(row.permalink),
+    hasFiles: typeof row.has_files === 'number' ? row.has_files !== 0 : false,
     ...(publicFiles.length > 0 ? { files: publicFiles } : {}),
     ...(reactions.length > 0 ? { reactions } : {}),
-    isDeleted: (row.is_deleted ?? 0) !== 0,
-    editedAt: row.edited_at ?? null,
-    status: row.status,
-    snoozedUntil: row.snoozed_until,
-    replyTs: row.reply_ts,
-    replyText: row.reply_text,
-    note: row.note,
-    messageCreatedAt: row.message_created_at,
-    updatedAt: row.updated_at,
+    isDeleted: typeof row.is_deleted === 'number' ? row.is_deleted !== 0 : false,
+    editedAt: asNullableNumber(row.edited_at),
+    status,
+    snoozedUntil: asNullableNumber(row.snoozed_until),
+    replyTs: asNullableString(row.reply_ts),
+    replyText: asNullableString(row.reply_text),
+    note: asNullableString(row.note),
+    messageCreatedAt:
+      typeof row.message_created_at === 'number' && Number.isFinite(row.message_created_at)
+        ? row.message_created_at
+        : 0,
+    updatedAt:
+      typeof row.updated_at === 'number' && Number.isFinite(row.updated_at) ? row.updated_at : 0,
   };
 }
 
-function mapUserRow(row: z.infer<typeof SlackUserRowSchema>): SlackDirectoryUser {
+function mapRawUserRow(raw: unknown): SlackDirectoryUser | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.user_id !== 'string' ||
+    typeof row.display_name !== 'string' ||
+    typeof row.updated_at !== 'number'
+  ) {
+    return null;
+  }
   return {
     userId: row.user_id,
     displayName: row.display_name,
-    realName: row.real_name,
-    username: row.username,
-    avatarUrl: row.avatar_url ?? null,
-    isBot: row.is_bot !== 0,
+    realName: asNullableString(row.real_name),
+    username: asNullableString(row.username),
+    avatarUrl: asNullableString(row.avatar_url),
+    isBot: typeof row.is_bot === 'number' ? row.is_bot !== 0 : false,
     updatedAt: row.updated_at,
   };
 }
 
-function mapUserGroupRow(row: z.infer<typeof SlackUserGroupRowSchema>): SlackDirectoryUserGroup {
+function mapRawUserGroupRow(raw: unknown): SlackDirectoryUserGroup | null {
+  const row = asSqlRow(raw);
+  if (
+    !row ||
+    typeof row.group_id !== 'string' ||
+    typeof row.handle !== 'string' ||
+    typeof row.name !== 'string' ||
+    typeof row.updated_at !== 'number'
+  ) {
+    return null;
+  }
   return {
     groupId: row.group_id,
     handle: row.handle,
@@ -703,10 +748,19 @@ export class SlackInboxStore {
     ).all();
     const counts = createEmptySlackCounts();
     for (const raw of rows) {
-      const parsed = CountRowSchema.safeParse(raw);
-      if (!parsed.success) continue;
-      counts[parsed.data.status] = parsed.data.cnt;
-      counts.total += parsed.data.cnt;
+      const rec = asSqlRow(raw);
+      if (
+        !rec ||
+        typeof rec.status !== 'string' ||
+        !SLACK_TODO_STATUS_SET.has(rec.status) ||
+        typeof rec.cnt !== 'number' ||
+        !Number.isFinite(rec.cnt)
+      ) {
+        continue;
+      }
+      const status = rec.status as SlackTodoStatus;
+      counts[status] = rec.cnt;
+      counts.total += rec.cnt;
     }
     return counts;
   }
@@ -719,7 +773,7 @@ export class SlackInboxStore {
     if (raw === undefined) {
       return null;
     }
-    return mapTodoRow(TodoRowSchema.parse(raw));
+    return mapRawTodoRow(raw);
   }
 
   private readTodosListRaw(filter: SlackTodoFilter, boundedLimit: number): SlackTodoItem[] {
@@ -739,7 +793,14 @@ export class SlackInboxStore {
              LIMIT ?`,
           ).all(filter, boundedLimit);
 
-    return rows.map((raw) => mapTodoRow(TodoRowSchema.parse(raw)));
+    const items: SlackTodoItem[] = [];
+    for (const raw of rows) {
+      const mapped = mapRawTodoRow(raw);
+      if (mapped) {
+        items.push(mapped);
+      }
+    }
+    return items;
   }
 
   private hasRepliedAfterRaw(params: {
@@ -1621,8 +1682,7 @@ export class SlackInboxStore {
     if (raw === undefined) {
       return null;
     }
-    const parsed = SlackUserRowSchema.safeParse(raw);
-    return parsed.success ? mapUserRow(parsed.data) : null;
+    return mapRawUserRow(raw);
   }
 
   private runUpsertUser(
@@ -1695,9 +1755,9 @@ export class SlackInboxStore {
     ).all(bounded);
     const out: SlackDirectoryUser[] = [];
     for (const raw of rows) {
-      const parsed = SlackUserRowSchema.safeParse(raw);
-      if (parsed.success) {
-        out.push(mapUserRow(parsed.data));
+      const mapped = mapRawUserRow(raw);
+      if (mapped) {
+        out.push(mapped);
       }
     }
     return out;
@@ -1713,8 +1773,7 @@ export class SlackInboxStore {
     if (raw === undefined) {
       return null;
     }
-    const parsed = SlackUserGroupRowSchema.safeParse(raw);
-    return parsed.success ? mapUserGroupRow(parsed.data) : null;
+    return mapRawUserGroupRow(raw);
   }
 
   private runUpsertUserGroup(
@@ -1777,9 +1836,9 @@ export class SlackInboxStore {
     ).all(bounded);
     const out: SlackDirectoryUserGroup[] = [];
     for (const raw of rows) {
-      const parsed = SlackUserGroupRowSchema.safeParse(raw);
-      if (parsed.success) {
-        out.push(mapUserGroupRow(parsed.data));
+      const mapped = mapRawUserGroupRow(raw);
+      if (mapped) {
+        out.push(mapped);
       }
     }
     return out;

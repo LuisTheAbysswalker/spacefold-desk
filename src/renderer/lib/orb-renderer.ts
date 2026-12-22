@@ -295,6 +295,8 @@ interface OrbSubscriberEntry {
   config: OrbRenderConfig;
   phase: number;
   lastRenderMs: number;
+  isVisible: boolean;
+  needsRender: boolean;
 }
 
 interface SharedWebGlState {
@@ -339,15 +341,54 @@ function resolveTintUniform(
   }
 }
 
+function isCanvasLayoutVisible(canvas: HTMLCanvasElement): boolean {
+  if (!canvas.isConnected) {
+    return false;
+  }
+  if (typeof canvas.getClientRects === 'function') {
+    return canvas.getClientRects().length > 0;
+  }
+  return true;
+}
+
 class SharedOrbRenderer {
   private readonly subscribers = new Set<OrbSubscriberEntry>();
+  private readonly canvasToEntry = new Map<Element, OrbSubscriberEntry>();
   private gpu: SharedWebGlState | null = null;
+  private intersectionObserver: IntersectionObserver | null = null;
   private rafId: number | null = null;
   private frameTimer: number | null = null;
   private blurTimer: number | null = null;
   private blurFrozen = false;
   private lastTickMs = 0;
   private listeningVisibility = false;
+
+  private readonly onIntersection = (entries: readonly IntersectionObserverEntry[]): void => {
+    let visibilityChanged = false;
+    for (const ioEntry of entries) {
+      const sub = this.canvasToEntry.get(ioEntry.target);
+      if (!sub || !this.subscribers.has(sub)) {
+        continue;
+      }
+      const nextVisible = ioEntry.isIntersecting && sub.canvas.isConnected;
+      if (sub.isVisible !== nextVisible) {
+        sub.isVisible = nextVisible;
+        visibilityChanged = true;
+        if (nextVisible) {
+          sub.lastRenderMs = 0;
+          if (this.gpu && !document.hidden && !this.blurFrozen) {
+            this.renderSingle(this.gpu, sub);
+            sub.needsRender = false;
+          } else {
+            sub.needsRender = true;
+          }
+        }
+      }
+    }
+    if (visibilityChanged) {
+      this.syncLoop();
+    }
+  };
 
   private readonly onVisibilityChange = (): void => {
     if (document.hidden) {
@@ -358,6 +399,7 @@ class SharedOrbRenderer {
         this.clearBlurTimer();
         this.blurFrozen = false;
       }
+      this.flushPendingRenders();
       this.syncLoop();
     }
   };
@@ -377,6 +419,7 @@ class SharedOrbRenderer {
     this.clearBlurTimer();
     this.blurFrozen = false;
     if (!document.hidden) {
+      this.flushPendingRenders();
       this.syncLoop();
     }
   };
@@ -404,6 +447,12 @@ class SharedOrbRenderer {
       return null;
     }
 
+    const observer = this.ensureIntersectionObserver();
+    const initialVisible = observer
+      ? isCanvasLayoutVisible(targetCanvas)
+      : targetCanvas.isConnected;
+    const canRenderNow = initialVisible && !document.hidden && !this.blurFrozen;
+
     const entry: OrbSubscriberEntry = {
       canvas: targetCanvas,
       ctx2d,
@@ -411,11 +460,17 @@ class SharedOrbRenderer {
       config: initialConfig,
       phase: Math.PI * 0.5,
       lastRenderMs: 0,
+      isVisible: initialVisible,
+      needsRender: !canRenderNow,
     };
 
     this.subscribers.add(entry);
+    this.canvasToEntry.set(targetCanvas, entry);
+    observer?.observe(targetCanvas);
     this.ensureVisibilityListener();
-    this.renderSingle(gpu, entry);
+    if (canRenderNow) {
+      this.renderSingle(gpu, entry);
+    }
     this.syncLoop();
 
     return {
@@ -435,8 +490,11 @@ class SharedOrbRenderer {
           return;
         }
         entry.config = nextConfig;
-        if (this.gpu) {
+        if (this.gpu && this.isEntryVisible(entry) && !document.hidden && !this.blurFrozen) {
           this.renderSingle(this.gpu, entry);
+          entry.needsRender = false;
+        } else {
+          entry.needsRender = true;
         }
         this.syncLoop();
       },
@@ -444,6 +502,8 @@ class SharedOrbRenderer {
         if (!this.subscribers.delete(entry)) {
           return;
         }
+        this.canvasToEntry.delete(entry.canvas);
+        this.intersectionObserver?.unobserve(entry.canvas);
         if (this.subscribers.size === 0) {
           this.disposeAll();
         } else {
@@ -455,6 +515,7 @@ class SharedOrbRenderer {
 
   resetForTest(): void {
     this.subscribers.clear();
+    this.canvasToEntry.clear();
     this.disposeAll();
   }
 
@@ -500,6 +561,7 @@ class SharedOrbRenderer {
       this.stopLoop();
       const fallbacks = Array.from(this.subscribers, (item) => item.onFallback);
       this.subscribers.clear();
+      this.canvasToEntry.clear();
       this.disposeAll();
       for (const fallback of fallbacks) {
         fallback();
@@ -601,9 +663,26 @@ class SharedOrbRenderer {
     entry.ctx2d.drawImage(gpu.canvas, 0, srcY, targetDim, targetDim, 0, 0, targetDim, targetDim);
   }
 
+  private isEntryVisible(entry: OrbSubscriberEntry): boolean {
+    return entry.isVisible && entry.canvas.isConnected;
+  }
+
+  private flushPendingRenders(): void {
+    const gpu = this.gpu;
+    if (!gpu || document.hidden || this.blurFrozen) {
+      return;
+    }
+    for (const entry of this.subscribers) {
+      if (entry.needsRender && this.isEntryVisible(entry)) {
+        this.renderSingle(gpu, entry);
+        entry.needsRender = false;
+      }
+    }
+  }
+
   private hasAnimatingSubscriber(): boolean {
     for (const entry of this.subscribers) {
-      if (!entry.config.reducedMotion) {
+      if (!entry.config.reducedMotion && this.isEntryVisible(entry)) {
         return true;
       }
     }
@@ -612,7 +691,7 @@ class SharedOrbRenderer {
 
   private hasActiveLoadingSubscriber(): boolean {
     for (const entry of this.subscribers) {
-      if (!entry.config.reducedMotion && !entry.config.ambient) {
+      if (!entry.config.reducedMotion && !entry.config.ambient && this.isEntryVisible(entry)) {
         return true;
       }
     }
@@ -650,7 +729,7 @@ class SharedOrbRenderer {
     this.lastTickMs = nowMs;
 
     for (const entry of this.subscribers) {
-      if (entry.config.reducedMotion) {
+      if (entry.config.reducedMotion || !this.isEntryVisible(entry)) {
         continue;
       }
       if (
@@ -669,6 +748,7 @@ class SharedOrbRenderer {
         entry.phase = (entry.phase + (entryDt / periodSec) * Math.PI * 2) % (Math.PI * 2);
       }
       entry.lastRenderMs = nowMs;
+      entry.needsRender = false;
       this.renderSingle(gpu, entry);
     }
 
@@ -734,6 +814,29 @@ class SharedOrbRenderer {
     this.listeningVisibility = false;
   }
 
+  private ensureIntersectionObserver(): IntersectionObserver | null {
+    if (this.intersectionObserver) {
+      return this.intersectionObserver;
+    }
+    if (typeof IntersectionObserver !== 'function') {
+      return null;
+    }
+    try {
+      this.intersectionObserver = new IntersectionObserver(this.onIntersection);
+      return this.intersectionObserver;
+    } catch {
+      return null;
+    }
+  }
+
+  private disposeIntersectionObserver(): void {
+    if (this.intersectionObserver) {
+      this.intersectionObserver.disconnect();
+      this.intersectionObserver = null;
+    }
+    this.canvasToEntry.clear();
+  }
+
   private disposeGpu(): void {
     if (!this.gpu) {
       return;
@@ -749,6 +852,7 @@ class SharedOrbRenderer {
     this.blurFrozen = false;
     this.stopLoop();
     this.removeVisibilityListener();
+    this.disposeIntersectionObserver();
     this.disposeGpu();
   }
 }

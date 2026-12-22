@@ -17,6 +17,7 @@ import {
   SlackStatusUpdateInputSchema,
   SlackTodoFilterSchema,
   clampAgyEffortForModel,
+  formatFirstZodIssue,
   stripAgyEffortSuffix,
   type ActionResult,
   type AgyEffortLevel,
@@ -974,15 +975,9 @@ export class SlackInboxService {
   ): Promise<SlackReplyAssistResult> {
     const parsed = SlackReplyAssistWithOverridesSchema.safeParse(rawInput);
     if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const detail = issue
-        ? issue.path.length > 0
-          ? `${issue.path.join('.')}: ${issue.message}`
-          : issue.message
-        : 'invalid';
       return {
         ok: false,
-        message: `AGY 助手参数无效: ${detail}`,
+        message: `AGY 助手参数无效: ${formatFirstZodIssue(parsed.error)}`,
       };
     }
     const store = this.storeProvider();

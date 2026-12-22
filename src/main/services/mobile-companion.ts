@@ -41,6 +41,7 @@ import {
   SlackTodoFilterSchema,
   SlackTodoStatusSchema,
   createEmptySlackCounts,
+  formatFirstZodIssue,
   type ActionResult,
   type AgyCreateSessionInput,
   type AgyDirectoryListing,
@@ -198,6 +199,11 @@ const MAX_CLIPBOARD_RESTORE_TEXT_BYTES = 1024 * 1024;
 const MAX_CLIPBOARD_RESTORE_MS = 3_000;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CLIPBOARD_POLL_MS = 1_000;
+const CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS = 15;
+const CLIPBOARD_POLL_BACKOFF_MULTIPLIER = 3;
+const CLIPBOARD_POLL_MAX_BACKOFF_MS = 5_000;
+const DEFAULT_AGY_DELTA_COALESCING_MS = 50;
+const MAX_COALESCED_AGY_DELTA_CHARS = 64 * 1024;
 const ALLOWED_CLIPBOARD_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_SSE_CLIENTS = 16;
 const MAX_SSE_CLIENTS_PER_DEVICE_CHANNEL = 2;
@@ -724,6 +730,7 @@ export interface MobileCompanionServerOptions {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   readonly clipboardPollIntervalMs?: number;
+  readonly agyDeltaCoalesceMs?: number;
   readonly port?: number;
   readonly enabled?: boolean;
   readonly macName?: string;
@@ -766,6 +773,23 @@ interface SseClientEntry {
   consecutiveDrainTicks: number;
 }
 
+type AgyMessageDeltaEvent = Extract<AgyPushEvent, { readonly type: 'agy_message_delta' }>;
+
+interface PendingAgyDeltaBuffer {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly role: AgyMessageDeltaEvent['role'];
+  readonly channel: AgyMessageDeltaEvent['channel'];
+  readonly chunks: string[];
+  charCount: number;
+  updatedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function getAgyEventSessionId(event: AgyPushEvent): string {
+  return event.type === 'agy_session_updated' ? event.session.sessionId : event.sessionId;
+}
+
 class PayloadTooLargeError extends Error {
   constructor(message = '请求体超过 256 KB 上限') {
     super(message);
@@ -806,6 +830,7 @@ export class MobileCompanionServer {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   private readonly clipboardPollIntervalMs: number;
+  private readonly agyDeltaCoalesceMs: number;
   private readonly configuredPort: number;
   private macName: string;
   private readonly macNameReady: Promise<void>;
@@ -839,7 +864,8 @@ export class MobileCompanionServer {
   private activePairing: ActivePairingState | null = null;
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private sseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private clipboardPollTimer: ReturnType<typeof setInterval> | null = null;
+  private clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private clipboardUnchangedTicks = 0;
   private pendingClipboardRestore: PendingClipboardRestore | null = null;
   private clipboardRev = 0;
   private clipboardUpdatedAt = 0;
@@ -850,6 +876,7 @@ export class MobileCompanionServer {
   private devices = new Map<string, StoredMobileDeviceRecord>();
   private readonly lastUsedPersistedAt = new Map<string, number>();
   private readonly sseClients = new Map<string, SseClientEntry>();
+  private readonly pendingAgyDeltas = new Map<string, PendingAgyDeltaBuffer>();
   private readonly pairRateHits = new Map<string, number[]>();
 
   private lifecycleQueue: Promise<void> = Promise.resolve();
@@ -877,6 +904,7 @@ export class MobileCompanionServer {
     this.onBridgeEvent = options.onBridgeEvent;
     this.onMobileDropReceived = options.onMobileDropReceived;
     this.clipboardPollIntervalMs = options.clipboardPollIntervalMs ?? DEFAULT_CLIPBOARD_POLL_MS;
+    this.agyDeltaCoalesceMs = options.agyDeltaCoalesceMs ?? DEFAULT_AGY_DELTA_COALESCING_MS;
     this.configuredPort = options.port ?? DEFAULT_MOBILE_COMPANION_PORT;
     this.enabled = options.enabled ?? false;
     const explicitMacName = options.macName?.trim();
@@ -1111,13 +1139,148 @@ export class MobileCompanionServer {
     this.writeSsePayload(payload);
   }
 
-  broadcastAgyEvent(event: AgyPushEvent): void {
-    if (this.sseClients.size === 0) {
+  private hasBridgeSseClient(): boolean {
+    for (const entry of this.sseClients.values()) {
+      if (entry.channel === 'bridge') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private emitAgySseEventNow(event: AgyPushEvent): void {
+    if (!this.hasBridgeSseClient()) {
       return;
     }
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     // Filter AGY streaming events to /api/v1/bridge/events clients only (never duplicate onto /api/v1/slack/events)
     this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
+  }
+
+  private flushPendingAgyDelta(sessionId: string): boolean {
+    const pending = this.pendingAgyDeltas.get(sessionId);
+    if (!pending) {
+      return false;
+    }
+    this.pendingAgyDeltas.delete(sessionId);
+    clearTimeout(pending.timer);
+    if (!this.hasBridgeSseClient()) {
+      return false;
+    }
+    this.emitAgySseEventNow({
+      type: 'agy_message_delta',
+      sessionId: pending.sessionId,
+      messageId: pending.messageId,
+      role: pending.role,
+      channel: pending.channel,
+      delta: pending.chunks.length === 1 ? pending.chunks[0]! : pending.chunks.join(''),
+      updatedAt: pending.updatedAt,
+    });
+    return true;
+  }
+
+  private async flushAgyDeltasBeforeShutdown(): Promise<void> {
+    let flushedAny = false;
+    for (const sessionId of Array.from(this.pendingAgyDeltas.keys())) {
+      if (this.flushPendingAgyDelta(sessionId)) {
+        flushedAny = true;
+      }
+    }
+    this.clearAllPendingAgyDeltas();
+    if (!flushedAny) {
+      return;
+    }
+    // Gracefully end flushed bridge SSE responses so buffered frames drain to TCP before teardown
+    const bridgeResponses = Array.from(this.sseClients.values())
+      .filter((entry) => entry.channel === 'bridge' && !entry.res.destroyed && !entry.res.writableEnded)
+      .map((entry) => entry.res);
+    if (bridgeResponses.length === 0) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let remaining = bridgeResponses.length;
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(guardTimer);
+        resolve();
+      };
+      const guardTimer = setTimeout(finish, 50);
+      guardTimer.unref();
+      const onDone = (): void => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          finish();
+        }
+      };
+      for (const res of bridgeResponses) {
+        try {
+          res.end(onDone);
+        } catch {
+          onDone();
+        }
+      }
+    });
+  }
+
+  private clearAllPendingAgyDeltas(): void {
+    for (const pending of this.pendingAgyDeltas.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingAgyDeltas.clear();
+  }
+
+  broadcastAgyEvent(event: AgyPushEvent): void {
+    if (this.disposed || !this.hasBridgeSseClient()) {
+      return;
+    }
+    if (event.type !== 'agy_message_delta') {
+      this.flushPendingAgyDelta(getAgyEventSessionId(event));
+      this.emitAgySseEventNow(event);
+      return;
+    }
+    if (this.agyDeltaCoalesceMs <= 0) {
+      this.emitAgySseEventNow(event);
+      return;
+    }
+
+    const existing = this.pendingAgyDeltas.get(event.sessionId);
+    if (existing) {
+      if (
+        existing.messageId === event.messageId &&
+        existing.role === event.role &&
+        existing.channel === event.channel
+      ) {
+        existing.chunks.push(event.delta);
+        existing.charCount += event.delta.length;
+        existing.updatedAt = event.updatedAt;
+        if (existing.charCount >= MAX_COALESCED_AGY_DELTA_CHARS) {
+          this.flushPendingAgyDelta(event.sessionId);
+        }
+        return;
+      }
+      // Flush prior message/role/channel buffer before starting a new delta stream
+      this.flushPendingAgyDelta(event.sessionId);
+    }
+
+    const timer = setTimeout(() => {
+      this.flushPendingAgyDelta(event.sessionId);
+    }, this.agyDeltaCoalesceMs);
+    timer.unref();
+    this.pendingAgyDeltas.set(event.sessionId, {
+      sessionId: event.sessionId,
+      messageId: event.messageId,
+      role: event.role,
+      channel: event.channel,
+      chunks: [event.delta],
+      charCount: event.delta.length,
+      updatedAt: event.updatedAt,
+      timer,
+    });
+    if (event.delta.length >= MAX_COALESCED_AGY_DELTA_CHARS) {
+      this.flushPendingAgyDelta(event.sessionId);
+    }
   }
 
   broadcastImEvent(event: LocalImPushEvent): void {
@@ -1338,10 +1501,12 @@ export class MobileCompanionServer {
       this.macPowerControl.dispose();
     }
     this.activePairing = null;
+    await this.flushAgyDeltasBeforeShutdown();
     this.disconnectAllSseClients();
 
     // Wait for any in-flight start/stop lifecycle operation before finalizing server teardown
     await this.lifecycleQueue.catch(() => undefined);
+    this.clearAllPendingAgyDeltas();
     this.disconnectAllSseClients();
 
     const existingServer = this.server;
@@ -1374,11 +1539,64 @@ export class MobileCompanionServer {
 
   private clearClipboardPollTimer(): void {
     if (this.clipboardPollTimer !== null) {
-      clearInterval(this.clipboardPollTimer);
+      clearTimeout(this.clipboardPollTimer);
       this.clipboardPollTimer = null;
     }
+    this.clipboardUnchangedTicks = 0;
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
+  }
+
+  private resolveNextClipboardPollDelayMs(): number {
+    const base = this.clipboardPollIntervalMs;
+    if (this.clipboardUnchangedTicks < CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS) {
+      return base;
+    }
+    return Math.min(
+      CLIPBOARD_POLL_MAX_BACKOFF_MS,
+      Math.max(base, base * CLIPBOARD_POLL_BACKOFF_MULTIPLIER),
+    );
+  }
+
+  private scheduleNextClipboardPoll(): void {
+    if (this.clipboardPollTimer !== null) {
+      clearTimeout(this.clipboardPollTimer);
+      this.clipboardPollTimer = null;
+    }
+    if (this.disposed || this.sseClients.size === 0 || this.clipboardPollIntervalMs <= 0) {
+      return;
+    }
+    const delayMs = this.resolveNextClipboardPollDelayMs();
+    this.clipboardPollTimer = setTimeout(() => {
+      this.clipboardPollTimer = null;
+      if (this.disposed || this.sseClients.size === 0) {
+        this.clearClipboardPollTimer();
+        return;
+      }
+      this.pollClipboardTick();
+      this.scheduleNextClipboardPoll();
+    }, delayMs);
+    this.clipboardPollTimer.unref();
+  }
+
+  private resetClipboardPollBackoff(): void {
+    const wasBackedOff = this.clipboardUnchangedTicks >= CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS;
+    this.clipboardUnchangedTicks = 0;
+    if (this.disposed || this.sseClients.size === 0 || this.clipboardPollIntervalMs <= 0) {
+      if (this.clipboardPollTimer !== null) {
+        this.clearClipboardPollTimer();
+      }
+      return;
+    }
+    if (!this.clipboardInitialized) {
+      const initial = this.readClipboardSnapshot();
+      this.clipboardFingerprint = initial.fingerprint;
+      this.clipboardUpdatedAt = this.now();
+      this.clipboardInitialized = true;
+    }
+    if (this.clipboardPollTimer === null || wasBackedOff) {
+      this.scheduleNextClipboardPoll();
+    }
   }
 
   private clearClipboardRestoreTimer(): void {
@@ -1466,6 +1684,7 @@ export class MobileCompanionServer {
     this.clipboardUpdatedAt = this.now();
     this.clipboardFingerprint = restoredSnapshot.fingerprint;
     this.clipboardInitialized = true;
+    this.resetClipboardPollBackoff();
   }
 
   private readClipboardChangeToken(): string | null {
@@ -1494,14 +1713,7 @@ export class MobileCompanionServer {
       this.clipboardUpdatedAt = this.now();
       this.clipboardInitialized = true;
     }
-    this.clipboardPollTimer = setInterval(() => {
-      if (this.disposed || this.sseClients.size === 0) {
-        this.clearClipboardPollTimer();
-        return;
-      }
-      this.pollClipboardTick();
-    }, this.clipboardPollIntervalMs);
-    this.clipboardPollTimer.unref();
+    this.scheduleNextClipboardPoll();
   }
 
   private readClipboardSnapshot(): ClipboardSnapshot {
@@ -1565,9 +1777,11 @@ export class MobileCompanionServer {
   private syncClipboardFromAdapter(emitIfChanged: boolean): {
     readonly state: MobileClipboardState;
     readonly pngBytes?: Buffer;
+    readonly changed: boolean;
   } {
     const snapshot = this.readClipboardSnapshot();
     const nowMs = this.now();
+    let changed = false;
 
     if (!this.clipboardInitialized) {
       this.clipboardFingerprint = snapshot.fingerprint;
@@ -1577,6 +1791,7 @@ export class MobileCompanionServer {
         this.clipboardRev = 1;
       }
     } else if (snapshot.fingerprint !== this.clipboardFingerprint) {
+      changed = true;
       this.clipboardRev += 1;
       this.clipboardUpdatedAt = nowMs;
       this.clipboardFingerprint = snapshot.fingerprint;
@@ -1596,14 +1811,20 @@ export class MobileCompanionServer {
         ? { imageMime: 'image/png', imageBytes: snapshot.imageBytes }
         : {}),
     };
-    return { state, pngBytes: snapshot.pngBytes };
+    return { state, pngBytes: snapshot.pngBytes, changed };
   }
 
   private pollClipboardTick(): void {
+    let changed = false;
     try {
-      this.syncClipboardFromAdapter(true);
+      changed = this.syncClipboardFromAdapter(true).changed;
     } catch {
       // Never let a transient OS pasteboard error break the poll loop
+    }
+    if (changed) {
+      this.clipboardUnchangedTicks = 0;
+    } else if (this.clipboardUnchangedTicks < CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS) {
+      this.clipboardUnchangedTicks += 1;
     }
   }
 
@@ -1656,6 +1877,7 @@ export class MobileCompanionServer {
     this.clipboardInitialized = true;
     this.cachedClipboardSnapshot = snapshot;
     this.cachedClipboardProbeToken = this.readClipboardChangeToken();
+    this.resetClipboardPollBackoff();
     this.emitClipboardChanged(snapshot, 'mobile');
 
     let restoreScheduled = false;
@@ -1721,6 +1943,7 @@ export class MobileCompanionServer {
     this.clipboardInitialized = true;
     this.cachedClipboardSnapshot = snapshot;
     this.cachedClipboardProbeToken = this.readClipboardChangeToken();
+    this.resetClipboardPollBackoff();
     this.emitClipboardChanged(snapshot, 'mobile');
 
     return {
@@ -1834,6 +2057,10 @@ export class MobileCompanionServer {
     // Disable Node's 5-minute default total request timeout so slow 100 MB mobile file drops
     // over cellular are not cut mid-stream; JSON & small raw body readers enforce explicit timeouts.
     httpServer.requestTimeout = 0;
+    // Keep idle HTTP/1.1 sockets open longer than mobile's 15s pool idle timeout so mobile closes
+    // idle pooled connections first without racing Node's default 5s keep-alive close (EOF).
+    httpServer.keepAliveTimeout = 45_000;
+    httpServer.headersTimeout = 50_000;
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -1897,6 +2124,7 @@ export class MobileCompanionServer {
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
+    await this.flushAgyDeltasBeforeShutdown();
     this.disconnectAllSseClients();
     const existingServer = this.server;
     this.server = null;
@@ -2570,16 +2798,10 @@ export class MobileCompanionServer {
       if (body === undefined) return;
       const parsed = AssistBodySchema.safeParse(body);
       if (!parsed.success) {
-        const issue = parsed.error.issues[0];
-        const detail = issue
-          ? issue.path.length > 0
-            ? `${issue.path.join('.')}: ${issue.message}`
-            : issue.message
-          : 'invalid';
         this.sendJson(res, 400, {
           ok: false,
           error: 'invalid_request',
-          message: `AGY 助手参数无效: ${detail}`,
+          message: `AGY 助手参数无效: ${formatFirstZodIssue(parsed.error)}`,
         });
         return;
       }
@@ -4050,7 +4272,7 @@ export class MobileCompanionServer {
     };
     this.sseClients.set(clientId, entry);
     this.syncSseHeartbeatTimer();
-    this.syncClipboardPollTimer();
+    this.resetClipboardPollBackoff();
     this.emitCompanionStatusChanged();
   }
 
@@ -4060,6 +4282,9 @@ export class MobileCompanionServer {
       return;
     }
     this.sseClients.delete(clientId);
+    if (!this.hasBridgeSseClient()) {
+      this.clearAllPendingAgyDeltas();
+    }
     this.syncSseHeartbeatTimer();
     this.syncClipboardPollTimer();
     this.emitCompanionStatusChanged();

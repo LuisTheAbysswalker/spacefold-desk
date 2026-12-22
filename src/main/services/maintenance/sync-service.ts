@@ -734,7 +734,7 @@ const GENERIC_COMPOUND_SUFFIXES = new Set([
 
 const NON_PROD_FILE_RE = /(?:\.(?:test|spec)\.[a-z0-9]+|\.md)$/i;
 
-interface ExtractedTokenSet {
+export interface ExtractedTokenSet {
   readonly tokens: Set<string>;
   readonly compounds: Set<string>;
 }
@@ -926,6 +926,7 @@ function hasStrongTextOverlap(a: string, b: string): boolean {
 export interface MatchSuspectedFixedOptions {
   readonly mode?: 'incremental' | 'historical';
   readonly dismissedCommit?: string | null;
+  readonly precomputedCommitTokens?: readonly ExtractedTokenSet[];
 }
 
 function isCommitDismissed(commitSha: string, dismissedCommit: string | null | undefined): boolean {
@@ -956,7 +957,13 @@ export function matchSuspectedFixedCommit(
   let best: { readonly score: number; readonly commit: ParsedGitCommit; readonly reason: string } | null =
     null;
 
-  for (const commit of commits) {
+  const precomputedTokens =
+    options.precomputedCommitTokens && options.precomputedCommitTokens.length === commits.length
+      ? options.precomputedCommitTokens
+      : null;
+
+  for (let commitIdx = 0; commitIdx < commits.length; commitIdx += 1) {
+    const commit = commits[commitIdx]!;
     if (isCommitDismissed(commit.sha, options.dismissedCommit)) {
       continue;
     }
@@ -969,7 +976,9 @@ export function matchSuspectedFixedCommit(
       };
     }
 
-    const commitRich = extractRichTokens(commit.subject);
+    const commitRich = precomputedTokens
+      ? precomputedTokens[commitIdx]!
+      : extractRichTokens(commit.subject);
     const matchedFiles = filesOverlap(item.files, commit.files);
     const siblingFiles =
       matchedFiles.length === 0 ? findSiblingModuleFiles(item.files, commit.files) : [];
@@ -2229,11 +2238,13 @@ export class MaintenanceSyncService {
       };
 
       if (hasMovedForward && deltaCommits.length > 0 && activeItems.length > 0) {
+        const deltaCommitTokens = deltaCommits.map((commit) => extractRichTokens(commit.subject));
         for (const item of activeItems) {
           const dismissedCommit = dismissals.get(item.id)?.dismissedCommit ?? null;
           const hit = matchSuspectedFixedCommit(item, deltaCommits, {
             mode: 'incremental',
             dismissedCommit,
+            precomputedCommitTokens: deltaCommitTokens,
           });
           if (!hit) continue;
           matchedInDelta.add(item.id);
@@ -2276,11 +2287,15 @@ export class MaintenanceSyncService {
         }
 
         if (historicalCommits.length > 0) {
+          const historicalCommitTokens = historicalCommits.map((commit) =>
+            extractRichTokens(commit.subject),
+          );
           for (const item of historicalCandidates) {
             const dismissedCommit = dismissals.get(item.id)?.dismissedCommit ?? null;
             const hit = matchSuspectedFixedCommit(item, historicalCommits, {
               mode: 'historical',
               dismissedCommit,
+              precomputedCommitTokens: historicalCommitTokens,
             });
             if (!hit) continue;
             recordSuspectedHit(item, hit);

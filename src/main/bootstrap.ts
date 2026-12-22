@@ -66,16 +66,35 @@ import { SlackSocketListener } from './slack/listener';
 import { SlackInboxStore } from './slack/store';
 import { isWithinDndWindow, type WindowTrayController } from './window-tray';
 
+const CLIPBOARD_SAMPLE_FULL_LIMIT = 24 * 1024;
+const CLIPBOARD_SAMPLE_CHUNK_SIZE = 8 * 1024;
+
 function hashSampledBuffer(buf: Buffer): string {
   const hash = createHash('sha256');
   hash.update(String(buf.length));
-  if (buf.length <= 24 * 1024) {
+  hash.update('\0');
+  if (buf.length <= CLIPBOARD_SAMPLE_FULL_LIMIT) {
     hash.update(buf);
   } else {
-    const mid = Math.floor(buf.length / 2) - 4096;
-    hash.update(buf.subarray(0, 8192));
-    hash.update(buf.subarray(mid, mid + 8192));
-    hash.update(buf.subarray(buf.length - 8192));
+    const mid = Math.floor(buf.length / 2) - CLIPBOARD_SAMPLE_CHUNK_SIZE / 2;
+    hash.update(buf.subarray(0, CLIPBOARD_SAMPLE_CHUNK_SIZE));
+    hash.update(buf.subarray(mid, mid + CLIPBOARD_SAMPLE_CHUNK_SIZE));
+    hash.update(buf.subarray(buf.length - CLIPBOARD_SAMPLE_CHUNK_SIZE));
+  }
+  return hash.digest('hex');
+}
+
+function hashSampledText(text: string): string {
+  const hash = createHash('sha256');
+  hash.update(String(text.length));
+  hash.update('\0');
+  if (text.length <= CLIPBOARD_SAMPLE_FULL_LIMIT) {
+    hash.update(text);
+  } else {
+    const mid = Math.floor(text.length / 2) - CLIPBOARD_SAMPLE_CHUNK_SIZE / 2;
+    hash.update(text.slice(0, CLIPBOARD_SAMPLE_CHUNK_SIZE));
+    hash.update(text.slice(mid, mid + CLIPBOARD_SAMPLE_CHUNK_SIZE));
+    hash.update(text.slice(text.length - CLIPBOARD_SAMPLE_CHUNK_SIZE));
   }
   return hash.digest('hex');
 }
@@ -85,7 +104,7 @@ function createElectronClipboardAdapter(): BridgeClipboardAdapter {
     getChangeToken: () => {
       const text = clipboard.readText();
       if (text.length > 0) {
-        return `t:${text.length}:${createHash('sha256').update(text).digest('hex')}`;
+        return `t:${text.length}:${hashSampledText(text)}`;
       }
       const formats = clipboard.availableFormats();
       const hasImageFormat = formats.some((fmt) => fmt.toLowerCase().startsWith('image/'));
