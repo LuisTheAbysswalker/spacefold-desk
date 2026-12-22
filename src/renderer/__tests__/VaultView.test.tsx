@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { VaultEntryPayload, VaultStatusSnapshot } from '../../shared/types';
+import {
+  createDefaultVaultAutoBackupConfig,
+  generateTotpCode,
+  type VaultEntryPayload,
+  type VaultStatusSnapshot,
+} from '../../shared/types';
+import { VaultQuickAccessView } from '../features/vault/VaultQuickAccessApp';
 import { VaultView } from '../features/vault/VaultView';
 import { createMockDeskApi, SAMPLE_PEERS, SAMPLE_SELF_PEER } from './mockApi';
 
@@ -10,6 +16,7 @@ afterEach(() => {
 });
 
 const SAMPLE_PEER = SAMPLE_PEERS[0]!;
+const RFC6238_SHA1_SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 
 function makeStatus(overrides: Partial<VaultStatusSnapshot> = {}): VaultStatusSnapshot {
   return {
@@ -25,6 +32,7 @@ function makeStatus(overrides: Partial<VaultStatusSnapshot> = {}): VaultStatusSn
     touchIdAvailable: true,
     touchIdEnabled: false,
     biometricSealed: false,
+    autoBackup: createDefaultVaultAutoBackupConfig(),
     ...overrides,
   };
 }
@@ -38,6 +46,12 @@ function makeEntry(overrides: Partial<VaultEntryPayload> = {}): VaultEntryPayloa
     password: 'My-Super-Secret-Password!',
     peerIds: [SAMPLE_SELF_PEER.id],
     peerHosts: [SAMPLE_SELF_PEER.hostName, SAMPLE_SELF_PEER.ip],
+    urls: [],
+    appPackages: [],
+    totp: null,
+    customFields: [],
+    tags: [],
+    favorite: false,
     notes: '主机登录密码',
     autoSubmit: true,
     createdAt: 1_700_000_000_000,
@@ -308,5 +322,272 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
     await waitFor(() => {
       expect(screen.getByText('初始化统一加密密码库')).toBeInTheDocument();
     });
+  });
+
+  it('renders live TOTP 2FA code, favorite toggle, health filter, custom fields, and auto-backup settings modal', async () => {
+    const notify = vi.fn();
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-p1-1',
+      keyEpoch: 1,
+      revision: 4,
+      entryCount: 2,
+      updatedAt: 1_700_000_020_000,
+      lockAt: Date.now() + 300_000,
+    });
+
+    const entryWithTotp = makeEntry({
+      id: 'entry-totp',
+      title: 'GitHub Main',
+      category: 'web_app',
+      username: 'lu-gh',
+      password: 'Very-Strong-Unique-Password!99',
+      urls: ['https://github.com'],
+      appPackages: ['com.github.android'],
+      tags: ['dev'],
+      favorite: false,
+      totp: {
+        secret: RFC6238_SHA1_SECRET,
+        issuer: 'GitHub',
+        account: 'lu-gh',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+      customFields: [{ label: 'Recovery PIN', value: '884422', hidden: true }],
+    });
+
+    const weakEntry = makeEntry({
+      id: 'entry-weak',
+      title: 'Legacy Weak Router',
+      category: 'general',
+      username: 'admin',
+      password: '123456',
+      favorite: false,
+    });
+
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [entryWithTotp, weakEntry],
+      status: unlockedStatus,
+    }));
+    harness.api.vault.upsertEntry = vi.fn(async (input) => ({
+      ok: true as const,
+      entry: {
+        ...entryWithTotp,
+        favorite: Boolean(input.favorite),
+      },
+      status: { ...unlockedStatus, revision: 5 },
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER, SAMPLE_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('GitHub Main')).toBeInTheDocument();
+      expect(screen.getByText('Legacy Weak Router')).toBeInTheDocument();
+    });
+
+    // Live 6-digit TOTP code renders and copy 2FA uses copySecret with raw unspaced code
+    const totpEl = screen.getByTestId('vault-totp-code-entry-totp');
+    const expectedCode = generateTotpCode(entryWithTotp.totp!, Date.now()).code;
+    expect(totpEl.textContent?.replace(/\s+/g, '')).toBe(expectedCode);
+
+    fireEvent.click(screen.getByRole('button', { name: '复制 GitHub Main 2FA 验证码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({ text: expectedCode });
+    });
+
+    // Hidden custom field is masked by default and reveals on toggle
+    expect(screen.getByTestId('vault-custom-field-entry-totp-0')).toHaveTextContent('••••••••');
+    fireEvent.click(screen.getByRole('button', { name: '显示 Recovery PIN' }));
+    expect(screen.getByTestId('vault-custom-field-entry-totp-0')).toHaveTextContent('884422');
+
+    // Star favorite toggle calls upsertEntry with favorite: true
+    fireEvent.click(screen.getByRole('button', { name: '收藏 GitHub Main' }));
+    await waitFor(() => {
+      expect(harness.api.vault.upsertEntry).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'entry-totp', favorite: true }),
+      );
+    });
+
+    // Clicking Health Summary pill filters strictly to weak/reused entries
+    fireEvent.click(screen.getByTestId('vault-health-summary-pill'));
+    await waitFor(() => {
+      expect(screen.getByText('Legacy Weak Router')).toBeInTheDocument();
+      expect(screen.queryByText('GitHub Main')).not.toBeInTheDocument();
+    });
+
+    // Toggle health filter back off
+    fireEvent.click(screen.getByTestId('vault-health-summary-pill'));
+    await waitFor(() => {
+      expect(screen.getByText('GitHub Main')).toBeInTheDocument();
+    });
+
+    // Open Auto Rolling Backup settings modal -> pick directory & run backup now
+    fireEvent.click(screen.getByTestId('vault-open-backup-settings-btn'));
+    expect(await screen.findByRole('dialog', { name: '自动滚动密文备份与安全设置' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '选择目录' }));
+    await waitFor(() => {
+      expect(harness.api.vault.pickBackupDir).toHaveBeenCalledTimes(1);
+      expect(harness.api.vault.updateBackupConfig).toHaveBeenCalledWith({
+        dirPath: '/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/SpacefoldVault',
+        enabled: true,
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '立即备份' }));
+    await waitFor(() => {
+      expect(harness.api.vault.runBackupNow).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('VaultQuickAccessView — Locked/Unlocked keyboard navigation & Esc hide', () => {
+  it('supports Touch ID unlock and Esc hide from locked state', async () => {
+    const lockedStatus = makeStatus({
+      initialized: true,
+      unlocked: false,
+      vaultId: 'vault-qa-1',
+      keyEpoch: 1,
+      revision: 1,
+      entryCount: 1,
+      touchIdAvailable: true,
+      touchIdEnabled: true,
+      biometricSealed: true,
+    });
+    const unlockedStatus: VaultStatusSnapshot = {
+      ...lockedStatus,
+      unlocked: true,
+      lockAt: Date.now() + 300_000,
+    };
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => lockedStatus);
+    harness.api.vault.unlockWithTouchId = vi.fn(async () => ({
+      ok: true as const,
+      status: unlockedStatus,
+    }));
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedStatus,
+    }));
+
+    render(<VaultQuickAccessView api={harness.api} />);
+
+    expect(await screen.findByRole('button', { name: '使用 Touch ID 一键解锁' })).toBeInTheDocument();
+
+    // Esc hides floating window immediately
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(harness.api.vault.hideQuickAccess).toHaveBeenCalledTimes(1);
+
+    // Touch ID unlocks directly into search mode
+    fireEvent.click(screen.getByRole('button', { name: '使用 Touch ID 一键解锁' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('快速搜索密码库凭据')).toBeInTheDocument();
+      expect(screen.getByText('Mac Studio 锁屏密码')).toBeInTheDocument();
+    });
+  });
+
+  it('pins favorites first and executes ArrowDown, Enter (password), Cmd+Enter (TOTP), Cmd+U (username), and Esc', async () => {
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-qa-2',
+      keyEpoch: 1,
+      revision: 3,
+      entryCount: 2,
+      lockAt: Date.now() + 300_000,
+    });
+
+    const regularEntry = makeEntry({
+      id: 'qa-regular',
+      title: 'Regular Server',
+      username: 'ops-user',
+      password: 'Regular-Password-123!',
+      favorite: false,
+      updatedAt: 1_700_000_099_000,
+      totp: {
+        secret: RFC6238_SHA1_SECRET,
+        issuer: 'Ops',
+        account: 'ops-user',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+    });
+    const favEntry = makeEntry({
+      id: 'qa-fav',
+      title: 'Pinned Favorite App',
+      username: 'fav-user',
+      password: 'Favorite-Password-456!',
+      favorite: true,
+      updatedAt: 1_700_000_001_000,
+    });
+
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [regularEntry, favEntry],
+      status: unlockedStatus,
+    }));
+
+    render(<VaultQuickAccessView api={harness.api} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-vault-row-qa-fav')).toBeInTheDocument();
+      expect(screen.getByTestId('quick-vault-row-qa-regular')).toBeInTheDocument();
+    });
+
+    // Favorite entry is pinned at index 0 and pre-selected
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveAttribute('data-testid', 'quick-vault-row-qa-fav');
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+
+    // Enter copies selected favorite entry password and hides Quick Access
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({
+        text: 'Favorite-Password-456!',
+      });
+      expect(harness.api.vault.hideQuickAccess).toHaveBeenCalledTimes(1);
+    });
+
+    // ArrowDown moves selection to qa-regular (which has TOTP)
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(screen.getByTestId('quick-vault-row-qa-regular')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    // Cmd+Enter copies live TOTP code and hides
+    const expectedTotp = generateTotpCode(regularEntry.totp!, Date.now()).code;
+    fireEvent.keyDown(window, { key: 'Enter', metaKey: true });
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({ text: expectedTotp });
+      expect(harness.api.vault.hideQuickAccess).toHaveBeenCalledTimes(2);
+    });
+
+    // Cmd+U copies username and hides
+    fireEvent.keyDown(window, { key: 'u', metaKey: true });
+    await waitFor(() => {
+      expect(harness.api.copyToClipboard).toHaveBeenCalledWith('ops-user');
+      expect(harness.api.vault.hideQuickAccess).toHaveBeenCalledTimes(3);
+    });
+
+    // Footer "打开主窗口" opens main vault window
+    fireEvent.click(screen.getByRole('button', { name: '打开主窗口' }));
+    expect(harness.api.vault.openMainFromQuickAccess).toHaveBeenCalledTimes(1);
   });
 });

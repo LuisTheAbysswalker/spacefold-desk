@@ -11,11 +11,15 @@ import {
 } from 'react';
 import {
   VAULT_MIN_MASTER_PASSWORD_LENGTH,
+  analyzeVaultHealth,
+  formatTotpCode,
+  getVaultHealthIssueIds,
   type PeerCustomConfig,
   type SpacefoldDeskApi,
   type TailscalePeer,
   type VaultEntryPayload,
   type VaultStatusSnapshot,
+  type VaultUpdateBackupConfigInput,
   type VaultUpsertEntryInput,
 } from '../../../shared/types';
 import {
@@ -28,6 +32,7 @@ import {
 } from '../../components/ui';
 import { VaultEntryModal } from './VaultEntryModal';
 import {
+  VaultBackupSettingsModal,
   VaultChangePasswordModal,
   VaultDeleteEntryModal,
   VaultImportConflictModal,
@@ -42,6 +47,8 @@ import {
   formatRemainingCountdown,
   formatVaultUpdatedTime,
   resolveVaultPeerLabel,
+  safeGenerateTotpCode,
+  sortVaultEntriesFavoritesFirst,
   type VaultCategoryFilter,
 } from './vault-ui-utils';
 
@@ -75,6 +82,25 @@ function EyeIcon({ visible }: { readonly visible: boolean }): ReactElement {
       <path d="M2.5 12s3.8-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.8 6.5-9.5 6.5S2.5 12 2.5 12Z" />
       <circle cx="12" cy="12" r="2.7" />
       {visible ? <line x1="4" y1="20" x2="20" y2="4" /> : null}
+    </svg>
+  );
+}
+
+function StarIcon({ filled }: { readonly filled: boolean }): ReactElement {
+  return (
+    <svg
+      width={14}
+      height={14}
+      viewBox="0 0 24 24"
+      fill={filled ? 'currentColor' : 'none'}
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
     </svg>
   );
 }
@@ -138,10 +164,15 @@ export const VaultView = memo(function VaultView({
 
   // Unlocked filter & visibility state
   const [categoryFilter, setCategoryFilter] = useState<VaultCategoryFilter>('all');
+  const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
+  const [healthIssuesOnly, setHealthIssuesOnly] = useState<boolean>(false);
   const [peerFilterId, setPeerFilterId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [revealedIds, setRevealedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [revealedCustomFieldKeys, setRevealedCustomFieldKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Modals
@@ -150,6 +181,7 @@ export const VaultView = memo(function VaultView({
   >({ open: false });
   const [deleteTarget, setDeleteTarget] = useState<VaultEntryPayload | null>(null);
   const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
+  const [backupSettingsOpen, setBackupSettingsOpen] = useState<boolean>(false);
   const [importConflict, setImportConflict] = useState<ImportConflictState | null>(null);
 
   const mountedRef = useRef<boolean>(true);
@@ -167,9 +199,11 @@ export const VaultView = memo(function VaultView({
     setEntries([]);
     setEntriesError(null);
     setRevealedIds(new Set());
+    setRevealedCustomFieldKeys(new Set());
     setEntryModalTarget({ open: false });
     setDeleteTarget(null);
     setChangePasswordOpen(false);
+    setBackupSettingsOpen(false);
   }, []);
 
   const fetchEntries = useCallback(async (): Promise<void> => {
@@ -235,7 +269,7 @@ export const VaultView = memo(function VaultView({
 
   useEffect(() => {
     const unsubscribe = api.vault.onEvent((event) => {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || event.type === 'vault_open_main') {
         return;
       }
       const nextStatus = event.status;
@@ -251,10 +285,11 @@ export const VaultView = memo(function VaultView({
     return unsubscribe;
   }, [api, clearUnlockedUiSecrets, fetchEntries]);
 
-  // 1-second auto-lock countdown ticker only while active and unlocked
-  const lockAt = status?.unlocked ? status.lockAt : null;
+  // 1-second auto-lock & live TOTP countdown ticker while active and unlocked
+  const isUnlocked = Boolean(status?.unlocked);
+  const lockAt = isUnlocked ? (status?.lockAt ?? null) : null;
   useEffect(() => {
-    if (!isActive || lockAt === null) {
+    if (!isActive || !isUnlocked) {
       return undefined;
     }
     setNowMs(Date.now());
@@ -264,7 +299,7 @@ export const VaultView = memo(function VaultView({
     return () => {
       window.clearInterval(timer);
     };
-  }, [isActive, lockAt]);
+  }, [isActive, isUnlocked]);
 
   const countdownLabel = useMemo(
     () => formatRemainingCountdown(lockAt, nowMs),
@@ -411,7 +446,7 @@ export const VaultView = memo(function VaultView({
             const updated = exists
               ? prev.map((item) => (item.id === res.entry.id ? res.entry : item))
               : [res.entry, ...prev];
-            return [...updated].sort((a, b) => b.updatedAt - a.updatedAt);
+            return sortVaultEntriesFavoritesFirst(updated);
           });
           onNotify(input.id ? '凭据已重新加密保存' : '新凭据已加密入库', 'emerald');
         } else {
@@ -562,6 +597,139 @@ export const VaultView = memo(function VaultView({
     [api, clearUnlockedUiSecrets, fetchEntries, onNotify, runExclusive],
   );
 
+  const handleToggleFavorite = useCallback(
+    async (entry: VaultEntryPayload): Promise<void> => {
+      await handleUpsertEntry({
+        id: entry.id,
+        title: entry.title,
+        category: entry.category,
+        username: entry.username,
+        password: entry.password,
+        peerIds: entry.peerIds,
+        peerHosts: entry.peerHosts,
+        urls: entry.urls,
+        appPackages: entry.appPackages,
+        totp: entry.totp,
+        customFields: entry.customFields,
+        tags: entry.tags,
+        favorite: !entry.favorite,
+        notes: entry.notes,
+        autoSubmit: entry.autoSubmit,
+      });
+    },
+    [handleUpsertEntry],
+  );
+
+  const handleCopyTotp = useCallback(
+    async (entry: VaultEntryPayload, code: string): Promise<void> => {
+      try {
+        const res = await api.vault.copySecret({ text: code });
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          const secs = Math.round(res.clearAfterMs / 1000);
+          onNotify(`已复制「${entry.title}」2FA 动态码（${secs} 秒后自动清空剪贴板）`, 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (err: unknown) {
+        onNotify(err instanceof Error ? err.message : '复制 2FA 验证码失败', 'crimson');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleCopyCustomField = useCallback(
+    async (label: string, value: string, hidden: boolean): Promise<void> => {
+      if (!value) return;
+      try {
+        if (hidden) {
+          const res = await api.vault.copySecret({ text: value });
+          if (!mountedRef.current) return;
+          if (res.ok) {
+            const secs = Math.round(res.clearAfterMs / 1000);
+            onNotify(`已复制「${label}」（${secs} 秒后自动清空剪贴板）`, 'emerald');
+          } else {
+            onNotify(res.message, 'crimson');
+          }
+          return;
+        }
+        const res = await api.copyToClipboard(value);
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          onNotify(`已复制「${label}」到剪贴板`, 'neutral');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (err: unknown) {
+        onNotify(err instanceof Error ? err.message : `复制「${label}」失败`, 'crimson');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handlePickBackupDir = useCallback(async (): Promise<string | null> => {
+    try {
+      const res = await api.vault.pickBackupDir();
+      if (res.canceled) {
+        return null;
+      }
+      return res.dirPath;
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : '打开备份目录选择器失败', 'crimson');
+      return null;
+    }
+  }, [api, onNotify]);
+
+  const handleUpdateBackupConfig = useCallback(
+    async (input: VaultUpdateBackupConfigInput): Promise<boolean> => {
+      let ok = false;
+      await runExclusive(async () => {
+        const res = await api.vault.updateBackupConfig(input);
+        if (!mountedRef.current) return;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          ok = true;
+          onNotify('自动滚动密文备份配置已更新', 'emerald');
+        } else {
+          setActionError(res.message);
+          onNotify(res.message, 'crimson');
+        }
+      });
+      return ok;
+    },
+    [api, onNotify, runExclusive],
+  );
+
+  const handleRunBackupNow = useCallback(async (): Promise<void> => {
+    await runExclusive(async () => {
+      const res = await api.vault.runBackupNow();
+      if (!mountedRef.current) return;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        onNotify('已完成纯密文备份与历史快照滚动归档', 'emerald');
+      } else {
+        setActionError(res.message);
+        onNotify(res.message, 'crimson');
+      }
+    });
+  }, [api, onNotify, runExclusive]);
+
+  const toggleRevealCustomField = useCallback((fieldKey: string): void => {
+    setRevealedCustomFieldKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(fieldKey)) {
+        next.delete(fieldKey);
+      } else {
+        next.add(fieldKey);
+      }
+      return next;
+    });
+  }, []);
+
   const toggleRevealPassword = useCallback((entryId: string): void => {
     setRevealedIds((prev) => {
       const next = new Set(prev);
@@ -580,6 +748,8 @@ export const VaultView = memo(function VaultView({
       system_login: 0,
       sudo: 0,
       ssh: 0,
+      web_app: 0,
+      api_secret: 0,
       general: 0,
     };
     for (const item of entries) {
@@ -587,6 +757,18 @@ export const VaultView = memo(function VaultView({
     }
     return counts;
   }, [entries]);
+
+  const favoriteCount = useMemo(
+    () => entries.reduce((sum, entry) => sum + (entry.favorite ? 1 : 0), 0),
+    [entries],
+  );
+
+  const healthReport = useMemo(() => analyzeVaultHealth(entries), [entries]);
+  const healthIssueIds = useMemo(() => getVaultHealthIssueIds(healthReport), [healthReport]);
+  const weakIdSet = useMemo(() => new Set(healthReport.weakIds), [healthReport.weakIds]);
+  const reusedIdSet = useMemo(() => new Set(healthReport.reusedIds), [healthReport.reusedIds]);
+  const healthTone: StatusTone =
+    healthReport.score >= 90 ? 'emerald' : healthReport.score >= 60 ? 'amber' : 'crimson';
 
   const peerCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -607,11 +789,23 @@ export const VaultView = memo(function VaultView({
       filterVaultEntries(entries, {
         category: categoryFilter,
         peerFilterId,
+        favoritesOnly,
+        issueIdsFilter: healthIssuesOnly ? healthIssueIds : null,
         query: deferredSearchQuery,
         peers,
         peerConfigs,
       }),
-    [categoryFilter, deferredSearchQuery, entries, peerConfigs, peerFilterId, peers],
+    [
+      categoryFilter,
+      deferredSearchQuery,
+      entries,
+      favoritesOnly,
+      healthIssueIds,
+      healthIssuesOnly,
+      peerConfigs,
+      peerFilterId,
+      peers,
+    ],
   );
 
   const statusPillNode = useMemo(() => {
@@ -1041,6 +1235,47 @@ export const VaultView = memo(function VaultView({
           {/* Left Filter & Vault Security Rail */}
           <aside className="flex w-[248px] shrink-0 flex-col justify-between overflow-y-auto border-r border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)] p-3.5">
             <div className="space-y-5">
+              {/* Quick Filters: Favorites & Health Check */}
+              <div className="space-y-1">
+                <p className="px-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
+                  快捷筛选
+                </p>
+                <button
+                  type="button"
+                  aria-pressed={favoritesOnly}
+                  onClick={() => setFavoritesOnly((prev) => !prev)}
+                  className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors ${
+                    favoritesOnly
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <StarIcon filled={favoritesOnly} />
+                    <span>收藏</span>
+                  </span>
+                  <span className="font-mono text-[11px] sf-tabular opacity-75">
+                    {favoriteCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="vault-health-rail-btn"
+                  aria-pressed={healthIssuesOnly}
+                  onClick={() => setHealthIssuesOnly((prev) => !prev)}
+                  className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors ${
+                    healthIssuesOnly
+                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                      : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                  }`}
+                >
+                  <span className="truncate">健康体检</span>
+                  <StatusPill tone={healthTone} indicator="none" size="sm">
+                    {healthReport.score} 分
+                  </StatusPill>
+                </button>
+              </div>
+
               {/* Categories */}
               <div className="space-y-1">
                 <p className="px-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-sf-muted">
@@ -1139,6 +1374,33 @@ export const VaultView = memo(function VaultView({
                 </span>
               </div>
 
+              <button
+                type="button"
+                data-testid="vault-open-backup-settings-btn"
+                disabled={busy}
+                onClick={() => setBackupSettingsOpen(true)}
+                className="flex w-full items-center justify-between rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-2 text-xs transition-colors hover:border-[var(--sf-border-strong)]"
+              >
+                <span className="text-sf-text">自动密文备份</span>
+                <StatusPill
+                  tone={
+                    currentStatus.autoBackup.lastBackupError
+                      ? 'crimson'
+                      : currentStatus.autoBackup.enabled
+                        ? 'emerald'
+                        : 'neutral'
+                  }
+                  indicator="dot"
+                  size="sm"
+                >
+                  {currentStatus.autoBackup.lastBackupError
+                    ? '异常'
+                    : currentStatus.autoBackup.enabled
+                      ? '已开'
+                      : '未开'}
+                </StatusPill>
+              </button>
+
               {currentStatus.touchIdAvailable ? (
                 <button
                   type="button"
@@ -1191,9 +1453,9 @@ export const VaultView = memo(function VaultView({
 
           {/* Right Main Credential List Pane */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-sf-surface">
-            {/* Search & Action Sub-toolbar */}
-            <div className="flex shrink-0 items-center gap-2.5 border-b border-[var(--sf-border-subtle)] px-5 py-3">
-              <div className="relative flex-1">
+            {/* Search & Health Summary Sub-toolbar */}
+            <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--sf-border-subtle)] px-5 py-3">
+              <div className="relative min-w-[200px] flex-1">
                 <CosmicIcon
                   glyph="search"
                   size={14}
@@ -1203,15 +1465,61 @@ export const VaultView = memo(function VaultView({
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索标题、用户名、Tailnet 主机名或备注…"
+                  placeholder="搜索标题、用户名、网站域名、标签、Tailnet 主机或备注…"
                   aria-label="搜索密码库凭据"
                   className="sf-input w-full rounded-xl py-2 pl-9 pr-3 text-xs"
                 />
               </div>
+              <button
+                type="button"
+                data-testid="vault-health-summary-pill"
+                aria-pressed={healthIssuesOnly}
+                title={
+                  healthIssueIds.size > 0
+                    ? `弱密码 ${healthReport.weakIds.length} 条 · 重复密码 ${healthReport.reusedIds.length} 条（${healthReport.reusedGroupCount} 组），点击一键筛选`
+                    : '全部密码强度良好且无重复复用'
+                }
+                onClick={() => setHealthIssuesOnly((prev) => !prev)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                  healthIssuesOnly
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                    : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                }`}
+              >
+                <StatusPill tone={healthTone} indicator="dot" size="sm">
+                  健康 {healthReport.score} 分
+                </StatusPill>
+                <span className="sf-tabular">
+                  {healthIssueIds.size > 0
+                    ? `弱 ${healthReport.weakIds.length} · 重复 ${healthReport.reusedIds.length}`
+                    : `2FA ${healthReport.totpCount}`}
+                </span>
+              </button>
               <span className="shrink-0 font-mono text-[11px] sf-tabular text-sf-muted">
                 {filteredEntries.length} / {entries.length}
               </span>
             </div>
+
+            {currentStatus.autoBackup.lastBackupError ? (
+              <div
+                role="alert"
+                className="mx-5 mt-3 flex items-center justify-between gap-2 rounded-xl border border-sf-amber/30 bg-[var(--sf-amber-soft)] px-3.5 py-2 text-xs text-sf-amber"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <CosmicIcon glyph="warning" size={14} className="shrink-0" />
+                  <span className="truncate">
+                    自动密文备份失败：{currentStatus.autoBackup.lastBackupError}
+                  </span>
+                </div>
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setBackupSettingsOpen(true)}
+                >
+                  检查备份设置
+                </SpacefoldButton>
+              </div>
+            ) : null}
 
             {actionError || entriesError ? (
               <div
@@ -1271,6 +1579,8 @@ export const VaultView = memo(function VaultView({
                         onClick={() => {
                           setSearchQuery('');
                           setCategoryFilter('all');
+                          setFavoritesOnly(false);
+                          setHealthIssuesOnly(false);
                           setPeerFilterId(null);
                         }}
                       >
@@ -1283,6 +1593,9 @@ export const VaultView = memo(function VaultView({
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                   {filteredEntries.map((entry) => {
                     const isRevealed = revealedIds.has(entry.id);
+                    const isWeak = weakIdSet.has(entry.id);
+                    const isReused = reusedIdSet.has(entry.id);
+                    const totpSnap = safeGenerateTotpCode(entry.totp, nowMs);
                     const matchedPeers = peers.filter((peer) =>
                       doesEntryMatchPeer(entry, peer, peerConfigs),
                     );
@@ -1319,6 +1632,16 @@ export const VaultView = memo(function VaultView({
                                     自动回车
                                   </span>
                                 ) : null}
+                                {isWeak ? (
+                                  <StatusPill tone="crimson" indicator="none" size="sm">
+                                    弱密码
+                                  </StatusPill>
+                                ) : null}
+                                {isReused ? (
+                                  <StatusPill tone="amber" indicator="none" size="sm">
+                                    重复密码
+                                  </StatusPill>
+                                ) : null}
                               </div>
                               <h4 className="truncate text-[13px] font-semibold text-sf-text">
                                 {entry.title}
@@ -1326,6 +1649,22 @@ export const VaultView = memo(function VaultView({
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                aria-pressed={entry.favorite}
+                                aria-label={
+                                  entry.favorite
+                                    ? `取消收藏 ${entry.title}`
+                                    : `收藏 ${entry.title}`
+                                }
+                                onClick={() => void handleToggleFavorite(entry)}
+                                className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-sf-accent-soft ${
+                                  entry.favorite ? 'text-sf-amber' : 'text-sf-muted hover:text-sf-text'
+                                }`}
+                              >
+                                <StarIcon filled={entry.favorite} />
+                              </button>
                               <SpacefoldButton
                                 variant="ghost"
                                 size="xs"
@@ -1345,8 +1684,12 @@ export const VaultView = memo(function VaultView({
                             </div>
                           </div>
 
-                          {/* Bound Device Pills */}
-                          {matchedPeers.length > 0 || unmatchedHosts.length > 0 ? (
+                          {/* Bound Devices, URLs, Android App Packages & Tags */}
+                          {matchedPeers.length > 0 ||
+                          unmatchedHosts.length > 0 ||
+                          entry.urls.length > 0 ||
+                          entry.appPackages.length > 0 ||
+                          entry.tags.length > 0 ? (
                             <div className="flex flex-wrap gap-1.5">
                               {matchedPeers.map((peer) => (
                                 <span
@@ -1369,10 +1712,36 @@ export const VaultView = memo(function VaultView({
                                   {host}
                                 </span>
                               ))}
+                              {entry.urls.map((url) => (
+                                <span
+                                  key={`url-${url}`}
+                                  className="inline-flex max-w-[200px] items-center truncate rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 font-mono text-[10px] text-sf-text/85"
+                                  title={url}
+                                >
+                                  {url}
+                                </span>
+                              ))}
+                              {entry.appPackages.map((pkg) => (
+                                <span
+                                  key={`pkg-${pkg}`}
+                                  className="inline-flex max-w-[200px] items-center truncate rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 font-mono text-[10px] text-sf-muted"
+                                  title={`Android 包名：${pkg}`}
+                                >
+                                  {pkg}
+                                </span>
+                              ))}
+                              {entry.tags.map((tag) => (
+                                <span
+                                  key={`tag-${tag}`}
+                                  className="inline-flex items-center rounded-md border border-[var(--sf-border-subtle)] bg-sf-surface px-1.5 py-0.5 text-[10px] text-sf-muted"
+                                >
+                                  #{tag}
+                                </span>
+                              ))}
                             </div>
                           ) : null}
 
-                          {/* Username & Password Fields */}
+                          {/* Username, Password & Live TOTP Fields */}
                           <div className="space-y-1.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5">
                             {entry.username ? (
                               <div className="flex items-center justify-between gap-2">
@@ -1426,7 +1795,93 @@ export const VaultView = memo(function VaultView({
                                 </SpacefoldButton>
                               </div>
                             </div>
+
+                            {totpSnap ? (
+                              <div className="flex items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] pt-1.5">
+                                <div className="min-w-0 flex items-center gap-2 text-xs">
+                                  <span className="shrink-0 text-[11px] text-sf-muted">2FA</span>
+                                  <span
+                                    data-testid={`vault-totp-code-${entry.id}`}
+                                    className="font-mono text-[13px] font-semibold tracking-wider text-sf-text sf-tabular"
+                                  >
+                                    {formatTotpCode(totpSnap.code)}
+                                  </span>
+                                  <StatusPill
+                                    tone={totpSnap.remainingSeconds <= 5 ? 'amber' : 'neutral'}
+                                    indicator="none"
+                                    size="sm"
+                                  >
+                                    {totpSnap.remainingSeconds}s
+                                  </StatusPill>
+                                </div>
+                                <SpacefoldButton
+                                  variant="secondary"
+                                  size="xs"
+                                  icon="holoCopy"
+                                  aria-label={`复制 ${entry.title} 2FA 验证码`}
+                                  onClick={() => void handleCopyTotp(entry, totpSnap.code)}
+                                >
+                                  复制 2FA
+                                </SpacefoldButton>
+                              </div>
+                            ) : null}
                           </div>
+
+                          {/* Custom Fields */}
+                          {entry.customFields.length > 0 ? (
+                            <div className="space-y-1 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-2">
+                              {entry.customFields.map((field, idx) => {
+                                const fieldKey = `${entry.id}:${idx}`;
+                                const fieldRevealed =
+                                  !field.hidden || revealedCustomFieldKeys.has(fieldKey);
+                                return (
+                                  <div
+                                    key={fieldKey}
+                                    className="flex items-center justify-between gap-2 text-[11px]"
+                                  >
+                                    <div className="min-w-0 flex items-center gap-2">
+                                      <span className="shrink-0 text-sf-muted">{field.label}</span>
+                                      <span
+                                        data-testid={`vault-custom-field-${entry.id}-${idx}`}
+                                        className="truncate font-mono text-sf-text"
+                                      >
+                                        {fieldRevealed ? field.value : '••••••••'}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-0.5">
+                                      {field.hidden ? (
+                                        <button
+                                          type="button"
+                                          aria-label={
+                                            fieldRevealed
+                                              ? `隐藏 ${field.label}`
+                                              : `显示 ${field.label}`
+                                          }
+                                          onClick={() => toggleRevealCustomField(fieldKey)}
+                                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-sf-muted hover:bg-sf-accent-soft hover:text-sf-text"
+                                        >
+                                          <EyeIcon visible={fieldRevealed} />
+                                        </button>
+                                      ) : null}
+                                      <SpacefoldButton
+                                        variant="ghost"
+                                        size="xs"
+                                        icon="holoCopy"
+                                        aria-label={`复制 ${field.label}`}
+                                        onClick={() =>
+                                          void handleCopyCustomField(
+                                            field.label,
+                                            field.value,
+                                            field.hidden,
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
 
                           {entry.notes ? (
                             <p className="line-clamp-2 text-[11px] leading-relaxed text-sf-muted">
@@ -1475,6 +1930,21 @@ export const VaultView = memo(function VaultView({
           busy={busy}
           onSubmit={handleChangeMasterPassword}
           onClose={() => setChangePasswordOpen(false)}
+        />
+      ) : null}
+
+      {backupSettingsOpen ? (
+        <VaultBackupSettingsModal
+          status={currentStatus}
+          busy={busy}
+          onPickBackupDir={handlePickBackupDir}
+          onUpdateBackupConfig={handleUpdateBackupConfig}
+          onRunBackupNow={handleRunBackupNow}
+          onExportEncrypted={handleExportEncrypted}
+          onImportEncrypted={() => handleImportEncrypted(false)}
+          onToggleTouchId={handleToggleTouchId}
+          onOpenChangePassword={() => setChangePasswordOpen(true)}
+          onClose={() => setBackupSettingsOpen(false)}
         />
       ) : null}
 

@@ -163,9 +163,12 @@ import {
   type VaultExportFileResult,
   type VaultImportFileInput,
   type VaultImportFileResult,
+  type VaultPickBackupDirResult,
   type VaultPushEvent,
+  type VaultRunBackupResult,
   type VaultStatusResult,
   type VaultStatusSnapshot,
+  type VaultUpdateBackupConfigInput,
   type VaultUpsertEntryInput,
 } from '../shared/types';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
@@ -871,6 +874,16 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_EXPORT_ENCRYPTED_FILE),
     importEncryptedFile: (input?: VaultImportFileInput): Promise<VaultImportFileResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_IMPORT_ENCRYPTED_FILE, input),
+    pickBackupDir: (): Promise<VaultPickBackupDirResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_PICK_BACKUP_DIR),
+    updateBackupConfig: (input: VaultUpdateBackupConfigInput): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_UPDATE_BACKUP_CONFIG, input),
+    runBackupNow: (): Promise<VaultRunBackupResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_RUN_BACKUP_NOW),
+    hideQuickAccess: (): Promise<void> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS),
+    openMainFromQuickAccess: (): Promise<void> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS),
     onEvent: (listener: (event: VaultPushEvent) => void): (() => void) => {
       const entry: VaultListenerEntry = { fn: listener };
       if (vaultEventListeners.size === 0) {
@@ -896,6 +909,8 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_THEME, theme),
   setSshFontSize: (fontSize: number): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SSH_FONT_SIZE, fontSize),
+  setVaultQuickAccessShortcut: (shortcut: string): Promise<DeskPreferences> =>
+    ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT, shortcut),
   setSlackEnvPath: (envPath: string): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SLACK_ENV_PATH, envPath),
   setSlackSyncHours: (hours: SlackSyncHours): Promise<DeskPreferences> =>

@@ -34,6 +34,7 @@ describe('PreferencesStore', () => {
       portPresets: [],
       trayShortcut: 'CommandOrControl+Shift+S',
       sendClipboardShortcut: 'CommandOrControl+Shift+D',
+      vaultQuickAccessShortcut: 'CommandOrControl+Shift+\\',
       desktopUpdateFeedUrl: '',
       slackEnvPath: '',
       slackSyncHours: 24,

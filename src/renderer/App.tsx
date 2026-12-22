@@ -719,6 +719,19 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     return unsubscribe;
   }, [api, navigateToTab]);
 
+  // App-level Vault push listener (Quick Access -> Open Main Window on Vault tab)
+  useEffect(() => {
+    if (!api.vault) {
+      return undefined;
+    }
+    const unsubscribe = api.vault.onEvent((event) => {
+      if (event.type === 'vault_open_main') {
+        navigateToTab('vault');
+      }
+    });
+    return unsubscribe;
+  }, [api, navigateToTab]);
+
   // App-level AGY push listener for desktop permission & error alerts across all tabs
   useEffect(() => {
     const unsubscribe = api.onAgyEvent((event: AgyPushEvent) => {
@@ -831,6 +844,20 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       } catch (error: unknown) {
         notify(getErrorMessage(error, '保存终端字号失败'), 'crimson');
       }
+    },
+    [api, commitPreferences, notify],
+  );
+
+  const handleSetVaultQuickAccessShortcut = useCallback(
+    async (shortcut: string): Promise<void> => {
+      const next = await api.setVaultQuickAccessShortcut(shortcut);
+      commitPreferences(next);
+      notify(
+        next.vaultQuickAccessShortcut.trim().length > 0
+          ? '密码库快速访问快捷键已保存并立即生效'
+          : '已禁用密码库快速访问快捷键',
+        'emerald',
+      );
     },
     [api, commitPreferences, notify],
   );
@@ -1853,6 +1880,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     busyRustDeskAccessConfig={engines.busyRustDeskAccessConfig}
                     onChangeTheme={handleChangeTheme}
                     onChangeSshFontSize={handleChangeSshFontSize}
+                    onSetVaultQuickAccessShortcut={handleSetVaultQuickAccessShortcut}
                     onRefreshAll={handleRefreshSettingsAll}
                     onInstallEmbeddedDaemon={engines.handleInstallEmbeddedDaemon}
                     onUninstallEmbeddedDaemon={engines.handleUninstallEmbeddedDaemon}

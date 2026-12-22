@@ -1,4 +1,12 @@
-import type { PeerCustomConfig, TailscalePeer, VaultCategory, VaultEntryPayload } from '../../../shared/types';
+import {
+  generateTotpCode,
+  type PeerCustomConfig,
+  type TailscalePeer,
+  type TotpCodeSnapshot,
+  type VaultCategory,
+  type VaultEntryPayload,
+  type VaultTotpConfig,
+} from '../../../shared/types';
 import type { StatusTone } from '../../components/ui';
 
 export type VaultCategoryFilter = 'all' | VaultCategory;
@@ -14,6 +22,8 @@ export const VAULT_CATEGORY_FILTER_OPTIONS: readonly VaultCategoryOption[] = [
   { id: 'system_login', label: '系统登录', shortLabel: '系统登录' },
   { id: 'sudo', label: 'sudo 提权', shortLabel: 'sudo' },
   { id: 'ssh', label: 'SSH 登录', shortLabel: 'SSH' },
+  { id: 'web_app', label: '网站 · App', shortLabel: '网站·App' },
+  { id: 'api_secret', label: 'API · 密钥', shortLabel: 'API·密钥' },
   { id: 'general', label: '通用密码', shortLabel: '通用' },
 ];
 
@@ -24,6 +34,8 @@ export const VAULT_ENTRY_CATEGORY_OPTIONS: readonly {
   { id: 'system_login', label: '系统登录' },
   { id: 'sudo', label: 'sudo' },
   { id: 'ssh', label: 'SSH' },
+  { id: 'web_app', label: '网站·App' },
+  { id: 'api_secret', label: 'API·密钥' },
   { id: 'general', label: '通用' },
 ];
 
@@ -31,6 +43,8 @@ export const VAULT_CATEGORY_LABEL_MAP: Readonly<Record<VaultCategory, string>> =
   system_login: '系统登录',
   sudo: 'sudo',
   ssh: 'SSH',
+  web_app: '网站·App',
+  api_secret: 'API·密钥',
   general: '通用',
 };
 
@@ -38,6 +52,8 @@ export const VAULT_CATEGORY_TONE_MAP: Readonly<Record<VaultCategory, StatusTone>
   system_login: 'emerald',
   sudo: 'amber',
   ssh: 'neutral',
+  web_app: 'neutral',
+  api_secret: 'amber',
   general: 'neutral',
 };
 
@@ -114,8 +130,8 @@ export function generateStrongPassword(length = 20): string {
   // Fisher-Yates shuffle
   for (let i = chars.length - 1; i > 0; i -= 1) {
     const j = randomIndex(i + 1);
-    const tmp = chars[i]!;
-    chars[i] = chars[j]!;
+    const tmp = chars[i] ?? '';
+    chars[i] = chars[j] ?? '';
     chars[j] = tmp;
   }
   return chars.join('');
@@ -145,6 +161,53 @@ export function formatVaultUpdatedTime(tsMs: number | null): string {
   } catch {
     return new Date(tsMs).toLocaleString();
   }
+}
+
+export function safeGenerateTotpCode(
+  totp: VaultTotpConfig | null | undefined,
+  nowMs: number,
+): TotpCodeSnapshot | null {
+  if (!totp) {
+    return null;
+  }
+  try {
+    return generateTotpCode(totp, nowMs);
+  } catch {
+    return null;
+  }
+}
+
+export function parseDelimitedList(raw: string, maxItems: number): string[] {
+  const parts = raw
+    .split(/[\n,，]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of parts) {
+    if (!seen.has(part)) {
+      seen.add(part);
+      result.push(part);
+      if (result.length >= maxItems) {
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+export function sortVaultEntriesFavoritesFirst(
+  entries: readonly VaultEntryPayload[],
+): VaultEntryPayload[] {
+  return [...entries].sort((a, b) => {
+    if (a.favorite !== b.favorite) {
+      return a.favorite ? -1 : 1;
+    }
+    if (b.updatedAt !== a.updatedAt) {
+      return b.updatedAt - a.updatedAt;
+    }
+    return a.title.localeCompare(b.title);
+  });
 }
 
 export function resolveVaultPeerLabel(
@@ -189,6 +252,8 @@ export function filterVaultEntries(
   options: {
     readonly category: VaultCategoryFilter;
     readonly peerFilterId: string | null;
+    readonly favoritesOnly?: boolean;
+    readonly issueIdsFilter?: ReadonlySet<string> | null;
     readonly query: string;
     readonly peers: readonly TailscalePeer[];
     readonly peerConfigs: Readonly<Record<string, PeerCustomConfig>>;
@@ -200,8 +265,14 @@ export function filterVaultEntries(
       : null;
   const q = options.query.trim().toLowerCase();
 
-  return entries.filter((entry) => {
+  const matched = entries.filter((entry) => {
     if (options.category !== 'all' && entry.category !== options.category) {
+      return false;
+    }
+    if (options.favoritesOnly && !entry.favorite) {
+      return false;
+    }
+    if (options.issueIdsFilter && !options.issueIdsFilter.has(entry.id)) {
       return false;
     }
     if (targetPeer && !doesEntryMatchPeer(entry, targetPeer, options.peerConfigs)) {
@@ -218,6 +289,10 @@ export function filterVaultEntries(
         VAULT_CATEGORY_LABEL_MAP[entry.category],
         ...entry.peerHosts,
         ...entry.peerIds,
+        ...entry.urls,
+        ...entry.appPackages,
+        ...entry.tags,
+        ...entry.customFields.map((field) => field.label),
         ...boundPeerNames,
       ]
         .join(' ')
@@ -228,4 +303,6 @@ export function filterVaultEntries(
     }
     return true;
   });
+
+  return sortVaultEntriesFavoritesFirst(matched);
 }

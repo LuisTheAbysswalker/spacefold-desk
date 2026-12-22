@@ -340,6 +340,11 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     await exposedApi.vault.unlockWithPassword('Master-1234!');
     await exposedApi.vault.setTouchIdEnabled(true);
     await exposedApi.vault.deleteEntry('entry-1');
+    await exposedApi.vault.pickBackupDir();
+    await exposedApi.vault.updateBackupConfig({ enabled: true, dirPath: '/tmp/backup', maxSnapshots: 5 });
+    await exposedApi.vault.runBackupNow();
+    await exposedApi.vault.hideQuickAccess();
+    await exposedApi.vault.openMainFromQuickAccess();
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.VAULT_GET_STATUS);
     expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, {
@@ -349,6 +354,15 @@ describe('preload bridge (window.spacefoldDesk)', () => {
       enabled: true,
     });
     expect(invokeMock).toHaveBeenNthCalledWith(4, IPC_CHANNELS.VAULT_DELETE_ENTRY, 'entry-1');
+    expect(invokeMock).toHaveBeenNthCalledWith(5, IPC_CHANNELS.VAULT_PICK_BACKUP_DIR);
+    expect(invokeMock).toHaveBeenNthCalledWith(6, IPC_CHANNELS.VAULT_UPDATE_BACKUP_CONFIG, {
+      enabled: true,
+      dirPath: '/tmp/backup',
+      maxSnapshots: 5,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(7, IPC_CHANNELS.VAULT_RUN_BACKUP_NOW);
+    expect(invokeMock).toHaveBeenNthCalledWith(8, IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS);
+    expect(invokeMock).toHaveBeenNthCalledWith(9, IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS);
 
     const received: VaultPushEvent[] = [];
     const unsubscribe = exposedApi.vault.onEvent((event) => {
@@ -375,6 +389,13 @@ describe('preload bridge (window.spacefoldDesk)', () => {
         touchIdAvailable: true,
         touchIdEnabled: true,
         biometricSealed: true,
+        autoBackup: {
+          enabled: false,
+          dirPath: null,
+          maxSnapshots: 10,
+          lastBackupAt: null,
+          lastBackupError: null,
+        },
       },
     };
     emitChannel(IPC_CHANNELS.VAULT_EVENT, validStatusEvent);

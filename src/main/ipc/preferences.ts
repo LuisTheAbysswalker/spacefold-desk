@@ -15,6 +15,10 @@ import { handleTrustedIpc } from './origin-guard';
 
 const NonEmptyStringSchema = z.string().trim().min(1).max(256);
 const FontSizeSchema = z.number().min(10).max(24);
+const ShortcutStringSchema = z
+  .string()
+  .max(128, '快捷键配置过长')
+  .refine((v) => !/[\0\r\n]/.test(v), '快捷键包含非法控制字符');
 
 function parseIpcOrThrowClean<TOutput>(
   schema: z.ZodType<TOutput, z.ZodTypeDef, unknown>,
@@ -53,6 +57,18 @@ export function registerPreferencesIpc(container: MainServiceContainer): void {
     async (_ev, rawSize: unknown): Promise<DeskPreferences> => {
       const size = parseIpcOrThrowClean(FontSizeSchema, rawSize, 'SSH 字号');
       return preferencesStore.setSshFontSize(size);
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT,
+    async (_ev, rawShortcut: unknown): Promise<DeskPreferences> => {
+      const shortcut = parseIpcOrThrowClean(
+        ShortcutStringSchema,
+        rawShortcut,
+        '密码库快速访问快捷键',
+      );
+      return container.updateVaultQuickAccessShortcut(shortcut);
     },
   );
 

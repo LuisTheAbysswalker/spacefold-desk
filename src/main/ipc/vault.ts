@@ -13,7 +13,9 @@ import {
   VaultImportFileInputSchema,
   VaultSetTouchIdEnabledInputSchema,
   VaultUnlockWithPasswordInputSchema,
+  VaultUpdateBackupConfigInputSchema,
   VaultUpsertEntryInputSchema,
+  createDefaultVaultAutoBackupConfig,
   formatFirstZodIssue,
   type VaultCopySecretResult,
   type VaultDeleteEntryResult,
@@ -21,6 +23,8 @@ import {
   type VaultEntryResult,
   type VaultExportFileResult,
   type VaultImportFileResult,
+  type VaultPickBackupDirResult,
+  type VaultRunBackupResult,
   type VaultStatusResult,
   type VaultStatusSnapshot,
 } from '../../shared/types';
@@ -42,6 +46,7 @@ function unavailableVaultStatus(): VaultStatusSnapshot {
     touchIdAvailable: false,
     touchIdEnabled: false,
     biometricSealed: false,
+    autoBackup: createDefaultVaultAutoBackupConfig(),
   };
 }
 
@@ -441,4 +446,88 @@ export function registerVaultIpc(container: MainServiceContainer): void {
       };
     },
   );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_PICK_BACKUP_DIR,
+    async (): Promise<VaultPickBackupDirResult> => {
+      const openOptions: Electron.OpenDialogOptions = {
+        title: '选择密码库自动密文备份目录（如 iCloud Drive / 私有 Git 仓库）',
+        buttonLabel: '选定备份目录',
+        properties: ['openDirectory', 'createDirectory'],
+      };
+      const mainWindow = container.windowTray.getMainWindow();
+      const picked = mainWindow
+        ? await dialog.showOpenDialog(mainWindow, openOptions)
+        : await dialog.showOpenDialog(openOptions);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      const dirPath = picked.filePaths[0]?.trim() ?? '';
+      if (dirPath.length === 0) {
+        return { canceled: true };
+      }
+      return { canceled: false, dirPath };
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_UPDATE_BACKUP_CONFIG,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultUpdateBackupConfigInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '自动备份配置参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.updateBackupConfig(parsed.data);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '更新自动备份配置失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_RUN_BACKUP_NOW,
+    async (): Promise<VaultRunBackupResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      try {
+        const result = await vault.runBackupNow();
+        return {
+          ok: true,
+          latestPath: result.latestPath,
+          snapshotPath: result.snapshotPath,
+          status: result.status,
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '执行自动加密备份失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS, async (): Promise<void> => {
+    container.windowTray.hideVaultQuickAccessWindow();
+  });
+
+  handleTrustedIpc(IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS, async (): Promise<void> => {
+    container.windowTray.openMainVaultFromQuickAccess();
+  });
 }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isValidBase32Secret, normalizeBase32Secret } from './vault-totp';
 
 export const VAULT_SCHEMA_VERSION = 1 as const;
 export const VAULT_KDF_ALG = 'pbkdf2-sha256' as const;
@@ -17,9 +18,69 @@ export const VAULT_MAX_SYNC_BODY_BYTES = 2 * 1024 * 1024;
 export const VAULT_MAX_ENTRIES = 2000;
 export const VAULT_MIN_MASTER_PASSWORD_LENGTH = 8;
 export const VAULT_MAX_MASTER_PASSWORD_LENGTH = 256;
+export const VAULT_DEFAULT_BACKUP_MAX_SNAPSHOTS = 10;
+export const VAULT_MAX_BACKUP_SNAPSHOTS = 50;
 
-export const VaultCategorySchema = z.enum(['system_login', 'sudo', 'ssh', 'general']);
+export const VaultCategorySchema = z.enum([
+  'system_login',
+  'sudo',
+  'ssh',
+  'web_app',
+  'api_secret',
+  'general',
+]);
 export type VaultCategory = z.infer<typeof VaultCategorySchema>;
+
+export const VaultTotpAlgorithmSchema = z.enum(['SHA1', 'SHA256', 'SHA512']);
+
+export const VaultTotpConfigSchema = z.object({
+  secret: z
+    .string()
+    .transform((value) => normalizeBase32Secret(value))
+    .refine(
+      (value) => value.length >= 16 && value.length <= 256 && isValidBase32Secret(value),
+      'TOTP 密钥须为 16–256 位有效 Base32 字符',
+    ),
+  issuer: z.string().trim().max(128).default(''),
+  account: z.string().trim().max(128).default(''),
+  digits: z.union([z.literal(6), z.literal(8)]).default(6),
+  period: z.number().int().min(15).max(120).default(30),
+  algorithm: VaultTotpAlgorithmSchema.default('SHA1'),
+});
+export type VaultTotpConfig = z.infer<typeof VaultTotpConfigSchema>;
+export type VaultTotpConfigInput = z.input<typeof VaultTotpConfigSchema>;
+
+export const VaultCustomFieldSchema = z.object({
+  label: z.string().trim().min(1, '字段名称不能为空').max(64, '字段名称过长'),
+  value: z.string().max(4096, '字段值过长'),
+  hidden: z.boolean().default(false),
+});
+export type VaultCustomField = z.infer<typeof VaultCustomFieldSchema>;
+export type VaultCustomFieldInput = z.input<typeof VaultCustomFieldSchema>;
+
+export const VaultAutoBackupConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  dirPath: z.string().max(1024).nullable().default(null),
+  maxSnapshots: z
+    .number()
+    .int()
+    .min(1)
+    .max(VAULT_MAX_BACKUP_SNAPSHOTS)
+    .default(VAULT_DEFAULT_BACKUP_MAX_SNAPSHOTS),
+  lastBackupAt: z.number().int().nonnegative().nullable().default(null),
+  lastBackupError: z.string().max(512).nullable().default(null),
+});
+export type VaultAutoBackupConfig = z.infer<typeof VaultAutoBackupConfigSchema>;
+
+export function createDefaultVaultAutoBackupConfig(): VaultAutoBackupConfig {
+  return {
+    enabled: false,
+    dirPath: null,
+    maxSnapshots: VAULT_DEFAULT_BACKUP_MAX_SNAPSHOTS,
+    lastBackupAt: null,
+    lastBackupError: null,
+  };
+}
 
 export const VaultIdSchema = z
   .string()
@@ -48,6 +109,12 @@ export const VaultEntryPayloadSchema = z.object({
   password: z.string().max(4096),
   peerIds: z.array(z.string().trim().min(1).max(128)).max(64).default([]),
   peerHosts: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
+  urls: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
+  appPackages: z.array(z.string().trim().min(1).max(256)).max(32).default([]),
+  totp: VaultTotpConfigSchema.nullable().default(null),
+  customFields: z.array(VaultCustomFieldSchema).max(20).default([]),
+  tags: z.array(z.string().trim().min(1).max(40)).max(16).default([]),
+  favorite: z.boolean().default(false),
   notes: z.string().max(4000).default(''),
   autoSubmit: z.boolean().default(true),
   createdAt: z.number().int().nonnegative(),
@@ -61,7 +128,7 @@ export const VaultEncryptedEntrySchema = z
     updatedAt: z.number().int().nonnegative(),
     deletedAt: z.number().int().nonnegative().nullable(),
     iv: z.string().max(64),
-    ciphertext: z.string().max(65536),
+    ciphertext: z.string().max(262144),
   })
   .superRefine((entry, ctx) => {
     if (entry.deletedAt !== null) {
@@ -120,6 +187,7 @@ export const VaultStatusSnapshotSchema = z.object({
   touchIdAvailable: z.boolean(),
   touchIdEnabled: z.boolean(),
   biometricSealed: z.boolean(),
+  autoBackup: VaultAutoBackupConfigSchema.default(createDefaultVaultAutoBackupConfig),
 });
 export type VaultStatusSnapshot = z.infer<typeof VaultStatusSnapshotSchema>;
 
@@ -140,6 +208,9 @@ export const VaultPushEventSchema = z.discriminatedUnion('type', [
     type: z.literal('vault_updated'),
     meta: VaultUpdatedMetaSchema,
     status: VaultStatusSnapshotSchema,
+  }),
+  z.object({
+    type: z.literal('vault_open_main'),
   }),
 ]);
 export type VaultPushEvent = z.infer<typeof VaultPushEventSchema>;
@@ -172,10 +243,28 @@ export const VaultUpsertEntryInputSchema = z.object({
   password: z.string().min(1, '密码不能为空').max(4096, '密码过长'),
   peerIds: z.array(z.string().trim().min(1).max(128)).max(64).default([]),
   peerHosts: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
+  urls: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
+  appPackages: z.array(z.string().trim().min(1).max(256)).max(32).default([]),
+  totp: VaultTotpConfigSchema.nullable().default(null),
+  customFields: z.array(VaultCustomFieldSchema).max(20).default([]),
+  tags: z.array(z.string().trim().min(1).max(40)).max(16).default([]),
+  favorite: z.boolean().default(false),
   notes: z.string().max(4000).default(''),
   autoSubmit: z.boolean().default(true),
 });
 export type VaultUpsertEntryInput = z.input<typeof VaultUpsertEntryInputSchema>;
+
+export const VaultUpdateBackupConfigInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  dirPath: z
+    .string()
+    .max(1024, '备份目录路径过长')
+    .refine((value) => !/[\0\r\n]/.test(value), '备份目录路径包含非法控制字符')
+    .nullable()
+    .optional(),
+  maxSnapshots: z.number().int().min(1).max(VAULT_MAX_BACKUP_SNAPSHOTS).optional(),
+});
+export type VaultUpdateBackupConfigInput = z.infer<typeof VaultUpdateBackupConfigInputSchema>;
 
 export const VaultChangeMasterPasswordInputSchema = z.object({
   currentPassword: VaultUnlockPasswordSchema,
@@ -323,6 +412,23 @@ export type VaultImportFileResult =
       readonly message: string;
     };
 
+export type VaultPickBackupDirResult =
+  | { readonly canceled: true }
+  | { readonly canceled: false; readonly dirPath: string };
+
+export type VaultRunBackupResult =
+  | {
+      readonly ok: true;
+      readonly latestPath: string;
+      readonly snapshotPath: string;
+      readonly status: VaultStatusSnapshot;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly status?: VaultStatusSnapshot;
+    };
+
 export interface SpacefoldDeskVaultApi {
   getStatus: () => Promise<VaultStatusSnapshot>;
   createVault: (input: VaultCreateInput) => Promise<VaultStatusResult>;
@@ -337,5 +443,10 @@ export interface SpacefoldDeskVaultApi {
   copySecret: (input: VaultCopySecretInput) => Promise<VaultCopySecretResult>;
   exportEncryptedFile: () => Promise<VaultExportFileResult>;
   importEncryptedFile: (input?: VaultImportFileInput) => Promise<VaultImportFileResult>;
+  pickBackupDir: () => Promise<VaultPickBackupDirResult>;
+  updateBackupConfig: (input: VaultUpdateBackupConfigInput) => Promise<VaultStatusResult>;
+  runBackupNow: () => Promise<VaultRunBackupResult>;
+  hideQuickAccess: () => Promise<void>;
+  openMainFromQuickAccess: () => Promise<void>;
   onEvent: (listener: (event: VaultPushEvent) => void) => () => void;
 }

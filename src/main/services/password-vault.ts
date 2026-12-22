@@ -8,7 +8,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -26,6 +26,7 @@ import {
   VAULT_MIN_KDF_ITERATIONS,
   VAULT_SALT_BYTES,
   VAULT_SCHEMA_VERSION,
+  VaultAutoBackupConfigSchema,
   VaultChangeMasterPasswordInputSchema,
   VaultCreateInputSchema,
   VaultEncryptedEntrySchema,
@@ -33,7 +34,10 @@ import {
   VaultEnvelopeSchema,
   VaultIdSchema,
   VaultUnlockPasswordSchema,
+  VaultUpdateBackupConfigInputSchema,
   VaultUpsertEntryInputSchema,
+  createDefaultVaultAutoBackupConfig,
+  type VaultAutoBackupConfig,
   type VaultCreateInput,
   type VaultEncryptedEntry,
   type VaultEntryPayload,
@@ -41,6 +45,7 @@ import {
   type VaultPushEvent,
   type VaultStatusSnapshot,
   type VaultSyncResult,
+  type VaultUpdateBackupConfigInput,
   type VaultUpdatedMeta,
   type VaultUpsertEntryInput,
 } from '../../shared/vault-types';
@@ -48,9 +53,12 @@ import type { SafeStorageLike } from './preferences';
 
 export const PASSWORD_VAULT_FILENAME = 'password-vault.enc.json';
 export const PASSWORD_VAULT_SEALED_MK_FILENAME = 'password-vault-mk.enc';
+export const PASSWORD_VAULT_BACKUP_CONFIG_FILENAME = 'password-vault-backup-config.json';
+export const PASSWORD_VAULT_BACKUP_LATEST_FILENAME = 'spacefold-vault-latest.sfvault';
 export const DEFAULT_TOUCH_ID_PROMPT_REASON = '解锁 Spacefold 密码库';
 
 const BASE64_STANDARD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const VAULT_BACKUP_SNAPSHOT_RE = /^spacefold-vault-(\d{8})-(\d{6})-r(\d+)(?:-(\d+))?\.sfvault$/;
 
 const SealedMasterKeyFileSchema = z.object({
   version: z.literal(1),
@@ -319,6 +327,52 @@ function dedupeTrimmedStrings(values: readonly string[]): string[] {
   return out;
 }
 
+function formatBackupTimestamp(nowMs: number): string {
+  const d = new Date(nowMs);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+interface ParsedSnapshotName {
+  readonly fileName: string;
+  readonly stamp: string;
+  readonly revision: number;
+  readonly sequence: number;
+}
+
+function parseSnapshotFileName(fileName: string): ParsedSnapshotName | null {
+  const match = VAULT_BACKUP_SNAPSHOT_RE.exec(fileName);
+  if (!match) {
+    return null;
+  }
+  return {
+    fileName,
+    stamp: `${match[1] ?? ''}-${match[2] ?? ''}`,
+    revision: Number(match[3] ?? 0),
+    sequence: Number(match[4] ?? 1),
+  };
+}
+
+function formatBackupError(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim().slice(0, 500);
+  }
+  return '写入自动加密备份失败';
+}
+
+async function writeFileAtomic0600(targetPath: string, content: string): Promise<void> {
+  await mkdir(dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    await chmod(tmpPath, 0o600);
+    await rename(tmpPath, targetPath);
+  } catch (err: unknown) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
 function createNoopClipboard(): VaultClipboardLike {
   return {
     readText: () => '',
@@ -330,6 +384,7 @@ function createNoopClipboard(): VaultClipboardLike {
 export class PasswordVaultService {
   private readonly vaultFilePath: string;
   private readonly sealedMkPath: string;
+  private readonly backupConfigFilePath: string;
   private readonly safeStorage?: SafeStorageLike;
   private readonly canPromptTouchIdFn?: () => boolean;
   private readonly promptTouchIdFn?: (reason: string) => Promise<void>;
@@ -347,14 +402,18 @@ export class PasswordVaultService {
   private lockAt: number | null = null;
   private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
   private sealedMeta: { readonly vaultId: string; readonly keyEpoch: number } | null = null;
+  private backupConfig: VaultAutoBackupConfig = createDefaultVaultAutoBackupConfig();
+  private touchIdPromptDepth = 0;
   private concealedClipboardSecretHash: Buffer | null = null;
   private clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
   private mutationQueue: Promise<void> = Promise.resolve();
+  private backupQueue: Promise<void> = Promise.resolve();
   private disposed = false;
 
   constructor(options: PasswordVaultServiceOptions) {
     this.vaultFilePath = join(options.userDataPath, PASSWORD_VAULT_FILENAME);
     this.sealedMkPath = join(options.userDataPath, PASSWORD_VAULT_SEALED_MK_FILENAME);
+    this.backupConfigFilePath = join(options.userDataPath, PASSWORD_VAULT_BACKUP_CONFIG_FILENAME);
     this.safeStorage = options.safeStorage;
     this.canPromptTouchIdFn = options.canPromptTouchId;
     this.promptTouchIdFn = options.promptTouchId;
@@ -380,6 +439,7 @@ export class PasswordVaultService {
 
     this.loadEnvelopeSync();
     this.loadSealedMetaSync();
+    this.loadBackupConfigSync();
   }
 
   get envelopePath(): string {
@@ -390,8 +450,24 @@ export class PasswordVaultService {
     return this.sealedMkPath;
   }
 
+  get backupConfigPath(): string {
+    return this.backupConfigFilePath;
+  }
+
+  isTouchIdPromptActive(): boolean {
+    return this.touchIdPromptDepth > 0;
+  }
+
   async drainWrites(): Promise<void> {
-    await this.mutationQueue.catch(() => undefined);
+    while (true) {
+      const mQueue = this.mutationQueue;
+      const bQueue = this.backupQueue;
+      await mQueue.catch(() => undefined);
+      await bQueue.catch(() => undefined);
+      if (this.mutationQueue === mQueue && this.backupQueue === bQueue) {
+        break;
+      }
+    }
   }
 
   isTouchIdAvailable(): boolean {
@@ -443,6 +519,7 @@ export class PasswordVaultService {
       touchIdAvailable,
       touchIdEnabled: touchIdAvailable && biometricSealed,
       biometricSealed,
+      autoBackup: { ...this.backupConfig },
     };
   }
 
@@ -511,6 +588,7 @@ export class PasswordVaultService {
 
         this.armAutoLockTimer();
         this.emitVaultUpdated(nextEnvelope);
+        this.scheduleAutoBackupIfEnabled(nextEnvelope);
         return this.getStatus();
       } catch (err: unknown) {
         if (this.masterKey !== masterKey) {
@@ -593,11 +671,14 @@ export class PasswordVaultService {
       throw new Error('Touch ID 或系统安全钥匙串当前不可用');
     }
 
+    this.touchIdPromptDepth += 1;
     try {
       await promptFn(DEFAULT_TOUCH_ID_PROMPT_REASON);
     } catch (err: unknown) {
       const detail = err instanceof Error && err.message.trim().length > 0 ? `：${err.message}` : '';
       throw new Error(`Touch ID 验证未通过或已取消${detail}`);
+    } finally {
+      this.touchIdPromptDepth = Math.max(0, this.touchIdPromptDepth - 1);
     }
 
     if (this.disposed) {
@@ -728,6 +809,9 @@ export class PasswordVaultService {
       entries.push(decoded);
     }
     entries.sort((a, b) => {
+      if (a.favorite !== b.favorite) {
+        return a.favorite ? -1 : 1;
+      }
       if (b.updatedAt !== a.updatedAt) {
         return b.updatedAt - a.updatedAt;
       }
@@ -770,6 +854,16 @@ export class PasswordVaultService {
         password: parsed.password,
         peerIds: dedupeTrimmedStrings(parsed.peerIds),
         peerHosts: dedupeTrimmedStrings(parsed.peerHosts),
+        urls: dedupeTrimmedStrings(parsed.urls),
+        appPackages: dedupeTrimmedStrings(parsed.appPackages),
+        totp: parsed.totp,
+        customFields: parsed.customFields.map((field) => ({
+          label: field.label.trim(),
+          value: field.value,
+          hidden: field.hidden,
+        })),
+        tags: dedupeTrimmedStrings(parsed.tags),
+        favorite: parsed.favorite,
         notes: parsed.notes,
         autoSubmit: parsed.autoSubmit,
         createdAt,
@@ -814,6 +908,7 @@ export class PasswordVaultService {
       this.envelope = nextEnvelope;
       this.armAutoLockTimer();
       this.emitVaultUpdated(nextEnvelope);
+      this.scheduleAutoBackupIfEnabled(nextEnvelope);
       return payload;
     });
   }
@@ -855,6 +950,7 @@ export class PasswordVaultService {
       this.envelope = nextEnvelope;
       this.armAutoLockTimer();
       this.emitVaultUpdated(nextEnvelope);
+      this.scheduleAutoBackupIfEnabled(nextEnvelope);
     });
   }
 
@@ -979,6 +1075,7 @@ export class PasswordVaultService {
 
         this.armAutoLockTimer();
         this.emitVaultUpdated(nextEnvelope);
+        this.scheduleAutoBackupIfEnabled(nextEnvelope);
         return this.getStatus();
       } finally {
         currentKey.fill(0);
@@ -1081,6 +1178,7 @@ export class PasswordVaultService {
         this.loadCorruptError = null;
         await this.clearSealedMasterKeyFile();
         this.emitVaultUpdated(adopted);
+        this.scheduleAutoBackupIfEnabled(adopted);
         return {
           ok: true,
           envelope: cloneEnvelope(adopted),
@@ -1121,6 +1219,7 @@ export class PasswordVaultService {
         this.lockInternalSilent();
         await this.clearSealedMasterKeyFile();
         this.emitVaultUpdated(adopted);
+        this.scheduleAutoBackupIfEnabled(adopted);
         return {
           ok: true,
           envelope: cloneEnvelope(adopted),
@@ -1147,6 +1246,7 @@ export class PasswordVaultService {
         this.lockInternalSilent();
         await this.clearSealedMasterKeyFile();
         this.emitVaultUpdated(adopted);
+        this.scheduleAutoBackupIfEnabled(adopted);
         return {
           ok: true,
           envelope: cloneEnvelope(adopted),
@@ -1234,12 +1334,108 @@ export class PasswordVaultService {
       await this.persistEnvelopeAtomic(mergedEnvelope);
       this.envelope = mergedEnvelope;
       this.emitVaultUpdated(mergedEnvelope);
+      this.scheduleAutoBackupIfEnabled(mergedEnvelope);
       return {
         ok: true,
         envelope: cloneEnvelope(mergedEnvelope),
         merged: true,
         replaced: false,
       };
+    });
+  }
+
+  async updateBackupConfig(rawInput: VaultUpdateBackupConfigInput): Promise<VaultStatusSnapshot> {
+    const parsed = VaultUpdateBackupConfigInputSchema.parse(rawInput);
+    return this.enqueueBackup(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const nextDirPath =
+        parsed.dirPath !== undefined
+          ? parsed.dirPath === null
+            ? null
+            : parsed.dirPath.trim().length > 0
+              ? parsed.dirPath.trim()
+              : null
+          : this.backupConfig.dirPath;
+      let nextEnabled =
+        parsed.enabled !== undefined ? parsed.enabled : this.backupConfig.enabled;
+      if (nextDirPath === null && parsed.enabled === undefined) {
+        nextEnabled = false;
+      }
+      if (nextEnabled && nextDirPath === null) {
+        throw new Error('请先选择备份目录后再启用自动滚动密文备份');
+      }
+      const nextMaxSnapshots = parsed.maxSnapshots ?? this.backupConfig.maxSnapshots;
+      const dirChanged = nextDirPath !== this.backupConfig.dirPath;
+      const nextConfig: VaultAutoBackupConfig = VaultAutoBackupConfigSchema.parse({
+        enabled: nextEnabled,
+        dirPath: nextDirPath,
+        maxSnapshots: nextMaxSnapshots,
+        lastBackupAt: dirChanged ? null : this.backupConfig.lastBackupAt,
+        lastBackupError:
+          dirChanged || !nextEnabled ? null : this.backupConfig.lastBackupError,
+      });
+
+      await this.persistBackupConfigAtomic(nextConfig);
+      this.backupConfig = nextConfig;
+      this.emitStatusChanged();
+
+      if (nextConfig.enabled && nextConfig.dirPath && this.envelope !== null) {
+        this.scheduleAutoBackupIfEnabled(this.envelope);
+      }
+
+      return this.getStatus();
+    });
+  }
+
+  async runBackupNow(): Promise<{
+    readonly latestPath: string;
+    readonly snapshotPath: string;
+    readonly status: VaultStatusSnapshot;
+  }> {
+    return this.enqueueBackup(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const currentEnvelope = this.envelope;
+      if (!currentEnvelope) {
+        throw new Error('密码库尚未初始化，无法执行加密备份');
+      }
+      const dirPath = this.backupConfig.dirPath;
+      if (!dirPath) {
+        throw new Error('请先选择自动备份目录');
+      }
+      try {
+        const result = await this.performEncryptedBackup(
+          cloneEnvelope(currentEnvelope),
+          dirPath,
+          this.backupConfig.maxSnapshots,
+        );
+        const nextConfig: VaultAutoBackupConfig = {
+          ...this.backupConfig,
+          lastBackupAt: this.now(),
+          lastBackupError: null,
+        };
+        await this.persistBackupConfigAtomic(nextConfig);
+        this.backupConfig = nextConfig;
+        this.emitStatusChanged();
+        return {
+          latestPath: result.latestPath,
+          snapshotPath: result.snapshotPath,
+          status: this.getStatus(),
+        };
+      } catch (err: unknown) {
+        const message = formatBackupError(err);
+        const nextConfig: VaultAutoBackupConfig = {
+          ...this.backupConfig,
+          lastBackupError: message,
+        };
+        this.backupConfig = nextConfig;
+        await this.persistBackupConfigAtomic(nextConfig).catch(() => undefined);
+        this.emitStatusChanged();
+        throw new Error(message);
+      }
     });
   }
 
@@ -1525,6 +1721,128 @@ export class PasswordVaultService {
     };
   }
 
+  private loadBackupConfigSync(): void {
+    let raw: string;
+    try {
+      raw = readFileSync(this.backupConfigFilePath, 'utf8');
+    } catch {
+      this.backupConfig = createDefaultVaultAutoBackupConfig();
+      return;
+    }
+    try {
+      const parsedJson: unknown = JSON.parse(raw);
+      const parsed = VaultAutoBackupConfigSchema.safeParse(parsedJson);
+      if (parsed.success) {
+        this.backupConfig = parsed.data;
+        return;
+      }
+    } catch {
+      // Corrupt backup config falls back cleanly to disabled defaults
+    }
+    this.backupConfig = createDefaultVaultAutoBackupConfig();
+  }
+
+  private async persistBackupConfigAtomic(config: VaultAutoBackupConfig): Promise<void> {
+    const payload = `${JSON.stringify(config, null, 2)}\n`;
+    await writeFileAtomic0600(this.backupConfigFilePath, payload);
+  }
+
+  private scheduleAutoBackupIfEnabled(envelopeSnapshot: VaultEnvelope): void {
+    if (this.disposed || !this.backupConfig.enabled || !this.backupConfig.dirPath) {
+      return;
+    }
+    const frozenEnvelope = cloneEnvelope(envelopeSnapshot);
+    void this.enqueueBackup(async () => {
+      if (this.disposed || !this.backupConfig.enabled || !this.backupConfig.dirPath) {
+        return;
+      }
+      const dirPath = this.backupConfig.dirPath;
+      const maxSnapshots = this.backupConfig.maxSnapshots;
+      try {
+        await this.performEncryptedBackup(frozenEnvelope, dirPath, maxSnapshots);
+        const nextConfig: VaultAutoBackupConfig = {
+          ...this.backupConfig,
+          lastBackupAt: this.now(),
+          lastBackupError: null,
+        };
+        this.backupConfig = nextConfig;
+        await this.persistBackupConfigAtomic(nextConfig).catch(() => undefined);
+        this.emitStatusChanged();
+      } catch (err: unknown) {
+        // Soft-fail on backup IO errors: record status and notify UI, NEVER break primary vault write
+        const nextConfig: VaultAutoBackupConfig = {
+          ...this.backupConfig,
+          lastBackupError: formatBackupError(err),
+        };
+        this.backupConfig = nextConfig;
+        await this.persistBackupConfigAtomic(nextConfig).catch(() => undefined);
+        this.emitStatusChanged();
+      }
+    }).catch(() => undefined);
+  }
+
+  private async performEncryptedBackup(
+    envelope: VaultEnvelope,
+    dirPath: string,
+    maxSnapshots: number,
+  ): Promise<{ readonly latestPath: string; readonly snapshotPath: string }> {
+    await mkdir(dirPath, { recursive: true });
+    const dirInfo = await stat(dirPath);
+    if (!dirInfo.isDirectory()) {
+      throw new Error('备份目标路径不是有效目录');
+    }
+
+    // Strictly ciphertext VaultEnvelope JSON — zero plaintext secrets
+    const payload = `${JSON.stringify(envelope, null, 2)}\n`;
+    const latestPath = join(dirPath, PASSWORD_VAULT_BACKUP_LATEST_FILENAME);
+    await writeFileAtomic0600(latestPath, payload);
+
+    const existingNames = new Set(await readdir(dirPath));
+    const stamp = formatBackupTimestamp(this.now());
+    const basePrefix = `spacefold-vault-${stamp}-r${envelope.revision}`;
+    let snapshotName = `${basePrefix}.sfvault`;
+    let suffix = 2;
+    while (existingNames.has(snapshotName) && suffix <= 100) {
+      snapshotName = `${basePrefix}-${suffix}.sfvault`;
+      suffix += 1;
+    }
+    const snapshotPath = join(dirPath, snapshotName);
+    await writeFileAtomic0600(snapshotPath, payload);
+
+    // Prune oldest rolling snapshots beyond maxSnapshots (never touches latest or unrelated files)
+    const dirEntries = await readdir(dirPath);
+    const snapshots: ParsedSnapshotName[] = [];
+    for (const fileName of dirEntries) {
+      const parsed = parseSnapshotFileName(fileName);
+      if (parsed) {
+        snapshots.push(parsed);
+      }
+    }
+    if (snapshots.length > maxSnapshots) {
+      snapshots.sort((a, b) => {
+        if (a.stamp !== b.stamp) {
+          return a.stamp < b.stamp ? -1 : 1;
+        }
+        if (a.revision !== b.revision) {
+          return a.revision - b.revision;
+        }
+        if (a.sequence !== b.sequence) {
+          return a.sequence - b.sequence;
+        }
+        return a.fileName.localeCompare(b.fileName);
+      });
+      const excessCount = snapshots.length - maxSnapshots;
+      for (let i = 0; i < excessCount; i += 1) {
+        const victim = snapshots[i];
+        if (victim) {
+          await unlink(join(dirPath, victim.fileName)).catch(() => undefined);
+        }
+      }
+    }
+
+    return { latestPath, snapshotPath };
+  }
+
   private async persistEnvelopeAtomic(envelope: VaultEnvelope): Promise<void> {
     await mkdir(dirname(this.vaultFilePath), { recursive: true });
     const tmpPath = `${this.vaultFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
@@ -1627,6 +1945,15 @@ export class PasswordVaultService {
   private enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
     const run = this.mutationQueue.then(task, task);
     this.mutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private enqueueBackup<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.backupQueue.then(task, task);
+    this.backupQueue = run.then(
       () => undefined,
       () => undefined,
     );

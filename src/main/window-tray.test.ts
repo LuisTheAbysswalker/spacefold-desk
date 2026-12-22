@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SlackTodoItem } from '../shared/types';
 
-const { createdNotifications, MockNotification } = vi.hoisted(() => {
+const { createdNotifications, MockNotification, createdWindows, MockBrowserWindow } = vi.hoisted(() => {
   const records: Array<{
     options: { title: string; body: string; silent: boolean };
     shown: boolean;
@@ -34,16 +34,133 @@ const { createdNotifications, MockNotification } = vi.hoisted(() => {
     }
   }
 
+  interface MockWindowRecord {
+    readonly options: Record<string, unknown>;
+    visible: boolean;
+    destroyed: boolean;
+    position: [number, number];
+    loadedFile: { filePath: string; options?: Record<string, unknown> } | null;
+    loadedUrl: string | null;
+    readonly handlers: Map<string, Array<(...args: unknown[]) => void>>;
+    readonly webContentsHandlers: Map<string, Array<(...args: unknown[]) => void>>;
+    readonly sentMessages: Array<{ channel: string; payload: unknown }>;
+    emit: (event: string, ...args: unknown[]) => void;
+  }
+
+  const winRecords: MockWindowRecord[] = [];
+
+  class HoistedMockBrowserWindow {
+    readonly record: MockWindowRecord;
+    readonly webContents: {
+      setWindowOpenHandler: ReturnType<typeof vi.fn>;
+      on: (event: string, cb: (...args: unknown[]) => void) => void;
+      once: (event: string, cb: (...args: unknown[]) => void) => void;
+      send: (channel: string, payload: unknown) => void;
+      isLoading: () => boolean;
+    };
+
+    constructor(options: Record<string, unknown>) {
+      const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+      const webContentsHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+      const sentMessages: Array<{ channel: string; payload: unknown }> = [];
+      this.record = {
+        options,
+        visible: false,
+        destroyed: false,
+        position: [0, 0],
+        loadedFile: null,
+        loadedUrl: null,
+        handlers,
+        webContentsHandlers,
+        sentMessages,
+        emit: (event: string, ...args: unknown[]) => {
+          for (const cb of handlers.get(event) ?? []) {
+            cb(...args);
+          }
+        },
+      };
+      this.webContents = {
+        setWindowOpenHandler: vi.fn(),
+        on: (event, cb) => {
+          const list = webContentsHandlers.get(event) ?? [];
+          list.push(cb);
+          webContentsHandlers.set(event, list);
+        },
+        once: (event, cb) => {
+          const list = webContentsHandlers.get(event) ?? [];
+          list.push(cb);
+          webContentsHandlers.set(event, list);
+        },
+        send: (channel, payload) => {
+          sentMessages.push({ channel, payload });
+        },
+        isLoading: () => false,
+      };
+      winRecords.push(this.record);
+    }
+
+    on(event: string, cb: (...args: unknown[]) => void): void {
+      const list = this.record.handlers.get(event) ?? [];
+      list.push(cb);
+      this.record.handlers.set(event, list);
+    }
+
+    once(event: string, cb: (...args: unknown[]) => void): void {
+      this.on(event, cb);
+    }
+
+    setAlwaysOnTop = vi.fn();
+    setVisibleOnAllWorkspaces = vi.fn();
+    setBackgroundColor = vi.fn();
+    setPosition(x: number, y: number): void {
+      this.record.position = [x, y];
+    }
+    show(): void {
+      this.record.visible = true;
+    }
+    focus = vi.fn();
+    hide(): void {
+      this.record.visible = false;
+    }
+    isVisible(): boolean {
+      return this.record.visible;
+    }
+    isFocused(): boolean {
+      return this.record.visible;
+    }
+    isMinimized(): boolean {
+      return false;
+    }
+    restore = vi.fn();
+    isDestroyed(): boolean {
+      return this.record.destroyed;
+    }
+    destroy(): void {
+      this.record.destroyed = true;
+      this.record.visible = false;
+    }
+    loadFile(filePath: string, options?: Record<string, unknown>): Promise<void> {
+      this.record.loadedFile = { filePath, options };
+      return Promise.resolve();
+    }
+    loadURL(url: string): Promise<void> {
+      this.record.loadedUrl = url;
+      return Promise.resolve();
+    }
+  }
+
   return {
     createdNotifications: records,
     MockNotification: HoistedMockNotification,
+    createdWindows: winRecords,
+    MockBrowserWindow: HoistedMockBrowserWindow,
   };
 });
 
 vi.mock('electron', () => ({
-  app: { dock: null, quit: vi.fn() },
-  BrowserWindow: vi.fn(),
-  Menu: { buildFromTemplate: vi.fn() },
+  app: { dock: null, isPackaged: true, quit: vi.fn() },
+  BrowserWindow: MockBrowserWindow,
+  Menu: { buildFromTemplate: vi.fn(() => ({})) },
   nativeImage: {
     createEmpty: vi.fn(),
     createFromPath: vi.fn(),
@@ -51,6 +168,12 @@ vi.mock('electron', () => ({
   },
   nativeTheme: { shouldUseDarkColors: true },
   Notification: MockNotification,
+  screen: {
+    getCursorScreenPoint: vi.fn(() => ({ x: 500, y: 400 })),
+    getDisplayNearestPoint: vi.fn(() => ({
+      workArea: { x: 0, y: 25, width: 1600, height: 1000 },
+    })),
+  },
   shell: { openExternal: vi.fn() },
   Tray: vi.fn(),
 }));
@@ -193,5 +316,55 @@ describe('WindowTrayController.showSlackNotification', () => {
     expect(createdNotifications[1]?.options.title).toContain('2 条新 Slack 待办');
     expect(createdNotifications[1]?.options.body).toContain('Carol、Dave');
     expect(createdNotifications[1]?.options.body).not.toContain('Alice');
+  });
+});
+
+describe('WindowTrayController Quick Access floating window', () => {
+  beforeEach(() => {
+    createdWindows.length = 0;
+  });
+
+  it('creates frameless #quick-vault window centered on active display and suppresses blur-hide while Touch ID is active', () => {
+    let touchIdActive = false;
+    const controller = new WindowTrayController({
+      appRoot: '/tmp/spacefold-test',
+      preloadPath: '/tmp/spacefold-test/preload.cjs',
+      resourcesPath: undefined,
+      getSlackCounts: () => null,
+      onSyncSlackNow: () => undefined,
+      isTouchIdPromptActive: () => touchIdActive,
+    });
+
+    controller.toggleVaultQuickAccessWindow();
+    expect(createdWindows).toHaveLength(1);
+    const quickWin = createdWindows[0]!;
+    expect(quickWin.options.width).toBe(600);
+    expect(quickWin.options.height).toBe(430);
+    expect(quickWin.options.frame).toBe(false);
+    expect(quickWin.options.alwaysOnTop).toBe(true);
+    expect(quickWin.loadedFile?.options).toEqual({
+      query: { sfTheme: 'dark' },
+      hash: 'quick-vault',
+    });
+    // Centered horizontally: (1600 - 600) / 2 = 500; ~22% from top: 25 + 220 = 245
+    expect(quickWin.position).toEqual([500, 245]);
+
+    quickWin.emit('ready-to-show');
+    expect(quickWin.visible).toBe(true);
+
+    // Blur while Touch ID sheet is open MUST NOT hide Quick Access
+    touchIdActive = true;
+    quickWin.emit('blur');
+    expect(quickWin.visible).toBe(true);
+
+    // Blur after Touch ID completes hides Quick Access cleanly
+    touchIdActive = false;
+    quickWin.emit('blur');
+    expect(quickWin.visible).toBe(false);
+
+    // Toggle re-opens the existing window without creating a second BrowserWindow
+    controller.toggleVaultQuickAccessWindow();
+    expect(createdWindows).toHaveLength(1);
+    expect(quickWin.visible).toBe(true);
   });
 });

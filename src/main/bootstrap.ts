@@ -13,9 +13,11 @@ import {
 } from 'electron';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
 import {
+  DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_SYNC_HOURS,
+  DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createEmptySlackCounts,
   type AgyEffortLevel,
   type DeskPreferences,
@@ -254,6 +256,7 @@ export class MainServiceContainer {
   private slackReconcileQueue: Promise<void> = Promise.resolve();
   private readonly activeSlackOps = new Set<Promise<unknown>>();
   private readonly cleanupHooks = new Set<() => void>();
+  private readonly registeredShortcuts = new Set<string>();
   private readonly appRoot: string;
   private readonly resourcesPath: string | undefined;
   private readonly userDataPath: string;
@@ -428,6 +431,104 @@ export class MainServiceContainer {
   async updateSlackSettings(patch: SlackPreferencesPatch): Promise<DeskPreferences> {
     const nextPrefs = await this.preferencesStore.updateSlackSettings(patch);
     this.applySlackSettings(nextPrefs);
+    return nextPrefs;
+  }
+
+  reconcileGlobalShortcuts(
+    prefs: DeskPreferences,
+    options?: { readonly strictVaultShortcut?: boolean },
+  ): { readonly ok: true } | { readonly ok: false; readonly message: string } {
+    for (const acc of Array.from(this.registeredShortcuts)) {
+      try {
+        globalShortcut.unregister(acc);
+      } catch {
+        // Ignore unregister failures during shortcut reconciliation
+      }
+    }
+    this.registeredShortcuts.clear();
+
+    const trayShortcut = (prefs.trayShortcut ?? 'CommandOrControl+Shift+S').trim();
+    const sendClipboardShortcut = (
+      prefs.sendClipboardShortcut ?? DEFAULT_SEND_CLIPBOARD_SHORTCUT
+    ).trim();
+    const vaultQuickAccessShortcut = (
+      prefs.vaultQuickAccessShortcut ?? DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT
+    ).trim();
+
+    if (trayShortcut.length > 0) {
+      try {
+        if (
+          globalShortcut.register(trayShortcut, () => {
+            this.windowTray.toggleMainWindow();
+          })
+        ) {
+          this.registeredShortcuts.add(trayShortcut);
+        }
+      } catch {
+        // Fallback gracefully if another app owns the global shortcut
+      }
+    }
+
+    if (sendClipboardShortcut.length > 0 && sendClipboardShortcut !== trayShortcut) {
+      try {
+        if (
+          globalShortcut.register(sendClipboardShortcut, () => {
+            void this.triggerSendClipboardToMobile();
+          })
+        ) {
+          this.registeredShortcuts.add(sendClipboardShortcut);
+        }
+      } catch {
+        // Fallback gracefully if another app owns the send-clipboard shortcut
+      }
+    }
+
+    let vaultShortcutError: string | null = null;
+    if (vaultQuickAccessShortcut.length > 0) {
+      if (
+        vaultQuickAccessShortcut === trayShortcut ||
+        vaultQuickAccessShortcut === sendClipboardShortcut
+      ) {
+        vaultShortcutError = '密码库快速访问快捷键与已有全局快捷键冲突，请更换其他组合';
+      } else {
+        try {
+          const registered = globalShortcut.register(vaultQuickAccessShortcut, () => {
+            this.windowTray.toggleVaultQuickAccessWindow();
+          });
+          if (registered) {
+            this.registeredShortcuts.add(vaultQuickAccessShortcut);
+          } else {
+            vaultShortcutError = '无法注册该全局快捷键（可能格式无效或已被系统/其他应用占用）';
+          }
+        } catch {
+          vaultShortcutError = '全局快捷键格式无效，请使用 Electron 加速器语法（如 CommandOrControl+Shift+\\）';
+        }
+      }
+    }
+
+    this.windowTray.updateTrayShortcuts({
+      trayShortcut,
+      sendClipboardShortcut,
+      vaultQuickAccessShortcut,
+    });
+
+    if (options?.strictVaultShortcut && vaultShortcutError !== null) {
+      return { ok: false, message: vaultShortcutError };
+    }
+    return { ok: true };
+  }
+
+  async updateVaultQuickAccessShortcut(rawShortcut: string): Promise<DeskPreferences> {
+    const previousPrefs = await this.preferencesStore.load();
+    const nextPrefs = await this.preferencesStore.setVaultQuickAccessShortcut(rawShortcut);
+    const result = this.reconcileGlobalShortcuts(nextPrefs, { strictVaultShortcut: true });
+    if (!result.ok) {
+      await this.preferencesStore
+        .setVaultQuickAccessShortcut(previousPrefs.vaultQuickAccessShortcut)
+        .catch(() => undefined);
+      this.reconcileGlobalShortcuts(previousPrefs);
+      throw new Error(result.message);
+    }
     return nextPrefs;
   }
 

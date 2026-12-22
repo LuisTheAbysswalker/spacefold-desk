@@ -23,6 +23,8 @@ import { type SpacefoldDeskVaultApi } from './vault-types';
 
 export * from './local-im-types';
 export * from './maintenance-types';
+export * from './vault-health';
+export * from './vault-totp';
 export * from './vault-types';
 
 export function formatFirstZodIssue(error: z.ZodError, fallback = 'invalid'): string {
@@ -133,6 +135,7 @@ export type PickSlackEnvFileResult = z.infer<typeof PickSlackEnvFileResultSchema
 
 export const DEFAULT_MOBILE_COMPANION_PORT = 19488;
 export const DEFAULT_SEND_CLIPBOARD_SHORTCUT = 'CommandOrControl+Shift+D';
+export const DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT = 'CommandOrControl+Shift+\\';
 
 const DND_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
@@ -164,6 +167,7 @@ export const DeskPreferencesSchema = z.object({
   portPresets: z.array(PortPresetSchema).default([]),
   trayShortcut: z.string().default('CommandOrControl+Shift+S'),
   sendClipboardShortcut: z.string().max(128).default(DEFAULT_SEND_CLIPBOARD_SHORTCUT),
+  vaultQuickAccessShortcut: z.string().max(128).default(DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT),
   desktopUpdateFeedUrl: z.string().max(1024).default(''),
   slackEnvPath: z.string().max(1024).default(''),
   slackSyncHours: SlackSyncHoursSchema.default(DEFAULT_SLACK_SYNC_HOURS),
@@ -193,6 +197,7 @@ export function createDefaultDeskPreferences(): DeskPreferences {
     portPresets: [],
     trayShortcut: 'CommandOrControl+Shift+S',
     sendClipboardShortcut: DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+    vaultQuickAccessShortcut: DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
     desktopUpdateFeedUrl: '',
     slackEnvPath: '',
     slackSyncHours: DEFAULT_SLACK_SYNC_HOURS,
@@ -1813,6 +1818,7 @@ export interface SpacefoldDeskApi {
   getPreferences: () => Promise<DeskPreferences>;
   setTheme: (theme: ThemeMode) => Promise<DeskPreferences>;
   setSshFontSize: (fontSize: number) => Promise<DeskPreferences>;
+  setVaultQuickAccessShortcut: (shortcut: string) => Promise<DeskPreferences>;
   setSlackEnvPath: (envPath: string) => Promise<DeskPreferences>;
   setSlackSyncHours: (hours: z.infer<typeof SlackSyncHoursSchema>) => Promise<DeskPreferences>;
   setSlackAgyConfig: (input: SlackAgyConfigInput) => Promise<DeskPreferences>;

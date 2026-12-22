@@ -56,6 +56,7 @@ export interface SettingsViewProps {
   readonly busyRustDeskAccessConfig?: boolean;
   readonly onChangeTheme: (theme: ThemeMode) => Promise<void>;
   readonly onChangeSshFontSize?: (size: number) => Promise<void>;
+  readonly onSetVaultQuickAccessShortcut?: (shortcut: string) => Promise<void>;
   readonly onRefreshAll: () => Promise<void>;
   readonly onInstallEmbeddedDaemon: () => Promise<void>;
   readonly onUninstallEmbeddedDaemon: () => Promise<void>;
@@ -207,8 +208,12 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
           <GeneralSettingsSection
             theme={props.preferences.theme}
             sshFontSize={props.preferences.sshFontSize}
+            trayShortcut={props.preferences.trayShortcut}
+            sendClipboardShortcut={props.preferences.sendClipboardShortcut}
+            vaultQuickAccessShortcut={props.preferences.vaultQuickAccessShortcut}
             onChangeTheme={props.onChangeTheme}
             onChangeSshFontSize={props.onChangeSshFontSize}
+            onSetVaultQuickAccessShortcut={props.onSetVaultQuickAccessShortcut}
             desktopUpdateStatus={props.desktopUpdateStatus}
             onCheckDesktopUpdates={props.onCheckDesktopUpdates}
             onInstallDesktopUpdate={props.onInstallDesktopUpdate}

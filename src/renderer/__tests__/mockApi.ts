@@ -6,6 +6,8 @@ import {
   DEFAULT_KEEP_AWAKE_MINUTES,
   DEFAULT_LOCAL_IM_URL,
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
+  createDefaultVaultAutoBackupConfig,
   type AgyPushEvent,
   type AgyRespondPermissionIpcInput,
   type AgySessionSummary,
@@ -36,6 +38,7 @@ import {
   type TailscaleDaemonInfo,
   type TailscalePeer,
   type TailscaleState,
+  type VaultCustomFieldInput,
   type VaultEntryPayload,
   type VaultPushEvent,
   type VaultStatusSnapshot,
@@ -91,6 +94,7 @@ export const SAMPLE_PREFERENCES: DeskPreferences = {
   portPresets: [],
   trayShortcut: 'CommandOrControl+Shift+S',
   sendClipboardShortcut: DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  vaultQuickAccessShortcut: DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   desktopUpdateFeedUrl: '',
   slackEnvPath: '',
   slackSyncHours: 24,
@@ -310,6 +314,7 @@ export function createMockDeskApi(
     touchIdAvailable: true,
     touchIdEnabled: false,
     biometricSealed: false,
+    autoBackup: createDefaultVaultAutoBackupConfig(),
   };
   let mockVaultStatus: VaultStatusSnapshot = { ...defaultVaultStatus };
   const mockVaultEntries: VaultEntryPayload[] = [];
@@ -585,6 +590,10 @@ export function createMockDeskApi(
     }),
     setSshFontSize: vi.fn(async (sshFontSize) => {
       currentPrefs = { ...currentPrefs, sshFontSize };
+      return currentPrefs;
+    }),
+    setVaultQuickAccessShortcut: vi.fn(async (vaultQuickAccessShortcut) => {
+      currentPrefs = { ...currentPrefs, vaultQuickAccessShortcut: vaultQuickAccessShortcut.trim() };
       return currentPrefs;
     }),
     setSlackEnvPath: vi.fn(async (envPath) => {
@@ -1292,6 +1301,25 @@ export function createMockDeskApi(
           password: input.password,
           peerIds: input.peerIds ?? [],
           peerHosts: input.peerHosts ?? [],
+          urls: input.urls ?? [],
+          appPackages: input.appPackages ?? [],
+          totp: input.totp
+            ? {
+                secret: input.totp.secret.replace(/[\s-]+/g, '').toUpperCase().replace(/=+$/, ''),
+                issuer: input.totp.issuer ?? '',
+                account: input.totp.account ?? '',
+                digits: input.totp.digits ?? 6,
+                period: input.totp.period ?? 30,
+                algorithm: input.totp.algorithm ?? 'SHA1',
+              }
+            : null,
+          customFields: (input.customFields ?? []).map((field: VaultCustomFieldInput) => ({
+            label: field.label,
+            value: field.value,
+            hidden: field.hidden ?? false,
+          })),
+          tags: input.tags ?? [],
+          favorite: input.favorite ?? false,
           notes: input.notes ?? '',
           autoSubmit: input.autoSubmit ?? true,
           createdAt: nowMs,
@@ -1347,6 +1375,42 @@ export function createMockDeskApi(
         canceled: true,
         message: '已取消导入',
       })),
+      pickBackupDir: vi.fn(async () => ({
+        canceled: false as const,
+        dirPath: '/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/SpacefoldVault',
+      })),
+      updateBackupConfig: vi.fn(async (input) => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          autoBackup: {
+            ...mockVaultStatus.autoBackup,
+            ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+            ...(input.dirPath !== undefined ? { dirPath: input.dirPath } : {}),
+            ...(input.maxSnapshots !== undefined ? { maxSnapshots: input.maxSnapshots } : {}),
+          },
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      runBackupNow: vi.fn(async () => {
+        const nowMs = Date.now();
+        const dir = mockVaultStatus.autoBackup.dirPath ?? '/tmp/vault-backup';
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          autoBackup: {
+            ...mockVaultStatus.autoBackup,
+            lastBackupAt: nowMs,
+            lastBackupError: null,
+          },
+        };
+        return {
+          ok: true as const,
+          latestPath: `${dir}/spacefold-vault-latest.sfvault`,
+          snapshotPath: `${dir}/spacefold-vault-20261222-120000-r${mockVaultStatus.revision}.sfvault`,
+          status: { ...mockVaultStatus },
+        };
+      }),
+      hideQuickAccess: vi.fn(async () => undefined),
+      openMainFromQuickAccess: vi.fn(async () => undefined),
       onEvent: vi.fn((listener: (event: VaultPushEvent) => void) => {
         vaultListeners.add(listener);
         return () => {

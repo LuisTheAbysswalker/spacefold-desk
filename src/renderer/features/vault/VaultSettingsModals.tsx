@@ -1,10 +1,13 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
 import {
+  VAULT_MAX_BACKUP_SNAPSHOTS,
   VAULT_MIN_MASTER_PASSWORD_LENGTH,
   type VaultEntryPayload,
+  type VaultStatusSnapshot,
+  type VaultUpdateBackupConfigInput,
 } from '../../../shared/types';
 import { CosmicIcon, SpacefoldButton, SpacefoldModal, StatusPill } from '../../components/ui';
-import { evaluatePasswordStrength } from './vault-ui-utils';
+import { evaluatePasswordStrength, formatVaultUpdatedTime } from './vault-ui-utils';
 
 export interface VaultChangePasswordModalProps {
   readonly busy: boolean;
@@ -239,6 +242,223 @@ export function VaultImportConflictModal({
             当前本地库：{remoteVaultId.slice(0, 12)}… · 纪元 v{remoteKeyEpoch ?? 1}
           </div>
         ) : null}
+      </div>
+    </SpacefoldModal>
+  );
+}
+
+export interface VaultBackupSettingsModalProps {
+  readonly status: VaultStatusSnapshot;
+  readonly busy: boolean;
+  readonly onPickBackupDir: () => Promise<string | null>;
+  readonly onUpdateBackupConfig: (input: VaultUpdateBackupConfigInput) => Promise<boolean>;
+  readonly onRunBackupNow: () => Promise<void>;
+  readonly onExportEncrypted: () => Promise<void>;
+  readonly onImportEncrypted: () => Promise<void>;
+  readonly onToggleTouchId: () => Promise<void>;
+  readonly onOpenChangePassword: () => void;
+  readonly onClose: () => void;
+}
+
+export function VaultBackupSettingsModal({
+  status,
+  busy,
+  onPickBackupDir,
+  onUpdateBackupConfig,
+  onRunBackupNow,
+  onExportEncrypted,
+  onImportEncrypted,
+  onToggleTouchId,
+  onOpenChangePassword,
+  onClose,
+}: VaultBackupSettingsModalProps): ReactElement {
+  const backup = status.autoBackup;
+  const [maxSnapshotsDraft, setMaxSnapshotsDraft] = useState<number>(backup.maxSnapshots);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const handleChooseFolder = async (): Promise<void> => {
+    setLocalError(null);
+    const pickedPath = await onPickBackupDir();
+    if (!pickedPath) return;
+    await onUpdateBackupConfig({ dirPath: pickedPath, enabled: true });
+  };
+
+  const handleToggleEnabled = async (): Promise<void> => {
+    setLocalError(null);
+    const nextEnabled = !backup.enabled;
+    if (nextEnabled && !backup.dirPath) {
+      setLocalError('请先选择自动备份目录（例如 iCloud Drive 或私有 Git 仓库）');
+      return;
+    }
+    await onUpdateBackupConfig({ enabled: nextEnabled });
+  };
+
+  const handleSaveMaxSnapshots = async (): Promise<void> => {
+    const clamped = Math.max(1, Math.min(VAULT_MAX_BACKUP_SNAPSHOTS, Math.floor(maxSnapshotsDraft)));
+    setMaxSnapshotsDraft(clamped);
+    await onUpdateBackupConfig({ maxSnapshots: clamped });
+  };
+
+  return (
+    <SpacefoldModal
+      title="自动滚动密文备份与安全设置"
+      subtitle="每次变更或同步后原子写入纯密文 spacefold-vault-latest.sfvault 与历史快照（0600）"
+      onClose={onClose}
+      busy={busy}
+      maxWidthClass="max-w-lg"
+      footer={
+        <SpacefoldButton variant="secondary" size="sm" disabled={busy} onClick={onClose}>
+          完成
+        </SpacefoldButton>
+      }
+    >
+      <div className="space-y-4">
+        {localError || backup.lastBackupError ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2.5 text-xs text-sf-crimson"
+          >
+            <CosmicIcon glyph="warning" size={14} className="mt-0.5 shrink-0" />
+            <span>{localError ?? `最近备份失败：${backup.lastBackupError}`}</span>
+          </div>
+        ) : null}
+
+        {/* Auto Rolling Ciphertext Backup Card */}
+        <div className="space-y-3 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-sf-text">自动滚动密文备份</p>
+              <p className="mt-0.5 text-[11px] text-sf-muted">
+                绑定 iCloud Drive / 私有 Git 目录，仅写入加密信封，永不落盘任何明文
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={backup.enabled}
+              aria-label="启用自动滚动密文备份"
+              disabled={busy}
+              onClick={() => void handleToggleEnabled()}
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                backup.enabled
+                  ? 'border-[var(--sf-border-strong)] bg-sf-accent'
+                  : 'border-[var(--sf-border)] bg-sf-surface'
+              } disabled:opacity-50`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                  backup.enabled
+                    ? 'translate-x-4 bg-[var(--sf-canvas)]'
+                    : 'translate-x-0.5 bg-sf-muted'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="block text-[11px] font-medium text-sf-muted">备份目标目录</span>
+            <div className="flex items-center gap-2">
+              <div
+                data-testid="vault-backup-dir-display"
+                className="min-w-0 flex-1 truncate rounded-lg border border-[var(--sf-border)] bg-sf-surface px-2.5 py-1.5 font-mono text-[11px] text-sf-text"
+                title={backup.dirPath ?? undefined}
+              >
+                {backup.dirPath ?? '尚未选择目录'}
+              </div>
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                disabled={busy}
+                onClick={() => void handleChooseFolder()}
+              >
+                选择目录
+              </SpacefoldButton>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="flex items-center gap-2 text-[11px] text-sf-muted">
+              <span>保留历史快照上限（1–50）</span>
+              <input
+                type="number"
+                aria-label="保留历史快照上限"
+                min={1}
+                max={VAULT_MAX_BACKUP_SNAPSHOTS}
+                value={maxSnapshotsDraft}
+                disabled={busy}
+                onChange={(e) => setMaxSnapshotsDraft(Number(e.target.value) || 1)}
+                onBlur={() => {
+                  if (maxSnapshotsDraft !== backup.maxSnapshots) {
+                    void handleSaveMaxSnapshots();
+                  }
+                }}
+                className="sf-input w-16 rounded-lg px-2 py-1 text-center font-mono text-[11px]"
+              />
+            </label>
+
+            <SpacefoldButton
+              variant="primary"
+              size="xs"
+              icon="orbitalSync"
+              disabled={busy || !backup.dirPath}
+              onClick={() => void onRunBackupNow()}
+            >
+              立即备份
+            </SpacefoldButton>
+          </div>
+
+          <div className="flex items-center justify-between border-t border-[var(--sf-border-subtle)] pt-2 text-[11px] text-sf-muted">
+            <span>最近自动备份时间</span>
+            <span className="font-mono sf-tabular text-sf-text">
+              {formatVaultUpdatedTime(backup.lastBackupAt)}
+            </span>
+          </div>
+        </div>
+
+        {/* Manual Export / Import & Master Key Controls */}
+        <div className="space-y-2.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-3.5">
+          <p className="text-xs font-semibold text-sf-text">手动备份与密钥管理</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => void onExportEncrypted()}
+            >
+              导出 .sfvault
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => void onImportEncrypted()}
+            >
+              导入 .sfvault
+            </SpacefoldButton>
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              icon="quantumKey"
+              disabled={busy}
+              onClick={() => {
+                onClose();
+                onOpenChangePassword();
+              }}
+            >
+              修改主密码
+            </SpacefoldButton>
+            {status.touchIdAvailable ? (
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                onClick={() => void onToggleTouchId()}
+              >
+                Touch ID：{status.touchIdEnabled ? '已开启' : '未开启'}
+              </SpacefoldButton>
+            ) : null}
+          </div>
+        </div>
       </div>
     </SpacefoldModal>
   );

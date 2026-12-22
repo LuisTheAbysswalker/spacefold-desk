@@ -441,6 +441,11 @@ export class PreferencesStore {
     return this.update((prev) => ({ ...prev, sendClipboardShortcut: validated }));
   }
 
+  async setVaultQuickAccessShortcut(shortcut: string): Promise<DeskPreferences> {
+    const validated = ShortcutInputSchema.parse(shortcut).trim();
+    return this.update((prev) => ({ ...prev, vaultQuickAccessShortcut: validated }));
+  }
+
   async savePeerConfig(input: SavePeerConfigInput): Promise<DeskPreferences> {
     const parsed = SavePeerConfigInputSchema.parse(input);
     if (!isValidIpAddress(parsed.peerIp)) {

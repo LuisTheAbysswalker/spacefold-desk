@@ -1,6 +1,9 @@
-import { app, globalShortcut, powerMonitor, protocol, session } from 'electron';
+import { app, powerMonitor, protocol, session } from 'electron';
 import { join, resolve } from 'node:path';
-import { DEFAULT_SEND_CLIPBOARD_SHORTCUT } from '../shared/types';
+import {
+  DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
+} from '../shared/types';
 import { MainServiceContainer } from './bootstrap';
 import { LOCAL_IM_MEDIA_PROTOCOL_SCHEME } from './services/local-im-bridge';
 import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
@@ -64,6 +67,7 @@ function bootstrapMainProcess(): void {
     onSyncSlackNow: () => {
       container?.syncSlackNow();
     },
+    isTouchIdPromptActive: () => container?.passwordVault?.isTouchIdPromptActive() ?? false,
   });
 
   app.on('second-instance', () => {
@@ -108,30 +112,15 @@ function bootstrapMainProcess(): void {
     const sendClipboardShortcut = (
       prefs.sendClipboardShortcut ?? DEFAULT_SEND_CLIPBOARD_SHORTCUT
     ).trim();
+    const vaultQuickAccessShortcut = (
+      prefs.vaultQuickAccessShortcut ?? DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT
+    ).trim();
     windowTray.createTray({
       trayShortcut: shortcut,
       sendClipboardShortcut,
+      vaultQuickAccessShortcut,
     });
-
-    if (shortcut.length > 0) {
-      try {
-        globalShortcut.register(shortcut, () => {
-          windowTray.toggleMainWindow();
-        });
-      } catch {
-        // Fallback gracefully if another app owns the global shortcut
-      }
-    }
-
-    if (sendClipboardShortcut.length > 0 && sendClipboardShortcut !== shortcut) {
-      try {
-        globalShortcut.register(sendClipboardShortcut, () => {
-          void activeContainer.triggerSendClipboardToMobile();
-        });
-      } catch {
-        // Fallback gracefully if another app owns the send-clipboard shortcut
-      }
-    }
+    activeContainer.reconcileGlobalShortcuts(prefs);
 
     const onSystemResume = (): void => {
       activeContainer.handleSystemResume();

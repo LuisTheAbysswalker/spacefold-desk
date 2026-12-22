@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DEFAULT_LOCAL_IM_URL,
+  DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   validateLocalImUrl,
   type DesktopUpdateStatus,
   type LocalImServiceStatus,
@@ -17,12 +19,17 @@ import {
   StatusPill,
 } from '../../../components/ui';
 import { formatRelativeTime, getBridgeState, getErrorMessage } from '../../../lib/bridge';
+import { formatShortcutLabel } from '../../../lib/shortcuts';
 
 export interface GeneralSettingsSectionProps {
   readonly theme: ThemeMode;
   readonly sshFontSize: number;
+  readonly trayShortcut?: string;
+  readonly sendClipboardShortcut?: string;
+  readonly vaultQuickAccessShortcut?: string;
   readonly onChangeTheme: (theme: ThemeMode) => Promise<void>;
   readonly onChangeSshFontSize?: (size: number) => Promise<void>;
+  readonly onSetVaultQuickAccessShortcut?: (shortcut: string) => Promise<void>;
   readonly desktopUpdateStatus?: DesktopUpdateStatus | null;
   readonly onCheckDesktopUpdates?: () => Promise<void>;
   readonly onInstallDesktopUpdate?: () => Promise<void>;
@@ -53,8 +60,12 @@ function formatBytesCompact(bytes: number | null): string {
 export function GeneralSettingsSection({
   theme,
   sshFontSize,
+  trayShortcut = 'CommandOrControl+Shift+S',
+  sendClipboardShortcut = DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  vaultQuickAccessShortcut = DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   onChangeTheme,
   onChangeSshFontSize,
+  onSetVaultQuickAccessShortcut,
   desktopUpdateStatus,
   onCheckDesktopUpdates,
   onInstallDesktopUpdate,
@@ -65,6 +76,13 @@ export function GeneralSettingsSection({
   const [feedEditorOpen, setFeedEditorOpen] = useState(false);
   const [feedDraft, setFeedDraft] = useState(desktopUpdateStatus?.customFeedUrl ?? '');
   const [savingFeed, setSavingFeed] = useState(false);
+
+  const [vaultShortcutDraft, setVaultShortcutDraft] = useState(vaultQuickAccessShortcut);
+  const [savingVaultShortcut, setSavingVaultShortcut] = useState(false);
+  const [vaultShortcutFeedback, setVaultShortcutFeedback] = useState<{
+    readonly tone: 'neutral' | 'error';
+    readonly text: string;
+  } | null>(null);
 
   // Agent IM (local-im-agent) loopback connection & local daemon launcher state
   const [imStatus, setImStatus] = useState<LocalImStatus | null>(null);
@@ -423,6 +441,38 @@ export function GeneralSettingsSection({
     setFeedDraft(currentCustomFeed);
   }, [currentCustomFeed]);
 
+  useEffect(() => {
+    setVaultShortcutDraft(vaultQuickAccessShortcut);
+  }, [vaultQuickAccessShortcut]);
+
+  const handleSaveVaultShortcut = async (nextShortcut: string): Promise<void> => {
+    if (!onSetVaultQuickAccessShortcut || savingVaultShortcut) return;
+    setSavingVaultShortcut(true);
+    setVaultShortcutFeedback(null);
+    try {
+      await onSetVaultQuickAccessShortcut(nextShortcut.trim());
+      if (!mountedRef.current) return;
+      setVaultShortcutDraft(nextShortcut.trim());
+      setVaultShortcutFeedback({
+        tone: 'neutral',
+        text:
+          nextShortcut.trim().length > 0
+            ? `密码库快速访问快捷键已更新为 ${formatShortcutLabel(nextShortcut.trim())}`
+            : '已禁用密码库快速访问全局快捷键',
+      });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      setVaultShortcutFeedback({
+        tone: 'error',
+        text: getErrorMessage(err, '保存密码库快速访问快捷键失败'),
+      });
+    } finally {
+      if (mountedRef.current) {
+        setSavingVaultShortcut(false);
+      }
+    }
+  };
+
   const phase = desktopUpdateStatus?.phase ?? 'idle';
   const isChecking = phase === 'checking';
   const isDownloading = phase === 'downloading';
@@ -522,6 +572,99 @@ export function GeneralSettingsSection({
               </button>
             );
           })}
+        </div>
+      </GlassCard>
+
+      {/* Global Shortcuts Card */}
+      <GlassCard
+        variant="surface"
+        padding="md"
+        header={
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CosmicIcon glyph="keyVault" size={16} />
+              <h2 className="text-xs font-semibold text-sf-text">全局快捷键</h2>
+            </div>
+            <StatusPill tone="neutral" indicator="none">
+              {vaultQuickAccessShortcut.trim().length > 0
+                ? formatShortcutLabel(vaultQuickAccessShortcut)
+                : '已禁用'}
+            </StatusPill>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="general-vault-quick-access-shortcut"
+              className="block text-xs font-medium text-sf-text"
+            >
+              密码库全局快速访问浮窗（Quick Access）
+            </label>
+            <p className="text-[11px] text-sf-muted">
+              在任意 Mac 应用中随时呼出置顶极简搜索浮窗，支持 Touch ID 解锁、键盘复制密码与实时 2FA 动态码；留空可禁用。
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <input
+                id="general-vault-quick-access-shortcut"
+                type="text"
+                aria-label="密码库快速访问快捷键"
+                value={vaultShortcutDraft}
+                onChange={(e) => {
+                  setVaultShortcutDraft(e.target.value);
+                  setVaultShortcutFeedback(null);
+                }}
+                placeholder={DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT}
+                disabled={savingVaultShortcut || !onSetVaultQuickAccessShortcut}
+                className="min-w-[220px] flex-1 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-1.5 font-mono text-[11px] text-sf-text placeholder:text-sf-muted/60 focus:border-[var(--sf-border-strong)] focus:outline-none"
+              />
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                loading={savingVaultShortcut}
+                disabled={savingVaultShortcut || !onSetVaultQuickAccessShortcut}
+                onClick={() => void handleSaveVaultShortcut(vaultShortcutDraft)}
+              >
+                保存快捷键
+              </SpacefoldButton>
+              {vaultShortcutDraft.trim() !== DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={savingVaultShortcut || !onSetVaultQuickAccessShortcut}
+                  onClick={() => void handleSaveVaultShortcut(DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT)}
+                >
+                  恢复默认
+                </SpacefoldButton>
+              ) : null}
+            </div>
+            {vaultShortcutFeedback ? (
+              <p
+                className={`text-[11px] ${
+                  vaultShortcutFeedback.tone === 'error' ? 'text-sf-crimson' : 'text-sf-muted'
+                }`}
+              >
+                {vaultShortcutFeedback.text}
+              </p>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 border-t border-[var(--sf-border-subtle)] pt-2.5 sm:grid-cols-2">
+            <div className="flex items-center justify-between rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px]">
+              <span className="text-sf-muted">呼出 / 隐藏主窗口</span>
+              <code className="font-mono text-sf-text">
+                {trayShortcut.trim().length > 0 ? formatShortcutLabel(trayShortcut) : '已禁用'}
+              </code>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px]">
+              <span className="text-sf-muted">一键发剪贴板到手机</span>
+              <code className="font-mono text-sf-text">
+                {sendClipboardShortcut.trim().length > 0
+                  ? formatShortcutLabel(sendClipboardShortcut)
+                  : '已禁用'}
+              </code>
+            </div>
+          </div>
         </div>
       </GlassCard>
 

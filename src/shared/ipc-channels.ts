@@ -174,12 +174,18 @@ export const IPC_CHANNELS = {
   VAULT_COPY_SECRET: 'spacefold:vault:copy-secret',
   VAULT_EXPORT_ENCRYPTED_FILE: 'spacefold:vault:export-encrypted-file',
   VAULT_IMPORT_ENCRYPTED_FILE: 'spacefold:vault:import-encrypted-file',
+  VAULT_PICK_BACKUP_DIR: 'spacefold:vault:pick-backup-dir',
+  VAULT_UPDATE_BACKUP_CONFIG: 'spacefold:vault:update-backup-config',
+  VAULT_RUN_BACKUP_NOW: 'spacefold:vault:run-backup-now',
+  VAULT_HIDE_QUICK_ACCESS: 'spacefold:vault:hide-quick-access',
+  VAULT_OPEN_MAIN_FROM_QUICK_ACCESS: 'spacefold:vault:open-main-from-quick-access',
   VAULT_EVENT: 'spacefold:vault:event',
 
   // Preferences
   PREFS_GET: 'spacefold:prefs:get',
   PREFS_SET_THEME: 'spacefold:prefs:set-theme',
   PREFS_SET_SSH_FONT_SIZE: 'spacefold:prefs:set-ssh-font-size',
+  PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT: 'spacefold:prefs:set-vault-quick-access-shortcut',
   PREFS_SET_SLACK_ENV_PATH: 'spacefold:prefs:set-slack-env-path',
   PREFS_SET_SLACK_SYNC_HOURS: 'spacefold:prefs:set-slack-sync-hours',
   PREFS_SET_SLACK_AGY_CONFIG: 'spacefold:prefs:set-slack-agy-config',

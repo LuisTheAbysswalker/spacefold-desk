@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VaultEnvelope, VaultPushEvent, VaultUpdatedMeta } from '../../shared/vault-types';
 import {
+  PASSWORD_VAULT_BACKUP_LATEST_FILENAME,
   PasswordVaultService,
   VaultLockedError,
   buildVaultEntryAad,
@@ -553,5 +554,274 @@ describe('PasswordVaultService E2EE crypto & cross-language wire contract', () =
     clip.setExternalText('user-copied-url');
     await vi.advanceTimersByTimeAsync(10_000);
     expect(clip.getText()).toBe('user-copied-url');
+  });
+
+  it('maintains 100% backward compatibility with V1.0 legacy entries and roundtrips V1.1 extended fields', async () => {
+    const dir = await makeTempDir();
+    const clock = 1_700_002_000_000;
+
+    const svc = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+    activeServices.push(svc);
+
+    await svc.createVault({ masterPassword: 'Compat-Master-Password!' });
+    const baseEnvelope = svc.getEnvelope()!;
+    const masterKey = await deriveVaultMasterKey(
+      'Compat-Master-Password!',
+      baseEnvelope.kdf.salt,
+      baseEnvelope.kdf.iterations,
+    );
+
+    // Manually construct a strict V1.0 legacy payload (missing urls, appPackages, totp, customFields, tags, favorite)
+    const legacyPayload = {
+      id: 'legacy-v1-entry',
+      title: 'Legacy V1 SSH Host',
+      category: 'ssh',
+      username: 'ubuntu',
+      password: 'Legacy-V1-Secret-Password!',
+      peerIds: ['peer-old-1'],
+      peerHosts: ['100.64.0.88'],
+      notes: 'Created before Phase 1 upgrade',
+      autoSubmit: false,
+      createdAt: clock - 5000,
+      updatedAt: clock - 1000,
+    };
+    const encryptedLegacy = encryptVaultBytes(
+      masterKey,
+      Buffer.from(JSON.stringify(legacyPayload), 'utf8'),
+      buildVaultEntryAad(baseEnvelope.vaultId, baseEnvelope.keyEpoch, legacyPayload.id),
+    );
+    masterKey.fill(0);
+
+    const legacyEnvelope: VaultEnvelope = {
+      ...baseEnvelope,
+      revision: baseEnvelope.revision + 1,
+      entries: [
+        {
+          id: legacyPayload.id,
+          updatedAt: legacyPayload.updatedAt,
+          deletedAt: null,
+          iv: encryptedLegacy.iv,
+          ciphertext: encryptedLegacy.ciphertext,
+        },
+      ],
+    };
+
+    const syncRes = await svc.syncEnvelope(legacyEnvelope);
+    expect(syncRes.ok).toBe(true);
+
+    // Upsert a full V1.1 entry with all new fields + favorite pinned
+    const fullEntry = await svc.upsertEntry({
+      title: 'GitHub Enterprise',
+      category: 'web_app',
+      username: 'lu@company.dev',
+      password: 'GitHub-V11-Super-Password!',
+      urls: ['https://github.com', 'https://github.com', 'api.github.com'],
+      appPackages: ['com.github.android'],
+      totp: {
+        secret: 'gezd-gnbv gy3t qojq gezd gnbv gy3t qojq====',
+        issuer: 'GitHub',
+        account: 'lu@company.dev',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+      customFields: [
+        { label: 'Recovery Code', value: 'REC-9988-7766', hidden: true },
+        { label: 'Org', value: 'Spacefold', hidden: false },
+      ],
+      tags: ['work', 'git', 'work'],
+      favorite: true,
+    });
+
+    expect(fullEntry.category).toBe('web_app');
+    expect(fullEntry.urls).toEqual(['https://github.com', 'api.github.com']);
+    expect(fullEntry.appPackages).toEqual(['com.github.android']);
+    expect(fullEntry.totp?.secret).toBe('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    expect(fullEntry.tags).toEqual(['work', 'git']);
+    expect(fullEntry.favorite).toBe(true);
+    expect(fullEntry.customFields).toHaveLength(2);
+
+    // Verify ZERO plaintext TOTP secret / custom field / URL leaks on disk
+    const rawDisk = await readFile(svc.envelopePath, 'utf8');
+    expect(rawDisk).not.toContain('GEZDGNBVGY3TQOJQ');
+    expect(rawDisk).not.toContain('REC-9988-7766');
+    expect(rawDisk).not.toContain('github.com');
+    expect(rawDisk).not.toContain('GitHub-V11-Super-Password!');
+
+    // Reload from disk and verify both V1.0 legacy and V1.1 full entries decrypt cleanly (favorite pinned first)
+    const reloaded = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+    });
+    activeServices.push(reloaded);
+    await reloaded.unlockWithPassword('Compat-Master-Password!');
+    const listed = reloaded.listEntries();
+    expect(listed).toHaveLength(2);
+    expect(listed[0]?.id).toBe(fullEntry.id);
+    expect(listed[0]?.totp?.secret).toBe('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    expect(listed[0]?.customFields[0]).toEqual({
+      label: 'Recovery Code',
+      value: 'REC-9988-7766',
+      hidden: true,
+    });
+
+    const decodedLegacy = listed[1]!;
+    expect(decodedLegacy.id).toBe('legacy-v1-entry');
+    expect(decodedLegacy.urls).toEqual([]);
+    expect(decodedLegacy.appPackages).toEqual([]);
+    expect(decodedLegacy.totp).toBeNull();
+    expect(decodedLegacy.customFields).toEqual([]);
+    expect(decodedLegacy.tags).toEqual([]);
+    expect(decodedLegacy.favorite).toBe(false);
+  });
+
+  it('writes atomic 0600 rolling ciphertext backups, prunes oldest snapshots, preserves unrelated files, and soft-fails IO errors', async () => {
+    const dir = await makeTempDir();
+    const backupDir = await makeTempDir();
+    const unrelatedFile = join(backupDir, 'keep-my-notes.txt');
+    await writeFile(unrelatedFile, 'do not touch', 'utf8');
+
+    let clock = 1_766_390_000_000;
+    const events: VaultPushEvent[] = [];
+
+    const svc = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+      onEvent: (ev) => events.push(ev),
+    });
+    activeServices.push(svc);
+
+    await svc.createVault({ masterPassword: 'Backup-Master-Password!' });
+
+    // Enabling without dirPath fails closed
+    await expect(svc.updateBackupConfig({ enabled: true })).rejects.toThrow(/备份目录/);
+
+    // Configure rolling backup with maxSnapshots = 3
+    const configuredStatus = await svc.updateBackupConfig({
+      enabled: true,
+      dirPath: backupDir,
+      maxSnapshots: 3,
+    });
+    expect(configuredStatus.autoBackup.enabled).toBe(true);
+    expect(configuredStatus.autoBackup.dirPath).toBe(backupDir);
+    expect(configuredStatus.autoBackup.maxSnapshots).toBe(3);
+
+    // Config file itself must be 0600
+    const cfgStat = await stat(svc.backupConfigPath);
+    expect(cfgStat.mode & 0o777).toBe(0o600);
+
+    // Wait for initial auto-backup triggered on enable
+    await svc.drainWrites();
+
+    // Perform 4 more mutations so total revisions backed up > maxSnapshots (3)
+    for (let i = 1; i <= 4; i += 1) {
+      clock += 2_000;
+      await svc.upsertEntry({
+        title: `Secret Service ${i}`,
+        category: 'api_secret',
+        username: `svc-${i}`,
+        password: `Ultra-Secret-Token-${i}-XYZ!`,
+        totp: { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' },
+      });
+    }
+    await svc.drainWrites();
+
+    const files = await readdir(backupDir);
+    expect(files).toContain('keep-my-notes.txt');
+    expect(files).toContain(PASSWORD_VAULT_BACKUP_LATEST_FILENAME);
+
+    const snapshotFiles = files
+      .filter((name) => /^spacefold-vault-\d{8}-\d{6}-r\d+\.sfvault$/.test(name))
+      .sort();
+    expect(snapshotFiles).toHaveLength(3);
+    // Latest 3 revisions (r3, r4, r5) must be retained; older r1/r2 pruned
+    expect(snapshotFiles.some((name) => name.includes('-r5.sfvault'))).toBe(true);
+    expect(snapshotFiles.some((name) => name.includes('-r4.sfvault'))).toBe(true);
+    expect(snapshotFiles.some((name) => name.includes('-r3.sfvault'))).toBe(true);
+    expect(snapshotFiles.some((name) => name.includes('-r1.sfvault'))).toBe(false);
+
+    // Verify 0600 mode and ZERO plaintext leakage in latest + snapshot backup files
+    const latestPath = join(backupDir, PASSWORD_VAULT_BACKUP_LATEST_FILENAME);
+    const latestStat = await stat(latestPath);
+    expect(latestStat.mode & 0o777).toBe(0o600);
+    const latestRaw = await readFile(latestPath, 'utf8');
+    expect(latestRaw).not.toContain('Ultra-Secret-Token-4-XYZ!');
+    expect(latestRaw).not.toContain('GEZDGNBVGY3TQOJQ');
+    expect(latestRaw).not.toContain('Secret Service 4');
+    expect(latestRaw).not.toContain('Backup-Master-Password!');
+
+    const newestSnapPath = join(backupDir, snapshotFiles[snapshotFiles.length - 1]!);
+    const snapStat = await stat(newestSnapPath);
+    expect(snapStat.mode & 0o777).toBe(0o600);
+    const snapRaw = await readFile(newestSnapPath, 'utf8');
+    expect(snapRaw).not.toContain('Ultra-Secret-Token-4-XYZ!');
+
+    expect(svc.getStatus().autoBackup.lastBackupError).toBeNull();
+    expect(svc.getStatus().autoBackup.lastBackupAt).not.toBeNull();
+
+    // Soft-fail test: point dirPath to an existing regular file so mkdir/stat fails
+    const blockingFile = join(dir, 'not-a-directory');
+    await writeFile(blockingFile, 'regular file', 'utf8');
+    await svc.updateBackupConfig({ dirPath: blockingFile, enabled: true });
+    await svc.drainWrites();
+
+    // Primary vault write MUST still succeed even when auto-backup target fails!
+    clock += 2_000;
+    const savedDespiteBackupError = await svc.upsertEntry({
+      title: 'Primary Still Saves',
+      category: 'general',
+      password: 'Primary-Write-Must-Not-Fail!',
+    });
+    expect(savedDespiteBackupError.title).toBe('Primary Still Saves');
+    await svc.drainWrites();
+
+    const statusAfterErr = svc.getStatus();
+    expect(statusAfterErr.entryCount).toBe(5);
+    expect(statusAfterErr.autoBackup.lastBackupError).not.toBeNull();
+    expect(events.some((ev) => ev.type === 'vault_status_changed' && ev.status.autoBackup.lastBackupError !== null)).toBe(true);
+
+    // Manual runBackupNow rejects cleanly with error
+    await expect(svc.runBackupNow()).rejects.toThrow();
+  });
+
+  it('tracks isTouchIdPromptActive() accurately while macOS Touch ID prompt is open', async () => {
+    const dir = await makeTempDir();
+    let resolvePrompt: () => void = () => undefined;
+    let sawActiveInsidePrompt = false;
+
+    const svc = new PasswordVaultService({
+      userDataPath: dir,
+      safeStorage: createFakeSafeStorage(true),
+      canPromptTouchId: () => true,
+      promptTouchId: () =>
+        new Promise<void>((resolve) => {
+          sawActiveInsidePrompt = svc.isTouchIdPromptActive();
+          resolvePrompt = resolve;
+        }),
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+    });
+    activeServices.push(svc);
+
+    await svc.createVault({ masterPassword: 'TouchId-Hook-Password!', enableTouchId: true });
+    svc.lock();
+    expect(svc.isTouchIdPromptActive()).toBe(false);
+
+    const unlockPromise = svc.unlockWithTouchId();
+    expect(svc.isTouchIdPromptActive()).toBe(true);
+    expect(sawActiveInsidePrompt).toBe(true);
+
+    resolvePrompt();
+    await unlockPromise;
+    expect(svc.isTouchIdPromptActive()).toBe(false);
+    expect(svc.getStatus().unlocked).toBe(true);
   });
 });

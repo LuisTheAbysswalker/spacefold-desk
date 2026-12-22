@@ -5,6 +5,7 @@ import {
   nativeImage,
   nativeTheme,
   Notification,
+  screen,
   shell,
   Tray,
 } from 'electron';
@@ -13,6 +14,7 @@ import { join } from 'node:path';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
 import {
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createEmptySlackCounts,
   type AgyPushEvent,
   type DesktopUpdatePushEvent,
@@ -36,6 +38,9 @@ import { buildMonochromeTrayPng } from './tray-icon';
 
 export const WINDOW_BG_DARK = '#060609';
 export const WINDOW_BG_LIGHT = '#F7F7FA';
+export const QUICK_VAULT_WINDOW_BG = '#0A0B0F';
+export const QUICK_VAULT_WINDOW_WIDTH = 600;
+export const QUICK_VAULT_WINDOW_HEIGHT = 430;
 
 const DND_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -92,16 +97,24 @@ export interface BridgeTrayHandlers {
   readonly onRevealDropFile?: (dropId: string) => Promise<boolean>;
 }
 
+export interface TrayShortcutsConfig {
+  readonly trayShortcut?: string;
+  readonly sendClipboardShortcut?: string;
+  readonly vaultQuickAccessShortcut?: string;
+}
+
 export interface WindowTrayControllerDeps {
   readonly appRoot: string;
   readonly preloadPath: string;
   readonly resourcesPath: string | undefined;
   readonly getSlackCounts: () => SlackTodoCounts | null;
   readonly onSyncSlackNow: () => void;
+  readonly isTouchIdPromptActive?: () => boolean;
 }
 
 export class WindowTrayController {
   private mainWindow: BrowserWindow | null = null;
+  private quickVaultWindow: BrowserWindow | null = null;
   private tray: Tray | null = null;
   private isQuitting = false;
   private currentPendingCount = 0;
@@ -199,6 +212,14 @@ export class WindowTrayController {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       this.mainWindow.webContents.send(channel, payload);
     }
+    if (
+      channel === IPC_CHANNELS.VAULT_EVENT &&
+      this.quickVaultWindow &&
+      !this.quickVaultWindow.isDestroyed() &&
+      (!('type' in payload) || payload.type !== 'vault_open_main')
+    ) {
+      this.quickVaultWindow.webContents.send(channel, payload);
+    }
   }
 
   isMainWindowFocused(): boolean {
@@ -231,6 +252,162 @@ export class WindowTrayController {
       this.mainWindow.hide();
     } else {
       this.showAndFocusWindow();
+    }
+  }
+
+  private positionQuickVaultWindow(win: BrowserWindow): void {
+    if (typeof screen?.getCursorScreenPoint !== 'function') {
+      return;
+    }
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      const display = screen.getDisplayNearestPoint(cursor);
+      const area = display.workArea;
+      const posX = Math.round(area.x + (area.width - QUICK_VAULT_WINDOW_WIDTH) / 2);
+      const rawY = Math.round(area.y + area.height * 0.22);
+      const maxY = Math.max(area.y, area.y + area.height - QUICK_VAULT_WINDOW_HEIGHT);
+      const posY = Math.max(area.y, Math.min(maxY, rawY));
+      win.setPosition(posX, posY, false);
+    } catch {
+      // Keep default OS centering if display lookup fails
+    }
+  }
+
+  private createQuickVaultWindow(showWhenReady: boolean): BrowserWindow {
+    const win = new BrowserWindow({
+      width: QUICK_VAULT_WINDOW_WIDTH,
+      height: QUICK_VAULT_WINDOW_HEIGHT,
+      resizable: false,
+      maximizable: false,
+      minimizable: false,
+      fullscreenable: false,
+      frame: false,
+      transparent: false,
+      backgroundColor: QUICK_VAULT_WINDOW_BG,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      show: false,
+      webPreferences: {
+        preload: this.deps.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+      },
+    });
+
+    if (process.platform === 'darwin') {
+      win.setAlwaysOnTop(true, 'floating');
+      if (typeof win.setVisibleOnAllWorkspaces === 'function') {
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      }
+    }
+
+    this.positionQuickVaultWindow(win);
+
+    win.once('ready-to-show', () => {
+      if (showWhenReady && !win.isDestroyed()) {
+        this.positionQuickVaultWindow(win);
+        win.show();
+        win.focus();
+      }
+    });
+
+    win.on('blur', () => {
+      if (this.deps.isTouchIdPromptActive?.()) {
+        return;
+      }
+      if (!win.isDestroyed() && win.isVisible()) {
+        win.hide();
+      }
+    });
+
+    win.on('close', (event) => {
+      if (!this.isQuitting) {
+        event.preventDefault();
+        win.hide();
+      }
+    });
+
+    win.on('closed', () => {
+      if (this.quickVaultWindow === win) {
+        this.quickVaultWindow = null;
+      }
+    });
+
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      const validated = validateExternalUrl(url);
+      if (validated.ok) {
+        void shell.openExternal(validated.url);
+      }
+      return { action: 'deny' };
+    });
+
+    win.webContents.on('will-navigate', (event, navigationUrl) => {
+      if (!isTrustedIpcUrl(navigationUrl, { appRoot: this.deps.appRoot })) {
+        event.preventDefault();
+      }
+    });
+
+    win.webContents.on('will-attach-webview', (event) => {
+      event.preventDefault();
+    });
+
+    const devUrl = app.isPackaged
+      ? undefined
+      : (process.env.VITE_DEV_SERVER_URL ?? process.env.SPACEFOLD_DEV_URL);
+    if (devUrl && parseTrustedDevServerOrigin(devUrl) !== null) {
+      const devTarget = new URL(devUrl);
+      devTarget.searchParams.set('sfTheme', 'dark');
+      devTarget.hash = 'quick-vault';
+      void win.loadURL(devTarget.toString());
+    } else {
+      void win.loadFile(join(this.deps.appRoot, 'dist-renderer', 'index.html'), {
+        query: { sfTheme: 'dark' },
+        hash: 'quick-vault',
+      });
+    }
+
+    this.quickVaultWindow = win;
+    return win;
+  }
+
+  toggleVaultQuickAccessWindow(): void {
+    if (!this.quickVaultWindow || this.quickVaultWindow.isDestroyed()) {
+      this.createQuickVaultWindow(true);
+      return;
+    }
+    if (this.quickVaultWindow.isVisible()) {
+      this.quickVaultWindow.hide();
+    } else {
+      this.positionQuickVaultWindow(this.quickVaultWindow);
+      this.quickVaultWindow.show();
+      this.quickVaultWindow.focus();
+    }
+  }
+
+  hideVaultQuickAccessWindow(): void {
+    if (this.quickVaultWindow && !this.quickVaultWindow.isDestroyed() && this.quickVaultWindow.isVisible()) {
+      this.quickVaultWindow.hide();
+    }
+  }
+
+  openMainVaultFromQuickAccess(): void {
+    this.hideVaultQuickAccessWindow();
+    this.showAndFocusWindow();
+    const win = this.getMainWindow();
+    if (!win) {
+      return;
+    }
+    const payload: VaultPushEvent = { type: 'vault_open_main' };
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', () => {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_CHANNELS.VAULT_EVENT, payload);
+        }
+      });
+    } else {
+      win.webContents.send(IPC_CHANNELS.VAULT_EVENT, payload);
     }
   }
 
@@ -528,25 +705,28 @@ export class WindowTrayController {
     return fallback;
   }
 
-  createTray(shortcuts?: {
-    readonly trayShortcut?: string;
-    readonly sendClipboardShortcut?: string;
-  }): void {
-    const icon = this.loadTrayIcon();
-    const instance = new Tray(icon);
-    instance.setToolTip('Spacefold Desk · Mac 个人工作指挥舱');
-
+  private buildTrayContextMenu(shortcuts?: TrayShortcutsConfig): Electron.Menu {
     const trayAccelerator = (shortcuts?.trayShortcut ?? 'CommandOrControl+Shift+S').trim();
     const sendClipboardAccelerator = (
       shortcuts?.sendClipboardShortcut ?? DEFAULT_SEND_CLIPBOARD_SHORTCUT
     ).trim();
+    const vaultQuickAccelerator = (
+      shortcuts?.vaultQuickAccessShortcut ?? DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT
+    ).trim();
 
-    const menu = Menu.buildFromTemplate([
+    return Menu.buildFromTemplate([
       {
         label: '显示 Spacefold Desk',
         ...(trayAccelerator.length > 0 ? { accelerator: trayAccelerator } : {}),
         click: () => {
           this.showAndFocusWindow();
+        },
+      },
+      {
+        label: '快速访问密码库',
+        ...(vaultQuickAccelerator.length > 0 ? { accelerator: vaultQuickAccelerator } : {}),
+        click: () => {
+          this.toggleVaultQuickAccessWindow();
         },
       },
       {
@@ -579,13 +759,29 @@ export class WindowTrayController {
         },
       },
     ]);
+  }
 
-    instance.setContextMenu(menu);
+  createTray(shortcuts?: TrayShortcutsConfig): void {
+    const icon = this.loadTrayIcon();
+    const instance = new Tray(icon);
+    instance.setToolTip('Spacefold Desk · Mac 个人工作指挥舱');
+    instance.setContextMenu(this.buildTrayContextMenu(shortcuts));
     this.tray = instance;
+  }
+
+  updateTrayShortcuts(shortcuts?: TrayShortcutsConfig): void {
+    if (!this.tray || this.tray.isDestroyed()) {
+      return;
+    }
+    this.tray.setContextMenu(this.buildTrayContextMenu(shortcuts));
   }
 
   destroyTray(): void {
     this.detachNativeThemeListener();
+    if (this.quickVaultWindow && !this.quickVaultWindow.isDestroyed()) {
+      this.quickVaultWindow.destroy();
+      this.quickVaultWindow = null;
+    }
     if (this.tray && !this.tray.isDestroyed()) {
       this.tray.destroy();
       this.tray = null;
