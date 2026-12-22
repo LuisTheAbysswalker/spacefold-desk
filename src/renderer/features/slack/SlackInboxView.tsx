@@ -6,6 +6,7 @@ import {
   DEFAULT_SLACK_SYNC_HOURS,
   clampAgyEffortForModel,
   formatSlackSyncHoursLabel,
+  normalizeSlackAssistContextMessages,
   stripAgyEffortSuffix,
   type AgyEffortLevel,
   type SlackSyncHours,
@@ -490,11 +491,7 @@ export const SlackInboxView = memo(function SlackInboxView({
         if (summaryRequestIdsRef.current[todo.id] !== requestId) {
           return;
         }
-        const contextMessages = ctxResult.messages.map((msg) => ({
-          senderName: msg.senderName,
-          text: msg.text,
-          isTarget: msg.isTarget,
-        }));
+        const contextMessages = normalizeSlackAssistContextMessages(ctxResult.messages);
         const res = await api.assistSlackReply({
           todoId: todo.id,
           action: 'summarize',

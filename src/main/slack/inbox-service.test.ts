@@ -943,4 +943,104 @@ describe('SlackInboxService', () => {
     const finalTodo = store.getTodoById(inserted.id);
     expect(finalTodo?.reactions?.map((r) => r.emoji).sort()).toEqual(['eyes', 'rocket']);
   });
+
+  it('normalizes long Slack assist context messages (>1500 chars and >20 items) without rejecting valid threads, while failing closed on abusive payloads', async () => {
+    const store = createMemoryStore();
+    const todo = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C_LONG',
+      channelName: '#bigdog-harness',
+      channelType: 'channel',
+      messageTs: '1700020000.000100',
+      threadTs: '1700020000.000000',
+      senderId: 'U_BOT',
+      senderName: 'HarnessBot',
+      text: 'Long report in thread',
+      displayText: 'Long report in thread',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700020000000,
+    });
+    expect(todo.inserted).toBe(true);
+
+    const assistMock = vi.fn(
+      async (req: {
+        readonly contextMessages: readonly {
+          readonly senderName: string;
+          readonly text: string;
+          readonly isTarget: boolean;
+        }[];
+      }) => ({
+        ok: true as const,
+        text: `ok:${req.contextMessages.length}`,
+        model: 'gemini-4-neon',
+        durationMs: 120,
+      }),
+    );
+
+    const service = new SlackInboxService({
+      store,
+      listener: createStubListener(createStubApi()),
+      agyAssist: {
+        assistReply: assistMock,
+        cancelActive: vi.fn(() => true),
+      },
+    });
+
+    // 1. Thread with 30 messages (matching getTodoContext limit), an earlier target, and a >1500-char
+    //    message with a surrogate-pair emoji straddling index 1500 must succeed and normalize safely.
+    const emojiAtBoundary = `${'a'.repeat(1499)}🚀${'b'.repeat(2500)}`;
+    const thirtyMessages = Array.from({ length: 30 }, (_, idx) => ({
+      senderName: idx === 2 ? `Sender-${'x'.repeat(200)}` : `User-${idx}`,
+      text: idx === 2 ? emojiAtBoundary : `message-${idx}`,
+      isTarget: idx === 2,
+    }));
+
+    const res = await service.assistReply({
+      todoId: todo.id,
+      action: 'draft',
+      draftText: '',
+      contextMessages: thirtyMessages,
+    });
+    expect(res.ok).toBe(true);
+    expect(assistMock).toHaveBeenCalledTimes(1);
+
+    const passedContext = assistMock.mock.calls[0]?.[0]?.contextMessages ?? [];
+    expect(passedContext).toHaveLength(20);
+    // Earlier target preserved at index 0, followed by the latest 19 messages (indices 11..29)
+    expect(passedContext[0]?.isTarget).toBe(true);
+    expect(passedContext[0]?.senderName.length).toBe(128);
+    // Surrogate pair at index 1499..1500 must NOT leave a dangling high surrogate
+    expect(passedContext[0]?.text.length).toBe(1499);
+    expect(passedContext[1]?.text).toBe('message-11');
+    expect(passedContext[19]?.text).toBe('message-29');
+
+    // 2. Truly abusive input (>50,000 chars or >100 messages) must still fail closed with field path
+    const abusiveTextRes = await service.assistReply({
+      todoId: todo.id,
+      action: 'draft',
+      draftText: '',
+      contextMessages: [{ senderName: 'Bob', text: 'x'.repeat(50_001), isTarget: false }],
+    });
+    expect(abusiveTextRes.ok).toBe(false);
+    if (!abusiveTextRes.ok) {
+      expect(abusiveTextRes.message).toContain('contextMessages.0.text');
+    }
+
+    const abusiveCountRes = await service.assistReply({
+      todoId: todo.id,
+      action: 'draft',
+      draftText: '',
+      contextMessages: Array.from({ length: 101 }, (_, idx) => ({
+        senderName: 'Bob',
+        text: `m${idx}`,
+        isTarget: false,
+      })),
+    });
+    expect(abusiveCountRes.ok).toBe(false);
+    if (!abusiveCountRes.ok) {
+      expect(abusiveCountRes.message).toContain('contextMessages');
+    }
+    expect(assistMock).toHaveBeenCalledTimes(1);
+  });
 });

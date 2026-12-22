@@ -9,6 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from 'react';
+import { normalizeSlackAssistContextMessages } from '../../../../shared/constants';
 import {
   applySlackFormatCommand,
   applySlackLinkInsert,
@@ -1208,11 +1209,7 @@ export function useSlackComposer({
             onNotify('线程上下文拉取失败，仅基于当前消息生成草稿', 'amber');
           }
         }
-        const contextMessages = rawContextMessages.map((msg) => ({
-          senderName: msg.senderName,
-          text: msg.text,
-          isTarget: msg.isTarget,
-        }));
+        const contextMessages = normalizeSlackAssistContextMessages(rawContextMessages);
 
         const res = await api.assistSlackReply({
           todoId: targetTodoId,

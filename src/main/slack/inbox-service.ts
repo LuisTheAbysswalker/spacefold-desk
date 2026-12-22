@@ -974,9 +974,15 @@ export class SlackInboxService {
   ): Promise<SlackReplyAssistResult> {
     const parsed = SlackReplyAssistWithOverridesSchema.safeParse(rawInput);
     if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const detail = issue
+        ? issue.path.length > 0
+          ? `${issue.path.join('.')}: ${issue.message}`
+          : issue.message
+        : 'invalid';
       return {
         ok: false,
-        message: `AGY 助手参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+        message: `AGY 助手参数无效: ${detail}`,
       };
     }
     const store = this.storeProvider();

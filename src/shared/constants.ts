@@ -111,3 +111,75 @@ export function formatAgyModelEffortSummary(modelId: string, effort: AgyEffortLe
   const effortLabel = effortSpec?.label ?? clamped;
   return `${modelLabel} · ${effortLabel}`;
 }
+
+// ---------------------------------------------------------------------------
+// AGY Slack Reply Context Bounds & Normalization
+// ---------------------------------------------------------------------------
+
+/** Normalized context budget passed downstream to AGY prompt builder. */
+export const SLACK_ASSIST_CONTEXT_MAX_ITEMS = 20;
+/** Hard input DoS cap well above getTodoContext() fetch limit (30). */
+export const SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS = 100;
+export const SLACK_ASSIST_CONTEXT_MAX_SENDER_CHARS = 128;
+export const SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS = 512;
+export const SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS = 1500;
+/** Hard input DoS cap above Slack's 40,000-character single-message limit. */
+export const SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS = 50_000;
+
+export interface SlackAssistContextMessageLike {
+  readonly senderName: string;
+  readonly text: string;
+  readonly isTarget?: boolean;
+}
+
+export interface NormalizedSlackAssistContextMessage {
+  readonly senderName: string;
+  readonly text: string;
+  readonly isTarget: boolean;
+}
+
+function sliceSafeUtf16(input: string, maxChars: number): string {
+  if (input.length <= maxChars) {
+    return input;
+  }
+  if (maxChars <= 0) {
+    return '';
+  }
+  const lastCode = input.charCodeAt(maxChars - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return input.slice(0, maxChars - 1);
+  }
+  return input.slice(0, maxChars);
+}
+
+export function normalizeSlackAssistContextItem(
+  item: SlackAssistContextMessageLike,
+): NormalizedSlackAssistContextMessage {
+  return {
+    senderName: sliceSafeUtf16(item.senderName, SLACK_ASSIST_CONTEXT_MAX_SENDER_CHARS),
+    text: sliceSafeUtf16(item.text, SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS),
+    isTarget: Boolean(item.isTarget),
+  };
+}
+
+export function normalizeSlackAssistContextMessages(
+  messages: readonly SlackAssistContextMessageLike[],
+): NormalizedSlackAssistContextMessage[] {
+  if (messages.length === 0) {
+    return [];
+  }
+  let selected: readonly SlackAssistContextMessageLike[] = messages;
+  if (messages.length > SLACK_ASSIST_CONTEXT_MAX_ITEMS) {
+    const tailStart = messages.length - SLACK_ASSIST_CONTEXT_MAX_ITEMS;
+    const targetIdx = messages.findIndex((msg) => Boolean(msg.isTarget));
+    if (targetIdx >= 0 && targetIdx < tailStart) {
+      selected = [
+        messages[targetIdx]!,
+        ...messages.slice(messages.length - (SLACK_ASSIST_CONTEXT_MAX_ITEMS - 1)),
+      ];
+    } else {
+      selected = messages.slice(tailStart);
+    }
+  }
+  return selected.map((item) => normalizeSlackAssistContextItem(item));
+}

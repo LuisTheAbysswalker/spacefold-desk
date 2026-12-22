@@ -1607,7 +1607,12 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     });
     expect(afterDeleteDrafts.body).toEqual({ ok: true, drafts: [] });
 
-    // 5. POST /api/v1/slack/assist with summarize + tone + requestId
+    // 5. POST /api/v1/slack/assist with summarize + tone + requestId (including >1500-char & >20-item context)
+    const longContext = Array.from({ length: 25 }, (_, idx) => ({
+      senderName: 'Alice',
+      text: idx === 24 ? `Should we ship today? ${'z'.repeat(2400)}` : `ctx-${idx}`,
+      isTarget: idx === 24,
+    }));
     const summarizeRes = await sendHttpRequest({
       port: status.port,
       method: 'POST',
@@ -1618,7 +1623,7 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         action: 'summarize',
         tone: 'concise',
         requestId: 'req-summary-1',
-        contextMessages: [{ senderName: 'Alice', text: 'Should we ship today?', isTarget: true }],
+        contextMessages: longContext,
       },
     });
     expect(summarizeRes.status).toBe(200);
@@ -1634,6 +1639,14 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         signal: expect.any(AbortSignal),
       }),
     );
+    const forwardedCtx = (
+      vi.mocked(mockSlackService.assistReply).mock.calls.at(-1)?.[0] as
+        | { contextMessages?: Array<{ text: string; isTarget: boolean }> }
+        | undefined
+    )?.contextMessages;
+    expect(forwardedCtx).toHaveLength(20);
+    expect(forwardedCtx?.[19]?.text.length).toBe(1500);
+    expect(forwardedCtx?.[19]?.isTarget).toBe(true);
 
     // 6. GET & PATCH /api/v1/slack/preferences
     const getPrefs = await sendHttpRequest({

@@ -3,6 +3,11 @@ import {
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_SYNC_HOURS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS,
+  normalizeSlackAssistContextItem,
+  normalizeSlackAssistContextMessages,
 } from './constants';
 import {
   DEFAULT_LOCAL_IM_URL,
@@ -60,15 +65,25 @@ export {
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DEFAULT_SLACK_SYNC_HOURS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS,
+  SLACK_ASSIST_CONTEXT_MAX_ITEMS,
+  SLACK_ASSIST_CONTEXT_MAX_SENDER_CHARS,
+  SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS,
   SLACK_SYNC_HOUR_OPTIONS,
   clampAgyEffortForModel,
   formatAgyModelEffortSummary,
   formatSlackSyncHoursLabel,
   getAgyModelSpec,
+  normalizeSlackAssistContextItem,
+  normalizeSlackAssistContextMessages,
   stripAgyEffortSuffix,
   type AgyEffortLevel,
   type AgyEffortOptionSpec,
   type AgyModelOptionSpec,
+  type NormalizedSlackAssistContextMessage,
+  type SlackAssistContextMessageLike,
   type SlackSyncHours,
 } from './constants';
 
@@ -765,17 +780,24 @@ export const SlackReplyAssistToneSchema = z.enum([
 ]);
 export type SlackReplyAssistTone = z.infer<typeof SlackReplyAssistToneSchema>;
 
-export const SlackReplyAssistContextItemSchema = z.object({
-  senderName: z.string().max(128),
-  text: z.string().max(1500),
-  isTarget: z.boolean().default(false),
-});
+export const SlackReplyAssistContextItemSchema = z
+  .object({
+    senderName: z.string().max(SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS),
+    text: z.string().max(SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS),
+    isTarget: z.boolean().default(false),
+  })
+  .transform((item) => normalizeSlackAssistContextItem(item));
+
+export const SlackReplyAssistContextMessagesSchema = z
+  .array(SlackReplyAssistContextItemSchema)
+  .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS)
+  .transform((items) => normalizeSlackAssistContextMessages(items));
 
 export const SlackReplyAssistInputSchema = z.object({
   todoId: z.number().int().positive(),
   action: SlackReplyAssistActionSchema,
   draftText: z.string().max(4000).default(''),
-  contextMessages: z.array(SlackReplyAssistContextItemSchema).max(20).default([]),
+  contextMessages: SlackReplyAssistContextMessagesSchema.default([]),
   tone: SlackReplyAssistToneSchema.optional(),
   requestId: z.string().max(64).optional(),
 });

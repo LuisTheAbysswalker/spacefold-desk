@@ -36,7 +36,7 @@ import {
   SlackPickedMentionSchema,
   SlackPreferencesPatchSchema,
   SlackReplyAssistActionSchema,
-  SlackReplyAssistContextItemSchema,
+  SlackReplyAssistContextMessagesSchema,
   SlackReplyAssistToneSchema,
   SlackTodoFilterSchema,
   SlackTodoStatusSchema,
@@ -307,11 +307,7 @@ const AssistBodySchema = z.object({
     .max(4000)
     .nullish()
     .transform((v) => v ?? ''),
-  contextMessages: z
-    .array(SlackReplyAssistContextItemSchema)
-    .max(20)
-    .nullish()
-    .transform((v) => v ?? []),
+  contextMessages: SlackReplyAssistContextMessagesSchema.nullish().transform((v) => v ?? []),
   tone: SlackReplyAssistToneSchema.nullish().transform((v) => v ?? undefined),
   requestId: z
     .string()
@@ -2574,10 +2570,16 @@ export class MobileCompanionServer {
       if (body === undefined) return;
       const parsed = AssistBodySchema.safeParse(body);
       if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const detail = issue
+          ? issue.path.length > 0
+            ? `${issue.path.join('.')}: ${issue.message}`
+            : issue.message
+          : 'invalid';
         this.sendJson(res, 400, {
           ok: false,
           error: 'invalid_request',
-          message: `AGY 助手参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+          message: `AGY 助手参数无效: ${detail}`,
         });
         return;
       }
