@@ -135,6 +135,188 @@ function formatAuthorLabel(item: LocalImIntelRawItem): string | null {
   return author;
 }
 
+function getCompactRankPillClass(rank: number): string {
+  if (rank === 1) {
+    return 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)] text-sf-crimson';
+  }
+  if (rank <= 3) {
+    return 'border-sf-amber/35 bg-[var(--sf-amber-soft)] text-sf-amber';
+  }
+  return 'border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] text-sf-muted';
+}
+
+function isCoverlessRankedItem(item: LocalImIntelRawItem): boolean {
+  const hasCover = Boolean(item.coverUrl && item.coverUrl.trim().length > 0);
+  if (hasCover) return false;
+  return parsePositiveRank(item.metrics?.rank) !== null;
+}
+
+type IntelFeedRenderEntry =
+  | { readonly kind: 'single'; readonly key: string; readonly item: LocalImIntelRawItem }
+  | {
+      readonly kind: 'ranked_group';
+      readonly key: string;
+      readonly items: readonly LocalImIntelRawItem[];
+    };
+
+function groupIntelFeedEntries(items: readonly LocalImIntelRawItem[]): IntelFeedRenderEntry[] {
+  const entries: IntelFeedRenderEntry[] = [];
+  let idx = 0;
+  while (idx < items.length) {
+    const current = items[idx]!;
+    if (isCoverlessRankedItem(current)) {
+      const group: LocalImIntelRawItem[] = [current];
+      let nextIdx = idx + 1;
+      while (nextIdx < items.length) {
+        const candidate = items[nextIdx]!;
+        if (
+          isCoverlessRankedItem(candidate) &&
+          candidate.topicId === current.topicId &&
+          candidate.sourceId === current.sourceId
+        ) {
+          group.push(candidate);
+          nextIdx += 1;
+        } else {
+          break;
+        }
+      }
+      if (group.length >= 2) {
+        const sorted = [...group].sort((a, b) => {
+          const ra = parsePositiveRank(a.metrics?.rank) ?? Number.MAX_SAFE_INTEGER;
+          const rb = parsePositiveRank(b.metrics?.rank) ?? Number.MAX_SAFE_INTEGER;
+          return ra - rb;
+        });
+        entries.push({
+          kind: 'ranked_group',
+          key: `ranked:${current.topicId}:${current.sourceId}:${sorted.map((it) => it.itemHash).join(',')}`,
+          items: sorted,
+        });
+        idx = nextIdx;
+        continue;
+      }
+    }
+    entries.push({
+      kind: 'single',
+      key: `${current.topicId}:${current.itemHash}`,
+      item: current,
+    });
+    idx += 1;
+  }
+  return entries;
+}
+
+interface IntelRankedBoardCardProps {
+  readonly items: readonly LocalImIntelRawItem[];
+  readonly onOpenUrl: (url: string) => void;
+  readonly onAskAssistant: (item: LocalImIntelRawItem) => void;
+}
+
+const IntelRankedBoardCard = memo(function IntelRankedBoardCard({
+  items,
+  onOpenUrl,
+  onAskAssistant,
+}: IntelRankedBoardCardProps): ReactElement {
+  const head = items[0]!;
+  const latestTime = head.publishedAt || head.fetchedAt;
+
+  return (
+    <section
+      aria-label={`${head.sourceLabel}榜单`}
+      className="overflow-hidden rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-bubble-assistant)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)]/60 px-3.5 py-1.5">
+        <div className="flex items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${getSourceDotClass(head.sourceType)}`}
+          />
+          <span className="text-[11px] font-semibold text-sf-text">{head.sourceLabel}</span>
+          {head.category ? (
+            <span className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-bubble-assistant)] px-1.5 py-0.5 text-[10px] text-sf-muted">
+              {head.category}
+            </span>
+          ) : null}
+          <span className="text-[10.5px] text-sf-muted sf-tabular">{items.length} 条</span>
+        </div>
+        <span className="text-[10.5px] text-sf-muted sf-tabular">
+          {formatImListTime(latestTime)}
+        </span>
+      </div>
+
+      <ol className="divide-y divide-[var(--sf-border-subtle)]">
+        {items.map((item) => {
+          const rankNum = parsePositiveRank(item.metrics?.rank) ?? 0;
+          const metricChips = buildIntelMetricChips(item, { omitRank: true });
+          const showSummary =
+            Boolean(item.summary) && !isRedundantRankSummary(item.summary, rankNum);
+
+          return (
+            <li
+              key={`${item.topicId}:${item.itemHash}`}
+              className="group/row flex items-center gap-2.5 px-3.5 py-2 transition-colors hover:bg-[var(--sf-im-inset)]/50"
+            >
+              <span
+                aria-label={`热搜第 ${rankNum} 名`}
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[11.5px] font-bold sf-tabular select-none ${getCompactRankPillClass(
+                  rankNum,
+                )}`}
+              >
+                {rankNum}
+              </span>
+
+              <div className="min-w-0 flex-1">
+                {item.url ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenUrl(item.url)}
+                    className="inline-flex max-w-full items-center gap-1 text-left text-[13px] font-medium leading-snug text-sf-text hover:underline underline-offset-2"
+                  >
+                    <span className="truncate">{item.title}</span>
+                    <CosmicIcon
+                      glyph="externalLink"
+                      size={10}
+                      className="shrink-0 text-sf-muted opacity-65"
+                    />
+                  </button>
+                ) : (
+                  <span className="block truncate text-[13px] font-medium leading-snug text-sf-text">
+                    {item.title}
+                  </span>
+                )}
+                {showSummary ? (
+                  <p className="truncate text-[11px] leading-snug text-sf-muted">{item.summary}</p>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {metricChips.map((chip) => (
+                  <span
+                    key={chip.key}
+                    className={`whitespace-nowrap text-[11px] sf-tabular ${
+                      chip.key === 'heat' ? 'font-medium text-sf-amber' : 'text-sf-muted'
+                    }`}
+                  >
+                    {chip.label}
+                  </span>
+                ))}
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  icon="sparkle"
+                  aria-label={`让主助手分析：${item.title}`}
+                  onClick={() => onAskAssistant(item)}
+                >
+                  分析
+                </SpacefoldButton>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+});
+
 interface IntelItemCardProps {
   readonly item: LocalImIntelRawItem;
   readonly onOpenUrl: (url: string) => void;
@@ -643,14 +825,23 @@ export const ImIntelChannel = memo(function ImIntelChannel({
                 />
               ) : (
                 <div className="space-y-2.5">
-                  {data.items.map((item) => (
-                    <IntelItemCard
-                      key={`${item.topicId}:${item.itemHash}`}
-                      item={item}
-                      onOpenUrl={onOpenUrl}
-                      onAskAssistant={askAboutIntelItem}
-                    />
-                  ))}
+                  {groupIntelFeedEntries(data.items).map((entry) =>
+                    entry.kind === 'ranked_group' ? (
+                      <IntelRankedBoardCard
+                        key={entry.key}
+                        items={entry.items}
+                        onOpenUrl={onOpenUrl}
+                        onAskAssistant={askAboutIntelItem}
+                      />
+                    ) : (
+                      <IntelItemCard
+                        key={entry.key}
+                        item={entry.item}
+                        onOpenUrl={onOpenUrl}
+                        onAskAssistant={askAboutIntelItem}
+                      />
+                    ),
+                  )}
                 </div>
               )}
             </section>

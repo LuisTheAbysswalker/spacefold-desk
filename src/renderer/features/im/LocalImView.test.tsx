@@ -2253,19 +2253,8 @@ describe('LocalImView', () => {
               },
             ],
             items: [
-              {
-                itemHash: 'hot-1',
-                topicId: 'bili-hot',
-                sourceId: 'bili-hotsearch',
-                sourceLabel: 'B站实时热搜',
-                sourceType: 'bilibili',
-                title: '来看年度挚爱想对你说的话',
-                url: 'https://search.bilibili.com/all?keyword=test1',
-                summary: 'B站热搜第 1 名',
-                category: '热搜',
-                metrics: { rank: 1, heat: '367.5万' },
-                fetchedAt: '2026-12-22T02:00:00.000Z',
-              },
+              // Feed intentionally delivers #5 before #1 (simulating DB ORDER BY id DESC);
+              // grouped leaderboard must merge them into one compact card sorted ascending (#1 -> #5).
               {
                 itemHash: 'hot-5',
                 topicId: 'bili-hot',
@@ -2277,6 +2266,19 @@ describe('LocalImView', () => {
                 summary: 'B站热搜第 5 名（搜索词：AI编程）',
                 category: '热搜',
                 metrics: { rank: 5, heat: '98.2万' },
+                fetchedAt: '2026-12-22T02:00:00.000Z',
+              },
+              {
+                itemHash: 'hot-1',
+                topicId: 'bili-hot',
+                sourceId: 'bili-hotsearch',
+                sourceLabel: 'B站实时热搜',
+                sourceType: 'bilibili',
+                title: '来看年度挚爱想对你说的话',
+                url: 'https://search.bilibili.com/all?keyword=test1',
+                summary: 'B站热搜第 1 名',
+                category: '热搜',
+                metrics: { rank: 1, heat: '367.5万' },
                 fetchedAt: '2026-12-22T02:00:00.000Z',
               },
             ],
@@ -2315,13 +2317,25 @@ describe('LocalImView', () => {
       expect(screen.getByText('来看年度挚爱想对你说的话')).toBeInTheDocument();
     });
 
+    // Grouped into one compact leaderboard card with a single source header (no repeated headers)
+    const board = screen.getByRole('region', { name: 'B站实时热搜榜单' });
+    expect(board).toBeInTheDocument();
+    expect(screen.getAllByText('B站实时热搜')).toHaveLength(1);
+    expect(screen.getByText('2 条')).toBeInTheDocument();
+
+    // Rows are sorted ascending (#1 before #5)
+    const rows = Array.from(board.querySelectorAll('li'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('来看年度挚爱想对你说的话');
+    expect(rows[1]).toHaveTextContent('AI 编程新突破');
+
     // Left rank emblems rendered cleanly
     expect(screen.getByLabelText('热搜第 1 名')).toBeInTheDocument();
     expect(screen.getByLabelText('热搜第 5 名')).toBeInTheDocument();
     // Redundant "B站热搜第 1 名" boilerplate suppressed, while extra search-keyword detail is kept
     expect(screen.queryByText('B站热搜第 1 名')).toBeNull();
     expect(screen.getByText('B站热搜第 5 名（搜索词：AI编程）')).toBeInTheDocument();
-    // Duplicate "#1" / "#5" footer chips omitted, heat remains visible
+    // Duplicate "#1" / "#5" chips omitted, heat remains visible
     expect(screen.queryByText('#1')).toBeNull();
     expect(screen.queryByText('#5')).toBeNull();
     expect(screen.getByText('热度 367.5万')).toBeInTheDocument();
