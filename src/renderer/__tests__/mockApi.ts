@@ -1216,9 +1216,9 @@ export function createMockDeskApi(
             : {}),
         };
       }),
-      copySecret: vi.fn(async () => ({
+      copySecret: vi.fn(async (input) => ({
         ok: true as const,
-        clearAfterMs: 30_000,
+        clearAfterMs: input.ttlMs ?? 30_000,
       })),
       exportEncryptedFile: vi.fn(async () => ({
         ok: true as const,
@@ -1313,6 +1313,10 @@ export function createMockDeskApi(
       }),
       hideQuickAccess: vi.fn(async () => undefined),
       openMainFromQuickAccess: vi.fn(async () => undefined),
+      openMacPasswordsApp: vi.fn(async (input) => ({
+        ok: true as const,
+        target: input?.otpauthUri ? ('otpauth_url' as const) : ('passwords_app' as const),
+      })),
       onEvent: vi.fn((listener: (event: VaultPushEvent) => void) => {
         vaultListeners.add(listener);
         return () => {

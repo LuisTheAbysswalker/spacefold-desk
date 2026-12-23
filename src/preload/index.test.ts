@@ -370,6 +370,10 @@ describe('preload bridge (window.spacefoldDesk)', () => {
       totpCode: '112233',
       generateNewRecoveryKey: true,
     });
+    await exposedApi.vault.openMacPasswordsApp();
+    await exposedApi.vault.openMacPasswordsApp({
+      otpauthUri: 'otpauth://totp/Spacefold%20Desk:Vault?secret=JBSWY3DPEHPK3PXP&issuer=Spacefold',
+    });
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.VAULT_GET_STATUS);
     expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, {
@@ -418,6 +422,10 @@ describe('preload bridge (window.spacefoldDesk)', () => {
       newPassword: 'TouchId-Reset-Password-2026!',
       totpCode: '112233',
       generateNewRecoveryKey: true,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(21, IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, undefined);
+    expect(invokeMock).toHaveBeenNthCalledWith(22, IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, {
+      otpauthUri: 'otpauth://totp/Spacefold%20Desk:Vault?secret=JBSWY3DPEHPK3PXP&issuer=Spacefold',
     });
 
     const received: VaultPushEvent[] = [];

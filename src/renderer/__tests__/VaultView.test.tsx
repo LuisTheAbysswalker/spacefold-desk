@@ -128,6 +128,71 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
     });
   });
 
+  it('generates a strong master password on setup and hands it off to Mac Passwords app with 60s auto-clear', async () => {
+    const notify = vi.fn();
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => makeStatus());
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER, SAMPLE_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('初始化统一加密密码库')).toBeInTheDocument();
+    });
+
+    const saveMacBtn = screen.getByTestId('vault-setup-save-mac-passwords-btn');
+    expect(saveMacBtn).toBeDisabled();
+
+    // Generate strong 20-char master password — fills both inputs and reveals plaintext for review
+    fireEvent.click(screen.getByTestId('vault-setup-generate-btn'));
+
+    const passwordInput = screen.getByLabelText(/主密码（至少/) as HTMLInputElement;
+    const confirmInput = screen.getByLabelText('确认主密码') as HTMLInputElement;
+    expect(passwordInput.value).toHaveLength(20);
+    expect(confirmInput.value).toBe(passwordInput.value);
+    expect(passwordInput.type).toBe('text');
+    expect(confirmInput.type).toBe('text');
+    expect(saveMacBtn).toBeEnabled();
+
+    // Save to Mac Passwords copies with 60s TTL and opens Apple Passwords app
+    fireEvent.click(saveMacBtn);
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({
+        text: passwordInput.value,
+        ttlMs: 60_000,
+      });
+      expect(harness.api.vault.openMacPasswordsApp).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringContaining('60s 后自动清空'),
+        'emerald',
+      );
+    });
+
+    // Toggle hide masks both password fields again
+    fireEvent.click(screen.getByRole('button', { name: '隐藏主密码' }));
+    expect(passwordInput.type).toBe('password');
+    expect(confirmInput.type).toBe('password');
+
+    // When opening Passwords.app fails, still surfaces warning while keeping copied state
+    harness.api.vault.openMacPasswordsApp = vi.fn(async () => ({
+      ok: false as const,
+      message: '打开 Mac「密码」App 失败',
+    }));
+    fireEvent.click(saveMacBtn);
+    await waitFor(() => {
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringContaining('打开 Mac「密码」App 失败'),
+        'amber',
+      );
+    });
+  });
+
   it('renders locked state with Touch ID button, surfaces wrong password error, and unlocks cleanly', async () => {
     const notify = vi.fn();
     const lockedStatus = makeStatus({
@@ -837,6 +902,13 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
       expect(screen.getByTestId('vault-recovery-totp-secret')).toHaveTextContent(
         'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
       );
+    });
+
+    fireEvent.click(screen.getByTestId('vault-totp-open-mac-passwords-btn'));
+    await waitFor(() => {
+      expect(harness.api.vault.openMacPasswordsApp).toHaveBeenCalledWith({
+        otpauthUri: expect.stringMatching(/^otpauth:\/\/totp\//),
+      });
     });
 
     fireEvent.change(screen.getByLabelText('输入验证器显示的 6 位动态码'), {

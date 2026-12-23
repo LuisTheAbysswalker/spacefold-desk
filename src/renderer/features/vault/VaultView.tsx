@@ -63,6 +63,7 @@ import {
   filterVaultEntries,
   formatRemainingCountdown,
   formatVaultUpdatedTime,
+  generateStrongPassword,
   resolveVaultPeerLabel,
   safeGenerateTotpCode,
   sortVaultEntriesFavoritesFirst,
@@ -173,6 +174,7 @@ export const VaultView = memo(function VaultView({
   // Uninitialized setup form
   const [setupPassword, setSetupPassword] = useState<string>('');
   const [setupConfirmPassword, setSetupConfirmPassword] = useState<string>('');
+  const [setupShowPassword, setSetupShowPassword] = useState<boolean>(false);
   const [setupEnableTouchId, setSetupEnableTouchId] = useState<boolean>(false);
   const [setupTouchIdTouched, setSetupTouchIdTouched] = useState<boolean>(false);
 
@@ -381,6 +383,7 @@ export const VaultView = memo(function VaultView({
         if (res.ok) {
           setSetupPassword('');
           setSetupConfirmPassword('');
+          setSetupShowPassword(false);
           setEntries([]);
           setEntriesError(null);
           onNotify('端到端加密密码库已初始化并解锁', 'emerald');
@@ -390,6 +393,46 @@ export const VaultView = memo(function VaultView({
       });
     },
     [api, onNotify, runExclusive, setupConfirmPassword, setupEnableTouchId, setupPassword, status?.touchIdAvailable],
+  );
+
+  const handleSaveMasterPasswordToMacPasswords = useCallback(
+    async (password: string): Promise<void> => {
+      if (password.length < VAULT_MIN_MASTER_PASSWORD_LENGTH) {
+        onNotify(`请先输入或生成至少 ${VAULT_MIN_MASTER_PASSWORD_LENGTH} 位主密码`, 'amber');
+        return;
+      }
+      const copyRes = await api.vault.copySecret({ text: password, ttlMs: 60_000 });
+      if (!mountedRef.current) return;
+      if (!copyRes.ok) {
+        onNotify(copyRes.message, 'crimson');
+        return;
+      }
+      const openRes = await api.vault.openMacPasswordsApp();
+      if (!mountedRef.current) return;
+      const clearSec = Math.round(copyRes.clearAfterMs / 1000);
+      if (openRes.ok) {
+        onNotify(
+          `已复制主密码（${clearSec}s 后自动清空）并打开 Mac「密码」App，按 ⌘N 新建并 ⌘V 粘贴保存`,
+          'emerald',
+        );
+      } else {
+        onNotify(`主密码已复制（${clearSec}s 后自动清空）；${openRes.message}`, 'amber');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleOpenOtpAuthInMacPasswords = useCallback(
+    async (otpauthUri: string): Promise<void> => {
+      const res = await api.vault.openMacPasswordsApp({ otpauthUri });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        onNotify('已唤起系统「密码」App，按提示保存动态验证码即可', 'emerald');
+      } else {
+        onNotify(res.message, 'crimson');
+      }
+    },
+    [api, onNotify],
   );
 
   const handleUnlockWithPassword = useCallback(
@@ -1360,26 +1403,77 @@ export const VaultView = memo(function VaultView({
 
               <form onSubmit={(e) => void handleCreateVault(e)} className="space-y-4">
                 <div className="space-y-1.5">
-                  <label
-                    htmlFor="vault-setup-password"
-                    className="block text-xs font-medium text-sf-text"
-                  >
-                    主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
-                  </label>
-                  <input
-                    id="vault-setup-password"
-                    type="password"
-                    value={setupPassword}
-                    onChange={(e) => {
-                      setSetupPassword(e.target.value);
-                      setActionError(null);
-                    }}
-                    placeholder="输入高强度主密码"
-                    disabled={busy}
-                    autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
-                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="vault-setup-password"
+                      className="block text-xs font-medium text-sf-text"
+                    >
+                      主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <SpacefoldButton
+                        variant="secondary"
+                        size="xs"
+                        icon="quantumKey"
+                        data-testid="vault-setup-generate-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          const generated = generateStrongPassword(20);
+                          setSetupPassword(generated);
+                          setSetupConfirmPassword(generated);
+                          setSetupShowPassword(true);
+                          setActionError(null);
+                        }}
+                      >
+                        生成强主密码
+                      </SpacefoldButton>
+                      <SpacefoldButton
+                        variant="ghost"
+                        size="xs"
+                        icon="holoCopy"
+                        data-testid="vault-setup-save-mac-passwords-btn"
+                        disabled={busy || setupPassword.length < VAULT_MIN_MASTER_PASSWORD_LENGTH}
+                        onClick={() => void handleSaveMasterPasswordToMacPasswords(setupPassword)}
+                        title="复制主密码（60s 自动清空）并打开 Apple「密码」App 保存至 iCloud"
+                      >
+                        存到 Mac 密码
+                      </SpacefoldButton>
+                    </div>
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="vault-setup-password"
+                      type={setupShowPassword ? 'text' : 'password'}
+                      value={setupPassword}
+                      onChange={(e) => {
+                        setSetupPassword(e.target.value);
+                        setActionError(null);
+                      }}
+                      placeholder="输入或点击右上生成高强度主密码"
+                      disabled={busy}
+                      autoComplete="new-password"
+                      className={`sf-input w-full rounded-xl py-2.5 pl-3.5 pr-14 text-xs ${
+                        setupShowPassword ? 'font-mono tracking-wide' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      aria-label={setupShowPassword ? '隐藏主密码' : '显示主密码'}
+                      disabled={busy}
+                      onClick={() => setSetupShowPassword((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2 py-1 text-[11px] font-medium text-sf-muted transition-colors hover:bg-sf-surface hover:text-sf-text disabled:opacity-50"
+                    >
+                      {setupShowPassword ? '隐藏' : '显示'}
+                    </button>
+                  </div>
                   <StrengthMeter password={setupPassword} />
+                  {setupPassword.length >= VAULT_MIN_MASTER_PASSWORD_LENGTH ? (
+                    <p className="text-[11px] leading-relaxed text-sf-muted">
+                      建议点击「存到 Mac 密码」，系统会复制主密码（60 秒自动清空）并打开 Apple
+                      「密码」App，按 <span className="font-mono text-sf-text">⌘N</span> 新建后{' '}
+                      <span className="font-mono text-sf-text">⌘V</span> 粘贴即可安全同步至 iCloud。
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="space-y-1.5">
@@ -1391,7 +1485,7 @@ export const VaultView = memo(function VaultView({
                   </label>
                   <input
                     id="vault-setup-confirm"
-                    type="password"
+                    type={setupShowPassword ? 'text' : 'password'}
                     value={setupConfirmPassword}
                     onChange={(e) => {
                       setSetupConfirmPassword(e.target.value);
@@ -1400,7 +1494,9 @@ export const VaultView = memo(function VaultView({
                     placeholder="再次输入主密码"
                     disabled={busy}
                     autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
+                    className={`sf-input w-full rounded-xl px-3.5 py-2.5 text-xs ${
+                      setupShowPassword ? 'font-mono tracking-wide' : ''
+                    }`}
                   />
                 </div>
 
@@ -2435,6 +2531,7 @@ export const VaultView = memo(function VaultView({
           keyEpoch={currentStatus.keyEpoch}
           onSubmit={handleChangeMasterPassword}
           onCopySecret={handleCopySensitiveString}
+          onSaveToMacPasswords={handleSaveMasterPasswordToMacPasswords}
           onClose={() => setChangePasswordOpen(false)}
         />
       ) : null}
@@ -2465,6 +2562,7 @@ export const VaultView = memo(function VaultView({
           onConfirmRecoveryTotpSetup={handleConfirmRecoveryTotpSetup}
           onDisableRecoveryTotp={handleDisableRecoveryTotp}
           onCopySecret={handleCopySensitiveString}
+          onOpenOtpAuthInMacPasswords={handleOpenOtpAuthInMacPasswords}
           onClose={() => setRecoveryModalOpen(false)}
         />
       ) : null}
@@ -2476,6 +2574,7 @@ export const VaultView = memo(function VaultView({
           onResetWithRecoveryKey={handleResetWithRecoveryKey}
           onResetWithTouchId={handleResetWithTouchId}
           onCopySecret={handleCopySensitiveString}
+          onSaveToMacPasswords={handleSaveMasterPasswordToMacPasswords}
           onClose={() => setForgotPasswordOpen(false)}
         />
       ) : null}

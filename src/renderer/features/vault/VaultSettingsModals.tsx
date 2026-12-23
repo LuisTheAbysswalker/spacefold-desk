@@ -32,7 +32,11 @@ import {
   type StatusTone,
 } from '../../components/ui';
 import { encodeQrMatrix, qrMatrixToSvgPath } from '../../lib/qr-svg';
-import { evaluatePasswordStrength, formatVaultUpdatedTime } from './vault-ui-utils';
+import {
+  evaluatePasswordStrength,
+  formatVaultUpdatedTime,
+  generateStrongPassword,
+} from './vault-ui-utils';
 
 interface EmergencyKitData {
   readonly recoveryKey: string;
@@ -232,6 +236,7 @@ export interface VaultChangePasswordModalProps {
     | { readonly ok: false; readonly message?: string }
   >;
   readonly onCopySecret: (text: string, label: string) => Promise<void>;
+  readonly onSaveToMacPasswords?: (password: string) => Promise<void>;
   readonly onClose: () => void;
 }
 
@@ -242,11 +247,13 @@ export function VaultChangePasswordModal({
   keyEpoch,
   onSubmit,
   onCopySecret,
+  onSaveToMacPasswords,
   onClose,
 }: VaultChangePasswordModalProps): ReactElement {
   const [currentPassword, setCurrentPassword] = useState<string>('');
   const [newPassword, setNewPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
+  const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
   const [generateNewRecoveryKey, setGenerateNewRecoveryKey] = useState<boolean>(false);
   const [generatedKit, setGeneratedKit] = useState<EmergencyKitData | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -391,23 +398,63 @@ export function VaultChangePasswordModal({
         </div>
 
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="vault-new-master-pw" className="text-xs font-medium text-sf-text">
               新主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
             </label>
-            <StatusPill tone={strength.tone} indicator="none" size="sm">
-              强度：{strength.label}
-            </StatusPill>
+            <div className="flex items-center gap-1.5">
+              <SpacefoldButton
+                variant="secondary"
+                size="xs"
+                icon="quantumKey"
+                disabled={busy}
+                onClick={() => {
+                  const generated = generateStrongPassword(20);
+                  setNewPassword(generated);
+                  setConfirmPassword(generated);
+                  setShowNewPassword(true);
+                  setErrorText(null);
+                }}
+              >
+                生成
+              </SpacefoldButton>
+              {onSaveToMacPasswords ? (
+                <SpacefoldButton
+                  variant="ghost"
+                  size="xs"
+                  icon="holoCopy"
+                  disabled={busy || newPassword.length < VAULT_MIN_MASTER_PASSWORD_LENGTH}
+                  onClick={() => void onSaveToMacPasswords(newPassword)}
+                >
+                  存到 Mac 密码
+                </SpacefoldButton>
+              ) : null}
+              <StatusPill tone={strength.tone} indicator="none" size="sm">
+                强度：{strength.label}
+              </StatusPill>
+            </div>
           </div>
-          <input
-            id="vault-new-master-pw"
-            type="password"
-            value={newPassword}
-            onChange={(e) => setNewPassword(e.target.value)}
-            disabled={busy}
-            autoComplete="new-password"
-            className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-          />
+          <div className="relative">
+            <input
+              id="vault-new-master-pw"
+              type={showNewPassword ? 'text' : 'password'}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              disabled={busy}
+              autoComplete="new-password"
+              className={`sf-input w-full rounded-xl py-2 pl-3 pr-12 text-xs ${
+                showNewPassword ? 'font-mono tracking-wide' : ''
+              }`}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowNewPassword((prev) => !prev)}
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted hover:text-sf-text"
+            >
+              {showNewPassword ? '隐藏' : '显示'}
+            </button>
+          </div>
         </div>
 
         <div className="space-y-1.5">
@@ -416,12 +463,14 @@ export function VaultChangePasswordModal({
           </label>
           <input
             id="vault-confirm-master-pw"
-            type="password"
+            type={showNewPassword ? 'text' : 'password'}
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             disabled={busy}
             autoComplete="new-password"
-            className="sf-input w-full rounded-xl px-3 py-2 text-xs"
+            className={`sf-input w-full rounded-xl px-3 py-2 text-xs ${
+              showNewPassword ? 'font-mono tracking-wide' : ''
+            }`}
           />
         </div>
 
@@ -1264,6 +1313,7 @@ export interface VaultRecoveryModalProps {
   readonly onConfirmRecoveryTotpSetup: (code: string) => Promise<VaultStatusResult>;
   readonly onDisableRecoveryTotp: (code?: string) => Promise<VaultStatusResult>;
   readonly onCopySecret: (text: string, label: string) => Promise<void>;
+  readonly onOpenOtpAuthInMacPasswords?: (otpauthUri: string) => Promise<void>;
   readonly onClose: () => void;
 }
 
@@ -1276,6 +1326,7 @@ export function VaultRecoveryModal({
   onConfirmRecoveryTotpSetup,
   onDisableRecoveryTotp,
   onCopySecret,
+  onOpenOtpAuthInMacPasswords,
   onClose,
 }: VaultRecoveryModalProps): ReactElement {
   const [generatedKit, setGeneratedKit] = useState<EmergencyKitData | null>(null);
@@ -1574,6 +1625,19 @@ export function VaultRecoveryModal({
                         复制密钥
                       </SpacefoldButton>
                     </div>
+                    {onOpenOtpAuthInMacPasswords ? (
+                      <div>
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          icon="quantumKey"
+                          data-testid="vault-totp-open-mac-passwords-btn"
+                          onClick={() => void onOpenOtpAuthInMacPasswords(pendingTotp.otpauthUri)}
+                        >
+                          添加到 Mac「密码」App
+                        </SpacefoldButton>
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -1681,6 +1745,7 @@ export interface VaultForgotPasswordModalProps {
     input: VaultResetWithTouchIdInput,
   ) => Promise<VaultResetWithTouchIdResult>;
   readonly onCopySecret: (text: string, label: string) => Promise<void>;
+  readonly onSaveToMacPasswords?: (password: string) => Promise<void>;
   readonly onClose: () => void;
 }
 
@@ -1690,6 +1755,7 @@ export function VaultForgotPasswordModal({
   onResetWithRecoveryKey,
   onResetWithTouchId,
   onCopySecret,
+  onSaveToMacPasswords,
   onClose,
 }: VaultForgotPasswordModalProps): ReactElement {
   const [activeTab, setActiveTab] = useState<'recovery_key' | 'touch_id'>(() =>
@@ -1700,11 +1766,13 @@ export function VaultForgotPasswordModal({
   const [recoveryKeyInput, setRecoveryKeyInput] = useState<string>('');
   const [rkNewPassword, setRkNewPassword] = useState<string>('');
   const [rkConfirmPassword, setRkConfirmPassword] = useState<string>('');
+  const [rkShowPassword, setRkShowPassword] = useState<boolean>(false);
 
   // Touch ID (+ Authy) tab state
   const [totpCodeInput, setTotpCodeInput] = useState<string>('');
   const [tidNewPassword, setTidNewPassword] = useState<string>('');
   const [tidConfirmPassword, setTidConfirmPassword] = useState<string>('');
+  const [tidShowPassword, setTidShowPassword] = useState<boolean>(false);
   const [generateNewRecoveryKey, setGenerateNewRecoveryKey] = useState<boolean>(false);
 
   const [generatedKit, setGeneratedKit] = useState<EmergencyKitData | null>(null);
@@ -1962,29 +2030,71 @@ export function VaultForgotPasswordModal({
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor="vault-forgot-rk-new-pw"
                       className="text-xs font-medium text-sf-text"
                     >
                       新主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
                     </label>
-                    <StatusPill tone={rkStrength.tone} indicator="none" size="sm">
-                      强度：{rkStrength.label}
-                    </StatusPill>
+                    <div className="flex items-center gap-1.5">
+                      <SpacefoldButton
+                        variant="secondary"
+                        size="xs"
+                        icon="quantumKey"
+                        disabled={effectiveBusy}
+                        onClick={() => {
+                          const generated = generateStrongPassword(20);
+                          setRkNewPassword(generated);
+                          setRkConfirmPassword(generated);
+                          setRkShowPassword(true);
+                          setErrorText(null);
+                        }}
+                      >
+                        生成
+                      </SpacefoldButton>
+                      {onSaveToMacPasswords ? (
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          icon="holoCopy"
+                          disabled={
+                            effectiveBusy || rkNewPassword.length < VAULT_MIN_MASTER_PASSWORD_LENGTH
+                          }
+                          onClick={() => void onSaveToMacPasswords(rkNewPassword)}
+                        >
+                          存到 Mac 密码
+                        </SpacefoldButton>
+                      ) : null}
+                      <StatusPill tone={rkStrength.tone} indicator="none" size="sm">
+                        强度：{rkStrength.label}
+                      </StatusPill>
+                    </div>
                   </div>
-                  <input
-                    id="vault-forgot-rk-new-pw"
-                    type="password"
-                    value={rkNewPassword}
-                    onChange={(e) => {
-                      setRkNewPassword(e.target.value);
-                      setErrorText(null);
-                    }}
-                    disabled={effectiveBusy}
-                    autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-                  />
+                  <div className="relative">
+                    <input
+                      id="vault-forgot-rk-new-pw"
+                      type={rkShowPassword ? 'text' : 'password'}
+                      value={rkNewPassword}
+                      onChange={(e) => {
+                        setRkNewPassword(e.target.value);
+                        setErrorText(null);
+                      }}
+                      disabled={effectiveBusy}
+                      autoComplete="new-password"
+                      className={`sf-input w-full rounded-xl py-2 pl-3 pr-12 text-xs ${
+                        rkShowPassword ? 'font-mono tracking-wide' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      disabled={effectiveBusy}
+                      onClick={() => setRkShowPassword((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted hover:text-sf-text"
+                    >
+                      {rkShowPassword ? '隐藏' : '显示'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1996,7 +2106,7 @@ export function VaultForgotPasswordModal({
                   </label>
                   <input
                     id="vault-forgot-rk-confirm-pw"
-                    type="password"
+                    type={rkShowPassword ? 'text' : 'password'}
                     value={rkConfirmPassword}
                     onChange={(e) => {
                       setRkConfirmPassword(e.target.value);
@@ -2004,7 +2114,9 @@ export function VaultForgotPasswordModal({
                     }}
                     disabled={effectiveBusy}
                     autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3 py-2 text-xs"
+                    className={`sf-input w-full rounded-xl px-3 py-2 text-xs ${
+                      rkShowPassword ? 'font-mono tracking-wide' : ''
+                    }`}
                   />
                 </div>
 
@@ -2055,29 +2167,72 @@ export function VaultForgotPasswordModal({
                 ) : null}
 
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor="vault-forgot-touchid-new-pw"
                       className="text-xs font-medium text-sf-text"
                     >
                       新主密码（至少 {VAULT_MIN_MASTER_PASSWORD_LENGTH} 位）
                     </label>
-                    <StatusPill tone={tidStrength.tone} indicator="none" size="sm">
-                      强度：{tidStrength.label}
-                    </StatusPill>
+                    <div className="flex items-center gap-1.5">
+                      <SpacefoldButton
+                        variant="secondary"
+                        size="xs"
+                        icon="quantumKey"
+                        disabled={effectiveBusy}
+                        onClick={() => {
+                          const generated = generateStrongPassword(20);
+                          setTidNewPassword(generated);
+                          setTidConfirmPassword(generated);
+                          setTidShowPassword(true);
+                          setErrorText(null);
+                        }}
+                      >
+                        生成
+                      </SpacefoldButton>
+                      {onSaveToMacPasswords ? (
+                        <SpacefoldButton
+                          variant="ghost"
+                          size="xs"
+                          icon="holoCopy"
+                          disabled={
+                            effectiveBusy ||
+                            tidNewPassword.length < VAULT_MIN_MASTER_PASSWORD_LENGTH
+                          }
+                          onClick={() => void onSaveToMacPasswords(tidNewPassword)}
+                        >
+                          存到 Mac 密码
+                        </SpacefoldButton>
+                      ) : null}
+                      <StatusPill tone={tidStrength.tone} indicator="none" size="sm">
+                        强度：{tidStrength.label}
+                      </StatusPill>
+                    </div>
                   </div>
-                  <input
-                    id="vault-forgot-touchid-new-pw"
-                    type="password"
-                    value={tidNewPassword}
-                    onChange={(e) => {
-                      setTidNewPassword(e.target.value);
-                      setErrorText(null);
-                    }}
-                    disabled={effectiveBusy}
-                    autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-                  />
+                  <div className="relative">
+                    <input
+                      id="vault-forgot-touchid-new-pw"
+                      type={tidShowPassword ? 'text' : 'password'}
+                      value={tidNewPassword}
+                      onChange={(e) => {
+                        setTidNewPassword(e.target.value);
+                        setErrorText(null);
+                      }}
+                      disabled={effectiveBusy}
+                      autoComplete="new-password"
+                      className={`sf-input w-full rounded-xl py-2 pl-3 pr-12 text-xs ${
+                        tidShowPassword ? 'font-mono tracking-wide' : ''
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      disabled={effectiveBusy}
+                      onClick={() => setTidShowPassword((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted hover:text-sf-text"
+                    >
+                      {tidShowPassword ? '隐藏' : '显示'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -2089,7 +2244,7 @@ export function VaultForgotPasswordModal({
                   </label>
                   <input
                     id="vault-forgot-touchid-confirm-pw"
-                    type="password"
+                    type={tidShowPassword ? 'text' : 'password'}
                     value={tidConfirmPassword}
                     onChange={(e) => {
                       setTidConfirmPassword(e.target.value);
@@ -2097,7 +2252,9 @@ export function VaultForgotPasswordModal({
                     }}
                     disabled={effectiveBusy}
                     autoComplete="new-password"
-                    className="sf-input w-full rounded-xl px-3 py-2 text-xs"
+                    className={`sf-input w-full rounded-xl px-3 py-2 text-xs ${
+                      tidShowPassword ? 'font-mono tracking-wide' : ''
+                    }`}
                   />
                 </div>
 

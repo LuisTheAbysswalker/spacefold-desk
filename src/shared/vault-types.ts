@@ -910,6 +910,37 @@ export type VaultCopySecretResult =
       readonly message: string;
     };
 
+export const VaultOpenMacPasswordsInputSchema = z
+  .object({
+    otpauthUri: z
+      .string()
+      .max(2048, 'otpauth 链接过长')
+      .refine((value) => {
+        if (!/^otpauth:\/\/totp\//i.test(value) || /[\u0000-\u001f\u007f\s]/.test(value)) {
+          return false;
+        }
+        try {
+          const parsed = new URL(value);
+          return parsed.protocol === 'otpauth:' && parsed.hostname.toLowerCase() === 'totp';
+        } catch {
+          return false;
+        }
+      }, '仅支持合法的 otpauth://totp/ 链接')
+      .optional(),
+  })
+  .optional();
+export type VaultOpenMacPasswordsInput = z.infer<typeof VaultOpenMacPasswordsInputSchema>;
+
+export type VaultOpenMacPasswordsResult =
+  | {
+      readonly ok: true;
+      readonly target: 'passwords_app' | 'system_settings' | 'otpauth_url';
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
 export type VaultExportFileResult =
   | {
       readonly ok: true;
@@ -1034,6 +1065,9 @@ export interface SpacefoldDeskVaultApi {
     input: VaultResetWithTouchIdInput,
   ) => Promise<VaultResetWithTouchIdResult>;
   copySecret: (input: VaultCopySecretInput) => Promise<VaultCopySecretResult>;
+  openMacPasswordsApp: (
+    input?: VaultOpenMacPasswordsInput,
+  ) => Promise<VaultOpenMacPasswordsResult>;
   exportEncryptedFile: () => Promise<VaultExportFileResult>;
   importEncryptedFile: (input?: VaultImportFileInput) => Promise<VaultImportFileResult>;
   pickBackupDir: () => Promise<VaultPickBackupDirResult>;

@@ -1,5 +1,6 @@
-import { dialog } from 'electron';
+import { dialog, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
@@ -13,6 +14,7 @@ import {
   VaultDisableRecoveryTotpInputSchema,
   VaultIdSchema,
   VaultImportFileInputSchema,
+  VaultOpenMacPasswordsInputSchema,
   VaultResetWithRecoveryKeyInputSchema,
   VaultResetWithTouchIdInputSchema,
   VaultRunGitSyncInputSchema,
@@ -37,6 +39,7 @@ import {
   type VaultGitSyncConfigResult,
   type VaultGitSyncResult,
   type VaultImportFileResult,
+  type VaultOpenMacPasswordsResult,
   type VaultPickBackupDirResult,
   type VaultResetWithTouchIdResult,
   type VaultRunBackupResult,
@@ -856,4 +859,54 @@ export function registerVaultIpc(container: MainServiceContainer): void {
   handleTrustedIpc(IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS, async (): Promise<void> => {
     container.windowTray.openMainVaultFromQuickAccess();
   });
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS,
+    async (_ev, rawInput?: unknown): Promise<VaultOpenMacPasswordsResult> => {
+      const parsed = VaultOpenMacPasswordsInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '打开 Mac 密码参数无效'),
+        };
+      }
+      const otpauthUri = parsed.data?.otpauthUri;
+      if (otpauthUri) {
+        try {
+          await shell.openExternal(otpauthUri);
+          return { ok: true, target: 'otpauth_url' };
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            message: formatVaultError(err, '无法打开系统验证器应用'),
+          };
+        }
+      }
+      if (process.platform !== 'darwin') {
+        return {
+          ok: false,
+          message: '当前非 macOS 系统，无法打开 Apple「密码」App（主密码已复制）',
+        };
+      }
+      const passwordsAppPath = '/System/Applications/Passwords.app';
+      try {
+        if (existsSync(passwordsAppPath)) {
+          const errText = await shell.openPath(passwordsAppPath);
+          if (errText.trim().length > 0) {
+            return { ok: false, message: `打开 Mac「密码」App 失败：${errText}` };
+          }
+          return { ok: true, target: 'passwords_app' };
+        }
+        await shell.openExternal(
+          'x-apple.systempreferences:com.apple.Passwords-Settings.extension',
+        );
+        return { ok: true, target: 'system_settings' };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '无法打开 Mac「密码」App'),
+        };
+      }
+    },
+  );
 }

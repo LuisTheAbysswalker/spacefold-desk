@@ -10,7 +10,7 @@ import {
   parseOtpAuthUri,
   type VaultTotpAlgorithm,
 } from './vault-totp';
-import type { VaultEntryPayload } from './vault-types';
+import { VaultOpenMacPasswordsInputSchema, type VaultEntryPayload } from './vault-types';
 
 // Official RFC 6238 Appendix B test seeds (ASCII "1234567890..." encoded in RFC 4648 Base32)
 const RFC6238_SHA1_SECRET_B32 = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // 20 bytes
@@ -237,5 +237,44 @@ describe('analyzeVaultHealth', () => {
     const serialized = JSON.stringify(report);
     expect(serialized).not.toContain('Shared-Strong-Password!99');
     expect(serialized).not.toContain('short1!');
+  });
+});
+
+describe('VaultOpenMacPasswordsInputSchema', () => {
+  it('accepts omitted input and valid otpauth://totp URIs, and rejects other schemes or control chars', () => {
+    expect(VaultOpenMacPasswordsInputSchema.safeParse(undefined).success).toBe(true);
+    expect(VaultOpenMacPasswordsInputSchema.safeParse({}).success).toBe(true);
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri:
+          'otpauth://totp/Spacefold%20Desk:Vault?secret=JBSWY3DPEHPK3PXP&issuer=Spacefold%20Desk',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri: 'https://example.com/phish',
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri: 'file:///System/Applications/Calculator.app',
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri: 'otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP',
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri: 'otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP\nfoo',
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultOpenMacPasswordsInputSchema.safeParse({
+        otpauthUri: 'otpauth://totp/Spacefold Desk:Vault?secret=JBSWY3DPEHPK3PXP',
+      }).success,
+    ).toBe(false);
   });
 });

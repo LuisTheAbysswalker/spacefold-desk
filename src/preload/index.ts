@@ -127,6 +127,8 @@ import {
   type VaultGitSyncResult,
   type VaultImportFileInput,
   type VaultImportFileResult,
+  type VaultOpenMacPasswordsInput,
+  type VaultOpenMacPasswordsResult,
   type VaultPickBackupDirResult,
   type VaultPushEvent,
   type VaultResetWithRecoveryKeyInput,
@@ -701,6 +703,10 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_RESET_WITH_TOUCH_ID, input),
     copySecret: (input: VaultCopySecretInput): Promise<VaultCopySecretResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_COPY_SECRET, input),
+    openMacPasswordsApp: (
+      input?: VaultOpenMacPasswordsInput,
+    ): Promise<VaultOpenMacPasswordsResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, input),
     exportEncryptedFile: (): Promise<VaultExportFileResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_EXPORT_ENCRYPTED_FILE),
     importEncryptedFile: (input?: VaultImportFileInput): Promise<VaultImportFileResult> =>
