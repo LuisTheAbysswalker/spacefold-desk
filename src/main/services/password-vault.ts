@@ -16,6 +16,9 @@ import {
   VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
   VAULT_DEFAULT_KDF_ITERATIONS,
   VAULT_GCM_TAG_BYTES,
+  VAULT_HANDOFF_DEFAULT_TTL_MS,
+  VAULT_HANDOFF_MAX_TTL_MS,
+  VAULT_HANDOFF_MIN_TTL_MS,
   VAULT_IV_BYTES,
   VAULT_KEY_BYTES,
   VAULT_KEY_CHECK_PLAINTEXT,
@@ -46,6 +49,7 @@ import {
   formatVaultRecoveryKey,
   normalizeVaultRecoveryKey,
   type VaultAutoBackupConfig,
+  type VaultClaimUnlockHandoffResult,
   type VaultCreateInput,
   type VaultEncryptedEntry,
   type VaultEntryPayload,
@@ -203,6 +207,14 @@ export async function deriveVaultMasterKey(
   } finally {
     passwordBuf.fill(0);
   }
+}
+
+export function buildVaultHandoffAad(
+  vaultId: string,
+  keyEpoch: number,
+  sessionId: string,
+): string {
+  return `spacefold-vault-handoff:v1:${vaultId}:${keyEpoch}:${sessionId}`;
 }
 
 /**
@@ -637,6 +649,16 @@ export class PasswordVaultService {
   private touchIdPromptDepth = 0;
   private concealedClipboardSecretHash: Buffer | null = null;
   private clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeHandoff: {
+    readonly sessionId: string;
+    readonly vaultId: string;
+    readonly keyEpoch: number;
+    readonly iv: string;
+    readonly ciphertext: string;
+    readonly createdAt: number;
+    readonly expiresAt: number;
+  } | null = null;
+  private handoffTimer: ReturnType<typeof setTimeout> | null = null;
   private mutationQueue: Promise<void> = Promise.resolve();
   private backupQueue: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -948,13 +970,7 @@ export class PasswordVaultService {
 
   lock(): VaultStatusSnapshot {
     const wasUnlocked = this.masterKey !== null;
-    this.clearAutoLockTimer();
-    if (this.masterKey !== null) {
-      this.masterKey.fill(0);
-      this.masterKey = null;
-    }
-    this.lockAt = null;
-    this.pendingRecoveryTotp = null;
+    this.lockInternalSilent();
     if (wasUnlocked && !this.disposed) {
       this.emitStatusChanged();
     }
@@ -1946,9 +1962,160 @@ export class PasswordVaultService {
     return candidate.length === activeHash.length && timingSafeEqual(candidate, activeHash);
   }
 
+  /**
+   * Creates a short-lived, single-use, in-memory-only QR handoff session that
+   * wraps the currently unlocked 32-byte `masterKey` under a fresh ephemeral
+   * 256-bit `wrapKey`. The QR URI carries ONLY `(sessionId, wrapKey, vaultId,
+   * keyEpoch)` — never the master password or master key — and the wrapped
+   * ciphertext is served ONCE over the authenticated paired Companion channel
+   * before immediate destruction.
+   */
+  createUnlockHandoff(ttlMs: number = VAULT_HANDOFF_DEFAULT_TTL_MS): {
+    readonly sessionId: string;
+    readonly qrUri: string;
+    readonly vaultId: string;
+    readonly keyEpoch: number;
+    readonly expiresAt: number;
+    readonly ttlMs: number;
+  } {
+    const { envelope, masterKey } = this.requireUnlocked();
+    const effectiveTtlMs = Math.max(
+      VAULT_HANDOFF_MIN_TTL_MS,
+      Math.min(VAULT_HANDOFF_MAX_TTL_MS, Math.floor(ttlMs)),
+    );
+
+    this.clearActiveHandoff();
+
+    const sessionId = randomBytes(16).toString('hex');
+    const wrapKey = randomBytes(VAULT_KEY_BYTES);
+    let qrUri = '';
+    let iv = '';
+    let ciphertext = '';
+    try {
+      const aad = buildVaultHandoffAad(envelope.vaultId, envelope.keyEpoch, sessionId);
+      const sealed = encryptVaultBytes(wrapKey, masterKey, aad);
+      iv = sealed.iv;
+      ciphertext = sealed.ciphertext;
+      const wrapKeyB64Url = wrapKey.toString('base64url');
+      qrUri = `spacefold-unlock://v1?sid=${sessionId}&k=${wrapKeyB64Url}&v=${encodeURIComponent(envelope.vaultId)}&e=${envelope.keyEpoch}`;
+    } finally {
+      wrapKey.fill(0);
+    }
+
+    const createdAt = this.now();
+    const expiresAt = createdAt + effectiveTtlMs;
+    this.activeHandoff = {
+      sessionId,
+      vaultId: envelope.vaultId,
+      keyEpoch: envelope.keyEpoch,
+      iv,
+      ciphertext,
+      createdAt,
+      expiresAt,
+    };
+
+    const timer = setTimeout(() => {
+      if (this.activeHandoff?.sessionId === sessionId) {
+        this.clearActiveHandoff();
+      }
+    }, effectiveTtlMs);
+    timer.unref();
+    this.handoffTimer = timer;
+    this.armAutoLockTimer();
+
+    return {
+      sessionId,
+      qrUri,
+      vaultId: envelope.vaultId,
+      keyEpoch: envelope.keyEpoch,
+      expiresAt,
+      ttlMs: effectiveTtlMs,
+    };
+  }
+
+  /**
+   * Immediately destroys the active ephemeral mobile unlock handoff session.
+   */
+  cancelUnlockHandoff(sessionId?: string): void {
+    if (!this.activeHandoff) return;
+    if (sessionId && this.activeHandoff.sessionId !== sessionId) return;
+    this.clearActiveHandoff();
+  }
+
+  /**
+   * Atomically claims and destroys the active ephemeral handoff session.
+   * Strictly single-use (burn-after-read) and fail-closed on expiry, mismatch,
+   * or epoch rotation.
+   */
+  claimUnlockHandoff(sessionId: string): VaultClaimUnlockHandoffResult {
+    const active = this.activeHandoff;
+    if (!active) {
+      return {
+        ok: false,
+        error: 'handoff_expired',
+        message: '二维码已过期或已被使用，请在 Mac 端重新生成',
+      };
+    }
+    if (this.now() > active.expiresAt) {
+      this.clearActiveHandoff();
+      return {
+        ok: false,
+        error: 'handoff_expired',
+        message: '授权二维码已过期，请在 Mac 端重新生成',
+      };
+    }
+
+    const expectedBuf = Buffer.from(active.sessionId, 'utf8');
+    const providedBuf = Buffer.from(sessionId, 'utf8');
+    const matches =
+      expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf);
+    if (!matches) {
+      return {
+        ok: false,
+        error: 'handoff_invalid',
+        message: '授权二维码无效，请重新扫描 Mac 屏幕上最新生成的二维码',
+      };
+    }
+
+    const currentEnvelope = this.envelope;
+    if (
+      !currentEnvelope ||
+      currentEnvelope.vaultId !== active.vaultId ||
+      currentEnvelope.keyEpoch !== active.keyEpoch
+    ) {
+      this.clearActiveHandoff();
+      return {
+        ok: false,
+        error: 'handoff_expired',
+        message: 'Mac 端密码库状态已变化，请重新生成授权二维码',
+      };
+    }
+
+    // Burn-after-read: destroy the in-memory session synchronously before returning
+    this.clearActiveHandoff();
+    try {
+      this.onEvent?.({
+        type: 'vault_handoff_consumed',
+        sessionId: active.sessionId,
+      });
+    } catch {
+      // Isolate renderer event errors
+    }
+
+    return {
+      ok: true,
+      vaultId: active.vaultId,
+      keyEpoch: active.keyEpoch,
+      iv: active.iv,
+      ciphertext: active.ciphertext,
+      envelope: cloneEnvelope(currentEnvelope),
+    };
+  }
+
   dispose(): void {
     this.disposed = true;
     this.clearAutoLockTimer();
+    this.clearActiveHandoff();
     if (this.masterKey !== null) {
       this.masterKey.fill(0);
       this.masterKey = null;
@@ -1959,6 +2126,14 @@ export class PasswordVaultService {
     if (this.concealedClipboardSecretHash !== null) {
       this.clearClipboardIfMatches(this.concealedClipboardSecretHash);
     }
+  }
+
+  private clearActiveHandoff(): void {
+    if (this.handoffTimer !== null) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    this.activeHandoff = null;
   }
 
   private clearClipboardAutoClearTimerOnly(): void {
@@ -2005,6 +2180,7 @@ export class PasswordVaultService {
   }
 
   private replaceMasterKey(nextKey: Buffer): void {
+    this.clearActiveHandoff();
     if (this.masterKey !== null && this.masterKey !== nextKey) {
       this.masterKey.fill(0);
     }
@@ -2013,6 +2189,7 @@ export class PasswordVaultService {
 
   private lockInternalSilent(): void {
     this.clearAutoLockTimer();
+    this.clearActiveHandoff();
     if (this.masterKey !== null) {
       this.masterKey.fill(0);
       this.masterKey = null;

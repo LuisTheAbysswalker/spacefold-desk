@@ -18,6 +18,7 @@ import {
   PasswordVaultService,
   VaultLockedError,
   buildVaultEntryAad,
+  buildVaultHandoffAad,
   buildVaultKeyCheckAad,
   buildVaultRecoveryAad,
   decryptVaultBytes,
@@ -1319,5 +1320,97 @@ describe('PasswordVaultService — 256-bit Emergency Recovery Key & Touch ID / A
     );
     expect(recovered.keyEpoch).toBe(4);
     expect(vault.listEntries()[0]?.password).toBe('Keep-Me-Safe-123!');
+  });
+
+  it('creates ephemeral 60s single-use mobile QR handoff, decrypts exact 32-byte masterKey, emits consumed event, and burns on claim/lock/expiry', async () => {
+    const dir = await makeTempDir();
+    let clock = 1_750_000_000_000;
+    const pushedEvents: VaultPushEvent[] = [];
+    const vault = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+      onEvent: (ev) => pushedEvents.push(ev),
+    });
+    activeServices.push(vault);
+
+    // Must fail closed while uninitialized or locked
+    expect(() => vault.createUnlockHandoff()).toThrow(VaultLockedError);
+
+    await vault.createVault({ masterPassword: 'Handoff-Master-2026!' });
+    await vault.upsertEntry({
+      title: 'Mac Login Entry',
+      category: 'system_login',
+      username: 'lu',
+      password: 'Unlock-Via-Qr-Secret!',
+    });
+
+    const handoff = vault.createUnlockHandoff(60_000);
+    expect(handoff.sessionId).toMatch(/^[0-9a-f]{32}$/);
+    expect(handoff.expiresAt).toBe(clock + 60_000);
+
+    const parsedUri = new URL(handoff.qrUri);
+    expect(parsedUri.protocol).toBe('spacefold-unlock:');
+    expect(parsedUri.hostname).toBe('v1');
+    expect(parsedUri.searchParams.get('sid')).toBe(handoff.sessionId);
+    expect(parsedUri.searchParams.get('v')).toBe(handoff.vaultId);
+    expect(parsedUri.searchParams.get('e')).toBe(String(handoff.keyEpoch));
+    const wrapKeyB64Url = parsedUri.searchParams.get('k') ?? '';
+    const wrapKey = Buffer.from(wrapKeyB64Url, 'base64url');
+    expect(wrapKey.length).toBe(32);
+
+    // Wrong sessionId fails closed without burning valid session
+    const wrongClaim = vault.claimUnlockHandoff('ffffffffffffffffffffffffffffffff');
+    expect(wrongClaim.ok).toBe(false);
+    if (!wrongClaim.ok) {
+      expect(wrongClaim.error).toBe('handoff_invalid');
+    }
+
+    // Valid claim succeeds ONCE, returns wrapped masterKey + envelope, and emits vault_handoff_consumed
+    const claim = vault.claimUnlockHandoff(handoff.sessionId);
+    expect(claim.ok).toBe(true);
+    if (!claim.ok) throw new Error('expected ok handoff claim');
+
+    const aad = buildVaultHandoffAad(claim.vaultId, claim.keyEpoch, handoff.sessionId);
+    const unwrappedMasterKey = decryptVaultBytes(wrapKey, claim.iv, claim.ciphertext, aad);
+    expect(unwrappedMasterKey.length).toBe(32);
+
+    // Verify unwrapped 32-byte masterKey decrypts envelope keyCheck identically
+    const keyCheckPlain = decryptVaultBytes(
+      unwrappedMasterKey,
+      claim.envelope.keyCheck.iv,
+      claim.envelope.keyCheck.ciphertext,
+      buildVaultKeyCheckAad(claim.envelope.vaultId, claim.envelope.keyEpoch),
+    ).toString('utf8');
+    expect(keyCheckPlain).toBe('spacefold-vault-verify-v1');
+
+    expect(
+      pushedEvents.some(
+        (e) => e.type === 'vault_handoff_consumed' && e.sessionId === handoff.sessionId,
+      ),
+    ).toBe(true);
+
+    // Replay MUST fail closed immediately (burn-after-read)
+    const replay = vault.claimUnlockHandoff(handoff.sessionId);
+    expect(replay.ok).toBe(false);
+    if (!replay.ok) {
+      expect(replay.error).toBe('handoff_expired');
+    }
+
+    // Expiry invalidates unclaimed session
+    const handoff2 = vault.createUnlockHandoff(60_000);
+    clock += 60_001;
+    const expiredClaim = vault.claimUnlockHandoff(handoff2.sessionId);
+    expect(expiredClaim.ok).toBe(false);
+    if (!expiredClaim.ok) {
+      expect(expiredClaim.error).toBe('handoff_expired');
+    }
+
+    // Locking vault immediately burns active handoff
+    const handoff3 = vault.createUnlockHandoff(60_000);
+    vault.lock();
+    const afterLockClaim = vault.claimUnlockHandoff(handoff3.sessionId);
+    expect(afterLockClaim.ok).toBe(false);
   });
 });

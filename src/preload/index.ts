@@ -110,12 +110,15 @@ import {
   type ThemeMode,
   type UpsertPortPresetInput,
   type VaultBeginRecoveryTotpResult,
+  type VaultCancelUnlockHandoffInput,
   type VaultChangeMasterPasswordInput,
   type VaultChangeMasterPasswordResult,
   type VaultConfirmRecoveryTotpInput,
   type VaultCopySecretInput,
   type VaultCopySecretResult,
   type VaultCreateInput,
+  type VaultCreateUnlockHandoffInput,
+  type VaultCreateUnlockHandoffResult,
   type VaultDeleteEntryResult,
   type VaultDisableRecoveryTotpInput,
   type VaultEntriesResult,
@@ -707,6 +710,12 @@ const api: SpacefoldDeskApi = {
       input?: VaultOpenMacPasswordsInput,
     ): Promise<VaultOpenMacPasswordsResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, input),
+    createUnlockHandoff: (
+      input?: VaultCreateUnlockHandoffInput,
+    ): Promise<VaultCreateUnlockHandoffResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_CREATE_UNLOCK_HANDOFF, input),
+    cancelUnlockHandoff: (input?: VaultCancelUnlockHandoffInput): Promise<void> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_CANCEL_UNLOCK_HANDOFF, input),
     exportEncryptedFile: (): Promise<VaultExportFileResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_EXPORT_ENCRYPTED_FILE),
     importEncryptedFile: (input?: VaultImportFileInput): Promise<VaultImportFileResult> =>

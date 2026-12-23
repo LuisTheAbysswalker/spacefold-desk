@@ -7,10 +7,12 @@ import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
   VAULT_DEFAULT_AUTO_LOCK_SECONDS,
   VAULT_MAX_SYNC_BODY_BYTES,
+  VaultCancelUnlockHandoffInputSchema,
   VaultChangeMasterPasswordInputSchema,
   VaultConfirmRecoveryTotpInputSchema,
   VaultCopySecretInputSchema,
   VaultCreateInputSchema,
+  VaultCreateUnlockHandoffInputSchema,
   VaultDisableRecoveryTotpInputSchema,
   VaultIdSchema,
   VaultImportFileInputSchema,
@@ -30,6 +32,7 @@ import {
   type VaultBeginRecoveryTotpResult,
   type VaultChangeMasterPasswordResult,
   type VaultCopySecretResult,
+  type VaultCreateUnlockHandoffResult,
   type VaultDeleteEntryResult,
   type VaultEntriesResult,
   type VaultEntryResult,
@@ -907,6 +910,45 @@ export function registerVaultIpc(container: MainServiceContainer): void {
           message: formatVaultError(err, '无法打开 Mac「密码」App'),
         };
       }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_CREATE_UNLOCK_HANDOFF,
+    async (_ev, rawInput?: unknown): Promise<VaultCreateUnlockHandoffResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultCreateUnlockHandoffInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '手机授权二维码参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const res = vault.createUnlockHandoff(parsed.data?.ttlMs);
+        return { ok: true, ...res };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          locked: err instanceof VaultLockedError,
+          message: formatVaultError(err, '生成手机授权二维码失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_CANCEL_UNLOCK_HANDOFF,
+    async (_ev, rawInput?: unknown): Promise<void> => {
+      const vault = getVault();
+      if (!vault) return;
+      const parsed = VaultCancelUnlockHandoffInputSchema.safeParse(rawInput);
+      vault.cancelUnlockHandoff(parsed.success ? parsed.data?.sessionId : undefined);
     },
   );
 }

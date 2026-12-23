@@ -51,6 +51,7 @@ import {
   VaultForgotPasswordModal,
   VaultGitSyncModal,
   VaultImportConflictModal,
+  VaultMobileHandoffModal,
   VaultRecoveryModal,
   getGitSyncStateBadge,
 } from './VaultSettingsModals';
@@ -63,6 +64,7 @@ import {
   filterVaultEntries,
   formatRemainingCountdown,
   formatVaultUpdatedTime,
+  generatePassphrase,
   generateStrongPassword,
   resolveVaultPeerLabel,
   safeGenerateTotpCode,
@@ -202,6 +204,8 @@ export const VaultView = memo(function VaultView({
   const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
   const [backupSettingsOpen, setBackupSettingsOpen] = useState<boolean>(false);
   const [recoveryModalOpen, setRecoveryModalOpen] = useState<boolean>(false);
+  const [handoffModalOpen, setHandoffModalOpen] = useState<boolean>(false);
+  const [consumedHandoffSessionId, setConsumedHandoffSessionId] = useState<string | null>(null);
   const [forgotPasswordOpen, setForgotPasswordOpen] = useState<boolean>(false);
   const [gitSync, setGitSync] = useState<VaultGitSyncConfig>(() =>
     createDefaultVaultGitSyncConfig(),
@@ -230,6 +234,8 @@ export const VaultView = memo(function VaultView({
     setChangePasswordOpen(false);
     setBackupSettingsOpen(false);
     setRecoveryModalOpen(false);
+    setHandoffModalOpen(false);
+    setConsumedHandoffSessionId(null);
   }, []);
 
   const fetchEntries = useCallback(async (): Promise<void> => {
@@ -306,6 +312,11 @@ export const VaultView = memo(function VaultView({
         setGitSync(event.gitSync);
         return;
       }
+      if (event.type === 'vault_handoff_consumed') {
+        setConsumedHandoffSessionId(event.sessionId);
+        onNotify('手机已完成扫码解锁，一次性授权会话已自动销毁', 'emerald');
+        return;
+      }
       const nextStatus = event.status;
       setStatus(nextStatus);
       if (!nextStatus.unlocked) {
@@ -317,7 +328,7 @@ export const VaultView = memo(function VaultView({
       }
     });
     return unsubscribe;
-  }, [api, clearUnlockedUiSecrets, fetchEntries]);
+  }, [api, clearUnlockedUiSecrets, fetchEntries, onNotify]);
 
   // 1-second auto-lock & live TOTP countdown ticker while active and unlocked
   const isUnlocked = Boolean(status?.unlocked);
@@ -433,6 +444,17 @@ export const VaultView = memo(function VaultView({
       }
     },
     [api, onNotify],
+  );
+
+  const handleCreateUnlockHandoff = useCallback(
+    () => api.vault.createUnlockHandoff(),
+    [api],
+  );
+
+  const handleCancelUnlockHandoff = useCallback(
+    (sessionId?: string) =>
+      api.vault.cancelUnlockHandoff(sessionId ? { sessionId } : undefined),
+    [api],
   );
 
   const handleUnlockWithPassword = useCallback(
@@ -1346,6 +1368,19 @@ export const VaultView = memo(function VaultView({
               <SpacefoldButton
                 variant="secondary"
                 size="sm"
+                icon="deviceMobile"
+                data-testid="vault-header-handoff-btn"
+                disabled={busy}
+                onClick={() => {
+                  setConsumedHandoffSessionId(null);
+                  setHandoffModalOpen(true);
+                }}
+              >
+                授权手机解锁
+              </SpacefoldButton>
+              <SpacefoldButton
+                variant="secondary"
+                size="sm"
                 icon="quantumKey"
                 data-testid="vault-header-recovery-btn"
                 disabled={busy}
@@ -1426,6 +1461,23 @@ export const VaultView = memo(function VaultView({
                         }}
                       >
                         生成强主密码
+                      </SpacefoldButton>
+                      <SpacefoldButton
+                        variant="secondary"
+                        size="xs"
+                        icon="sparkle"
+                        data-testid="vault-setup-passphrase-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          const generated = generatePassphrase(5);
+                          setSetupPassword(generated);
+                          setSetupConfirmPassword(generated);
+                          setSetupShowPassword(true);
+                          setActionError(null);
+                        }}
+                        title="生成 5 个常见英文词 + 数字组成的高熵易记词组，方便手机键盘手动输入"
+                      >
+                        易记词组
                       </SpacefoldButton>
                       <SpacefoldButton
                         variant="ghost"
@@ -2549,6 +2601,18 @@ export const VaultView = memo(function VaultView({
           onOpenChangePassword={() => setChangePasswordOpen(true)}
           onOpenRecoveryModal={() => setRecoveryModalOpen(true)}
           onClose={() => setBackupSettingsOpen(false)}
+        />
+      ) : null}
+
+      {handoffModalOpen ? (
+        <VaultMobileHandoffModal
+          consumedSessionId={consumedHandoffSessionId}
+          onCreateHandoff={handleCreateUnlockHandoff}
+          onCancelHandoff={handleCancelUnlockHandoff}
+          onClose={() => {
+            setHandoffModalOpen(false);
+            setConsumedHandoffSessionId(null);
+          }}
         />
       ) : null}
 

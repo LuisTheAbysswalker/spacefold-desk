@@ -35,6 +35,7 @@ import {
   SlackTodoFilterSchema,
   SlackTodoStatusSchema,
   VAULT_MAX_SYNC_BODY_BYTES,
+  VaultClaimUnlockHandoffRequestSchema,
   VaultSyncRequestBodySchema,
   createEmptySlackCounts,
   formatFirstZodIssue,
@@ -68,6 +69,7 @@ import {
   type SlackReplyAssistResult,
   type SlackSyncHours,
   type SlackTodoCounts,
+  type VaultClaimUnlockHandoffResult,
   type VaultEnvelope,
   type VaultSyncResult,
   type VaultUpdatedMeta,
@@ -635,6 +637,7 @@ export interface PasswordVaultCompanionLike {
     incoming: VaultEnvelope | null,
     options?: { readonly replace?: boolean },
   ): Promise<VaultSyncResult>;
+  claimUnlockHandoff?(sessionId: string): VaultClaimUnlockHandoffResult;
   isClipboardTextConcealed?(text: string): boolean;
 }
 
@@ -3124,6 +3127,44 @@ export class MobileCompanionServer {
         error: syncResult.error,
         message: syncResult.message,
       });
+      return;
+    }
+
+    if (pathname === '/api/v1/vault/handoff/claim' && method === 'POST') {
+      if (!this.passwordVault) {
+        req.resume();
+        this.sendJson(res, 503, {
+          ok: false,
+          error: 'vault_unavailable',
+          message: '密码库服务尚未初始化',
+        });
+        return;
+      }
+      const body = await this.readJsonBodyOrRespond(req, res, false, 4 * 1024);
+      if (body === undefined) return;
+      const parsed = VaultClaimUnlockHandoffRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_request',
+          message: `扫码授权参数无效: ${formatFirstZodIssue(parsed.error)}`,
+        });
+        return;
+      }
+      if (!this.passwordVault.claimUnlockHandoff) {
+        this.sendJson(res, 503, {
+          ok: false,
+          error: 'vault_unavailable',
+          message: '当前密码库服务不支持扫码授权',
+        });
+        return;
+      }
+      const claimResult = this.passwordVault.claimUnlockHandoff(parsed.data.sessionId);
+      if (claimResult.ok) {
+        this.sendJson(res, 200, claimResult);
+        return;
+      }
+      this.sendJson(res, claimResult.error === 'handoff_expired' ? 410 : 400, claimResult);
       return;
     }
 

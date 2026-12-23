@@ -1317,6 +1317,22 @@ export function createMockDeskApi(
         ok: true as const,
         target: input?.otpauthUri ? ('otpauth_url' as const) : ('passwords_app' as const),
       })),
+      createUnlockHandoff: vi.fn(async (input) => {
+        const ttlMs = input?.ttlMs ?? 60_000;
+        const sid = '0123456789abcdef0123456789abcdef';
+        const vaultId = mockVaultStatus.vaultId ?? 'vault-mock-1';
+        const keyEpoch = Math.max(1, mockVaultStatus.keyEpoch);
+        return {
+          ok: true as const,
+          sessionId: sid,
+          qrUri: `spacefold-unlock://v1?sid=${sid}&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&v=${encodeURIComponent(vaultId)}&e=${keyEpoch}`,
+          vaultId,
+          keyEpoch,
+          expiresAt: Date.now() + ttlMs,
+          ttlMs,
+        };
+      }),
+      cancelUnlockHandoff: vi.fn(async () => undefined),
       onEvent: vi.fn((listener: (event: VaultPushEvent) => void) => {
         vaultListeners.add(listener);
         return () => {

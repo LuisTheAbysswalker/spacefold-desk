@@ -169,7 +169,8 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
       if (
         !mountedRef.current ||
         event.type === 'vault_open_main' ||
-        event.type === 'vault_git_sync_changed'
+        event.type === 'vault_git_sync_changed' ||
+        event.type === 'vault_handoff_consumed'
       ) {
         return;
       }

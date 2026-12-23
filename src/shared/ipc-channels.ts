@@ -137,6 +137,8 @@ export const IPC_CHANNELS = {
   VAULT_RESET_WITH_TOUCH_ID: 'spacefold:vault:reset-with-touch-id',
   VAULT_COPY_SECRET: 'spacefold:vault:copy-secret',
   VAULT_OPEN_MAC_PASSWORDS: 'spacefold:vault:open-mac-passwords',
+  VAULT_CREATE_UNLOCK_HANDOFF: 'spacefold:vault:create-unlock-handoff',
+  VAULT_CANCEL_UNLOCK_HANDOFF: 'spacefold:vault:cancel-unlock-handoff',
   VAULT_EXPORT_ENCRYPTED_FILE: 'spacefold:vault:export-encrypted-file',
   VAULT_IMPORT_ENCRYPTED_FILE: 'spacefold:vault:import-encrypted-file',
   VAULT_PICK_BACKUP_DIR: 'spacefold:vault:pick-backup-dir',

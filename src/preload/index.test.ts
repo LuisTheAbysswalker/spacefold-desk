@@ -374,6 +374,10 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     await exposedApi.vault.openMacPasswordsApp({
       otpauthUri: 'otpauth://totp/Spacefold%20Desk:Vault?secret=JBSWY3DPEHPK3PXP&issuer=Spacefold',
     });
+    await exposedApi.vault.createUnlockHandoff({ ttlMs: 60_000 });
+    await exposedApi.vault.cancelUnlockHandoff({
+      sessionId: '0123456789abcdef0123456789abcdef',
+    });
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.VAULT_GET_STATUS);
     expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, {
@@ -426,6 +430,12 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     expect(invokeMock).toHaveBeenNthCalledWith(21, IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, undefined);
     expect(invokeMock).toHaveBeenNthCalledWith(22, IPC_CHANNELS.VAULT_OPEN_MAC_PASSWORDS, {
       otpauthUri: 'otpauth://totp/Spacefold%20Desk:Vault?secret=JBSWY3DPEHPK3PXP&issuer=Spacefold',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(23, IPC_CHANNELS.VAULT_CREATE_UNLOCK_HANDOFF, {
+      ttlMs: 60_000,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(24, IPC_CHANNELS.VAULT_CANCEL_UNLOCK_HANDOFF, {
+      sessionId: '0123456789abcdef0123456789abcdef',
     });
 
     const received: VaultPushEvent[] = [];
@@ -483,9 +493,18 @@ describe('preload bridge (window.spacefoldDesk)', () => {
         conflictRemoteKeyEpoch: null,
       },
     };
+    const validHandoffConsumedEvent: VaultPushEvent = {
+      type: 'vault_handoff_consumed',
+      sessionId: '0123456789abcdef0123456789abcdef',
+    };
     emitChannel(IPC_CHANNELS.VAULT_EVENT, validStatusEvent);
     emitChannel(IPC_CHANNELS.VAULT_EVENT, validGitSyncEvent);
-    expect(received).toEqual([validStatusEvent, validGitSyncEvent]);
+    emitChannel(IPC_CHANNELS.VAULT_EVENT, validHandoffConsumedEvent);
+    expect(received).toEqual([
+      validStatusEvent,
+      validGitSyncEvent,
+      validHandoffConsumedEvent,
+    ]);
 
     unsubscribe();
     expect(listenersByChannel.get(IPC_CHANNELS.VAULT_EVENT)?.size ?? 0).toBe(0);

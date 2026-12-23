@@ -3993,6 +3993,50 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       expect(clipRes.status).toBe(200);
       expect(clipRes.rawText).not.toContain('Never-Sync-This-Secret-999!');
       expect(bridgeSse.chunks.join('')).not.toContain('Never-Sync-This-Secret-999!');
+
+      // 8. Ephemeral QR unlock handoff claim over Companion REST:
+      //    requires paired auth (401 without token), serves wrapped key ONCE (200), then burns (410)
+      await desktopVault.unlockWithPassword('Another-Vault-Password!');
+      const handoff = desktopVault.createUnlockHandoff(60_000);
+
+      const unauthClaim = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/handoff/claim',
+        body: { sessionId: handoff.sessionId },
+      });
+      expect(unauthClaim.status).toBe(401);
+
+      const claimRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/handoff/claim',
+        token,
+        body: { sessionId: handoff.sessionId },
+      });
+      expect(claimRes.status).toBe(200);
+      const claimBody = z
+        .object({
+          ok: z.literal(true),
+          vaultId: z.string(),
+          keyEpoch: z.number().int(),
+          iv: z.string().min(1),
+          ciphertext: z.string().min(1),
+          envelope: z.object({ vaultId: z.string() }),
+        })
+        .parse(claimRes.body);
+      expect(claimBody.vaultId).toBe(handoff.vaultId);
+      expect(claimBody.envelope.vaultId).toBe(handoff.vaultId);
+
+      // Replaying the same sessionId fails closed with HTTP 410
+      const replayRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/vault/handoff/claim',
+        token,
+        body: { sessionId: handoff.sessionId },
+      });
+      expect(replayRes.status).toBe(410);
     } finally {
       desktopVault.dispose();
       mobileVault.dispose();

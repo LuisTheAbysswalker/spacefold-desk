@@ -625,6 +625,10 @@ export const VaultPushEventSchema = z.discriminatedUnion('type', [
     type: z.literal('vault_git_sync_changed'),
     gitSync: VaultGitSyncConfigSchema,
   }),
+  z.object({
+    type: z.literal('vault_handoff_consumed'),
+    sessionId: z.string().min(1).max(64),
+  }),
 ]);
 export type VaultPushEvent = z.infer<typeof VaultPushEventSchema>;
 
@@ -910,6 +914,69 @@ export type VaultCopySecretResult =
       readonly message: string;
     };
 
+export const VAULT_HANDOFF_DEFAULT_TTL_MS = 60_000;
+export const VAULT_HANDOFF_MIN_TTL_MS = 15_000;
+export const VAULT_HANDOFF_MAX_TTL_MS = 120_000;
+
+export const VaultCreateUnlockHandoffInputSchema = z
+  .object({
+    ttlMs: z
+      .number()
+      .int()
+      .min(VAULT_HANDOFF_MIN_TTL_MS)
+      .max(VAULT_HANDOFF_MAX_TTL_MS)
+      .optional(),
+  })
+  .optional();
+export type VaultCreateUnlockHandoffInput = z.infer<typeof VaultCreateUnlockHandoffInputSchema>;
+
+export const VaultCancelUnlockHandoffInputSchema = z
+  .object({
+    sessionId: z
+      .string()
+      .regex(/^[0-9a-f]{32}$/, '无效的授权会话 ID')
+      .optional(),
+  })
+  .optional();
+export type VaultCancelUnlockHandoffInput = z.infer<typeof VaultCancelUnlockHandoffInputSchema>;
+
+export const VaultClaimUnlockHandoffRequestSchema = z.object({
+  sessionId: z.string().regex(/^[0-9a-f]{32}$/, '无效的授权会话 ID'),
+});
+export type VaultClaimUnlockHandoffRequest = z.infer<typeof VaultClaimUnlockHandoffRequestSchema>;
+
+export type VaultCreateUnlockHandoffResult =
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      readonly qrUri: string;
+      readonly vaultId: string;
+      readonly keyEpoch: number;
+      readonly expiresAt: number;
+      readonly ttlMs: number;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly locked?: boolean;
+      readonly status?: VaultStatusSnapshot;
+    };
+
+export type VaultClaimUnlockHandoffResult =
+  | {
+      readonly ok: true;
+      readonly vaultId: string;
+      readonly keyEpoch: number;
+      readonly iv: string;
+      readonly ciphertext: string;
+      readonly envelope: VaultEnvelope;
+    }
+  | {
+      readonly ok: false;
+      readonly error: 'handoff_expired' | 'handoff_invalid';
+      readonly message: string;
+    };
+
 export const VaultOpenMacPasswordsInputSchema = z
   .object({
     otpauthUri: z
@@ -1068,6 +1135,10 @@ export interface SpacefoldDeskVaultApi {
   openMacPasswordsApp: (
     input?: VaultOpenMacPasswordsInput,
   ) => Promise<VaultOpenMacPasswordsResult>;
+  createUnlockHandoff: (
+    input?: VaultCreateUnlockHandoffInput,
+  ) => Promise<VaultCreateUnlockHandoffResult>;
+  cancelUnlockHandoff: (input?: VaultCancelUnlockHandoffInput) => Promise<void>;
   exportEncryptedFile: () => Promise<VaultExportFileResult>;
   importEncryptedFile: (input?: VaultImportFileInput) => Promise<VaultImportFileResult>;
   pickBackupDir: () => Promise<VaultPickBackupDirResult>;

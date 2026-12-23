@@ -179,6 +179,12 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
     expect(passwordInput.type).toBe('password');
     expect(confirmInput.type).toBe('password');
 
+    // Memorable passphrase mode fills 5 words + 2-digit suffix and reveals plaintext
+    fireEvent.click(screen.getByTestId('vault-setup-passphrase-btn'));
+    expect(passwordInput.value).toMatch(/^[A-Z][a-z]+(-[a-z]+){4}-\d{2}$/);
+    expect(confirmInput.value).toBe(passwordInput.value);
+    expect(passwordInput.type).toBe('text');
+
     // When opening Passwords.app fails, still surfaces warning while keeping copied state
     harness.api.vault.openMacPasswordsApp = vi.fn(async () => ({
       ok: false as const,
@@ -1133,5 +1139,66 @@ describe('VaultQuickAccessView — Locked/Unlocked keyboard navigation & Esc hid
     // Footer "打开主窗口" opens main vault window
     fireEvent.click(screen.getByRole('button', { name: '打开主窗口' }));
     expect(harness.api.vault.openMainFromQuickAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens mobile QR unlock handoff modal, reacts to consumed push event, and cancels unclaimed session on close', async () => {
+    const notify = vi.fn();
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-handoff-1',
+      keyEpoch: 2,
+      revision: 3,
+      entryCount: 1,
+      updatedAt: Date.now(),
+      lockAt: Date.now() + 300_000,
+    });
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedStatus,
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER, SAMPLE_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-header-handoff-btn')).toBeInTheDocument();
+    });
+
+    // Open modal -> creates handoff session once and renders SVG QR
+    fireEvent.click(screen.getByTestId('vault-header-handoff-btn'));
+    expect(await screen.findByTestId('vault-mobile-handoff-qr')).toBeInTheDocument();
+    expect(harness.api.vault.createUnlockHandoff).toHaveBeenCalledTimes(1);
+
+    // Closing before consumption cancels session cleanly
+    fireEvent.click(screen.getByRole('button', { name: '取消并作废' }));
+    await waitFor(() => {
+      expect(harness.api.vault.cancelUnlockHandoff).toHaveBeenCalledWith({
+        sessionId: '0123456789abcdef0123456789abcdef',
+      });
+    });
+
+    // Re-open -> simulate mobile claiming session via push event -> switches to consumed state
+    fireEvent.click(screen.getByTestId('vault-header-handoff-btn'));
+    expect(await screen.findByTestId('vault-mobile-handoff-qr')).toBeInTheDocument();
+
+    act(() => {
+      harness.emitVaultEvent({
+        type: 'vault_handoff_consumed',
+        sessionId: '0123456789abcdef0123456789abcdef',
+      });
+    });
+
+    expect(await screen.findByTestId('vault-handoff-consumed-state')).toBeInTheDocument();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('手机已完成扫码解锁'), 'emerald');
   });
 });
