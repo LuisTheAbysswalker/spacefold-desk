@@ -337,9 +337,19 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
       expect(notify).toHaveBeenCalledWith(expect.stringContaining('30 秒后自动清空剪贴板'), 'emerald');
     });
 
-    // Open Add Entry modal, fill form, and submit
+    // Open Add Entry modal: defaults to system_login with peer picker front-and-center
+    // and hides irrelevant fields (2FA, URLs, Android packages, tags) behind "更多选项"
     fireEvent.click(screen.getByRole('button', { name: '新增凭据' }));
     expect(await screen.findByRole('dialog', { name: '新增加密凭据' })).toBeInTheDocument();
+    expect(screen.getByTestId('vault-entry-peer-section')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/2FA 动态验证码/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Android App 包名/)).not.toBeInTheDocument();
+
+    // Expanding "更多选项" reveals advanced fields cleanly
+    fireEvent.click(screen.getByTestId('vault-entry-more-options-btn'));
+    expect(screen.getByLabelText(/Android App 包名/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('vault-entry-more-options-btn'));
+
     fireEvent.change(screen.getByLabelText('标题'), { target: { value: 'dev-box SSH Root' } });
     fireEvent.click(screen.getByRole('radio', { name: 'SSH' }));
     fireEvent.change(screen.getByLabelText('用户名（可选）'), { target: { value: 'root' } });
