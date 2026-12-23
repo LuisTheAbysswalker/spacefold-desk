@@ -297,6 +297,9 @@ export function createMockDeskApi(
     touchIdAvailable: true,
     touchIdEnabled: false,
     biometricSealed: false,
+    hasRecoveryKey: false,
+    recoveryKeyCreatedAt: null,
+    recoveryTotpBound: false,
     autoBackup: createDefaultVaultAutoBackupConfig(),
   };
   let mockVaultStatus: VaultStatusSnapshot = { ...defaultVaultStatus };
@@ -1101,14 +1104,117 @@ export function createMockDeskApi(
         };
         return { ok: true as const, id: entryId, status: { ...mockVaultStatus } };
       }),
-      changeMasterPassword: vi.fn(async () => {
+      changeMasterPassword: vi.fn(async (input) => {
+        const nowMs = Date.now();
+        const generateNew = input.generateNewRecoveryKey === true;
+        const mockKey =
+          'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA';
         mockVaultStatus = {
           ...mockVaultStatus,
           keyEpoch: mockVaultStatus.keyEpoch + 1,
           revision: mockVaultStatus.revision + 1,
+          updatedAt: nowMs,
+          hasRecoveryKey: generateNew,
+          recoveryKeyCreatedAt: generateNew ? nowMs : null,
+        };
+        return {
+          ok: true as const,
+          status: { ...mockVaultStatus },
+          ...(generateNew
+            ? {
+                recoveryKey: mockKey,
+                qrUri: `spacefold-recovery://v1?key=${mockKey}`,
+              }
+            : {}),
+        };
+      }),
+      generateRecoveryKey: vi.fn(async () => {
+        const nowMs = Date.now();
+        const mockKey =
+          'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA';
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          revision: mockVaultStatus.revision + 1,
+          updatedAt: nowMs,
+          hasRecoveryKey: true,
+          recoveryKeyCreatedAt: nowMs,
+        };
+        return {
+          ok: true as const,
+          recoveryKey: mockKey,
+          qrUri: `spacefold-recovery://v1?key=${mockKey}`,
+          createdAt: nowMs,
+          status: { ...mockVaultStatus },
+        };
+      }),
+      revokeRecoveryKey: vi.fn(async () => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          revision: mockVaultStatus.revision + 1,
           updatedAt: Date.now(),
+          hasRecoveryKey: false,
+          recoveryKeyCreatedAt: null,
         };
         return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      resetMasterPasswordWithRecoveryKey: vi.fn(async () => {
+        const nowMs = Date.now();
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          unlocked: true,
+          keyEpoch: mockVaultStatus.keyEpoch + 1,
+          revision: mockVaultStatus.revision + 1,
+          updatedAt: nowMs,
+          lockAt: nowMs + 300_000,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      beginRecoveryTotpSetup: vi.fn(async () => ({
+        ok: true as const,
+        secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+        otpauthUri:
+          'otpauth://totp/Spacefold%20Vault:Master%20Recovery?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Spacefold%20Vault&algorithm=SHA1&digits=6&period=30',
+        status: { ...mockVaultStatus },
+      })),
+      confirmRecoveryTotpSetup: vi.fn(async () => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          recoveryTotpBound: true,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      disableRecoveryTotp: vi.fn(async () => {
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          recoveryTotpBound: false,
+        };
+        return { ok: true as const, status: { ...mockVaultStatus } };
+      }),
+      resetMasterPasswordWithTouchId: vi.fn(async (input) => {
+        const nowMs = Date.now();
+        const generateNew = input.generateNewRecoveryKey === true;
+        const mockKey =
+          'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA';
+        mockVaultStatus = {
+          ...mockVaultStatus,
+          unlocked: true,
+          keyEpoch: mockVaultStatus.keyEpoch + 1,
+          revision: mockVaultStatus.revision + 1,
+          updatedAt: nowMs,
+          lockAt: nowMs + 300_000,
+          hasRecoveryKey: generateNew,
+          recoveryKeyCreatedAt: generateNew ? nowMs : null,
+        };
+        return {
+          ok: true as const,
+          status: { ...mockVaultStatus },
+          ...(generateNew
+            ? {
+                recoveryKey: mockKey,
+                qrUri: `spacefold-recovery://v1?key=${mockKey}`,
+              }
+            : {}),
+        };
       }),
       copySecret: vi.fn(async () => ({
         ok: true as const,

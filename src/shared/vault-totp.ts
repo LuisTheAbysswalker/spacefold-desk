@@ -70,6 +70,75 @@ export function normalizeBase32Secret(raw: string): string {
 }
 
 /**
+ * Encodes raw bytes as uppercase RFC 4648 Base32 without `=` padding.
+ * Trailing padding bits in the final 5-bit symbol are always zero.
+ */
+export function encodeBase32Bytes(bytes: Uint8Array): string {
+  if (bytes.length === 0) {
+    return '';
+  }
+  let out = '';
+  let bits = 0;
+  let value = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    value = (value << 8) | (bytes[i] ?? 0);
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += BASE32_ALPHABET[(value >>> bits) & 0x1f]!;
+      value &= (1 << bits) - 1;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 0x1f]!;
+  }
+  return out;
+}
+
+/**
+ * Strictly decodes unpadded RFC 4648 Base32 (`A-Z2-7` only) and rejects non-zero trailing
+ * padding bits so single-character typos in final symbols fail closed.
+ */
+export function decodeBase32Strict(cleanedUppercase: string): Uint8Array | null {
+  if (
+    cleanedUppercase.length === 0 ||
+    INVALID_BASE32_MOD8.has(cleanedUppercase.length % 8)
+  ) {
+    return null;
+  }
+  const outputLen = Math.floor((cleanedUppercase.length * 5) / 8);
+  if (outputLen <= 0) {
+    return null;
+  }
+  const bytes = new Uint8Array(outputLen);
+  let bits = 0;
+  let value = 0;
+  let index = 0;
+  for (let i = 0; i < cleanedUppercase.length; i += 1) {
+    const code = cleanedUppercase.charCodeAt(i);
+    if (code >= 128) {
+      return null;
+    }
+    const digit = BASE32_LOOKUP[code] ?? -1;
+    if (digit < 0) {
+      return null;
+    }
+    value = (value << 5) | digit;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[index] = (value >>> bits) & 0xff;
+      index += 1;
+      value &= (1 << bits) - 1;
+    }
+  }
+  if (bits > 0 && value !== 0) {
+    return null;
+  }
+  return bytes;
+}
+
+/**
  * Decodes an RFC 4648 Base32 secret into raw key bytes, returning `null` if malformed.
  */
 export function decodeBase32Secret(raw: string): Uint8Array | null {

@@ -7,10 +7,14 @@ import {
   VAULT_DEFAULT_AUTO_LOCK_SECONDS,
   VAULT_MAX_SYNC_BODY_BYTES,
   VaultChangeMasterPasswordInputSchema,
+  VaultConfirmRecoveryTotpInputSchema,
   VaultCopySecretInputSchema,
   VaultCreateInputSchema,
+  VaultDisableRecoveryTotpInputSchema,
   VaultIdSchema,
   VaultImportFileInputSchema,
+  VaultResetWithRecoveryKeyInputSchema,
+  VaultResetWithTouchIdInputSchema,
   VaultRunGitSyncInputSchema,
   VaultSetTouchIdEnabledInputSchema,
   VaultTestGitRemoteInputSchema,
@@ -21,16 +25,20 @@ import {
   createDefaultVaultAutoBackupConfig,
   createDefaultVaultGitSyncConfig,
   formatFirstZodIssue,
+  type VaultBeginRecoveryTotpResult,
+  type VaultChangeMasterPasswordResult,
   type VaultCopySecretResult,
   type VaultDeleteEntryResult,
   type VaultEntriesResult,
   type VaultEntryResult,
   type VaultExportFileResult,
+  type VaultGenerateRecoveryKeyResult,
   type VaultGitSyncConfig,
   type VaultGitSyncConfigResult,
   type VaultGitSyncResult,
   type VaultImportFileResult,
   type VaultPickBackupDirResult,
+  type VaultResetWithTouchIdResult,
   type VaultRunBackupResult,
   type VaultStatusResult,
   type VaultStatusSnapshot,
@@ -54,6 +62,9 @@ function unavailableVaultStatus(): VaultStatusSnapshot {
     touchIdAvailable: false,
     touchIdEnabled: false,
     biometricSealed: false,
+    hasRecoveryKey: false,
+    recoveryKeyCreatedAt: null,
+    recoveryTotpBound: false,
     autoBackup: createDefaultVaultAutoBackupConfig(),
   };
 }
@@ -267,7 +278,7 @@ export function registerVaultIpc(container: MainServiceContainer): void {
 
   handleTrustedIpc(
     IPC_CHANNELS.VAULT_CHANGE_MASTER_PASSWORD,
-    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+    async (_ev, rawInput: unknown): Promise<VaultChangeMasterPasswordResult> => {
       const vault = getVault();
       if (!vault) {
         return { ok: false, message: '密码库服务尚未初始化' };
@@ -281,6 +292,19 @@ export function registerVaultIpc(container: MainServiceContainer): void {
         };
       }
       try {
+        if (parsed.data.generateNewRecoveryKey) {
+          const res = await vault.changeMasterPassword(
+            parsed.data.currentPassword,
+            parsed.data.newPassword,
+            { generateNewRecoveryKey: true },
+          );
+          return {
+            ok: true,
+            status: res.status,
+            recoveryKey: res.recoveryKey,
+            qrUri: res.qrUri,
+          };
+        }
         const status = await vault.changeMasterPassword(
           parsed.data.currentPassword,
           parsed.data.newPassword,
@@ -290,6 +314,203 @@ export function registerVaultIpc(container: MainServiceContainer): void {
         return {
           ok: false,
           message: formatVaultError(err, '修改主密码失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_GENERATE_RECOVERY_KEY,
+    async (): Promise<VaultGenerateRecoveryKeyResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      try {
+        const res = await vault.generateRecoveryKey();
+        return {
+          ok: true,
+          recoveryKey: res.recoveryKey,
+          qrUri: res.qrUri,
+          createdAt: res.createdAt,
+          status: res.status,
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '生成应急恢复码失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_REVOKE_RECOVERY_KEY,
+    async (): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      try {
+        const status = await vault.revokeRecoveryKey();
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '撤销应急恢复码失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_RESET_WITH_RECOVERY_KEY,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultResetWithRecoveryKeyInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '恢复码重设参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.resetMasterPasswordWithRecoveryKey(
+          parsed.data.recoveryKey,
+          parsed.data.newPassword,
+        );
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '应急恢复码重设主密码失败'),
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_BEGIN_RECOVERY_TOTP,
+    async (): Promise<VaultBeginRecoveryTotpResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      try {
+        const res = vault.beginRecoveryTotpSetup();
+        return {
+          ok: true,
+          secret: res.secret,
+          otpauthUri: res.otpauthUri,
+          status: vault.getStatus(),
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '生成恢复动态码绑定信息失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_CONFIRM_RECOVERY_TOTP,
+    async (_ev, rawInput: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultConfirmRecoveryTotpInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '动态码参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.confirmRecoveryTotpSetup(parsed.data.code);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '绑定恢复动态码失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_DISABLE_RECOVERY_TOTP,
+    async (_ev, rawInput?: unknown): Promise<VaultStatusResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultDisableRecoveryTotpInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, '解绑动态码参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const status = await vault.disableRecoveryTotp(parsed.data?.code);
+        return { ok: true, status };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, '解绑恢复动态码失败'),
+          locked: err instanceof VaultLockedError,
+          status: vault.getStatus(),
+        };
+      }
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.VAULT_RESET_WITH_TOUCH_ID,
+    async (_ev, rawInput: unknown): Promise<VaultResetWithTouchIdResult> => {
+      const vault = getVault();
+      if (!vault) {
+        return { ok: false, message: '密码库服务尚未初始化' };
+      }
+      const parsed = VaultResetWithTouchIdInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          message: formatFirstZodIssue(parsed.error, 'Touch ID 重设主密码参数无效'),
+          status: vault.getStatus(),
+        };
+      }
+      try {
+        const res = await vault.resetMasterPasswordWithTouchId(parsed.data);
+        return {
+          ok: true,
+          status: res.status,
+          ...(res.recoveryKey && res.qrUri
+            ? { recoveryKey: res.recoveryKey, qrUri: res.qrUri }
+            : {}),
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: formatVaultError(err, 'Touch ID 原地重设主密码失败'),
           status: vault.getStatus(),
         };
       }

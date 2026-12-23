@@ -356,6 +356,20 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     await exposedApi.vault.runGitSyncNow({ mode: 'sync' });
     await exposedApi.vault.hideQuickAccess();
     await exposedApi.vault.openMainFromQuickAccess();
+    await exposedApi.vault.generateRecoveryKey();
+    await exposedApi.vault.revokeRecoveryKey();
+    await exposedApi.vault.resetMasterPasswordWithRecoveryKey({
+      recoveryKey: 'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA',
+      newPassword: 'New-Master-Password-2026!',
+    });
+    await exposedApi.vault.beginRecoveryTotpSetup();
+    await exposedApi.vault.confirmRecoveryTotpSetup({ code: '123456' });
+    await exposedApi.vault.disableRecoveryTotp({ code: '654321' });
+    await exposedApi.vault.resetMasterPasswordWithTouchId({
+      newPassword: 'TouchId-Reset-Password-2026!',
+      totpCode: '112233',
+      generateNewRecoveryKey: true,
+    });
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.VAULT_GET_STATUS);
     expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.VAULT_UNLOCK_PASSWORD, {
@@ -387,6 +401,24 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     });
     expect(invokeMock).toHaveBeenNthCalledWith(12, IPC_CHANNELS.VAULT_HIDE_QUICK_ACCESS);
     expect(invokeMock).toHaveBeenNthCalledWith(13, IPC_CHANNELS.VAULT_OPEN_MAIN_FROM_QUICK_ACCESS);
+    expect(invokeMock).toHaveBeenNthCalledWith(14, IPC_CHANNELS.VAULT_GENERATE_RECOVERY_KEY);
+    expect(invokeMock).toHaveBeenNthCalledWith(15, IPC_CHANNELS.VAULT_REVOKE_RECOVERY_KEY);
+    expect(invokeMock).toHaveBeenNthCalledWith(16, IPC_CHANNELS.VAULT_RESET_WITH_RECOVERY_KEY, {
+      recoveryKey: 'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA',
+      newPassword: 'New-Master-Password-2026!',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(17, IPC_CHANNELS.VAULT_BEGIN_RECOVERY_TOTP);
+    expect(invokeMock).toHaveBeenNthCalledWith(18, IPC_CHANNELS.VAULT_CONFIRM_RECOVERY_TOTP, {
+      code: '123456',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(19, IPC_CHANNELS.VAULT_DISABLE_RECOVERY_TOTP, {
+      code: '654321',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(20, IPC_CHANNELS.VAULT_RESET_WITH_TOUCH_ID, {
+      newPassword: 'TouchId-Reset-Password-2026!',
+      totpCode: '112233',
+      generateNewRecoveryKey: true,
+    });
 
     const received: VaultPushEvent[] = [];
     const unsubscribe = exposedApi.vault.onEvent((event) => {
@@ -413,6 +445,9 @@ describe('preload bridge (window.spacefoldDesk)', () => {
         touchIdAvailable: true,
         touchIdEnabled: true,
         biometricSealed: true,
+        hasRecoveryKey: false,
+        recoveryKeyCreatedAt: null,
+        recoveryTotpBound: false,
         autoBackup: {
           enabled: false,
           dirPath: null,

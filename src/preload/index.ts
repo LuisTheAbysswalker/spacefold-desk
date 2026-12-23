@@ -109,14 +109,19 @@ import {
   type TailscaleState,
   type ThemeMode,
   type UpsertPortPresetInput,
+  type VaultBeginRecoveryTotpResult,
   type VaultChangeMasterPasswordInput,
+  type VaultChangeMasterPasswordResult,
+  type VaultConfirmRecoveryTotpInput,
   type VaultCopySecretInput,
   type VaultCopySecretResult,
   type VaultCreateInput,
   type VaultDeleteEntryResult,
+  type VaultDisableRecoveryTotpInput,
   type VaultEntriesResult,
   type VaultEntryResult,
   type VaultExportFileResult,
+  type VaultGenerateRecoveryKeyResult,
   type VaultGitSyncConfig,
   type VaultGitSyncConfigResult,
   type VaultGitSyncResult,
@@ -124,6 +129,9 @@ import {
   type VaultImportFileResult,
   type VaultPickBackupDirResult,
   type VaultPushEvent,
+  type VaultResetWithRecoveryKeyInput,
+  type VaultResetWithTouchIdInput,
+  type VaultResetWithTouchIdResult,
   type VaultRunBackupResult,
   type VaultRunGitSyncInput,
   type VaultStatusResult,
@@ -667,8 +675,30 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_DELETE_ENTRY, entryId),
     changeMasterPassword: (
       input: VaultChangeMasterPasswordInput,
-    ): Promise<VaultStatusResult> =>
+    ): Promise<VaultChangeMasterPasswordResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_CHANGE_MASTER_PASSWORD, input),
+    generateRecoveryKey: (): Promise<VaultGenerateRecoveryKeyResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_GENERATE_RECOVERY_KEY),
+    revokeRecoveryKey: (): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_REVOKE_RECOVERY_KEY),
+    resetMasterPasswordWithRecoveryKey: (
+      input: VaultResetWithRecoveryKeyInput,
+    ): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_RESET_WITH_RECOVERY_KEY, input),
+    beginRecoveryTotpSetup: (): Promise<VaultBeginRecoveryTotpResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_BEGIN_RECOVERY_TOTP),
+    confirmRecoveryTotpSetup: (
+      input: VaultConfirmRecoveryTotpInput,
+    ): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_CONFIRM_RECOVERY_TOTP, input),
+    disableRecoveryTotp: (
+      input?: VaultDisableRecoveryTotpInput,
+    ): Promise<VaultStatusResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_DISABLE_RECOVERY_TOTP, input),
+    resetMasterPasswordWithTouchId: (
+      input: VaultResetWithTouchIdInput,
+    ): Promise<VaultResetWithTouchIdResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.VAULT_RESET_WITH_TOUCH_ID, input),
     copySecret: (input: VaultCopySecretInput): Promise<VaultCopySecretResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.VAULT_COPY_SECRET, input),
     exportEncryptedFile: (): Promise<VaultExportFileResult> =>

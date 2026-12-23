@@ -18,11 +18,16 @@ import {
   type PeerCustomConfig,
   type SpacefoldDeskApi,
   type TailscalePeer,
+  type VaultBeginRecoveryTotpResult,
   type VaultEntryPayload,
+  type VaultGenerateRecoveryKeyResult,
   type VaultGitSyncConfig,
   type VaultGitSyncConfigResult,
   type VaultGitSyncMode,
   type VaultGitSyncResult,
+  type VaultResetWithTouchIdInput,
+  type VaultResetWithTouchIdResult,
+  type VaultStatusResult,
   type VaultStatusSnapshot,
   type VaultTestGitRemoteInput,
   type VaultTestGitRemoteResult,
@@ -43,8 +48,10 @@ import {
   VaultBackupSettingsModal,
   VaultChangePasswordModal,
   VaultDeleteEntryModal,
+  VaultForgotPasswordModal,
   VaultGitSyncModal,
   VaultImportConflictModal,
+  VaultRecoveryModal,
   getGitSyncStateBadge,
 } from './VaultSettingsModals';
 import {
@@ -192,6 +199,8 @@ export const VaultView = memo(function VaultView({
   const [deleteTarget, setDeleteTarget] = useState<VaultEntryPayload | null>(null);
   const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
   const [backupSettingsOpen, setBackupSettingsOpen] = useState<boolean>(false);
+  const [recoveryModalOpen, setRecoveryModalOpen] = useState<boolean>(false);
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState<boolean>(false);
   const [gitSync, setGitSync] = useState<VaultGitSyncConfig>(() =>
     createDefaultVaultGitSyncConfig(),
   );
@@ -218,6 +227,7 @@ export const VaultView = memo(function VaultView({
     setDeleteTarget(null);
     setChangePasswordOpen(false);
     setBackupSettingsOpen(false);
+    setRecoveryModalOpen(false);
   }, []);
 
   const fetchEntries = useCallback(async (): Promise<void> => {
@@ -514,25 +524,249 @@ export const VaultView = memo(function VaultView({
   }, [api, clearUnlockedUiSecrets, deleteTarget, onNotify, runExclusive]);
 
   const handleChangeMasterPassword = useCallback(
-    async (currentPassword: string, newPassword: string): Promise<boolean> => {
-      let succeeded = false;
+    async (
+      currentPassword: string,
+      newPassword: string,
+      generateNewRecoveryKey: boolean,
+    ): Promise<
+      | { readonly ok: true; readonly recoveryKey?: string; readonly qrUri?: string }
+      | { readonly ok: false; readonly message?: string }
+    > => {
+      let outcome:
+        | { readonly ok: true; readonly recoveryKey?: string; readonly qrUri?: string }
+        | { readonly ok: false; readonly message?: string } = { ok: false };
       await runExclusive(async () => {
-        const res = await api.vault.changeMasterPassword({ currentPassword, newPassword });
+        const res = await api.vault.changeMasterPassword({
+          currentPassword,
+          newPassword,
+          ...(generateNewRecoveryKey ? { generateNewRecoveryKey: true } : {}),
+        });
         if (!mountedRef.current) return;
         if (res.status) {
           setStatus(res.status);
         }
         if (res.ok) {
-          succeeded = true;
+          outcome = {
+            ok: true,
+            ...(res.recoveryKey && res.qrUri
+              ? { recoveryKey: res.recoveryKey, qrUri: res.qrUri }
+              : {}),
+          };
           onNotify('主密码已更新，全部条目已完成新纪元重加密', 'emerald');
         } else {
+          outcome = { ok: false, message: res.message };
           setActionError(res.message);
           onNotify(res.message, 'crimson');
         }
       });
-      return succeeded;
+      return outcome;
     },
     [api, onNotify, runExclusive],
+  );
+
+  const handleCopySensitiveString = useCallback(
+    async (text: string, label: string): Promise<void> => {
+      try {
+        const res = await api.vault.copySecret({ text });
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          const secs = Math.round(res.clearAfterMs / 1000);
+          onNotify(`已复制${label}（${secs} 秒后自动清空剪贴板）`, 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (err: unknown) {
+        onNotify(err instanceof Error ? err.message : `复制${label}失败`, 'crimson');
+      }
+    },
+    [api, onNotify],
+  );
+
+  const handleGenerateRecoveryKey = useCallback(async (): Promise<VaultGenerateRecoveryKeyResult> => {
+    try {
+      const res = await api.vault.generateRecoveryKey();
+      if (!mountedRef.current) return res;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        onNotify('已生成 256-bit 应急恢复码，请立即离线保存', 'emerald');
+      } else {
+        if (res.locked) {
+          clearUnlockedUiSecrets();
+        }
+        onNotify(res.message, 'crimson');
+      }
+      return res;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '生成应急恢复码失败';
+      if (mountedRef.current) {
+        onNotify(message, 'crimson');
+      }
+      return { ok: false, message };
+    }
+  }, [api, clearUnlockedUiSecrets, onNotify]);
+
+  const handleRevokeRecoveryKey = useCallback(async (): Promise<VaultStatusResult> => {
+    try {
+      const res = await api.vault.revokeRecoveryKey();
+      if (!mountedRef.current) return res;
+      if (res.status) {
+        setStatus(res.status);
+      }
+      if (res.ok) {
+        onNotify('已撤销应急恢复码', 'neutral');
+      } else {
+        if (res.locked) {
+          clearUnlockedUiSecrets();
+        }
+        onNotify(res.message, 'crimson');
+      }
+      return res;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '撤销应急恢复码失败';
+      if (mountedRef.current) {
+        onNotify(message, 'crimson');
+      }
+      return { ok: false, message };
+    }
+  }, [api, clearUnlockedUiSecrets, onNotify]);
+
+  const handleResetWithRecoveryKey = useCallback(
+    async (recoveryKey: string, newPassword: string): Promise<VaultStatusResult> => {
+      try {
+        const res = await api.vault.resetMasterPasswordWithRecoveryKey({
+          recoveryKey,
+          newPassword,
+        });
+        if (!mountedRef.current) return res;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          setUnlockPassword('');
+          await fetchEntries();
+          onNotify('已通过应急恢复码重设主密码并解锁密码库', 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '应急恢复码重设主密码失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    },
+    [api, fetchEntries, onNotify],
+  );
+
+  const handleBeginRecoveryTotpSetup =
+    useCallback(async (): Promise<VaultBeginRecoveryTotpResult> => {
+      try {
+        const res = await api.vault.beginRecoveryTotpSetup();
+        if (!mountedRef.current) return res;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (!res.ok) {
+          if (res.locked) {
+            clearUnlockedUiSecrets();
+          }
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '发起动态码绑定失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    }, [api, clearUnlockedUiSecrets, onNotify]);
+
+  const handleConfirmRecoveryTotpSetup = useCallback(
+    async (code: string): Promise<VaultStatusResult> => {
+      try {
+        const res = await api.vault.confirmRecoveryTotpSetup({ code });
+        if (!mountedRef.current) return res;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          onNotify('已绑定本机 Authy / TOTP 动态码守卫', 'emerald');
+        } else {
+          if (res.locked) {
+            clearUnlockedUiSecrets();
+          }
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '绑定本机动态码失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    },
+    [api, clearUnlockedUiSecrets, onNotify],
+  );
+
+  const handleDisableRecoveryTotp = useCallback(
+    async (code?: string): Promise<VaultStatusResult> => {
+      try {
+        const res = await api.vault.disableRecoveryTotp(code ? { code } : undefined);
+        if (!mountedRef.current) return res;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          onNotify('已解绑本机 Authy / TOTP 动态码守卫', 'neutral');
+        } else {
+          if (res.locked) {
+            clearUnlockedUiSecrets();
+          }
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '解绑本机动态码失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    },
+    [api, clearUnlockedUiSecrets, onNotify],
+  );
+
+  const handleResetWithTouchId = useCallback(
+    async (input: VaultResetWithTouchIdInput): Promise<VaultResetWithTouchIdResult> => {
+      try {
+        const res = await api.vault.resetMasterPasswordWithTouchId(input);
+        if (!mountedRef.current) return res;
+        if (res.status) {
+          setStatus(res.status);
+        }
+        if (res.ok) {
+          setUnlockPassword('');
+          await fetchEntries();
+          onNotify('已通过 Touch ID 原地重设主密码并解锁密码库', 'emerald');
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+        return res;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Touch ID 原地重设主密码失败';
+        if (mountedRef.current) {
+          onNotify(message, 'crimson');
+        }
+        return { ok: false, message };
+      }
+    },
+    [api, fetchEntries, onNotify],
   );
 
   const handleCopyPassword = useCallback(
@@ -1067,6 +1301,16 @@ export const VaultView = memo(function VaultView({
           ) : (
             <>
               <SpacefoldButton
+                variant="secondary"
+                size="sm"
+                icon="quantumKey"
+                data-testid="vault-header-recovery-btn"
+                disabled={busy}
+                onClick={() => setRecoveryModalOpen(true)}
+              >
+                应急恢复与动态码
+              </SpacefoldButton>
+              <SpacefoldButton
                 variant="primary"
                 size="sm"
                 icon="plus"
@@ -1331,7 +1575,7 @@ export const VaultView = memo(function VaultView({
                     className="sf-input w-full rounded-xl px-3.5 py-2.5 text-xs"
                   />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <SpacefoldButton
                     variant={
                       currentStatus.touchIdAvailable && currentStatus.biometricSealed
@@ -1345,6 +1589,17 @@ export const VaultView = memo(function VaultView({
                   >
                     主密码解锁
                   </SpacefoldButton>
+                  {currentStatus.hasRecoveryKey || currentStatus.biometricSealed ? (
+                    <button
+                      type="button"
+                      data-testid="vault-forgot-password-btn"
+                      disabled={busy}
+                      onClick={() => setForgotPasswordOpen(true)}
+                      className="text-xs font-medium text-sf-muted underline-offset-4 transition-colors hover:text-sf-text hover:underline disabled:opacity-50"
+                    >
+                      忘记主密码？
+                    </button>
+                  ) : null}
                 </div>
               </form>
             </div>
@@ -1384,6 +1639,18 @@ export const VaultView = memo(function VaultView({
                   <span className="text-sf-muted">Touch ID 封存</span>
                   <span className="text-sf-text">
                     {currentStatus.biometricSealed ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">应急恢复码</span>
+                  <span className="text-sf-text">
+                    {currentStatus.hasRecoveryKey ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-sf-muted">本机动态码守卫</span>
+                  <span className="text-sf-text">
+                    {currentStatus.recoveryTotpBound ? '已绑定' : '未绑定'}
                   </span>
                 </div>
               </GlassCard>
@@ -1585,6 +1852,33 @@ export const VaultView = memo(function VaultView({
                     : currentStatus.autoBackup.enabled
                       ? '已开'
                       : '未开'}
+                </StatusPill>
+              </button>
+
+              <button
+                type="button"
+                data-testid="vault-open-recovery-rail-btn"
+                disabled={busy}
+                onClick={() => setRecoveryModalOpen(true)}
+                className="flex w-full items-center justify-between rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-2.5 py-2 text-xs transition-colors hover:border-[var(--sf-border-strong)]"
+              >
+                <span className="text-sf-text">应急恢复与动态码</span>
+                <StatusPill
+                  tone={
+                    currentStatus.hasRecoveryKey || currentStatus.recoveryTotpBound
+                      ? 'emerald'
+                      : 'neutral'
+                  }
+                  indicator="dot"
+                  size="sm"
+                >
+                  {currentStatus.hasRecoveryKey && currentStatus.recoveryTotpBound
+                    ? '双保护'
+                    : currentStatus.hasRecoveryKey
+                      ? '恢复码'
+                      : currentStatus.recoveryTotpBound
+                        ? '动态码'
+                        : '未配'}
                 </StatusPill>
               </button>
 
@@ -2136,7 +2430,11 @@ export const VaultView = memo(function VaultView({
       {changePasswordOpen ? (
         <VaultChangePasswordModal
           busy={busy}
+          hasRecoveryKey={currentStatus.hasRecoveryKey}
+          vaultId={currentStatus.vaultId}
+          keyEpoch={currentStatus.keyEpoch}
           onSubmit={handleChangeMasterPassword}
+          onCopySecret={handleCopySensitiveString}
           onClose={() => setChangePasswordOpen(false)}
         />
       ) : null}
@@ -2152,7 +2450,33 @@ export const VaultView = memo(function VaultView({
           onImportEncrypted={() => handleImportEncrypted(false)}
           onToggleTouchId={handleToggleTouchId}
           onOpenChangePassword={() => setChangePasswordOpen(true)}
+          onOpenRecoveryModal={() => setRecoveryModalOpen(true)}
           onClose={() => setBackupSettingsOpen(false)}
+        />
+      ) : null}
+
+      {recoveryModalOpen ? (
+        <VaultRecoveryModal
+          status={currentStatus}
+          busy={busy}
+          onGenerateRecoveryKey={handleGenerateRecoveryKey}
+          onRevokeRecoveryKey={handleRevokeRecoveryKey}
+          onBeginRecoveryTotpSetup={handleBeginRecoveryTotpSetup}
+          onConfirmRecoveryTotpSetup={handleConfirmRecoveryTotpSetup}
+          onDisableRecoveryTotp={handleDisableRecoveryTotp}
+          onCopySecret={handleCopySensitiveString}
+          onClose={() => setRecoveryModalOpen(false)}
+        />
+      ) : null}
+
+      {forgotPasswordOpen ? (
+        <VaultForgotPasswordModal
+          status={currentStatus}
+          busy={busy}
+          onResetWithRecoveryKey={handleResetWithRecoveryKey}
+          onResetWithTouchId={handleResetWithTouchId}
+          onCopySecret={handleCopySensitiveString}
+          onClose={() => setForgotPasswordOpen(false)}
         />
       ) : null}
 

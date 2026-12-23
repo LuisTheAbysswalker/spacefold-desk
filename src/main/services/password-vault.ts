@@ -24,6 +24,7 @@ import {
   VAULT_MAX_ENTRIES,
   VAULT_MAX_KDF_ITERATIONS,
   VAULT_MIN_KDF_ITERATIONS,
+  VAULT_RECOVERY_KEY_BYTES,
   VAULT_SALT_BYTES,
   VAULT_SCHEMA_VERSION,
   VaultAutoBackupConfigSchema,
@@ -33,29 +34,55 @@ import {
   VaultEntryPayloadSchema,
   VaultEnvelopeSchema,
   VaultIdSchema,
+  VaultNewMasterPasswordSchema,
+  VaultResetWithTouchIdInputSchema,
   VaultUnlockPasswordSchema,
   VaultUpdateBackupConfigInputSchema,
   VaultUpsertEntryInputSchema,
+  areRecoverySlotsEqual,
+  buildVaultRecoveryAad,
+  buildVaultRecoveryQrUri,
   createDefaultVaultAutoBackupConfig,
+  formatVaultRecoveryKey,
+  normalizeVaultRecoveryKey,
   type VaultAutoBackupConfig,
   type VaultCreateInput,
   type VaultEncryptedEntry,
   type VaultEntryPayload,
   type VaultEnvelope,
   type VaultPushEvent,
+  type VaultRecoverySlot,
+  type VaultResetWithTouchIdInput,
   type VaultStatusSnapshot,
   type VaultSyncResult,
   type VaultUpdateBackupConfigInput,
   type VaultUpdatedMeta,
   type VaultUpsertEntryInput,
 } from '../../shared/vault-types';
+import {
+  encodeBase32Bytes,
+  generateTotpCode,
+  isValidBase32Secret,
+} from '../../shared/vault-totp';
 import type { SafeStorageLike } from './preferences';
+
+export { buildVaultRecoveryAad };
 
 export const PASSWORD_VAULT_FILENAME = 'password-vault.enc.json';
 export const PASSWORD_VAULT_SEALED_MK_FILENAME = 'password-vault-mk.enc';
+export const PASSWORD_VAULT_RECOVERY_TOTP_FILENAME = 'password-vault-recovery-totp.enc';
 export const PASSWORD_VAULT_BACKUP_CONFIG_FILENAME = 'password-vault-backup-config.json';
 export const PASSWORD_VAULT_BACKUP_LATEST_FILENAME = 'spacefold-vault-latest.sfvault';
 export const DEFAULT_TOUCH_ID_PROMPT_REASON = '解锁 Spacefold 密码库';
+export const DEFAULT_TOUCH_ID_RESET_PROMPT_REASON = '验证身份以重设 Spacefold 密码库主密码';
+export const DEFAULT_TOUCH_ID_DISABLE_TOTP_PROMPT_REASON = '验证身份以解绑 Spacefold 密码库恢复动态码';
+
+const RECOVERY_TOTP_SECRET_BYTES = 20;
+const RECOVERY_TOTP_MAX_FAILURES = 5;
+const RECOVERY_TOTP_LOCKOUT_MS = 5 * 60 * 1000;
+const RECOVERY_TOTP_PERIOD_SECONDS = 30;
+const RECOVERY_TOTP_DIGITS = 6 as const;
+const RECOVERY_TOTP_ALGORITHM = 'SHA1' as const;
 
 const BASE64_STANDARD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const VAULT_BACKUP_SNAPSHOT_RE = /^spacefold-vault-(\d{8})-(\d{6})-r(\d+)(?:-(\d+))?\.sfvault$/;
@@ -73,6 +100,22 @@ const SealedMasterKeyInnerSchema = z.object({
   vaultId: VaultIdSchema,
   keyEpoch: z.number().int().min(1),
   masterKeyB64: z.string().min(1),
+});
+
+const SealedRecoveryTotpFileSchema = z.object({
+  version: z.literal(1),
+  mode: z.literal('safeStorage'),
+  vaultId: VaultIdSchema,
+  createdAt: z.number().int().nonnegative(),
+  data: z.string().min(1),
+});
+
+const SealedRecoveryTotpInnerSchema = z.object({
+  version: z.literal(1),
+  mode: z.literal('safeStorage'),
+  vaultId: VaultIdSchema,
+  secret: z.string().min(16).max(256),
+  createdAt: z.number().int().nonnegative(),
 });
 
 export class VaultLockedError extends Error {
@@ -251,6 +294,27 @@ function cloneEncryptedEntry(entry: VaultEncryptedEntry): VaultEncryptedEntry {
   };
 }
 
+function cloneRecoverySlot(
+  slot: VaultRecoverySlot | null | undefined,
+): VaultRecoverySlot | null {
+  if (!slot) {
+    return null;
+  }
+  return {
+    version: slot.version,
+    createdAt: slot.createdAt,
+    kdf: {
+      alg: slot.kdf.alg,
+      iterations: slot.kdf.iterations,
+      salt: slot.kdf.salt,
+    },
+    wrappedMasterKey: {
+      iv: slot.wrappedMasterKey.iv,
+      ciphertext: slot.wrappedMasterKey.ciphertext,
+    },
+  };
+}
+
 function cloneEnvelope(envelope: VaultEnvelope): VaultEnvelope {
   return {
     schemaVersion: envelope.schemaVersion,
@@ -267,7 +331,164 @@ function cloneEnvelope(envelope: VaultEnvelope): VaultEnvelope {
       iv: envelope.keyCheck.iv,
       ciphertext: envelope.keyCheck.ciphertext,
     },
+    recoverySlot: cloneRecoverySlot(envelope.recoverySlot),
     entries: envelope.entries.map(cloneEncryptedEntry),
+  };
+}
+
+function pickWinningRecoverySlot(
+  local: VaultEnvelope,
+  incoming: VaultEnvelope,
+): VaultRecoverySlot | null {
+  const localSlot = local.recoverySlot ?? null;
+  const incomingSlot = incoming.recoverySlot ?? null;
+  if (areRecoverySlotsEqual(localSlot, incomingSlot)) {
+    return cloneRecoverySlot(localSlot);
+  }
+  if (localSlot !== null && incomingSlot !== null) {
+    if (incomingSlot.createdAt !== localSlot.createdAt) {
+      return cloneRecoverySlot(
+        incomingSlot.createdAt > localSlot.createdAt ? incomingSlot : localSlot,
+      );
+    }
+    if (incomingSlot.wrappedMasterKey.iv !== localSlot.wrappedMasterKey.iv) {
+      return cloneRecoverySlot(
+        incomingSlot.wrappedMasterKey.iv > localSlot.wrappedMasterKey.iv
+          ? incomingSlot
+          : localSlot,
+      );
+    }
+    return cloneRecoverySlot(
+      incomingSlot.wrappedMasterKey.ciphertext > localSlot.wrappedMasterKey.ciphertext
+        ? incomingSlot
+        : localSlot,
+    );
+  }
+  if (incoming.updatedAt !== local.updatedAt) {
+    return cloneRecoverySlot(incoming.updatedAt > local.updatedAt ? incomingSlot : localSlot);
+  }
+  if (incoming.revision !== local.revision) {
+    return cloneRecoverySlot(incoming.revision > local.revision ? incomingSlot : localSlot);
+  }
+  return cloneRecoverySlot(localSlot ?? incomingSlot);
+}
+
+export type MergeVaultEnvelopesResult =
+  | {
+      readonly ok: true;
+      readonly envelope: VaultEnvelope;
+      readonly changed: boolean;
+      readonly epochUpgraded: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
+/**
+ * Deterministic pure-ciphertext LWW merge for two validated envelopes sharing the same `vaultId`
+ * with `incoming.keyEpoch >= local.keyEpoch`.
+ */
+export function mergeVaultEnvelopes(
+  local: VaultEnvelope,
+  incoming: VaultEnvelope,
+  nowMs: number,
+): MergeVaultEnvelopesResult {
+  if (incoming.keyEpoch > local.keyEpoch) {
+    return {
+      ok: true,
+      envelope: {
+        ...cloneEnvelope(incoming),
+        recoverySlot: cloneRecoverySlot(incoming.recoverySlot ?? null),
+      },
+      changed: true,
+      epochUpgraded: true,
+    };
+  }
+
+  if (
+    incoming.kdf.salt !== local.kdf.salt ||
+    incoming.kdf.iterations !== local.kdf.iterations
+  ) {
+    return {
+      ok: false,
+      message: '相同密钥纪元下的 KDF 参数不一致，已拒绝合并',
+    };
+  }
+
+  const localMap = new Map<string, VaultEncryptedEntry>();
+  for (const entry of local.entries) {
+    localMap.set(entry.id, entry);
+  }
+  const incomingMap = new Map<string, VaultEncryptedEntry>();
+  for (const entry of incoming.entries) {
+    incomingMap.set(entry.id, entry);
+  }
+
+  const allIds = Array.from(new Set([...localMap.keys(), ...incomingMap.keys()])).sort();
+  if (allIds.length > VAULT_MAX_ENTRIES) {
+    return {
+      ok: false,
+      message: `合并后条目数超过上限（${VAULT_MAX_ENTRIES} 条）`,
+    };
+  }
+
+  const mergedEntries: VaultEncryptedEntry[] = [];
+  let changed = false;
+
+  for (const id of allIds) {
+    const localEntry = localMap.get(id);
+    const incomingEntry = incomingMap.get(id);
+    if (localEntry && !incomingEntry) {
+      mergedEntries.push(cloneEncryptedEntry(localEntry));
+    } else if (!localEntry && incomingEntry) {
+      mergedEntries.push(cloneEncryptedEntry(incomingEntry));
+      changed = true;
+    } else if (localEntry && incomingEntry) {
+      const winner = pickWinningEncryptedEntry(localEntry, incomingEntry);
+      mergedEntries.push(cloneEncryptedEntry(winner));
+      if (!areEncryptedEntriesEqual(winner, localEntry)) {
+        changed = true;
+      }
+    }
+  }
+
+  const mergedRecoverySlot = pickWinningRecoverySlot(local, incoming);
+  if (!areRecoverySlotsEqual(mergedRecoverySlot, local.recoverySlot)) {
+    changed = true;
+  }
+
+  if (!changed) {
+    return {
+      ok: true,
+      envelope: cloneEnvelope(local),
+      changed: false,
+      epochUpgraded: false,
+    };
+  }
+
+  return {
+    ok: true,
+    envelope: {
+      schemaVersion: VAULT_SCHEMA_VERSION,
+      vaultId: local.vaultId,
+      keyEpoch: local.keyEpoch,
+      revision: Math.max(local.revision, incoming.revision) + 1,
+      updatedAt: Math.max(local.updatedAt, incoming.updatedAt, nowMs),
+      kdf: {
+        alg: local.kdf.alg,
+        iterations: local.kdf.iterations,
+        salt: local.kdf.salt,
+      },
+      keyCheck: {
+        iv: local.keyCheck.iv,
+        ciphertext: local.keyCheck.ciphertext,
+      },
+      recoverySlot: mergedRecoverySlot,
+      entries: mergedEntries,
+    },
+    changed: true,
+    epochUpgraded: false,
   };
 }
 
@@ -384,6 +605,7 @@ function createNoopClipboard(): VaultClipboardLike {
 export class PasswordVaultService {
   private readonly vaultFilePath: string;
   private readonly sealedMkPath: string;
+  private readonly recoveryTotpPath: string;
   private readonly backupConfigFilePath: string;
   private readonly safeStorage?: SafeStorageLike;
   private readonly canPromptTouchIdFn?: () => boolean;
@@ -402,6 +624,15 @@ export class PasswordVaultService {
   private lockAt: number | null = null;
   private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
   private sealedMeta: { readonly vaultId: string; readonly keyEpoch: number } | null = null;
+  private recoveryTotpMeta: { readonly vaultId: string; readonly createdAt: number } | null = null;
+  private pendingRecoveryTotp: {
+    readonly vaultId: string;
+    readonly secret: string;
+    readonly otpauthUri: string;
+  } | null = null;
+  private recoveryTotpFailureCount = 0;
+  private recoveryTotpLockedUntilMs: number | null = null;
+  private lastAcceptedRecoveryTotpStep: number | null = null;
   private backupConfig: VaultAutoBackupConfig = createDefaultVaultAutoBackupConfig();
   private touchIdPromptDepth = 0;
   private concealedClipboardSecretHash: Buffer | null = null;
@@ -413,6 +644,7 @@ export class PasswordVaultService {
   constructor(options: PasswordVaultServiceOptions) {
     this.vaultFilePath = join(options.userDataPath, PASSWORD_VAULT_FILENAME);
     this.sealedMkPath = join(options.userDataPath, PASSWORD_VAULT_SEALED_MK_FILENAME);
+    this.recoveryTotpPath = join(options.userDataPath, PASSWORD_VAULT_RECOVERY_TOTP_FILENAME);
     this.backupConfigFilePath = join(options.userDataPath, PASSWORD_VAULT_BACKUP_CONFIG_FILENAME);
     this.safeStorage = options.safeStorage;
     this.canPromptTouchIdFn = options.canPromptTouchId;
@@ -439,6 +671,7 @@ export class PasswordVaultService {
 
     this.loadEnvelopeSync();
     this.loadSealedMetaSync();
+    this.loadRecoveryTotpMetaSync();
     this.loadBackupConfigSync();
   }
 
@@ -448,6 +681,10 @@ export class PasswordVaultService {
 
   get sealedMasterKeyPath(): string {
     return this.sealedMkPath;
+  }
+
+  get recoveryTotpFilePath(): string {
+    return this.recoveryTotpPath;
   }
 
   get backupConfigPath(): string {
@@ -470,15 +707,19 @@ export class PasswordVaultService {
     }
   }
 
-  isTouchIdAvailable(): boolean {
+  private isSafeStorageAvailable(): boolean {
     if (!this.safeStorage) {
       return false;
     }
     try {
-      if (!this.safeStorage.isEncryptionAvailable()) {
-        return false;
-      }
+      return this.safeStorage.isEncryptionAvailable() === true;
     } catch {
+      return false;
+    }
+  }
+
+  isTouchIdAvailable(): boolean {
+    if (!this.isSafeStorageAvailable()) {
       return false;
     }
     if (!this.canPromptTouchIdFn || !this.promptTouchIdFn) {
@@ -501,11 +742,19 @@ export class PasswordVaultService {
     );
   }
 
+  private hasValidRecoveryTotpForCurrentEnvelope(): boolean {
+    if (!this.envelope || !this.recoveryTotpMeta) {
+      return false;
+    }
+    return this.recoveryTotpMeta.vaultId === this.envelope.vaultId;
+  }
+
   getStatus(): VaultStatusSnapshot {
     const env = this.envelope;
     const activeCount = env ? env.entries.filter((entry) => entry.deletedAt === null).length : 0;
     const touchIdAvailable = this.isTouchIdAvailable();
     const biometricSealed = this.hasValidSealedMkForCurrentEnvelope();
+    const recoverySlot = env?.recoverySlot ?? null;
     return {
       initialized: env !== null,
       unlocked: env !== null && this.masterKey !== null,
@@ -519,6 +768,9 @@ export class PasswordVaultService {
       touchIdAvailable,
       touchIdEnabled: touchIdAvailable && biometricSealed,
       biometricSealed,
+      hasRecoveryKey: recoverySlot !== null,
+      recoveryKeyCreatedAt: recoverySlot ? recoverySlot.createdAt : null,
+      recoveryTotpBound: this.hasValidRecoveryTotpForCurrentEnvelope(),
       autoBackup: { ...this.backupConfig },
     };
   }
@@ -573,6 +825,7 @@ export class PasswordVaultService {
             salt,
           },
           keyCheck,
+          recoverySlot: null,
           entries: [],
         };
 
@@ -685,76 +938,7 @@ export class PasswordVaultService {
       throw new Error('密码库服务已关闭');
     }
 
-    let rawFile: string;
-    try {
-      rawFile = await readFile(this.sealedMkPath, 'utf8');
-    } catch {
-      this.sealedMeta = null;
-      this.emitStatusChanged();
-      throw new Error('未找到 Touch ID 封存密钥，请使用主密码解锁');
-    }
-
-    let outerJson: unknown;
-    try {
-      outerJson = JSON.parse(rawFile);
-    } catch {
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存密钥文件损坏，请使用主密码解锁');
-    }
-    const outerParsed = SealedMasterKeyFileSchema.safeParse(outerJson);
-    if (!outerParsed.success) {
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存密钥格式无效，请使用主密码解锁');
-    }
-
-    const encryptedBuf = decodeStrictBase64(outerParsed.data.data);
-    if (!encryptedBuf || encryptedBuf.length === 0) {
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存密钥数据无效，请使用主密码解锁');
-    }
-
-    let decryptedJson: unknown;
-    try {
-      const decryptedStr = safeStorage.decryptString(encryptedBuf);
-      decryptedJson = JSON.parse(decryptedStr);
-    } catch {
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('系统钥匙串解密 Touch ID 凭据失败，请使用主密码解锁');
-    }
-
-    const innerParsed = SealedMasterKeyInnerSchema.safeParse(decryptedJson);
-    const current = this.envelope;
-    if (
-      !innerParsed.success ||
-      !current ||
-      innerParsed.data.vaultId !== current.vaultId ||
-      innerParsed.data.keyEpoch !== current.keyEpoch ||
-      outerParsed.data.vaultId !== current.vaultId ||
-      outerParsed.data.keyEpoch !== current.keyEpoch
-    ) {
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存密钥已过期（主密码或密码库已更新），请使用主密码解锁');
-    }
-
-    const candidateKey = decodeStrictBase64(innerParsed.data.masterKeyB64);
-    if (!candidateKey || candidateKey.length !== VAULT_KEY_BYTES) {
-      candidateKey?.fill(0);
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存主密钥长度无效，请使用主密码解锁');
-    }
-
-    if (!verifyKeyCheckWithMasterKey(candidateKey, current)) {
-      candidateKey.fill(0);
-      await this.clearSealedMasterKeyFile();
-      this.emitStatusChanged();
-      throw new Error('Touch ID 封存密钥校验失败，请使用主密码解锁');
-    }
+    const candidateKey = await this.readAndUnsealMasterKey(snapshot);
 
     this.replaceMasterKey(candidateKey);
     this.armAutoLockTimer();
@@ -770,6 +954,7 @@ export class PasswordVaultService {
       this.masterKey = null;
     }
     this.lockAt = null;
+    this.pendingRecoveryTotp = null;
     if (wasUnlocked && !this.disposed) {
       this.emitStatusChanged();
     }
@@ -957,10 +1142,33 @@ export class PasswordVaultService {
   async changeMasterPassword(
     rawCurrentPassword: string,
     rawNewPassword: string,
-  ): Promise<VaultStatusSnapshot> {
+    options?: { readonly generateNewRecoveryKey?: false },
+  ): Promise<VaultStatusSnapshot>;
+  async changeMasterPassword(
+    rawCurrentPassword: string,
+    rawNewPassword: string,
+    options: { readonly generateNewRecoveryKey: true },
+  ): Promise<{
+    readonly status: VaultStatusSnapshot;
+    readonly recoveryKey: string;
+    readonly qrUri: string;
+  }>;
+  async changeMasterPassword(
+    rawCurrentPassword: string,
+    rawNewPassword: string,
+    options?: { readonly generateNewRecoveryKey?: boolean },
+  ): Promise<
+    | VaultStatusSnapshot
+    | {
+        readonly status: VaultStatusSnapshot;
+        readonly recoveryKey: string;
+        readonly qrUri: string;
+      }
+  > {
     const parsed = VaultChangeMasterPasswordInputSchema.parse({
       currentPassword: rawCurrentPassword,
       newPassword: rawNewPassword,
+      generateNewRecoveryKey: options?.generateNewRecoveryKey === true,
     });
     return this.enqueueMutation(async () => {
       if (this.disposed) {
@@ -981,107 +1189,424 @@ export class PasswordVaultService {
         envelope.kdf.iterations,
       );
 
-      let newKey: Buffer | null = null;
       try {
+        if (this.disposed || this.envelope !== envelope) {
+          throw new Error('密码库状态已变更，请重试');
+        }
         if (!verifyKeyCheckWithMasterKey(currentKey, envelope)) {
           throw new Error('当前主密码错误');
         }
 
-        // Decrypt every active entry first so any corruption fails closed before rotation
-        const decryptedActives = new Map<string, VaultEntryPayload>();
-        for (const entry of envelope.entries) {
-          if (entry.deletedAt !== null) {
-            continue;
-          }
-          const payload = this.decryptEntryPayload(currentKey, envelope, entry);
-          decryptedActives.set(entry.id, payload);
-        }
-
-        const nextKeyEpoch = envelope.keyEpoch + 1;
-        const nextSalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
-        newKey = await deriveVaultMasterKey(parsed.newPassword, nextSalt, this.defaultIterations);
-
-        const nextKeyCheck = encryptVaultBytes(
-          newKey,
-          Buffer.from(VAULT_KEY_CHECK_PLAINTEXT, 'utf8'),
-          buildVaultKeyCheckAad(envelope.vaultId, nextKeyEpoch),
-        );
-
-        const nextEntries: VaultEncryptedEntry[] = envelope.entries.map((entry) => {
-          if (entry.deletedAt !== null) {
-            return {
-              id: entry.id,
-              updatedAt: entry.updatedAt,
-              deletedAt: entry.deletedAt,
-              iv: '',
-              ciphertext: '',
-            };
-          }
-          const payload = decryptedActives.get(entry.id);
-          if (!payload) {
-            throw new Error(`条目 ${entry.id} 重加密缺失`);
-          }
-          const plaintextBuf = Buffer.from(JSON.stringify(payload), 'utf8');
-          try {
-            const encrypted = encryptVaultBytes(
-              newKey!,
-              plaintextBuf,
-              buildVaultEntryAad(envelope.vaultId, nextKeyEpoch, entry.id),
-            );
-            return {
-              id: entry.id,
-              updatedAt: entry.updatedAt,
-              deletedAt: null,
-              iv: encrypted.iv,
-              ciphertext: encrypted.ciphertext,
-            };
-          } finally {
-            plaintextBuf.fill(0);
-          }
+        const rotated = await this.rotateEnvelopeMasterKey({
+          envelope,
+          currentKey,
+          newPassword: parsed.newPassword,
+          recoveryStrategy: parsed.generateNewRecoveryKey
+            ? { mode: 'generate_new' }
+            : { mode: 'clear' },
+          touchIdSealPolicy: 'preserve_if_sealed',
         });
 
+        if (parsed.generateNewRecoveryKey) {
+          return {
+            status: rotated.status,
+            recoveryKey: rotated.recoveryKey!,
+            qrUri: rotated.qrUri!,
+          };
+        }
+        return rotated.status;
+      } finally {
+        currentKey.fill(0);
+      }
+    });
+  }
+
+  /**
+   * Generates (or rotates) a 256-bit zero-knowledge Emergency Recovery Key, wraps the active
+   * 32-byte masterKey into `envelope.recoverySlot`, persists atomically, and returns the
+   * plaintext `recoveryKey` & `qrUri` ONCE ONLY.
+   */
+  async generateRecoveryKey(): Promise<{
+    readonly recoveryKey: string;
+    readonly qrUri: string;
+    readonly createdAt: number;
+    readonly status: VaultStatusSnapshot;
+  }> {
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const { envelope } = this.requireUnlocked();
+      const rawKeyBytes = randomBytes(VAULT_RECOVERY_KEY_BYTES);
+      let recoveryKey: string;
+      let qrUri: string;
+      try {
+        recoveryKey = formatVaultRecoveryKey(rawKeyBytes);
+        qrUri = buildVaultRecoveryQrUri(recoveryKey);
+      } finally {
+        rawKeyBytes.fill(0);
+      }
+
+      const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
+      const recoveryWrappingKey = await deriveVaultMasterKey(
+        recoveryKey,
+        recoverySalt,
+        this.defaultIterations,
+      );
+
+      try {
+        if (this.disposed) {
+          throw new Error('密码库服务已关闭');
+        }
+        if (!this.masterKey || this.envelope !== envelope) {
+          throw new VaultLockedError('密码库已锁定或状态已变更，请重新解锁后生成恢复码');
+        }
+
+        const wrappedMasterKey = encryptVaultBytes(
+          recoveryWrappingKey,
+          this.masterKey,
+          buildVaultRecoveryAad(envelope.vaultId, envelope.keyEpoch),
+        );
         const nowMs = this.now();
-        const nextEnvelope: VaultEnvelope = {
-          schemaVersion: VAULT_SCHEMA_VERSION,
-          vaultId: envelope.vaultId,
-          keyEpoch: nextKeyEpoch,
-          revision: envelope.revision + 1,
-          updatedAt: Math.max(envelope.updatedAt, nowMs),
+        const createdAt = Math.max(nowMs, (envelope.recoverySlot?.createdAt ?? 0) + 1);
+        const recoverySlot: VaultRecoverySlot = {
+          version: 1,
+          createdAt,
           kdf: {
             alg: VAULT_KDF_ALG,
             iterations: this.defaultIterations,
-            salt: nextSalt,
+            salt: recoverySalt,
           },
-          keyCheck: nextKeyCheck,
-          entries: nextEntries,
+          wrappedMasterKey,
         };
 
-        const wasSealedForPrevious = this.hasValidSealedMkForCurrentEnvelope();
+        const nextEnvelope: VaultEnvelope = {
+          ...cloneEnvelope(envelope),
+          revision: envelope.revision + 1,
+          updatedAt: Math.max(envelope.updatedAt + 1, nowMs),
+          recoverySlot,
+        };
+
         await this.persistEnvelopeAtomic(nextEnvelope);
         this.envelope = nextEnvelope;
-        this.replaceMasterKey(newKey);
-        newKey = null;
-
-        if (wasSealedForPrevious && this.isTouchIdAvailable() && this.masterKey) {
-          try {
-            await this.sealMasterKeyAtomic(this.masterKey, nextEnvelope.vaultId, nextKeyEpoch);
-          } catch {
-            // Fail closed: remove stale epoch sealed MK rather than leaving broken Touch ID state
-            await this.clearSealedMasterKeyFile();
-          }
-        } else {
-          await this.clearSealedMasterKeyFile();
-        }
-
         this.armAutoLockTimer();
         this.emitVaultUpdated(nextEnvelope);
         this.scheduleAutoBackupIfEnabled(nextEnvelope);
-        return this.getStatus();
+        return {
+          recoveryKey,
+          qrUri,
+          createdAt,
+          status: this.getStatus(),
+        };
       } finally {
-        currentKey.fill(0);
-        if (newKey !== null) {
-          newKey.fill(0);
+        recoveryWrappingKey.fill(0);
+      }
+    });
+  }
+
+  /**
+   * Revokes the active Emergency Recovery Key by clearing `envelope.recoverySlot`.
+   */
+  async revokeRecoveryKey(): Promise<VaultStatusSnapshot> {
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const { envelope } = this.requireUnlocked();
+      if (envelope.recoverySlot === null) {
+        this.armAutoLockTimer();
+        return this.getStatus();
+      }
+      const nowMs = this.now();
+      const nextEnvelope: VaultEnvelope = {
+        ...cloneEnvelope(envelope),
+        revision: envelope.revision + 1,
+        updatedAt: Math.max(envelope.updatedAt + 1, nowMs),
+        recoverySlot: null,
+      };
+      await this.persistEnvelopeAtomic(nextEnvelope);
+      this.envelope = nextEnvelope;
+      this.armAutoLockTimer();
+      this.emitVaultUpdated(nextEnvelope);
+      this.scheduleAutoBackupIfEnabled(nextEnvelope);
+      return this.getStatus();
+    });
+  }
+
+  /**
+   * Forgotten-master-password recovery using the 256-bit Emergency Recovery Key (works while
+   * locked or unlocked). Rotates to `keyEpoch + 1` and seamlessly re-wraps the new master key
+   * with the SAME canonical recovery key under a fresh salt and next-epoch AAD.
+   */
+  async resetMasterPasswordWithRecoveryKey(
+    rawRecoveryKey: string,
+    rawNewPassword: string,
+  ): Promise<VaultStatusSnapshot> {
+    const newPassword = VaultNewMasterPasswordSchema.parse(rawNewPassword);
+    const canonicalRecoveryKey = normalizeVaultRecoveryKey(rawRecoveryKey);
+    if (!canonicalRecoveryKey) {
+      throw new Error('应急恢复码格式无效，请检查 SFVK-... 字符或重新扫描恢复二维码');
+    }
+
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const envelope = this.envelope;
+      if (!envelope) {
+        throw new Error('密码库尚未初始化');
+      }
+      const recoverySlot = envelope.recoverySlot;
+      if (!recoverySlot) {
+        throw new Error('当前密码库未配置应急恢复码，无法通过恢复码重设主密码');
+      }
+      const validationErr = this.validateEnvelopeCryptoParams(envelope);
+      if (validationErr) {
+        throw new Error(validationErr);
+      }
+
+      const recoveryWrappingKey = await deriveVaultMasterKey(
+        canonicalRecoveryKey,
+        recoverySlot.kdf.salt,
+        recoverySlot.kdf.iterations,
+      );
+      let recoveredMasterKey: Buffer | null = null;
+      try {
+        if (this.disposed || this.envelope !== envelope) {
+          throw new Error('密码库状态已变更，请重试');
         }
+        try {
+          recoveredMasterKey = decryptVaultBytes(
+            recoveryWrappingKey,
+            recoverySlot.wrappedMasterKey.iv,
+            recoverySlot.wrappedMasterKey.ciphertext,
+            buildVaultRecoveryAad(envelope.vaultId, envelope.keyEpoch),
+          );
+        } catch {
+          throw new Error('应急恢复码错误或完整性校验失败');
+        }
+        if (recoveredMasterKey.length !== VAULT_KEY_BYTES) {
+          throw new Error('应急恢复槽解密出的主密钥长度异常');
+        }
+        if (!verifyKeyCheckWithMasterKey(recoveredMasterKey, envelope)) {
+          throw new Error('应急恢复码主密钥校验失败，已拒绝重设');
+        }
+
+        const rotated = await this.rotateEnvelopeMasterKey({
+          envelope,
+          currentKey: recoveredMasterKey,
+          newPassword,
+          recoveryStrategy: {
+            mode: 'rewrap_same_key',
+            canonicalRecoveryKey,
+            previousCreatedAt: recoverySlot.createdAt,
+          },
+          touchIdSealPolicy: 'preserve_if_sealed',
+        });
+        return rotated.status;
+      } finally {
+        recoveryWrappingKey.fill(0);
+        recoveredMasterKey?.fill(0);
+      }
+    });
+  }
+
+  /**
+   * Begins local Authy/TOTP 2FA guard binding (in-memory pending secret only; cleared on lock/dispose).
+   */
+  beginRecoveryTotpSetup(): { readonly secret: string; readonly otpauthUri: string } {
+    if (this.disposed) {
+      throw new Error('密码库服务已关闭');
+    }
+    const { envelope } = this.requireUnlocked();
+    if (!this.isSafeStorageAvailable()) {
+      throw new Error('系统安全钥匙串（safeStorage）当前不可用，无法绑定本机恢复动态码');
+    }
+
+    const rawSecret = randomBytes(RECOVERY_TOTP_SECRET_BYTES);
+    let secret: string;
+    try {
+      secret = encodeBase32Bytes(rawSecret);
+    } finally {
+      rawSecret.fill(0);
+    }
+
+    const otpauthUri = `otpauth://totp/Spacefold%20Vault:Master%20Recovery?secret=${secret}&issuer=Spacefold%20Vault&algorithm=${RECOVERY_TOTP_ALGORITHM}&digits=${RECOVERY_TOTP_DIGITS}&period=${RECOVERY_TOTP_PERIOD_SECONDS}`;
+    this.pendingRecoveryTotp = {
+      vaultId: envelope.vaultId,
+      secret,
+      otpauthUri,
+    };
+    this.armAutoLockTimer();
+    return { secret, otpauthUri };
+  }
+
+  /**
+   * Verifies a 6-digit Authy/TOTP code (±1 step tolerance, constant-time compare) and seals the
+   * recovery TOTP secret into macOS Keychain via `safeStorage` (`0600`, never stored in `.sfvault`).
+   */
+  async confirmRecoveryTotpSetup(rawCode: string): Promise<VaultStatusSnapshot> {
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const { envelope } = this.requireUnlocked();
+      if (!this.isSafeStorageAvailable()) {
+        throw new Error('系统安全钥匙串（safeStorage）当前不可用，无法保存本机恢复动态码');
+      }
+      const pending = this.pendingRecoveryTotp;
+      if (!pending || pending.vaultId !== envelope.vaultId) {
+        throw new Error('尚未发起动态码绑定或会话已过期，请重新生成二维码');
+      }
+      const verified = this.verifyTotpCodeConstantTime(pending.secret, rawCode, this.now());
+      if (!verified.valid) {
+        throw new Error('动态码校验失败，请确认验证器时间已同步后重试');
+      }
+
+      const createdAt = this.now();
+      await this.sealRecoveryTotpAtomic(envelope.vaultId, pending.secret, createdAt);
+      this.pendingRecoveryTotp = null;
+      this.resetRecoveryTotpVerifyState();
+      this.armAutoLockTimer();
+      this.emitStatusChanged();
+      return this.getStatus();
+    });
+  }
+
+  /**
+   * Disables the local Authy/TOTP 2FA guard (requires unlocked; verifies TOTP code or Touch ID
+   * fail-closed before deleting `password-vault-recovery-totp.enc`).
+   */
+  async disableRecoveryTotp(rawCode?: string): Promise<VaultStatusSnapshot> {
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const { envelope } = this.requireUnlocked();
+      this.pendingRecoveryTotp = null;
+
+      if (!this.hasValidRecoveryTotpForCurrentEnvelope()) {
+        await this.clearRecoveryTotpFile();
+        this.resetRecoveryTotpVerifyState();
+        this.armAutoLockTimer();
+        this.emitStatusChanged();
+        return this.getStatus();
+      }
+
+      const trimmedCode = typeof rawCode === 'string' ? rawCode.trim() : '';
+      if (trimmedCode.length > 0) {
+        await this.verifyBoundRecoveryTotp(envelope.vaultId, trimmedCode);
+      } else if (this.isTouchIdAvailable() && this.promptTouchIdFn) {
+        this.touchIdPromptDepth += 1;
+        try {
+          await this.promptTouchIdFn(DEFAULT_TOUCH_ID_DISABLE_TOTP_PROMPT_REASON);
+        } catch (err: unknown) {
+          const detail =
+            err instanceof Error && err.message.trim().length > 0 ? `：${err.message}` : '';
+          throw new Error(`Touch ID 验证未通过或已取消${detail}`);
+        } finally {
+          this.touchIdPromptDepth = Math.max(0, this.touchIdPromptDepth - 1);
+        }
+        if (this.disposed) {
+          throw new Error('密码库服务已关闭');
+        }
+        const postPrompt = this.requireUnlocked();
+        if (postPrompt.envelope.vaultId !== envelope.vaultId) {
+          throw new Error('密码库状态已变更，请重试');
+        }
+      } else {
+        throw new Error('Touch ID 不可用，请提供当前 6 位动态码以解绑');
+      }
+
+      await this.clearRecoveryTotpFile();
+      this.resetRecoveryTotpVerifyState();
+      this.armAutoLockTimer();
+      this.emitStatusChanged();
+      return this.getStatus();
+    });
+  }
+
+  /**
+   * In-place forgotten-master-password reset via Touch ID (+ mandatory local Authy/TOTP gate
+   * verified BEFORE prompting Touch ID whenever bound). Invalidates old `recoverySlot` unless
+   * `generateNewRecoveryKey: true` is requested.
+   */
+  async resetMasterPasswordWithTouchId(rawInput: VaultResetWithTouchIdInput): Promise<{
+    readonly status: VaultStatusSnapshot;
+    readonly recoveryKey?: string;
+    readonly qrUri?: string;
+  }> {
+    const parsed = VaultResetWithTouchIdInputSchema.parse(rawInput);
+    return this.enqueueMutation(async () => {
+      if (this.disposed) {
+        throw new Error('密码库服务已关闭');
+      }
+      const envelope = this.envelope;
+      if (!envelope) {
+        throw new Error('密码库尚未初始化');
+      }
+      if (!this.isTouchIdAvailable()) {
+        throw new Error('Touch ID 或系统安全钥匙串当前不可用，无法执行 Touch ID 原地重设');
+      }
+      if (!this.hasValidSealedMkForCurrentEnvelope()) {
+        throw new Error('当前密码库未封存有效的 Touch ID 密钥，无法通过 Touch ID 原地重设主密码');
+      }
+      const validationErr = this.validateEnvelopeCryptoParams(envelope);
+      if (validationErr) {
+        throw new Error(validationErr);
+      }
+
+      // Mandatory TOTP 2FA verification BEFORE prompting Touch ID whenever bound
+      if (this.hasValidRecoveryTotpForCurrentEnvelope()) {
+        const totpCode = typeof parsed.totpCode === 'string' ? parsed.totpCode.trim() : '';
+        if (totpCode.length === 0) {
+          throw new Error('已启用本机动态码二次核验，请先输入 6 位 Authy / TOTP 动态码');
+        }
+        await this.verifyBoundRecoveryTotp(envelope.vaultId, totpCode);
+      }
+
+      const promptFn = this.promptTouchIdFn;
+      if (!promptFn || !this.isSafeStorageAvailable()) {
+        throw new Error('Touch ID 或系统安全钥匙串当前不可用');
+      }
+
+      this.touchIdPromptDepth += 1;
+      try {
+        await promptFn(DEFAULT_TOUCH_ID_RESET_PROMPT_REASON);
+      } catch (err: unknown) {
+        const detail =
+          err instanceof Error && err.message.trim().length > 0 ? `：${err.message}` : '';
+        throw new Error(`Touch ID 验证未通过或已取消${detail}`);
+      } finally {
+        this.touchIdPromptDepth = Math.max(0, this.touchIdPromptDepth - 1);
+      }
+
+      if (this.disposed || this.envelope !== envelope) {
+        throw new Error('密码库状态已变更，请重试');
+      }
+
+      const currentMasterKey = await this.readAndUnsealMasterKey(envelope);
+      try {
+        const rotated = await this.rotateEnvelopeMasterKey({
+          envelope,
+          currentKey: currentMasterKey,
+          newPassword: parsed.newPassword,
+          recoveryStrategy: parsed.generateNewRecoveryKey
+            ? { mode: 'generate_new' }
+            : { mode: 'clear' },
+          touchIdSealPolicy: 'always_reseal',
+        });
+
+        if (parsed.generateNewRecoveryKey && rotated.recoveryKey && rotated.qrUri) {
+          return {
+            status: rotated.status,
+            recoveryKey: rotated.recoveryKey,
+            qrUri: rotated.qrUri,
+          };
+        }
+        return { status: rotated.status };
+      } finally {
+        currentMasterKey.fill(0);
       }
     });
   }
@@ -1132,6 +1657,7 @@ export class PasswordVaultService {
         };
       }
 
+      let parsedIncoming: VaultEnvelope | null = null;
       if (incoming !== null) {
         const schemaParsed = VaultEnvelopeSchema.safeParse(incoming);
         if (!schemaParsed.success) {
@@ -1149,12 +1675,13 @@ export class PasswordVaultService {
             message: cryptoErr,
           };
         }
+        parsedIncoming = schemaParsed.data;
       }
 
       const local = this.envelope;
 
       // Case 1: neither side initialized
-      if (local === null && incoming === null) {
+      if (local === null && parsedIncoming === null) {
         return {
           ok: true,
           envelope: null,
@@ -1164,7 +1691,7 @@ export class PasswordVaultService {
       }
 
       // Case 2: local empty, incoming exists -> adopt incoming
-      if (local === null && incoming !== null) {
+      if (local === null && parsedIncoming !== null) {
         if (this.loadCorruptError !== null && options?.replace !== true) {
           return {
             ok: false,
@@ -1172,11 +1699,12 @@ export class PasswordVaultService {
             message: `本地密码库文件已损坏（${this.loadCorruptError}），请显式覆盖导入`,
           };
         }
-        const adopted = cloneEnvelope(incoming);
+        const adopted = cloneEnvelope(parsedIncoming);
         await this.persistEnvelopeAtomic(adopted);
         this.envelope = adopted;
         this.loadCorruptError = null;
         await this.clearSealedMasterKeyFile();
+        this.loadRecoveryTotpMetaSync();
         this.emitVaultUpdated(adopted);
         this.scheduleAutoBackupIfEnabled(adopted);
         return {
@@ -1188,7 +1716,7 @@ export class PasswordVaultService {
       }
 
       // Case 3: local exists, incoming null -> return local without mutation
-      if (local !== null && incoming === null) {
+      if (local !== null && parsedIncoming === null) {
         return {
           ok: true,
           envelope: cloneEnvelope(local),
@@ -1199,7 +1727,7 @@ export class PasswordVaultService {
 
       // Both non-null
       const currentLocal = local!;
-      const nextIncoming = incoming!;
+      const nextIncoming = parsedIncoming!;
 
       // Case 4: vaultId mismatch
       if (nextIncoming.vaultId !== currentLocal.vaultId) {
@@ -1218,6 +1746,8 @@ export class PasswordVaultService {
         this.envelope = adopted;
         this.lockInternalSilent();
         await this.clearSealedMasterKeyFile();
+        await this.clearRecoveryTotpFile();
+        this.resetRecoveryTotpVerifyState();
         this.emitVaultUpdated(adopted);
         this.scheduleAutoBackupIfEnabled(adopted);
         return {
@@ -1238,73 +1768,17 @@ export class PasswordVaultService {
         };
       }
 
-      // Case 6: incoming keyEpoch newer than local -> master password rotated remotely
-      if (nextIncoming.keyEpoch > currentLocal.keyEpoch) {
-        const adopted = cloneEnvelope(nextIncoming);
-        await this.persistEnvelopeAtomic(adopted);
-        this.envelope = adopted;
-        this.lockInternalSilent();
-        await this.clearSealedMasterKeyFile();
-        this.emitVaultUpdated(adopted);
-        this.scheduleAutoBackupIfEnabled(adopted);
-        return {
-          ok: true,
-          envelope: cloneEnvelope(adopted),
-          merged: true,
-          replaced: false,
-        };
-      }
-
-      // Case 7: same vaultId and same keyEpoch -> verify KDF + keyCheck consistency, then pure ciphertext LWW merge
-      if (
-        nextIncoming.kdf.salt !== currentLocal.kdf.salt ||
-        nextIncoming.kdf.iterations !== currentLocal.kdf.iterations
-      ) {
+      // Case 6 & Case 7: incoming.keyEpoch >= currentLocal.keyEpoch -> merge via mergeVaultEnvelopes
+      const mergeRes = mergeVaultEnvelopes(currentLocal, nextIncoming, this.now());
+      if (!mergeRes.ok) {
         return {
           ok: false,
           error: 'invalid_envelope',
-          message: '相同密钥纪元下的 KDF 参数不一致，已拒绝合并',
+          message: mergeRes.message,
         };
       }
 
-      const localMap = new Map<string, VaultEncryptedEntry>();
-      for (const entry of currentLocal.entries) {
-        localMap.set(entry.id, entry);
-      }
-      const incomingMap = new Map<string, VaultEncryptedEntry>();
-      for (const entry of nextIncoming.entries) {
-        incomingMap.set(entry.id, entry);
-      }
-
-      const allIds = Array.from(new Set([...localMap.keys(), ...incomingMap.keys()])).sort();
-      if (allIds.length > VAULT_MAX_ENTRIES) {
-        return {
-          ok: false,
-          error: 'invalid_envelope',
-          message: `合并后条目数超过上限（${VAULT_MAX_ENTRIES} 条）`,
-        };
-      }
-      const mergedEntries: VaultEncryptedEntry[] = [];
-      let localChanged = false;
-
-      for (const id of allIds) {
-        const localEntry = localMap.get(id);
-        const incomingEntry = incomingMap.get(id);
-        if (localEntry && !incomingEntry) {
-          mergedEntries.push(cloneEncryptedEntry(localEntry));
-        } else if (!localEntry && incomingEntry) {
-          mergedEntries.push(cloneEncryptedEntry(incomingEntry));
-          localChanged = true;
-        } else if (localEntry && incomingEntry) {
-          const winner = pickWinningEncryptedEntry(localEntry, incomingEntry);
-          mergedEntries.push(cloneEncryptedEntry(winner));
-          if (!areEncryptedEntriesEqual(winner, localEntry)) {
-            localChanged = true;
-          }
-        }
-      }
-
-      if (!localChanged) {
+      if (!mergeRes.changed) {
         return {
           ok: true,
           envelope: cloneEnvelope(currentLocal),
@@ -1313,31 +1787,17 @@ export class PasswordVaultService {
         };
       }
 
-      const mergedEnvelope: VaultEnvelope = {
-        schemaVersion: VAULT_SCHEMA_VERSION,
-        vaultId: currentLocal.vaultId,
-        keyEpoch: currentLocal.keyEpoch,
-        revision: Math.max(currentLocal.revision, nextIncoming.revision) + 1,
-        updatedAt: Math.max(currentLocal.updatedAt, nextIncoming.updatedAt, this.now()),
-        kdf: {
-          alg: currentLocal.kdf.alg,
-          iterations: currentLocal.kdf.iterations,
-          salt: currentLocal.kdf.salt,
-        },
-        keyCheck: {
-          iv: currentLocal.keyCheck.iv,
-          ciphertext: currentLocal.keyCheck.ciphertext,
-        },
-        entries: mergedEntries,
-      };
-
-      await this.persistEnvelopeAtomic(mergedEnvelope);
-      this.envelope = mergedEnvelope;
-      this.emitVaultUpdated(mergedEnvelope);
-      this.scheduleAutoBackupIfEnabled(mergedEnvelope);
+      await this.persistEnvelopeAtomic(mergeRes.envelope);
+      this.envelope = mergeRes.envelope;
+      if (mergeRes.epochUpgraded) {
+        this.lockInternalSilent();
+        await this.clearSealedMasterKeyFile();
+      }
+      this.emitVaultUpdated(mergeRes.envelope);
+      this.scheduleAutoBackupIfEnabled(mergeRes.envelope);
       return {
         ok: true,
-        envelope: cloneEnvelope(mergedEnvelope),
+        envelope: cloneEnvelope(mergeRes.envelope),
         merged: true,
         replaced: false,
       };
@@ -1494,6 +1954,7 @@ export class PasswordVaultService {
       this.masterKey = null;
     }
     this.lockAt = null;
+    this.pendingRecoveryTotp = null;
     this.clearClipboardAutoClearTimerOnly();
     if (this.concealedClipboardSecretHash !== null) {
       this.clearClipboardIfMatches(this.concealedClipboardSecretHash);
@@ -1557,6 +2018,450 @@ export class PasswordVaultService {
       this.masterKey = null;
     }
     this.lockAt = null;
+    this.pendingRecoveryTotp = null;
+  }
+
+  private async rotateEnvelopeMasterKey(params: {
+    readonly envelope: VaultEnvelope;
+    readonly currentKey: Buffer;
+    readonly newPassword: string;
+    readonly recoveryStrategy:
+      | { readonly mode: 'clear' }
+      | { readonly mode: 'generate_new' }
+      | {
+          readonly mode: 'rewrap_same_key';
+          readonly canonicalRecoveryKey: string;
+          readonly previousCreatedAt: number;
+        };
+    readonly touchIdSealPolicy: 'preserve_if_sealed' | 'always_reseal';
+  }): Promise<{
+    readonly status: VaultStatusSnapshot;
+    readonly recoveryKey?: string;
+    readonly qrUri?: string;
+  }> {
+    const { envelope, currentKey, newPassword, recoveryStrategy, touchIdSealPolicy } = params;
+
+    // Decrypt every active entry first so any corruption fails closed before rotation
+    const decryptedActives = new Map<string, VaultEntryPayload>();
+    for (const entry of envelope.entries) {
+      if (entry.deletedAt !== null) {
+        continue;
+      }
+      const payload = this.decryptEntryPayload(currentKey, envelope, entry);
+      decryptedActives.set(entry.id, payload);
+    }
+
+    const nextKeyEpoch = envelope.keyEpoch + 1;
+    const nextSalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
+    let newKey: Buffer | null = await deriveVaultMasterKey(
+      newPassword,
+      nextSalt,
+      this.defaultIterations,
+    );
+    let recoveryWrappingKey: Buffer | null = null;
+
+    try {
+      if (this.disposed || this.envelope !== envelope) {
+        throw new Error('密码库状态已变更，请重试');
+      }
+
+      const nextKeyCheck = encryptVaultBytes(
+        newKey,
+        Buffer.from(VAULT_KEY_CHECK_PLAINTEXT, 'utf8'),
+        buildVaultKeyCheckAad(envelope.vaultId, nextKeyEpoch),
+      );
+
+      const nextEntries: VaultEncryptedEntry[] = envelope.entries.map((entry) => {
+        if (entry.deletedAt !== null) {
+          return {
+            id: entry.id,
+            updatedAt: entry.updatedAt,
+            deletedAt: entry.deletedAt,
+            iv: '',
+            ciphertext: '',
+          };
+        }
+        const payload = decryptedActives.get(entry.id);
+        if (!payload) {
+          throw new Error(`条目 ${entry.id} 重加密缺失`);
+        }
+        const plaintextBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+        try {
+          const encrypted = encryptVaultBytes(
+            newKey!,
+            plaintextBuf,
+            buildVaultEntryAad(envelope.vaultId, nextKeyEpoch, entry.id),
+          );
+          return {
+            id: entry.id,
+            updatedAt: entry.updatedAt,
+            deletedAt: null,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+          };
+        } finally {
+          plaintextBuf.fill(0);
+        }
+      });
+
+      const nowMs = this.now();
+      let nextRecoverySlot: VaultRecoverySlot | null = null;
+      let generatedRecoveryKey: string | undefined;
+      let generatedQrUri: string | undefined;
+
+      if (recoveryStrategy.mode === 'generate_new') {
+        const rawKeyBytes = randomBytes(VAULT_RECOVERY_KEY_BYTES);
+        try {
+          generatedRecoveryKey = formatVaultRecoveryKey(rawKeyBytes);
+          generatedQrUri = buildVaultRecoveryQrUri(generatedRecoveryKey);
+        } finally {
+          rawKeyBytes.fill(0);
+        }
+        const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
+        recoveryWrappingKey = await deriveVaultMasterKey(
+          generatedRecoveryKey,
+          recoverySalt,
+          this.defaultIterations,
+        );
+        if (this.disposed || this.envelope !== envelope) {
+          throw new Error('密码库状态已变更，请重试');
+        }
+        const wrappedMasterKey = encryptVaultBytes(
+          recoveryWrappingKey,
+          newKey,
+          buildVaultRecoveryAad(envelope.vaultId, nextKeyEpoch),
+        );
+        nextRecoverySlot = {
+          version: 1,
+          createdAt: Math.max(nowMs, (envelope.recoverySlot?.createdAt ?? 0) + 1),
+          kdf: {
+            alg: VAULT_KDF_ALG,
+            iterations: this.defaultIterations,
+            salt: recoverySalt,
+          },
+          wrappedMasterKey,
+        };
+      } else if (recoveryStrategy.mode === 'rewrap_same_key') {
+        const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
+        recoveryWrappingKey = await deriveVaultMasterKey(
+          recoveryStrategy.canonicalRecoveryKey,
+          recoverySalt,
+          this.defaultIterations,
+        );
+        if (this.disposed || this.envelope !== envelope) {
+          throw new Error('密码库状态已变更，请重试');
+        }
+        const wrappedMasterKey = encryptVaultBytes(
+          recoveryWrappingKey,
+          newKey,
+          buildVaultRecoveryAad(envelope.vaultId, nextKeyEpoch),
+        );
+        nextRecoverySlot = {
+          version: 1,
+          createdAt: Math.max(nowMs, recoveryStrategy.previousCreatedAt + 1),
+          kdf: {
+            alg: VAULT_KDF_ALG,
+            iterations: this.defaultIterations,
+            salt: recoverySalt,
+          },
+          wrappedMasterKey,
+        };
+      }
+
+      const nextEnvelope: VaultEnvelope = {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        vaultId: envelope.vaultId,
+        keyEpoch: nextKeyEpoch,
+        revision: envelope.revision + 1,
+        updatedAt: Math.max(envelope.updatedAt + 1, nowMs),
+        kdf: {
+          alg: VAULT_KDF_ALG,
+          iterations: this.defaultIterations,
+          salt: nextSalt,
+        },
+        keyCheck: nextKeyCheck,
+        recoverySlot: nextRecoverySlot,
+        entries: nextEntries,
+      };
+
+      const wasSealedForPrevious = this.hasValidSealedMkForCurrentEnvelope();
+      await this.persistEnvelopeAtomic(nextEnvelope);
+      this.envelope = nextEnvelope;
+      this.replaceMasterKey(newKey);
+      newKey = null;
+      this.pendingRecoveryTotp = null;
+
+      const shouldSealTouchId =
+        touchIdSealPolicy === 'always_reseal'
+          ? this.isTouchIdAvailable() && this.masterKey !== null
+          : wasSealedForPrevious && this.isTouchIdAvailable() && this.masterKey !== null;
+
+      if (shouldSealTouchId && this.masterKey) {
+        try {
+          await this.sealMasterKeyAtomic(this.masterKey, nextEnvelope.vaultId, nextKeyEpoch);
+        } catch {
+          // Fail closed: remove stale epoch sealed MK rather than leaving broken Touch ID state
+          await this.clearSealedMasterKeyFile();
+        }
+      } else {
+        await this.clearSealedMasterKeyFile();
+      }
+
+      this.armAutoLockTimer();
+      this.emitVaultUpdated(nextEnvelope);
+      this.scheduleAutoBackupIfEnabled(nextEnvelope);
+      return {
+        status: this.getStatus(),
+        ...(generatedRecoveryKey && generatedQrUri
+          ? { recoveryKey: generatedRecoveryKey, qrUri: generatedQrUri }
+          : {}),
+      };
+    } finally {
+      recoveryWrappingKey?.fill(0);
+      newKey?.fill(0);
+    }
+  }
+
+  private async readAndUnsealMasterKey(expectedEnvelope: VaultEnvelope): Promise<Buffer> {
+    const safeStorage = this.safeStorage;
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      throw new Error('系统安全钥匙串当前不可用');
+    }
+
+    let rawFile: string;
+    try {
+      rawFile = await readFile(this.sealedMkPath, 'utf8');
+    } catch {
+      this.sealedMeta = null;
+      this.emitStatusChanged();
+      throw new Error('未找到 Touch ID 封存密钥，请使用主密码解锁');
+    }
+
+    let outerJson: unknown;
+    try {
+      outerJson = JSON.parse(rawFile);
+    } catch {
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存密钥文件损坏，请使用主密码解锁');
+    }
+    const outerParsed = SealedMasterKeyFileSchema.safeParse(outerJson);
+    if (!outerParsed.success) {
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存密钥格式无效，请使用主密码解锁');
+    }
+
+    const encryptedBuf = decodeStrictBase64(outerParsed.data.data);
+    if (!encryptedBuf || encryptedBuf.length === 0) {
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存密钥数据无效，请使用主密码解锁');
+    }
+
+    let decryptedJson: unknown;
+    try {
+      const decryptedStr = safeStorage.decryptString(encryptedBuf);
+      decryptedJson = JSON.parse(decryptedStr);
+    } catch {
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('系统钥匙串解密 Touch ID 凭据失败，请使用主密码解锁');
+    }
+
+    const innerParsed = SealedMasterKeyInnerSchema.safeParse(decryptedJson);
+    const current = this.envelope;
+    if (
+      !innerParsed.success ||
+      !current ||
+      current.vaultId !== expectedEnvelope.vaultId ||
+      current.keyEpoch !== expectedEnvelope.keyEpoch ||
+      innerParsed.data.vaultId !== current.vaultId ||
+      innerParsed.data.keyEpoch !== current.keyEpoch ||
+      outerParsed.data.vaultId !== current.vaultId ||
+      outerParsed.data.keyEpoch !== current.keyEpoch
+    ) {
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存密钥已过期（主密码或密码库已更新），请使用主密码解锁');
+    }
+
+    const candidateKey = decodeStrictBase64(innerParsed.data.masterKeyB64);
+    if (!candidateKey || candidateKey.length !== VAULT_KEY_BYTES) {
+      candidateKey?.fill(0);
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存主密钥长度无效，请使用主密码解锁');
+    }
+
+    if (!verifyKeyCheckWithMasterKey(candidateKey, current)) {
+      candidateKey.fill(0);
+      await this.clearSealedMasterKeyFile();
+      this.emitStatusChanged();
+      throw new Error('Touch ID 封存密钥校验失败，请使用主密码解锁');
+    }
+
+    return candidateKey;
+  }
+
+  private verifyTotpCodeConstantTime(
+    secret: string,
+    rawCode: string,
+    nowMs: number,
+  ): { readonly valid: true; readonly matchedStep: number } | { readonly valid: false } {
+    const normalizedCode = rawCode.replace(/[\s-]+/g, '');
+    if (!/^\d{6}$/.test(normalizedCode)) {
+      return { valid: false };
+    }
+    const inputBuf = Buffer.from(normalizedCode, 'ascii');
+    const periodMs = RECOVERY_TOTP_PERIOD_SECONDS * 1000;
+    let matchedStep: number | null = null;
+    for (const offset of [-1, 0, 1] as const) {
+      const snap = generateTotpCode(
+        {
+          secret,
+          digits: RECOVERY_TOTP_DIGITS,
+          period: RECOVERY_TOTP_PERIOD_SECONDS,
+          algorithm: RECOVERY_TOTP_ALGORITHM,
+        },
+        nowMs + offset * periodMs,
+      );
+      const expectedBuf = Buffer.from(snap.code, 'ascii');
+      if (
+        expectedBuf.length === inputBuf.length &&
+        timingSafeEqual(inputBuf, expectedBuf) &&
+        matchedStep === null
+      ) {
+        matchedStep = snap.counter;
+      }
+    }
+    if (matchedStep !== null) {
+      return { valid: true, matchedStep };
+    }
+    return { valid: false };
+  }
+
+  private resetRecoveryTotpVerifyState(): void {
+    this.recoveryTotpFailureCount = 0;
+    this.recoveryTotpLockedUntilMs = null;
+    this.lastAcceptedRecoveryTotpStep = null;
+  }
+
+  private async verifyBoundRecoveryTotp(expectedVaultId: string, rawCode: string): Promise<void> {
+    const nowMs = this.now();
+    if (this.recoveryTotpLockedUntilMs !== null) {
+      if (nowMs < this.recoveryTotpLockedUntilMs) {
+        const remainingSec = Math.max(
+          1,
+          Math.ceil((this.recoveryTotpLockedUntilMs - nowMs) / 1000),
+        );
+        throw new Error(`动态码连续验证失败次数过多，已锁定，请 ${remainingSec} 秒后重试`);
+      }
+      this.recoveryTotpLockedUntilMs = null;
+      this.recoveryTotpFailureCount = 0;
+    }
+
+    const secret = await this.readAndUnsealRecoveryTotpSecret(expectedVaultId);
+    const result = this.verifyTotpCodeConstantTime(secret, rawCode, nowMs);
+    if (!result.valid) {
+      this.recoveryTotpFailureCount += 1;
+      if (this.recoveryTotpFailureCount >= RECOVERY_TOTP_MAX_FAILURES) {
+        this.recoveryTotpLockedUntilMs = nowMs + RECOVERY_TOTP_LOCKOUT_MS;
+        throw new Error('动态码连续验证失败 5 次，已临时锁定 5 分钟');
+      }
+      const remaining = RECOVERY_TOTP_MAX_FAILURES - this.recoveryTotpFailureCount;
+      throw new Error(`动态码错误（剩余 ${remaining} 次尝试机会）`);
+    }
+
+    if (
+      this.lastAcceptedRecoveryTotpStep !== null &&
+      result.matchedStep <= this.lastAcceptedRecoveryTotpStep
+    ) {
+      throw new Error('该动态码已使用过，请等待下一组 30 秒新验证码');
+    }
+
+    this.recoveryTotpFailureCount = 0;
+    this.recoveryTotpLockedUntilMs = null;
+    this.lastAcceptedRecoveryTotpStep = result.matchedStep;
+  }
+
+  private async readAndUnsealRecoveryTotpSecret(expectedVaultId: string): Promise<string> {
+    const safeStorage = this.safeStorage;
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      throw new Error('系统安全钥匙串当前不可用，无法验证本机恢复动态码');
+    }
+    let rawFile: string;
+    try {
+      rawFile = await readFile(this.recoveryTotpPath, 'utf8');
+    } catch {
+      throw new Error('未找到本机封存的恢复动态码配置，已拒绝绕过核验');
+    }
+    let outerJson: unknown;
+    try {
+      outerJson = JSON.parse(rawFile);
+    } catch {
+      throw new Error('本机恢复动态码文件损坏，已拒绝绕过核验');
+    }
+    const outerParsed = SealedRecoveryTotpFileSchema.safeParse(outerJson);
+    if (!outerParsed.success || outerParsed.data.vaultId !== expectedVaultId) {
+      throw new Error('本机恢复动态码配置与当前密码库不匹配，已拒绝绕过核验');
+    }
+    const encryptedBuf = decodeStrictBase64(outerParsed.data.data);
+    if (!encryptedBuf || encryptedBuf.length === 0) {
+      throw new Error('本机恢复动态码密文格式无效，已拒绝绕过核验');
+    }
+    let decryptedJson: unknown;
+    try {
+      const decryptedStr = safeStorage.decryptString(encryptedBuf);
+      decryptedJson = JSON.parse(decryptedStr);
+    } catch {
+      throw new Error('系统钥匙串解密本机恢复动态码失败，已拒绝绕过核验');
+    }
+    const innerParsed = SealedRecoveryTotpInnerSchema.safeParse(decryptedJson);
+    if (
+      !innerParsed.success ||
+      innerParsed.data.vaultId !== expectedVaultId ||
+      !isValidBase32Secret(innerParsed.data.secret)
+    ) {
+      throw new Error('本机恢复动态码密钥校验失败，已拒绝绕过核验');
+    }
+    return innerParsed.data.secret;
+  }
+
+  private async sealRecoveryTotpAtomic(
+    vaultId: string,
+    secret: string,
+    createdAt: number,
+  ): Promise<void> {
+    if (!this.safeStorage || !this.safeStorage.isEncryptionAvailable()) {
+      throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝明文存储恢复动态码密钥');
+    }
+    const innerPayload = JSON.stringify({
+      version: 1 as const,
+      mode: 'safeStorage' as const,
+      vaultId,
+      secret,
+      createdAt,
+    });
+    const encrypted = this.safeStorage.encryptString(innerPayload);
+    const outerRecord = {
+      version: 1 as const,
+      mode: 'safeStorage' as const,
+      vaultId,
+      createdAt,
+      data: encrypted.toString('base64'),
+    };
+    await writeFileAtomic0600(this.recoveryTotpPath, `${JSON.stringify(outerRecord)}\n`);
+    this.recoveryTotpMeta = { vaultId, createdAt };
+  }
+
+  private async clearRecoveryTotpFile(): Promise<void> {
+    this.recoveryTotpMeta = null;
+    await unlink(this.recoveryTotpPath).catch((err: unknown) => {
+      if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+        // Ignore best-effort cleanup errors if file already gone
+      }
+    });
   }
 
   private clearAutoLockTimer(): void {
@@ -1622,6 +2527,27 @@ export class PasswordVaultService {
     const checkCipher = decodeStrictBase64(envelope.keyCheck.ciphertext);
     if (!checkCipher || checkCipher.length < VAULT_GCM_TAG_BYTES) {
       return 'keyCheck 密文格式或长度无效';
+    }
+    if (envelope.recoverySlot !== null && envelope.recoverySlot !== undefined) {
+      const slot = envelope.recoverySlot;
+      if (slot.kdf.iterations < this.minIterations) {
+        return `应急恢复槽 KDF 迭代次数低于安全下限（要求 >= ${this.minIterations}）`;
+      }
+      if (slot.kdf.iterations > VAULT_MAX_KDF_ITERATIONS) {
+        return `应急恢复槽 KDF 迭代次数超过安全上限（<= ${VAULT_MAX_KDF_ITERATIONS}）`;
+      }
+      const slotSalt = decodeStrictBase64(slot.kdf.salt);
+      if (!slotSalt || slotSalt.length !== VAULT_SALT_BYTES) {
+        return '应急恢复槽 KDF 盐值格式无效（必须为 32 字节标准 Base64）';
+      }
+      const slotIv = decodeStrictBase64(slot.wrappedMasterKey.iv);
+      if (!slotIv || slotIv.length !== VAULT_IV_BYTES) {
+        return '应急恢复槽 IV 格式或长度无效';
+      }
+      const slotCipher = decodeStrictBase64(slot.wrappedMasterKey.ciphertext);
+      if (!slotCipher || slotCipher.length !== VAULT_KEY_BYTES + VAULT_GCM_TAG_BYTES) {
+        return '应急恢复槽密文格式或长度无效（必须为 48 字节 AES-GCM 密文与标签）';
+      }
     }
     const seenIds = new Set<string>();
     for (const entry of envelope.entries) {
@@ -1718,6 +2644,42 @@ export class PasswordVaultService {
     this.sealedMeta = {
       vaultId: parsed.data.vaultId,
       keyEpoch: parsed.data.keyEpoch,
+    };
+  }
+
+  private loadRecoveryTotpMetaSync(): void {
+    let raw: string;
+    try {
+      raw = readFileSync(this.recoveryTotpPath, 'utf8');
+    } catch {
+      this.recoveryTotpMeta = null;
+      return;
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      // Fail closed: if envelope exists, keep file untouched so corruption cannot silently bypass
+      this.recoveryTotpMeta = this.envelope ? { vaultId: this.envelope.vaultId, createdAt: 0 } : null;
+      return;
+    }
+    const parsed = SealedRecoveryTotpFileSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      this.recoveryTotpMeta = this.envelope ? { vaultId: this.envelope.vaultId, createdAt: 0 } : null;
+      return;
+    }
+    if (!this.envelope) {
+      this.recoveryTotpMeta = null;
+      return;
+    }
+    if (parsed.data.vaultId !== this.envelope.vaultId) {
+      this.recoveryTotpMeta = null;
+      void unlink(this.recoveryTotpPath).catch(() => undefined);
+      return;
+    }
+    this.recoveryTotpMeta = {
+      vaultId: parsed.data.vaultId,
+      createdAt: parsed.data.createdAt,
     };
   }
 

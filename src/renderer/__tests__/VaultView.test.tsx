@@ -34,6 +34,9 @@ function makeStatus(overrides: Partial<VaultStatusSnapshot> = {}): VaultStatusSn
     touchIdAvailable: true,
     touchIdEnabled: false,
     biometricSealed: false,
+    hasRecoveryKey: false,
+    recoveryKeyCreatedAt: null,
+    recoveryTotpBound: false,
     autoBackup: createDefaultVaultAutoBackupConfig(),
     ...overrides,
   };
@@ -587,6 +590,337 @@ describe('VaultView — Uninitialized, Locked, Unlocked CRUD & Error states', ()
     fireEvent.click(screen.getByRole('button', { name: '采用云端库（覆盖本机）' }));
     await waitFor(() => {
       expect(harness.api.vault.runGitSyncNow).toHaveBeenCalledWith({ mode: 'adopt_remote' });
+    });
+  });
+
+  it('supports forgotten-password recovery modal with Emergency Recovery Key and Touch ID + Authy TOTP tabs', async () => {
+    const notify = vi.fn();
+    const sampleRecoveryKey =
+      'SFVK-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZQ';
+    const newRecoveryKey =
+      'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA';
+
+    const lockedStatus = makeStatus({
+      initialized: true,
+      unlocked: false,
+      vaultId: 'vault-forgot-1',
+      keyEpoch: 1,
+      revision: 3,
+      entryCount: 1,
+      touchIdAvailable: true,
+      touchIdEnabled: true,
+      biometricSealed: true,
+      hasRecoveryKey: true,
+      recoveryKeyCreatedAt: 1_700_000_000_000,
+      recoveryTotpBound: true,
+    });
+    const unlockedAfterReset: VaultStatusSnapshot = {
+      ...lockedStatus,
+      unlocked: true,
+      keyEpoch: 2,
+      revision: 4,
+      lockAt: Date.now() + 300_000,
+    };
+
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => lockedStatus);
+    harness.api.vault.resetMasterPasswordWithRecoveryKey = vi.fn(async () => ({
+      ok: true as const,
+      status: unlockedAfterReset,
+    }));
+    harness.api.vault.resetMasterPasswordWithTouchId = vi.fn(async () => ({
+      ok: true as const,
+      status: unlockedAfterReset,
+      recoveryKey: newRecoveryKey,
+      qrUri: `spacefold-recovery://v1?key=${newRecoveryKey}`,
+    }));
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedAfterReset,
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    const forgotBtn = await screen.findByTestId('vault-forgot-password-btn');
+    fireEvent.click(forgotBtn);
+    expect(await screen.findByRole('dialog', { name: '忘记主密码 · 恢复与重设' })).toBeInTheDocument();
+
+    // Tab 1: Recovery Key validation + submit
+    fireEvent.change(screen.getByLabelText(/应急恢复码/), {
+      target: { value: 'SFVK-BAD-KEY' },
+    });
+    fireEvent.change(screen.getByLabelText(/新主密码（至少/), {
+      target: { value: 'Recovered-Strong-2026!' },
+    });
+    fireEvent.change(screen.getByLabelText('确认新主密码'), {
+      target: { value: 'Recovered-Strong-2026!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证恢复码并重设主密码' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('应急恢复码格式无效');
+    expect(harness.api.vault.resetMasterPasswordWithRecoveryKey).not.toHaveBeenCalled();
+
+    // Switch to Tab 2: Touch ID + Authy TOTP in-place reset with generateNewRecoveryKey
+    fireEvent.click(screen.getByRole('tab', { name: 'Touch ID 原地重设' }));
+    expect(screen.getByLabelText(/Authy \/ TOTP 6 位动态码/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Authy \/ TOTP 6 位动态码/), {
+      target: { value: '654321' },
+    });
+    fireEvent.change(screen.getByLabelText(/新主密码（至少/), {
+      target: { value: 'TouchId-Strong-2026!' },
+    });
+    fireEvent.change(screen.getByLabelText('确认新主密码'), {
+      target: { value: 'TouchId-Strong-2026!' },
+    });
+    fireEvent.click(screen.getByLabelText('重设后生成新应急恢复码'));
+    fireEvent.click(screen.getByRole('button', { name: '验证并原地重设主密码' }));
+
+    await waitFor(() => {
+      expect(harness.api.vault.resetMasterPasswordWithTouchId).toHaveBeenCalledWith({
+        newPassword: 'TouchId-Strong-2026!',
+        totpCode: '654321',
+        generateNewRecoveryKey: true,
+      });
+      // Immediately displays the newly generated Emergency Kit with QR & formatted SFVK key
+      expect(screen.getByTestId('vault-emergency-kit-card')).toBeInTheDocument();
+      expect(screen.getByTestId('vault-recovery-key-display')).toHaveTextContent(newRecoveryKey);
+      expect(screen.getByTestId('vault-recovery-qr')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '我已妥善保存，进入密码库' }));
+    await waitFor(() => {
+      expect(screen.getByText('Mac Studio 锁屏密码')).toBeInTheDocument();
+    });
+
+    // Also test direct Recovery Key submit path on a fresh locked render
+    cleanup();
+    const harness2 = createMockDeskApi();
+    harness2.api.vault.getStatus = vi.fn(async () => ({
+      ...lockedStatus,
+      biometricSealed: false,
+      recoveryTotpBound: false,
+    }));
+    harness2.api.vault.resetMasterPasswordWithRecoveryKey = vi.fn(async () => ({
+      ok: true as const,
+      status: unlockedAfterReset,
+    }));
+    harness2.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedAfterReset,
+    }));
+
+    render(
+      <VaultView
+        api={harness2.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId('vault-forgot-password-btn'));
+    fireEvent.change(screen.getByLabelText(/应急恢复码/), {
+      target: { value: sampleRecoveryKey },
+    });
+    fireEvent.change(screen.getByLabelText(/新主密码（至少/), {
+      target: { value: 'Recovered-Master-2026!' },
+    });
+    fireEvent.change(screen.getByLabelText('确认新主密码'), {
+      target: { value: 'Recovered-Master-2026!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证恢复码并重设主密码' }));
+
+    await waitFor(() => {
+      expect(harness2.api.vault.resetMasterPasswordWithRecoveryKey).toHaveBeenCalledWith({
+        recoveryKey: sampleRecoveryKey,
+        newPassword: 'Recovered-Master-2026!',
+      });
+      expect(screen.getByText('Mac Studio 锁屏密码')).toBeInTheDocument();
+    });
+  });
+
+  it('opens Recovery & Authy modal to generate/copy/revoke Recovery Key and bind/unbind Authy TOTP with QR codes', async () => {
+    const notify = vi.fn();
+    const generatedKey =
+      'SFVK-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZQ';
+    const baseUnlocked = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-sec-1',
+      keyEpoch: 1,
+      revision: 2,
+      entryCount: 1,
+      lockAt: Date.now() + 300_000,
+    });
+
+    let liveStatus: VaultStatusSnapshot = { ...baseUnlocked };
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => ({ ...liveStatus }));
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: { ...liveStatus },
+    }));
+    harness.api.vault.generateRecoveryKey = vi.fn(async () => {
+      liveStatus = {
+        ...liveStatus,
+        hasRecoveryKey: true,
+        recoveryKeyCreatedAt: 1_760_000_000_000,
+        revision: liveStatus.revision + 1,
+      };
+      return {
+        ok: true as const,
+        recoveryKey: generatedKey,
+        qrUri: `spacefold-recovery://v1?key=${generatedKey}`,
+        createdAt: 1_760_000_000_000,
+        status: { ...liveStatus },
+      };
+    });
+    harness.api.vault.revokeRecoveryKey = vi.fn(async () => {
+      liveStatus = {
+        ...liveStatus,
+        hasRecoveryKey: false,
+        recoveryKeyCreatedAt: null,
+        revision: liveStatus.revision + 1,
+      };
+      return { ok: true as const, status: { ...liveStatus } };
+    });
+    harness.api.vault.confirmRecoveryTotpSetup = vi.fn(async () => {
+      liveStatus = { ...liveStatus, recoveryTotpBound: true };
+      return { ok: true as const, status: { ...liveStatus } };
+    });
+    harness.api.vault.disableRecoveryTotp = vi.fn(async () => {
+      liveStatus = { ...liveStatus, recoveryTotpBound: false };
+      return { ok: true as const, status: { ...liveStatus } };
+    });
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    const headerRecoveryBtn = await screen.findByTestId('vault-header-recovery-btn');
+    fireEvent.click(headerRecoveryBtn);
+    expect(await screen.findByRole('dialog', { name: '应急恢复与动态码安全' })).toBeInTheDocument();
+
+    // Generate Recovery Key -> Emergency Kit card with QR SVG + one-click copy
+    fireEvent.click(screen.getByRole('button', { name: '生成应急恢复码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.generateRecoveryKey).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('vault-recovery-key-display')).toHaveTextContent(generatedKey);
+      expect(screen.getByTestId('vault-recovery-qr')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '一键复制恢复码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({ text: generatedKey });
+    });
+
+    // Bind Authy / TOTP -> QR SVG + Base32 secret + 6-digit verify
+    fireEvent.click(screen.getByRole('button', { name: '绑定 Authy / 动态码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.beginRecoveryTotpSetup).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('vault-recovery-totp-qr')).toBeInTheDocument();
+      expect(screen.getByTestId('vault-recovery-totp-secret')).toHaveTextContent(
+        'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+      );
+    });
+
+    fireEvent.change(screen.getByLabelText('输入验证器显示的 6 位动态码'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证并完成绑定' }));
+    await waitFor(() => {
+      expect(harness.api.vault.confirmRecoveryTotpSetup).toHaveBeenCalledWith({ code: '123456' });
+      expect(screen.getByRole('button', { name: '解绑动态码' })).toBeInTheDocument();
+    });
+
+    // Disable Authy / TOTP and revoke Recovery Key
+    fireEvent.click(screen.getByRole('button', { name: '解绑动态码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.disableRecoveryTotp).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '撤销恢复码' }));
+    await waitFor(() => {
+      expect(harness.api.vault.revokeRecoveryKey).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('shows amber recovery invalidation notice in VaultChangePasswordModal and renders new Emergency Kit when checked', async () => {
+    const notify = vi.fn();
+    const freshKey =
+      'SFVK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA';
+    const unlockedWithRecovery = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-chpw-1',
+      keyEpoch: 1,
+      revision: 3,
+      entryCount: 1,
+      hasRecoveryKey: true,
+      recoveryKeyCreatedAt: 1_760_000_000_000,
+      lockAt: Date.now() + 300_000,
+    });
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedWithRecovery);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [makeEntry()],
+      status: unlockedWithRecovery,
+    }));
+    harness.api.vault.changeMasterPassword = vi.fn(async () => ({
+      ok: true as const,
+      status: { ...unlockedWithRecovery, keyEpoch: 2, revision: 4 },
+      recoveryKey: freshKey,
+      qrUri: `spacefold-recovery://v1?key=${freshKey}`,
+    }));
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '修改主密码' }));
+    expect(await screen.findByTestId('vault-change-pw-recovery-warning')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('当前主密码'), {
+      target: { value: 'Old-Master-Password-1!' },
+    });
+    fireEvent.change(screen.getByLabelText(/新主密码（至少/), {
+      target: { value: 'New-Master-Password-2!' },
+    });
+    fireEvent.change(screen.getByLabelText('确认新主密码'), {
+      target: { value: 'New-Master-Password-2!' },
+    });
+    fireEvent.click(screen.getByLabelText('修改后立即生成新的 256 位应急恢复码'));
+    fireEvent.click(screen.getByRole('button', { name: '确认重加密' }));
+
+    await waitFor(() => {
+      expect(harness.api.vault.changeMasterPassword).toHaveBeenCalledWith({
+        currentPassword: 'Old-Master-Password-1!',
+        newPassword: 'New-Master-Password-2!',
+        generateNewRecoveryKey: true,
+      });
+      expect(screen.getByTestId('vault-emergency-kit-card')).toBeInTheDocument();
+      expect(screen.getByTestId('vault-recovery-key-display')).toHaveTextContent(freshKey);
     });
   });
 });

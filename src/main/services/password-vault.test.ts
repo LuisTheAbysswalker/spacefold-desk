@@ -2,16 +2,28 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { VaultEnvelope, VaultPushEvent, VaultUpdatedMeta } from '../../shared/vault-types';
 import {
+  VaultEnvelopeSchema,
+  buildVaultRecoveryQrUri,
+  formatVaultRecoveryKey,
+  normalizeVaultRecoveryKey,
+  type VaultEnvelope,
+  type VaultPushEvent,
+  type VaultUpdatedMeta,
+} from '../../shared/vault-types';
+import { generateTotpCode } from '../../shared/vault-totp';
+import {
+  DEFAULT_TOUCH_ID_RESET_PROMPT_REASON,
   PASSWORD_VAULT_BACKUP_LATEST_FILENAME,
   PasswordVaultService,
   VaultLockedError,
   buildVaultEntryAad,
   buildVaultKeyCheckAad,
+  buildVaultRecoveryAad,
   decryptVaultBytes,
   deriveVaultMasterKey,
   encryptVaultBytes,
+  mergeVaultEnvelopes,
   type VaultClipboardLike,
 } from './password-vault';
 import type { SafeStorageLike } from './preferences';
@@ -823,5 +835,489 @@ describe('PasswordVaultService E2EE crypto & cross-language wire contract', () =
     await unlockPromise;
     expect(svc.isTouchIdPromptActive()).toBe(false);
     expect(svc.getStatus().unlocked).toBe(true);
+  });
+});
+
+describe('PasswordVaultService — 256-bit Emergency Recovery Key & Touch ID / Authy Reset', () => {
+  it('formats, normalizes, and fail-closes typos/corrupt trailing bits on 256-bit Recovery Keys & matches deterministic vector', async () => {
+    const rawKeyBytes = Buffer.alloc(32, 0x33);
+    const canonical = formatVaultRecoveryKey(rawKeyBytes);
+    expect(canonical).toBe(
+      'SFVK-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZQ',
+    );
+    expect(canonical.length).toBe(69);
+
+    const qrUri = buildVaultRecoveryQrUri(canonical);
+    expect(qrUri).toBe(`spacefold-recovery://v1?key=${canonical}`);
+
+    // Normalization accepts canonical, lowercase/whitespace/no-hyphen, and case-insensitive QR URI
+    expect(normalizeVaultRecoveryKey(canonical)).toBe(canonical);
+    expect(normalizeVaultRecoveryKey(`  ${canonical.toLowerCase().replace(/-/g, ' ')} \n`)).toBe(
+      canonical,
+    );
+    expect(normalizeVaultRecoveryKey(qrUri)).toBe(canonical);
+    expect(normalizeVaultRecoveryKey(`SPACEFOLD-RECOVERY://V1?key=${canonical.toLowerCase()}`)).toBe(
+      canonical,
+    );
+
+    // Fail-closed rejections: bad prefix, short/long, invalid Base32 chars, padding `=`, non-zero trailing 4 bits, bad URI
+    const invalidSamples = [
+      '',
+      'SFVX-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZT-GMZQ',
+      canonical.slice(0, -1),
+      `${canonical}A`,
+      canonical.replace('GMZQ', 'GMZ0'), // '0' not in RFC 4648 Base32
+      canonical.replace('GMZQ', 'GMZ8'), // '8' not in RFC 4648 Base32
+      `${canonical}====`,
+      canonical.replace(/Q$/, 'R'), // 'R' = 17 (0b10001) -> non-zero trailing padding bit!
+      canonical.replace(/Q$/, 'B'), // 'B' = 1 (0b00001) -> non-zero trailing padding bit!
+      canonical.replace(/Q$/, '7'), // '7' = 31 (0b11111) -> non-zero trailing padding bits!
+      `spacefold-recovery://v2?key=${canonical}`,
+      'spacefold-recovery://v1?other=abc',
+    ];
+    for (const bad of invalidSamples) {
+      expect(normalizeVaultRecoveryKey(bad), `expected fail-closed null for ${bad}`).toBeNull();
+    }
+
+    // Cross-platform fixed test vector for recoverySlot wrapping/unwrapping
+    const recoverySaltB64 = Buffer.alloc(32, 0x05).toString('base64');
+    const ivBuf = Buffer.alloc(12, 0x07);
+    const masterKey = Buffer.alloc(32, 0xaa);
+    const aad = buildVaultRecoveryAad('vault-vector-1', 1);
+    expect(aad).toBe('spacefold-vault-recovery:v1:vault-vector-1:1');
+
+    const wrapKey = await deriveVaultMasterKey(canonical, recoverySaltB64, 1000);
+    expect(wrapKey.toString('base64')).toBe('OQofTYZ0vetYrszvT1o2gjiYpKFNA1V5y4ceX0jKvG0=');
+
+    const wrapped = encryptVaultBytes(wrapKey, masterKey, aad, ivBuf);
+    expect(wrapped.iv).toBe('BwcHBwcHBwcHBwcH');
+    expect(wrapped.ciphertext).toBe(
+      'jnKhxRBPt7XrDzcu7LZQf5x8fFV2BvZKUMFYyc2sOgYeJCqU7frN+D5gbxkNdtQy',
+    );
+
+    const unwrapped = decryptVaultBytes(wrapKey, wrapped.iv, wrapped.ciphertext, aad);
+    expect(unwrapped.equals(masterKey)).toBe(true);
+
+    // Wrong AAD (epoch or vaultId mismatch) must fail closed
+    expect(() =>
+      decryptVaultBytes(wrapKey, wrapped.iv, wrapped.ciphertext, buildVaultRecoveryAad('vault-vector-1', 2)),
+    ).toThrow();
+    expect(() =>
+      decryptVaultBytes(wrapKey, wrapped.iv, wrapped.ciphertext, buildVaultRecoveryAad('vault-vector-2', 1)),
+    ).toThrow();
+    wrapKey.fill(0);
+    unwrapped.fill(0);
+
+    // Schema backward compatibility: envelope without recoverySlot parses with recoverySlot = null
+    const legacyParsed = VaultEnvelopeSchema.parse({
+      schemaVersion: 1,
+      vaultId: 'legacy-vault-1',
+      keyEpoch: 1,
+      revision: 1,
+      updatedAt: 1_700_000_000_000,
+      kdf: { alg: 'pbkdf2-sha256', iterations: 600_000, salt: recoverySaltB64 },
+      keyCheck: { iv: wrapped.iv, ciphertext: wrapped.ciphertext },
+      entries: [],
+    });
+    expect(legacyParsed.recoverySlot).toBeNull();
+
+    // Production vault rejects a recoverySlot with iterations < 600,000 fail-closed
+    const prodDir = await makeTempDir();
+    const prodSvc = new PasswordVaultService({ userDataPath: prodDir });
+    activeServices.push(prodSvc);
+    const lowSlotIterRes = await prodSvc.syncEnvelope({
+      ...legacyParsed,
+      recoverySlot: {
+        version: 1,
+        createdAt: 1_700_000_000_000,
+        kdf: { alg: 'pbkdf2-sha256', iterations: 1000, salt: recoverySaltB64 },
+        wrappedMasterKey: { iv: wrapped.iv, ciphertext: wrapped.ciphertext },
+      },
+    });
+    expect(lowSlotIterRes.ok).toBe(false);
+    if (!lowSlotIterRes.ok && 'error' in lowSlotIterRes) {
+      expect(lowSlotIterRes.error).toBe('invalid_envelope');
+      expect(lowSlotIterRes.message).toContain('600000');
+    } else {
+      throw new Error('expected invalid_envelope rejection for low recoverySlot iterations');
+    }
+  });
+
+  it('generates, recovers while locked (re-wrapping same key across epochs), and revokes Emergency Recovery Keys', async () => {
+    const dir = await makeTempDir();
+    let clock = 1_760_000_000_000;
+    const events: VaultPushEvent[] = [];
+
+    const vault = new PasswordVaultService({
+      userDataPath: dir,
+      safeStorage: createFakeSafeStorage(true),
+      canPromptTouchId: () => true,
+      promptTouchId: async () => undefined,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+      onEvent: (ev) => events.push(ev),
+    });
+    activeServices.push(vault);
+
+    await vault.createVault({ masterPassword: 'Original-Master-Password-1!', enableTouchId: true });
+    await vault.upsertEntry({
+      title: 'Production Root SSH',
+      category: 'ssh',
+      username: 'root',
+      password: 'Prod-Root-Secret-Value-99!',
+    });
+
+    // Generating while locked must fail closed
+    vault.lock();
+    await expect(vault.generateRecoveryKey()).rejects.toThrow(VaultLockedError);
+
+    // Unlock and generate Emergency Recovery Key
+    await vault.unlockWithPassword('Original-Master-Password-1!');
+    clock += 1000;
+    const generated = await vault.generateRecoveryKey();
+    expect(generated.recoveryKey).toMatch(/^SFVK(-[A-Z2-7]{4}){13}$/);
+    expect(generated.qrUri).toBe(`spacefold-recovery://v1?key=${generated.recoveryKey}`);
+    expect(generated.status.hasRecoveryKey).toBe(true);
+    expect(generated.status.recoveryKeyCreatedAt).toBe(generated.createdAt);
+
+    // Disk envelope and pushed events must NEVER contain plaintext recoveryKey
+    const rawDisk = await readFile(vault.envelopePath, 'utf8');
+    expect(rawDisk).not.toContain(generated.recoveryKey);
+    expect(rawDisk).not.toContain('SFVK-');
+    expect(JSON.stringify(events)).not.toContain(generated.recoveryKey);
+
+    const slotEpoch1Salt = vault.getEnvelope()?.recoverySlot?.kdf.salt;
+    expect(slotEpoch1Salt).toBeTruthy();
+
+    // Lock vault -> wrong recovery key fails closed without mutating epoch
+    vault.lock();
+    const wrongRecoveryKey = formatVaultRecoveryKey(Buffer.alloc(32, 0x99));
+    await expect(
+      vault.resetMasterPasswordWithRecoveryKey(wrongRecoveryKey, 'Attempted-New-Password-2!'),
+    ).rejects.toThrow(/应急恢复码错误/);
+    expect(vault.getStatus().keyEpoch).toBe(1);
+    expect(vault.getStatus().unlocked).toBe(false);
+
+    // Recover using the QR URI form while locked -> rotates to keyEpoch 2, re-seals Touch ID, keeps entries
+    clock += 2000;
+    const recoveredStatus = await vault.resetMasterPasswordWithRecoveryKey(
+      generated.qrUri,
+      'Recovered-Master-Password-2!',
+    );
+    expect(recoveredStatus.unlocked).toBe(true);
+    expect(recoveredStatus.keyEpoch).toBe(2);
+    expect(recoveredStatus.hasRecoveryKey).toBe(true);
+    expect(recoveredStatus.biometricSealed).toBe(true);
+    expect(vault.listEntries()[0]?.password).toBe('Prod-Root-Secret-Value-99!');
+
+    // Salt must have been freshly rotated for epoch 2
+    const slotEpoch2Salt = vault.getEnvelope()?.recoverySlot?.kdf.salt;
+    expect(slotEpoch2Salt).toBeTruthy();
+    expect(slotEpoch2Salt).not.toBe(slotEpoch1Salt);
+
+    // Old password fails; new password unlocks; Touch ID unlocks epoch 2 seamlessly
+    vault.lock();
+    await expect(vault.unlockWithPassword('Original-Master-Password-1!')).rejects.toThrow();
+    await vault.unlockWithTouchId();
+    expect(vault.getStatus().unlocked).toBe(true);
+    vault.lock();
+    await vault.unlockWithPassword('Recovered-Master-Password-2!');
+    expect(vault.listEntries()[0]?.password).toBe('Prod-Root-Secret-Value-99!');
+
+    // SAME Recovery Key MUST still work after rotation (epoch 2 -> epoch 3)!
+    vault.lock();
+    clock += 2000;
+    const recoveredAgain = await vault.resetMasterPasswordWithRecoveryKey(
+      generated.recoveryKey,
+      'Recovered-Master-Password-3!',
+    );
+    expect(recoveredAgain.keyEpoch).toBe(3);
+    expect(recoveredAgain.unlocked).toBe(true);
+    expect(vault.listEntries()[0]?.password).toBe('Prod-Root-Secret-Value-99!');
+
+    // Revoke recovery key -> recoverySlot cleared, subsequent recovery fails closed
+    clock += 1000;
+    const revokedStatus = await vault.revokeRecoveryKey();
+    expect(revokedStatus.hasRecoveryKey).toBe(false);
+    expect(revokedStatus.recoveryKeyCreatedAt).toBeNull();
+    expect(vault.getEnvelope()?.recoverySlot).toBeNull();
+
+    vault.lock();
+    await expect(
+      vault.resetMasterPasswordWithRecoveryKey(generated.recoveryKey, 'Should-Fail-After-Revoke!'),
+    ).rejects.toThrow(/未配置应急恢复码/);
+  });
+
+  it('merges recoverySlot deterministically across equal-epoch LWW and keyEpoch upgrades', async () => {
+    const dirA = await makeTempDir();
+    const dirB = await makeTempDir();
+    let clock = 1_761_000_000_000;
+
+    const vaultA = new PasswordVaultService({
+      userDataPath: dirA,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+    const vaultB = new PasswordVaultService({
+      userDataPath: dirB,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+    activeServices.push(vaultA, vaultB);
+
+    await vaultA.createVault({ masterPassword: 'Merge-Master-Password-1!' });
+    await vaultB.syncEnvelope(vaultA.getEnvelope());
+    await vaultB.unlockWithPassword('Merge-Master-Password-1!');
+
+    // Device A generates recovery key (slot A at t+1000); Device B generates newer slot B at t+5000
+    clock += 1000;
+    await vaultA.generateRecoveryKey();
+    const envA = vaultA.getEnvelope()!;
+
+    clock += 4000;
+    await vaultB.generateRecoveryKey();
+    const envB = vaultB.getEnvelope()!;
+
+    // Newer createdAt wins in mergeVaultEnvelopes
+    const mergedBoth = mergeVaultEnvelopes(envA, envB, clock);
+    expect(mergedBoth.ok).toBe(true);
+    if (mergedBoth.ok) {
+      expect(mergedBoth.changed).toBe(true);
+      expect(mergedBoth.envelope.recoverySlot?.createdAt).toBe(envB.recoverySlot?.createdAt);
+      expect(mergedBoth.envelope.recoverySlot?.wrappedMasterKey.iv).toBe(
+        envB.recoverySlot?.wrappedMasterKey.iv,
+      );
+    }
+
+    // Revocation (null slot with newer updatedAt) beats older non-null slot
+    clock += 2000;
+    await vaultB.revokeRecoveryKey();
+    const envBRevoked = vaultB.getEnvelope()!;
+    expect(envBRevoked.recoverySlot).toBeNull();
+
+    const syncRevokeToA = await vaultA.syncEnvelope(envBRevoked);
+    expect(syncRevokeToA.ok).toBe(true);
+    if (syncRevokeToA.ok) {
+      expect(syncRevokeToA.merged).toBe(true);
+      expect(syncRevokeToA.envelope?.recoverySlot).toBeNull();
+    }
+    expect(vaultA.getStatus().hasRecoveryKey).toBe(false);
+  });
+
+  it('binds hardware-sealed Authy TOTP 2FA guard, enforces 5-strike 5-minute lockout + anti-replay, and gates Touch ID reset', async () => {
+    const dir = await makeTempDir();
+    let clock = 1_762_000_000_000; // exact multiple of 30s -> counter 58733333
+    const promptReasons: string[] = [];
+    let failTouchId = false;
+
+    const vault = new PasswordVaultService({
+      userDataPath: dir,
+      safeStorage: createFakeSafeStorage(true),
+      canPromptTouchId: () => true,
+      promptTouchId: async (reason) => {
+        promptReasons.push(reason);
+        if (failTouchId) {
+          throw new Error('Touch ID canceled');
+        }
+      },
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+      now: () => clock,
+    });
+    activeServices.push(vault);
+
+    await vault.createVault({ masterPassword: 'TouchId-Totp-Master-1!', enableTouchId: true });
+    await vault.upsertEntry({
+      title: 'Critical Production Key',
+      category: 'api_secret',
+      username: 'ops',
+      password: 'Critical-Secret-Value-42!',
+    });
+    const oldRecovery = await vault.generateRecoveryKey();
+    expect(vault.getStatus().hasRecoveryKey).toBe(true);
+    expect(vault.getStatus().recoveryTotpBound).toBe(false);
+
+    // Begin TOTP setup -> verify exact otpauth URI format, then lock clears pending setup
+    const setup1 = vault.beginRecoveryTotpSetup();
+    expect(setup1.secret).toMatch(/^[A-Z2-7]{32}$/);
+    expect(setup1.otpauthUri).toBe(
+      `otpauth://totp/Spacefold%20Vault:Master%20Recovery?secret=${setup1.secret}&issuer=Spacefold%20Vault&algorithm=SHA1&digits=6&period=30`,
+    );
+
+    vault.lock();
+    await vault.unlockWithPassword('TouchId-Totp-Master-1!');
+    const codeForCleared = generateTotpCode({ secret: setup1.secret }, clock).code;
+    await expect(vault.confirmRecoveryTotpSetup(codeForCleared)).rejects.toThrow(/尚未发起|过期/);
+
+    // Begin fresh setup, reject wrong code, accept valid code (and test ±1 step tolerance)
+    const setup2 = vault.beginRecoveryTotpSetup();
+    await expect(vault.confirmRecoveryTotpSetup('000000')).rejects.toThrow(/校验失败/);
+    const prevStepCode = generateTotpCode({ secret: setup2.secret }, clock - 30_000).code;
+    const boundStatus = await vault.confirmRecoveryTotpSetup(prevStepCode);
+    expect(boundStatus.recoveryTotpBound).toBe(true);
+
+    // Verify sealed TOTP file is 0600, contains ZERO plaintext secret, and NEVER leaks into .sfvault envelope
+    const totpStat = await stat(vault.recoveryTotpFilePath);
+    expect(totpStat.mode & 0o777).toBe(0o600);
+    const rawTotpFile = await readFile(vault.recoveryTotpFilePath, 'utf8');
+    expect(rawTotpFile).not.toContain(setup2.secret);
+    const rawVaultFile = await readFile(vault.envelopePath, 'utf8');
+    expect(rawVaultFile).not.toContain(setup2.secret);
+    expect(rawVaultFile).not.toContain('recoveryTotp');
+
+    // Lock vault -> Touch ID reset with missing TOTP fails closed BEFORE prompting Touch ID
+    vault.lock();
+    await expect(
+      vault.resetMasterPasswordWithTouchId({ newPassword: 'TouchId-Reset-Master-2!' }),
+    ).rejects.toThrow(/动态码/);
+    expect(promptReasons).toHaveLength(0);
+
+    // 5 consecutive wrong TOTP codes trigger 5-minute lockout BEFORE Touch ID is ever prompted
+    const validCodeAtT0 = generateTotpCode({ secret: setup2.secret }, clock).code;
+    const wrongCode = validCodeAtT0 === '999999' ? '888888' : '999999';
+    for (let i = 1; i <= 4; i += 1) {
+      await expect(
+        vault.resetMasterPasswordWithTouchId({
+          newPassword: 'TouchId-Reset-Master-2!',
+          totpCode: wrongCode,
+        }),
+      ).rejects.toThrow(/剩余/);
+    }
+    await expect(
+      vault.resetMasterPasswordWithTouchId({
+        newPassword: 'TouchId-Reset-Master-2!',
+        totpCode: wrongCode,
+      }),
+    ).rejects.toThrow(/锁定 5 分钟/);
+    expect(promptReasons).toHaveLength(0);
+
+    // Even a VALID code is rejected during the 5-minute lockout window
+    clock += 60_000;
+    const validCodeDuringLockout = generateTotpCode({ secret: setup2.secret }, clock).code;
+    await expect(
+      vault.resetMasterPasswordWithTouchId({
+        newPassword: 'TouchId-Reset-Master-2!',
+        totpCode: validCodeDuringLockout,
+      }),
+    ).rejects.toThrow(/已锁定/);
+    expect(promptReasons).toHaveLength(0);
+
+    // Advance past 5-minute lockout -> valid TOTP passes, prompts Touch ID, rotates epoch, generates new recovery key
+    clock += 4 * 60_000 + 1_000;
+    const validCodeAfterLockout = generateTotpCode({ secret: setup2.secret }, clock).code;
+    const resetRes = await vault.resetMasterPasswordWithTouchId({
+      newPassword: 'TouchId-Reset-Master-2!',
+      totpCode: validCodeAfterLockout,
+      generateNewRecoveryKey: true,
+    });
+    expect(promptReasons).toEqual([DEFAULT_TOUCH_ID_RESET_PROMPT_REASON]);
+    expect(resetRes.status.unlocked).toBe(true);
+    expect(resetRes.status.keyEpoch).toBe(2);
+    expect(resetRes.status.biometricSealed).toBe(true);
+    expect(resetRes.status.hasRecoveryKey).toBe(true);
+    expect(resetRes.recoveryKey).toMatch(/^SFVK(-[A-Z2-7]{4}){13}$/);
+    expect(resetRes.recoveryKey).not.toBe(oldRecovery.recoveryKey);
+    expect(resetRes.qrUri).toBe(`spacefold-recovery://v1?key=${resetRes.recoveryKey}`);
+    expect(vault.listEntries()[0]?.password).toBe('Critical-Secret-Value-42!');
+
+    // Anti-replay: reusing the SAME TOTP code in the same 30s step MUST fail BEFORE Touch ID!
+    vault.lock();
+    await expect(
+      vault.resetMasterPasswordWithTouchId({
+        newPassword: 'Replay-Should-Fail-3!',
+        totpCode: validCodeAfterLockout,
+      }),
+    ).rejects.toThrow(/已使用过|下一组/);
+    expect(promptReasons).toHaveLength(1);
+
+    // Advancing clock +30s allows next step code -> Touch ID reset without generateNewRecoveryKey clears recoverySlot
+    clock += 30_000;
+    const nextStepCode = generateTotpCode({ secret: setup2.secret }, clock).code;
+    const resetClearRes = await vault.resetMasterPasswordWithTouchId({
+      newPassword: 'TouchId-Reset-Master-3!',
+      totpCode: nextStepCode,
+      generateNewRecoveryKey: false,
+    });
+    expect(resetClearRes.status.keyEpoch).toBe(3);
+    expect(resetClearRes.status.hasRecoveryKey).toBe(false);
+    expect(resetClearRes.recoveryKey).toBeUndefined();
+    expect(vault.getEnvelope()?.recoverySlot).toBeNull();
+    expect(vault.listEntries()[0]?.password).toBe('Critical-Secret-Value-42!');
+
+    // Old recovery key and previous recovery key no longer work
+    vault.lock();
+    await expect(
+      vault.resetMasterPasswordWithRecoveryKey(oldRecovery.recoveryKey, 'Fail-Old-RK!'),
+    ).rejects.toThrow(/未配置应急恢复码/);
+
+    // Disable recovery TOTP: Touch ID cancel fails closed, then Touch ID approval unbinds cleanly
+    await vault.unlockWithPassword('TouchId-Reset-Master-3!');
+    failTouchId = true;
+    await expect(vault.disableRecoveryTotp()).rejects.toThrow(/Touch ID/);
+    expect(vault.getStatus().recoveryTotpBound).toBe(true);
+
+    failTouchId = false;
+    const unboundStatus = await vault.disableRecoveryTotp();
+    expect(unboundStatus.recoveryTotpBound).toBe(false);
+
+    // Without TOTP bound, Touch ID reset works directly without totpCode
+    vault.lock();
+    const directReset = await vault.resetMasterPasswordWithTouchId({
+      newPassword: 'Direct-TouchId-Master-4!',
+    });
+    expect(directReset.status.keyEpoch).toBe(4);
+    expect(directReset.status.unlocked).toBe(true);
+    expect(vault.listEntries()[0]?.password).toBe('Critical-Secret-Value-42!');
+  });
+
+  it('clears stale recoverySlot on changeMasterPassword by default and supports optional generateNewRecoveryKey', async () => {
+    const dir = await makeTempDir();
+    const vault = new PasswordVaultService({
+      userDataPath: dir,
+      minIterationsForTest: 1000,
+      defaultIterations: 1000,
+    });
+    activeServices.push(vault);
+
+    await vault.createVault({ masterPassword: 'Change-Master-Password-1!' });
+    await vault.upsertEntry({
+      title: 'Entry Kept Across Rotation',
+      category: 'general',
+      password: 'Keep-Me-Safe-123!',
+    });
+    const firstKey = await vault.generateRecoveryKey();
+    expect(vault.getStatus().hasRecoveryKey).toBe(true);
+
+    // Default changeMasterPassword invalidates old recoverySlot (sets recoverySlot: null)
+    const statusAfterChange = await vault.changeMasterPassword(
+      'Change-Master-Password-1!',
+      'Change-Master-Password-2!',
+    );
+    expect(statusAfterChange.keyEpoch).toBe(2);
+    expect(statusAfterChange.hasRecoveryKey).toBe(false);
+    expect(vault.getEnvelope()?.recoverySlot).toBeNull();
+
+    // Optional generateNewRecoveryKey: true returns a fresh working Recovery Key for keyEpoch + 1
+    const rotatedWithKey = await vault.changeMasterPassword(
+      'Change-Master-Password-2!',
+      'Change-Master-Password-3!',
+      { generateNewRecoveryKey: true },
+    );
+    expect(rotatedWithKey.status.keyEpoch).toBe(3);
+    expect(rotatedWithKey.status.hasRecoveryKey).toBe(true);
+    expect(rotatedWithKey.recoveryKey).toMatch(/^SFVK(-[A-Z2-7]{4}){13}$/);
+    expect(rotatedWithKey.recoveryKey).not.toBe(firstKey.recoveryKey);
+
+    // Fresh recovery key successfully recovers epoch 3 -> epoch 4
+    vault.lock();
+    const recovered = await vault.resetMasterPasswordWithRecoveryKey(
+      rotatedWithKey.recoveryKey,
+      'Recovered-From-Fresh-Key-4!',
+    );
+    expect(recovered.keyEpoch).toBe(4);
+    expect(vault.listEntries()[0]?.password).toBe('Keep-Me-Safe-123!');
   });
 });

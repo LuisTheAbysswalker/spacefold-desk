@@ -864,4 +864,107 @@ describe('VaultGitSyncService — Real bare Git repository integration', () => {
       vaultB.dispose();
     }
   });
+
+  it('pushes recoverySlot generate & revoke changes to Git and recovers forgotten password on a second Mac', async () => {
+    const root = await createTempDir('sf-vault-git-recovery-slot-');
+    const bareRepo = await createBareRepo(root);
+    const macADir = join(root, 'mac-a');
+    const macBDir = join(root, 'mac-b');
+    const originalPw = 'Git-Recovery-Original-1!';
+    const resetPw = 'Git-Recovery-Reset-2!';
+
+    let clock = 1_763_000_000_000;
+    const nextNow = (): number => {
+      clock += 1_000;
+      return clock;
+    };
+
+    const vaultA = createFastVault(macADir, { now: nextNow });
+    const vaultB = createFastVault(macBDir, { now: nextNow });
+    const syncA = new VaultGitSyncService({
+      userDataPath: macADir,
+      passwordVault: vaultA,
+      allowLocalRemoteForTest: true,
+      now: nextNow,
+    });
+    const syncB = new VaultGitSyncService({
+      userDataPath: macBDir,
+      passwordVault: vaultB,
+      allowLocalRemoteForTest: true,
+      now: nextNow,
+    });
+
+    try {
+      await vaultA.createVault({ masterPassword: originalPw });
+      await vaultA.upsertEntry({
+        title: 'Disaster Recovery Secret',
+        category: 'ssh',
+        username: 'ops',
+        password: 'DR-SSH-Secret-Password!',
+      });
+      await syncA.updateConfig({ enabled: true, remoteUrl: bareRepo });
+      await syncB.updateConfig({ enabled: true, remoteUrl: bareRepo });
+
+      // Initial baseline push (recoverySlot = null)
+      const initPush = await syncA.syncNow('sync');
+      expect(initPush.ok).toBe(true);
+      if (initPush.ok) {
+        expect(initPush.pushed).toBe(true);
+      }
+
+      // Generate Recovery Key on Mac A -> envelopesHaveSameContent MUST detect recoverySlot change & push!
+      const generated = await vaultA.generateRecoveryKey();
+      const pushWithRecovery = await syncA.syncNow('sync');
+      expect(pushWithRecovery.ok).toBe(true);
+      if (!pushWithRecovery.ok) throw new Error(pushWithRecovery.message);
+      expect(pushWithRecovery.pushed).toBe(true);
+
+      // Bare repo MUST contain recoverySlot ciphertext, NEVER plaintext SFVK-... key!
+      const blobWithSlot = await gitOutput(bareRepo, [
+        'show',
+        'refs/heads/main:spacefold-vault.sfvault',
+      ]);
+      expect(blobWithSlot).not.toContain(generated.recoveryKey);
+      expect(blobWithSlot).not.toContain('SFVK-');
+      expect(JSON.parse(blobWithSlot).recoverySlot).not.toBeNull();
+
+      // Fresh Mac B pulls from Git -> forgets master password -> recovers cleanly using Recovery Key!
+      const pullB = await syncB.syncNow('sync');
+      expect(pullB.ok).toBe(true);
+      if (pullB.ok) {
+        expect(pullB.pulled).toBe(true);
+        expect(pullB.pushed).toBe(false);
+      }
+      expect(vaultB.getStatus().initialized).toBe(true);
+      expect(vaultB.getStatus().unlocked).toBe(false);
+      expect(vaultB.getStatus().hasRecoveryKey).toBe(true);
+
+      const resetStatus = await vaultB.resetMasterPasswordWithRecoveryKey(
+        generated.recoveryKey,
+        resetPw,
+      );
+      expect(resetStatus.unlocked).toBe(true);
+      expect(resetStatus.keyEpoch).toBe(2);
+      expect(vaultB.listEntries()[0]?.title).toBe('Disaster Recovery Secret');
+      expect(vaultB.listEntries()[0]?.password).toBe('DR-SSH-Secret-Password!');
+
+      // Also verify revoking recoveryKey on Mac A triggers a real Git push (recoverySlot: non-null -> null)
+      await vaultA.revokeRecoveryKey();
+      const pushRevoke = await syncA.syncNow('sync');
+      expect(pushRevoke.ok).toBe(true);
+      if (!pushRevoke.ok) throw new Error(pushRevoke.message);
+      expect(pushRevoke.pushed).toBe(true);
+
+      const blobAfterRevoke = await gitOutput(bareRepo, [
+        'show',
+        'refs/heads/main:spacefold-vault.sfvault',
+      ]);
+      expect(JSON.parse(blobAfterRevoke).recoverySlot).toBeNull();
+    } finally {
+      await syncA.dispose();
+      await syncB.dispose();
+      vaultA.dispose();
+      vaultB.dispose();
+    }
+  });
 });

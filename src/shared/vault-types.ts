@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { isValidBase32Secret, normalizeBase32Secret } from './vault-totp';
+import {
+  decodeBase32Strict,
+  encodeBase32Bytes,
+  isValidBase32Secret,
+  normalizeBase32Secret,
+} from './vault-totp';
 
 export const VAULT_SCHEMA_VERSION = 1 as const;
 export const VAULT_KDF_ALG = 'pbkdf2-sha256' as const;
@@ -25,6 +30,105 @@ export const VAULT_DEFAULT_GIT_SYNC_FILENAME = 'spacefold-vault.sfvault';
 export const VAULT_DEFAULT_GIT_SYNC_POLL_MINUTES = 15;
 export const VAULT_MAX_GIT_SYNC_POLL_MINUTES = 1440;
 export const VAULT_MAX_GIT_REMOTE_URL_LENGTH = 512;
+export const VAULT_RECOVERY_KEY_PREFIX = 'SFVK' as const;
+export const VAULT_RECOVERY_KEY_BYTES = 32;
+export const VAULT_RECOVERY_KEY_BASE32_LENGTH = 52;
+export const VAULT_RECOVERY_KEY_CANONICAL_LENGTH = 69;
+export const VAULT_RECOVERY_URI_PREFIX = 'spacefold-recovery://v1?key=' as const;
+
+export function buildVaultRecoveryAad(vaultId: string, keyEpoch: number): string {
+  return `spacefold-vault-recovery:v1:${vaultId}:${keyEpoch}`;
+}
+
+/**
+ * Formats 32 raw bytes (256 bits) into the canonical 69-character Emergency Recovery Key:
+ * `SFVK-` followed by 13 hyphen-separated groups of 4 uppercase RFC 4648 Base32 characters.
+ */
+export function formatVaultRecoveryKey(rawBytes: Uint8Array): string {
+  if (rawBytes.length !== VAULT_RECOVERY_KEY_BYTES) {
+    throw new Error(`应急恢复密钥长度必须为 ${VAULT_RECOVERY_KEY_BYTES} 字节`);
+  }
+  const encoded = encodeBase32Bytes(rawBytes);
+  if (encoded.length !== VAULT_RECOVERY_KEY_BASE32_LENGTH) {
+    throw new Error('Base32 编码应急恢复密钥长度异常');
+  }
+  const groups: string[] = [];
+  for (let i = 0; i < encoded.length; i += 4) {
+    groups.push(encoded.slice(i, i + 4));
+  }
+  return `${VAULT_RECOVERY_KEY_PREFIX}-${groups.join('-')}`;
+}
+
+/**
+ * Normalizes a raw recovery key or `spacefold-recovery://v1?key=...` QR URI into the exact
+ * canonical 69-character `SFVK-XXXX-...` string used both for display and PBKDF2 input.
+ * Returns `null` (fail-closed) on any typo, bad prefix/length, non-Base32 char, or non-zero
+ * trailing padding bits.
+ */
+export function normalizeVaultRecoveryKey(raw: string): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  let candidate = raw.trim();
+  if (candidate.length === 0) {
+    return null;
+  }
+  if (/^spacefold-recovery:\/\//i.test(candidate)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return null;
+    }
+    if (
+      parsed.protocol.toLowerCase() !== 'spacefold-recovery:' ||
+      parsed.hostname.toLowerCase() !== 'v1'
+    ) {
+      return null;
+    }
+    const keyParam = parsed.searchParams.get('key');
+    if (!keyParam) {
+      return null;
+    }
+    candidate = keyParam.trim();
+  }
+
+  const compact = candidate.replace(/[\s-]+/g, '').toUpperCase();
+  const expectedCompactLen =
+    VAULT_RECOVERY_KEY_PREFIX.length + VAULT_RECOVERY_KEY_BASE32_LENGTH;
+  if (
+    compact.length !== expectedCompactLen ||
+    !compact.startsWith(VAULT_RECOVERY_KEY_PREFIX)
+  ) {
+    return null;
+  }
+
+  const payload = compact.slice(VAULT_RECOVERY_KEY_PREFIX.length);
+  if (!/^[A-Z2-7]{52}$/.test(payload)) {
+    return null;
+  }
+
+  const decoded = decodeBase32Strict(payload);
+  if (!decoded || decoded.length !== VAULT_RECOVERY_KEY_BYTES) {
+    return null;
+  }
+  decoded.fill(0);
+
+  const groups: string[] = [];
+  for (let i = 0; i < payload.length; i += 4) {
+    groups.push(payload.slice(i, i + 4));
+  }
+  const canonical = `${VAULT_RECOVERY_KEY_PREFIX}-${groups.join('-')}`;
+  return canonical.length === VAULT_RECOVERY_KEY_CANONICAL_LENGTH ? canonical : null;
+}
+
+export function buildVaultRecoveryQrUri(rawRecoveryKey: string): string {
+  const canonical = normalizeVaultRecoveryKey(rawRecoveryKey);
+  if (!canonical) {
+    throw new Error('应急恢复码格式无效，无法生成恢复二维码 URI');
+  }
+  return `${VAULT_RECOVERY_URI_PREFIX}${canonical}`;
+}
 
 export const VaultCategorySchema = z.enum([
   'system_login',
@@ -432,6 +536,37 @@ export const VaultKeyCheckSchema = z.object({
 });
 export type VaultKeyCheck = z.infer<typeof VaultKeyCheckSchema>;
 
+export const VaultRecoverySlotSchema = z.object({
+  version: z.literal(1),
+  createdAt: z.number().int().nonnegative(),
+  kdf: VaultKdfParamsSchema,
+  wrappedMasterKey: VaultKeyCheckSchema,
+});
+export type VaultRecoverySlot = z.infer<typeof VaultRecoverySlotSchema>;
+
+export function areRecoverySlotsEqual(
+  a: VaultRecoverySlot | null | undefined,
+  b: VaultRecoverySlot | null | undefined,
+): boolean {
+  const left = a ?? null;
+  const right = b ?? null;
+  if (left === null && right === null) {
+    return true;
+  }
+  if (left === null || right === null) {
+    return false;
+  }
+  return (
+    left.version === right.version &&
+    left.createdAt === right.createdAt &&
+    left.kdf.alg === right.kdf.alg &&
+    left.kdf.iterations === right.kdf.iterations &&
+    left.kdf.salt === right.kdf.salt &&
+    left.wrappedMasterKey.iv === right.wrappedMasterKey.iv &&
+    left.wrappedMasterKey.ciphertext === right.wrappedMasterKey.ciphertext
+  );
+}
+
 export const VaultEnvelopeSchema = z.object({
   schemaVersion: z.literal(VAULT_SCHEMA_VERSION),
   vaultId: VaultIdSchema,
@@ -440,6 +575,7 @@ export const VaultEnvelopeSchema = z.object({
   updatedAt: z.number().int().nonnegative(),
   kdf: VaultKdfParamsSchema,
   keyCheck: VaultKeyCheckSchema,
+  recoverySlot: VaultRecoverySlotSchema.nullable().optional().default(null),
   entries: z.array(VaultEncryptedEntrySchema).max(VAULT_MAX_ENTRIES),
 });
 export type VaultEnvelope = z.infer<typeof VaultEnvelopeSchema>;
@@ -457,6 +593,9 @@ export const VaultStatusSnapshotSchema = z.object({
   touchIdAvailable: z.boolean(),
   touchIdEnabled: z.boolean(),
   biometricSealed: z.boolean(),
+  hasRecoveryKey: z.boolean().default(false),
+  recoveryKeyCreatedAt: z.number().int().nonnegative().nullable().default(null),
+  recoveryTotpBound: z.boolean().default(false),
   autoBackup: VaultAutoBackupConfigSchema.default(createDefaultVaultAutoBackupConfig),
 });
 export type VaultStatusSnapshot = z.infer<typeof VaultStatusSnapshotSchema>;
@@ -574,8 +713,34 @@ export type VaultTestGitRemoteInput = z.input<typeof VaultTestGitRemoteInputSche
 export const VaultChangeMasterPasswordInputSchema = z.object({
   currentPassword: VaultUnlockPasswordSchema,
   newPassword: VaultNewMasterPasswordSchema,
+  generateNewRecoveryKey: z.boolean().optional().default(false),
 });
-export type VaultChangeMasterPasswordInput = z.infer<typeof VaultChangeMasterPasswordInputSchema>;
+export type VaultChangeMasterPasswordInput = z.input<typeof VaultChangeMasterPasswordInputSchema>;
+
+export const VaultResetWithRecoveryKeyInputSchema = z.object({
+  recoveryKey: z.string().min(1, '请输入应急恢复码').max(512, '应急恢复码过长'),
+  newPassword: VaultNewMasterPasswordSchema,
+});
+export type VaultResetWithRecoveryKeyInput = z.infer<typeof VaultResetWithRecoveryKeyInputSchema>;
+
+export const VaultConfirmRecoveryTotpInputSchema = z.object({
+  code: z.string().trim().min(1, '请输入 6 位动态验证码').max(32, '动态验证码格式无效'),
+});
+export type VaultConfirmRecoveryTotpInput = z.infer<typeof VaultConfirmRecoveryTotpInputSchema>;
+
+export const VaultDisableRecoveryTotpInputSchema = z
+  .object({
+    code: z.string().max(32, '动态验证码格式无效').optional(),
+  })
+  .optional();
+export type VaultDisableRecoveryTotpInput = z.infer<typeof VaultDisableRecoveryTotpInputSchema>;
+
+export const VaultResetWithTouchIdInputSchema = z.object({
+  newPassword: VaultNewMasterPasswordSchema,
+  totpCode: z.string().max(32, '动态验证码格式无效').optional(),
+  generateNewRecoveryKey: z.boolean().optional().default(false),
+});
+export type VaultResetWithTouchIdInput = z.input<typeof VaultResetWithTouchIdInputSchema>;
 
 export const VaultCopySecretInputSchema = z.object({
   text: z.string().min(1, '复制内容不能为空').max(4096, '复制内容过长'),
@@ -633,6 +798,62 @@ export type VaultStatusResult =
   | {
       readonly ok: true;
       readonly status: VaultStatusSnapshot;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly locked?: boolean;
+      readonly status?: VaultStatusSnapshot;
+    };
+
+export type VaultChangeMasterPasswordResult =
+  | {
+      readonly ok: true;
+      readonly status: VaultStatusSnapshot;
+      readonly recoveryKey?: string;
+      readonly qrUri?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly status?: VaultStatusSnapshot;
+    };
+
+export type VaultGenerateRecoveryKeyResult =
+  | {
+      readonly ok: true;
+      readonly recoveryKey: string;
+      readonly qrUri: string;
+      readonly createdAt: number;
+      readonly status: VaultStatusSnapshot;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly locked?: boolean;
+      readonly status?: VaultStatusSnapshot;
+    };
+
+export type VaultBeginRecoveryTotpResult =
+  | {
+      readonly ok: true;
+      readonly secret: string;
+      readonly otpauthUri: string;
+      readonly status: VaultStatusSnapshot;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly locked?: boolean;
+      readonly status?: VaultStatusSnapshot;
+    };
+
+export type VaultResetWithTouchIdResult =
+  | {
+      readonly ok: true;
+      readonly status: VaultStatusSnapshot;
+      readonly recoveryKey?: string;
+      readonly qrUri?: string;
     }
   | {
       readonly ok: false;
@@ -794,7 +1015,24 @@ export interface SpacefoldDeskVaultApi {
   listEntries: () => Promise<VaultEntriesResult>;
   upsertEntry: (input: VaultUpsertEntryInput) => Promise<VaultEntryResult>;
   deleteEntry: (entryId: string) => Promise<VaultDeleteEntryResult>;
-  changeMasterPassword: (input: VaultChangeMasterPasswordInput) => Promise<VaultStatusResult>;
+  changeMasterPassword: (
+    input: VaultChangeMasterPasswordInput,
+  ) => Promise<VaultChangeMasterPasswordResult>;
+  generateRecoveryKey: () => Promise<VaultGenerateRecoveryKeyResult>;
+  revokeRecoveryKey: () => Promise<VaultStatusResult>;
+  resetMasterPasswordWithRecoveryKey: (
+    input: VaultResetWithRecoveryKeyInput,
+  ) => Promise<VaultStatusResult>;
+  beginRecoveryTotpSetup: () => Promise<VaultBeginRecoveryTotpResult>;
+  confirmRecoveryTotpSetup: (
+    input: VaultConfirmRecoveryTotpInput,
+  ) => Promise<VaultStatusResult>;
+  disableRecoveryTotp: (
+    input?: VaultDisableRecoveryTotpInput,
+  ) => Promise<VaultStatusResult>;
+  resetMasterPasswordWithTouchId: (
+    input: VaultResetWithTouchIdInput,
+  ) => Promise<VaultResetWithTouchIdResult>;
   copySecret: (input: VaultCopySecretInput) => Promise<VaultCopySecretResult>;
   exportEncryptedFile: () => Promise<VaultExportFileResult>;
   importEncryptedFile: (input?: VaultImportFileInput) => Promise<VaultImportFileResult>;

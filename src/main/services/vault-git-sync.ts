@@ -21,6 +21,7 @@ import {
   VaultGitSyncModeSchema,
   VaultTestGitRemoteInputSchema,
   VaultUpdateGitSyncConfigInputSchema,
+  areRecoverySlotsEqual,
   createDefaultVaultGitSyncConfig,
   validateVaultGitBranch,
   validateVaultGitFileName,
@@ -290,6 +291,7 @@ function envelopesHaveSameContent(a: VaultEnvelope, b: VaultEnvelope): boolean {
     a.kdf.salt !== b.kdf.salt ||
     a.keyCheck.iv !== b.keyCheck.iv ||
     a.keyCheck.ciphertext !== b.keyCheck.ciphertext ||
+    !areRecoverySlotsEqual(a.recoverySlot, b.recoverySlot) ||
     a.entries.length !== b.entries.length
   ) {
     return false;
