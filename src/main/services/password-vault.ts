@@ -1,30 +1,14 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  pbkdf2,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { z } from 'zod';
-import {
-  areEncryptedEntriesEqual,
-  isNodeErrno,
-  sha256Digest,
-  writeFileAtomic0600,
-} from './service-utils';
+import { readFile, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   VAULT_DEFAULT_AUTO_LOCK_SECONDS,
   VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
   VAULT_DEFAULT_KDF_ITERATIONS,
-  VAULT_GCM_TAG_BYTES,
   VAULT_HANDOFF_DEFAULT_TTL_MS,
   VAULT_HANDOFF_MAX_TTL_MS,
   VAULT_HANDOFF_MIN_TTL_MS,
-  VAULT_IV_BYTES,
   VAULT_KEY_BYTES,
   VAULT_KEY_CHECK_PLAINTEXT,
   VAULT_KDF_ALG,
@@ -32,13 +16,11 @@ import {
   VAULT_MAX_ENTRIES,
   VAULT_MAX_KDF_ITERATIONS,
   VAULT_MIN_KDF_ITERATIONS,
-  VAULT_RECOVERY_KEY_BYTES,
   VAULT_SALT_BYTES,
   VAULT_SCHEMA_VERSION,
   VaultAutoBackupConfigSchema,
   VaultChangeMasterPasswordInputSchema,
   VaultCreateInputSchema,
-  VaultEncryptedEntrySchema,
   VaultEntryPayloadSchema,
   VaultEnvelopeSchema,
   VaultIdSchema,
@@ -47,11 +29,7 @@ import {
   VaultUnlockPasswordSchema,
   VaultUpdateBackupConfigInputSchema,
   VaultUpsertEntryInputSchema,
-  areRecoverySlotsEqual,
-  buildVaultRecoveryAad,
-  buildVaultRecoveryQrUri,
   createDefaultVaultAutoBackupConfig,
-  formatVaultRecoveryKey,
   normalizeVaultRecoveryKey,
   type VaultAutoBackupConfig,
   type VaultClaimUnlockHandoffResult,
@@ -68,64 +46,66 @@ import {
   type VaultUpdatedMeta,
   type VaultUpsertEntryInput,
 } from '../../shared/vault-types';
-import {
-  encodeBase32Bytes,
-  generateTotpCode,
-  isValidBase32Secret,
-} from '../../shared/vault-totp';
 import type { SafeStorageLike } from './preferences';
+import { isEnoent, sha256Digest, writeFileAtomic0600 } from './service-utils';
+import {
+  RECOVERY_TOTP_LOCKOUT_MS,
+  RECOVERY_TOTP_MAX_FAILURES,
+  SealedMasterKeyFileSchema,
+  SealedMasterKeyInnerSchema,
+  SealedRecoveryTotpFileSchema,
+  buildVaultEntryAad,
+  buildVaultHandoffAad,
+  buildVaultKeyCheckAad,
+  buildVaultRecoveryAad,
+  decodeStrictBase64,
+  decryptVaultBytes,
+  decryptVaultEntryPayload,
+  deriveVaultMasterKey,
+  encryptVaultBytes,
+  encryptVaultEntryPayload,
+  generateEmergencyRecoveryKeyMaterial,
+  generateRecoveryTotpSetupMaterial,
+  serializeSealedMasterKeyRecord,
+  serializeSealedRecoveryTotpRecord,
+  unsealRecoveryTotpSecretFromRaw,
+  unwrapMasterKeyFromRecoverySlot,
+  verifyKeyCheckWithMasterKey,
+  verifyTotpCodeConstantTime,
+  wrapMasterKeyIntoRecoverySlot,
+} from './vault/vault-crypto';
+import {
+  PASSWORD_VAULT_BACKUP_LATEST_FILENAME,
+  cloneEncryptedEntry,
+  cloneEnvelope,
+  dedupeTrimmedStrings,
+  formatBackupError,
+  mergeVaultEnvelopes,
+  performEncryptedBackupOnDisk,
+  validateEnvelopeCryptoParams,
+  type MergeVaultEnvelopesResult,
+} from './vault/vault-merge';
 
-export { buildVaultRecoveryAad };
+export {
+  PASSWORD_VAULT_BACKUP_LATEST_FILENAME,
+  buildVaultEntryAad,
+  buildVaultHandoffAad,
+  buildVaultKeyCheckAad,
+  buildVaultRecoveryAad,
+  decryptVaultBytes,
+  deriveVaultMasterKey,
+  encryptVaultBytes,
+  mergeVaultEnvelopes,
+  type MergeVaultEnvelopesResult,
+};
 
 export const PASSWORD_VAULT_FILENAME = 'password-vault.enc.json';
 export const PASSWORD_VAULT_SEALED_MK_FILENAME = 'password-vault-mk.enc';
 export const PASSWORD_VAULT_RECOVERY_TOTP_FILENAME = 'password-vault-recovery-totp.enc';
 export const PASSWORD_VAULT_BACKUP_CONFIG_FILENAME = 'password-vault-backup-config.json';
-export const PASSWORD_VAULT_BACKUP_LATEST_FILENAME = 'spacefold-vault-latest.sfvault';
 export const DEFAULT_TOUCH_ID_PROMPT_REASON = '解锁 Spacefold 密码库';
 export const DEFAULT_TOUCH_ID_RESET_PROMPT_REASON = '验证身份以重设 Spacefold 密码库主密码';
 export const DEFAULT_TOUCH_ID_DISABLE_TOTP_PROMPT_REASON = '验证身份以解绑 Spacefold 密码库恢复动态码';
-
-const RECOVERY_TOTP_SECRET_BYTES = 20;
-const RECOVERY_TOTP_MAX_FAILURES = 5;
-const RECOVERY_TOTP_LOCKOUT_MS = 5 * 60 * 1000;
-const RECOVERY_TOTP_PERIOD_SECONDS = 30;
-const RECOVERY_TOTP_DIGITS = 6 as const;
-const RECOVERY_TOTP_ALGORITHM = 'SHA1' as const;
-
-const BASE64_STANDARD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const VAULT_BACKUP_SNAPSHOT_RE = /^spacefold-vault-(\d{8})-(\d{6})-r(\d+)(?:-(\d+))?\.sfvault$/;
-
-const SealedMasterKeyFileSchema = z.object({
-  version: z.literal(1),
-  mode: z.literal('safeStorage'),
-  vaultId: VaultIdSchema,
-  keyEpoch: z.number().int().min(1),
-  data: z.string().min(1),
-});
-
-const SealedMasterKeyInnerSchema = z.object({
-  version: z.literal(1),
-  vaultId: VaultIdSchema,
-  keyEpoch: z.number().int().min(1),
-  masterKeyB64: z.string().min(1),
-});
-
-const SealedRecoveryTotpFileSchema = z.object({
-  version: z.literal(1),
-  mode: z.literal('safeStorage'),
-  vaultId: VaultIdSchema,
-  createdAt: z.number().int().nonnegative(),
-  data: z.string().min(1),
-});
-
-const SealedRecoveryTotpInnerSchema = z.object({
-  version: z.literal(1),
-  mode: z.literal('safeStorage'),
-  vaultId: VaultIdSchema,
-  secret: z.string().min(16).max(256),
-  createdAt: z.number().int().nonnegative(),
-});
 
 export class VaultLockedError extends Error {
   constructor(message = '密码库已锁定，请先解锁') {
@@ -152,432 +132,6 @@ export interface PasswordVaultServiceOptions {
   readonly now?: () => number;
   readonly onEvent?: (event: VaultPushEvent) => void;
   readonly onVaultUpdated?: (meta: VaultUpdatedMeta) => void;
-}
-
-function decodeStrictBase64(value: string): Buffer | null {
-  if (value.length === 0 || value.length % 4 !== 0 || !BASE64_STANDARD_RE.test(value)) {
-    return null;
-  }
-  const decoded = Buffer.from(value, 'base64');
-  // Re-encode check guarantees canonical base64 without ignored trailing bits or whitespace
-  if (decoded.toString('base64') !== value) {
-    return null;
-  }
-  return decoded;
-}
-
-export function buildVaultKeyCheckAad(vaultId: string, keyEpoch: number): string {
-  return `spacefold-vault-check:v1:${vaultId}:${keyEpoch}`;
-}
-
-export function buildVaultEntryAad(vaultId: string, keyEpoch: number, entryId: string): string {
-  return `spacefold-vault-entry:v1:${vaultId}:${keyEpoch}:${entryId}`;
-}
-
-/**
- * Derives a 32-byte AES-256 master key using PBKDF2-HMAC-SHA256.
- * Runs asynchronously on Node's libuv threadpool so 600,000 iterations never stall the main loop.
- */
-export async function deriveVaultMasterKey(
-  masterPassword: string,
-  saltBase64: string,
-  iterations: number,
-): Promise<Buffer> {
-  if (!Number.isInteger(iterations) || iterations < 1 || iterations > VAULT_MAX_KDF_ITERATIONS) {
-    throw new Error(`PBKDF2 迭代次数无效: ${iterations}`);
-  }
-  const salt = decodeStrictBase64(saltBase64);
-  if (!salt || salt.length !== VAULT_SALT_BYTES) {
-    throw new Error('KDF 盐值格式无效（必须为 32 字节标准 Base64）');
-  }
-  const passwordBuf = Buffer.from(masterPassword, 'utf8');
-  try {
-    return await new Promise<Buffer>((resolve, reject) => {
-      pbkdf2(passwordBuf, salt, iterations, VAULT_KEY_BYTES, 'sha256', (err, derivedKey) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        resolve(derivedKey);
-      });
-    });
-  } finally {
-    passwordBuf.fill(0);
-  }
-}
-
-export function buildVaultHandoffAad(
-  vaultId: string,
-  keyEpoch: number,
-  sessionId: string,
-): string {
-  return `spacefold-vault-handoff:v1:${vaultId}:${keyEpoch}:${sessionId}`;
-}
-
-/**
- * Encrypts raw bytes with AES-256-GCM and appends the 16-byte authentication tag to the end of
- * the ciphertext (byte-for-byte compatible with Java/Android `AES/GCM/NoPadding`).
- */
-export function encryptVaultBytes(
-  masterKey: Buffer,
-  plaintext: Buffer,
-  aadUtf8: string,
-  ivOverride?: Buffer,
-): { readonly iv: string; readonly ciphertext: string } {
-  if (masterKey.length !== VAULT_KEY_BYTES) {
-    throw new Error('主密钥长度无效（必须为 32 字节）');
-  }
-  const iv = ivOverride ?? randomBytes(VAULT_IV_BYTES);
-  if (iv.length !== VAULT_IV_BYTES) {
-    throw new Error('AES-GCM IV 长度无效（必须为 12 字节）');
-  }
-  const cipher = createCipheriv('aes-256-gcm', masterKey, iv, {
-    authTagLength: VAULT_GCM_TAG_BYTES,
-  });
-  cipher.setAAD(Buffer.from(aadUtf8, 'utf8'));
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  const combined = Buffer.concat([encrypted, authTag]);
-  return {
-    iv: iv.toString('base64'),
-    ciphertext: combined.toString('base64'),
-  };
-}
-
-/**
- * Decrypts AES-256-GCM ciphertext whose trailing 16 bytes carry the GCM authentication tag.
- * Fails closed on wrong key, modified ciphertext, wrong IV, or AAD mismatch.
- */
-export function decryptVaultBytes(
-  masterKey: Buffer,
-  ivBase64: string,
-  ciphertextBase64: string,
-  aadUtf8: string,
-): Buffer {
-  if (masterKey.length !== VAULT_KEY_BYTES) {
-    throw new Error('主密钥长度无效（必须为 32 字节）');
-  }
-  const iv = decodeStrictBase64(ivBase64);
-  if (!iv || iv.length !== VAULT_IV_BYTES) {
-    throw new Error('AES-GCM IV 格式或长度无效');
-  }
-  const combined = decodeStrictBase64(ciphertextBase64);
-  if (!combined || combined.length < VAULT_GCM_TAG_BYTES) {
-    throw new Error('AES-GCM 密文格式或长度无效');
-  }
-  const encrypted = combined.subarray(0, combined.length - VAULT_GCM_TAG_BYTES);
-  const authTag = combined.subarray(combined.length - VAULT_GCM_TAG_BYTES);
-  const decipher = createDecipheriv('aes-256-gcm', masterKey, iv, {
-    authTagLength: VAULT_GCM_TAG_BYTES,
-  });
-  decipher.setAAD(Buffer.from(aadUtf8, 'utf8'));
-  decipher.setAuthTag(authTag);
-  return Buffer.concat([decipher.update(encrypted), decipher.final()]);
-}
-
-function verifyKeyCheckWithMasterKey(masterKey: Buffer, envelope: VaultEnvelope): boolean {
-  let plainBuf: Buffer | null = null;
-  try {
-    plainBuf = decryptVaultBytes(
-      masterKey,
-      envelope.keyCheck.iv,
-      envelope.keyCheck.ciphertext,
-      buildVaultKeyCheckAad(envelope.vaultId, envelope.keyEpoch),
-    );
-    const expected = Buffer.from(VAULT_KEY_CHECK_PLAINTEXT, 'utf8');
-    return plainBuf.length === expected.length && timingSafeEqual(plainBuf, expected);
-  } catch {
-    return false;
-  } finally {
-    plainBuf?.fill(0);
-  }
-}
-
-function cloneEncryptedEntry(entry: VaultEncryptedEntry): VaultEncryptedEntry {
-  return {
-    id: entry.id,
-    updatedAt: entry.updatedAt,
-    deletedAt: entry.deletedAt,
-    iv: entry.iv,
-    ciphertext: entry.ciphertext,
-  };
-}
-
-function cloneRecoverySlot(
-  slot: VaultRecoverySlot | null | undefined,
-): VaultRecoverySlot | null {
-  if (!slot) {
-    return null;
-  }
-  return {
-    version: slot.version,
-    createdAt: slot.createdAt,
-    kdf: {
-      alg: slot.kdf.alg,
-      iterations: slot.kdf.iterations,
-      salt: slot.kdf.salt,
-    },
-    wrappedMasterKey: {
-      iv: slot.wrappedMasterKey.iv,
-      ciphertext: slot.wrappedMasterKey.ciphertext,
-    },
-  };
-}
-
-function cloneEnvelope(envelope: VaultEnvelope): VaultEnvelope {
-  return {
-    schemaVersion: envelope.schemaVersion,
-    vaultId: envelope.vaultId,
-    keyEpoch: envelope.keyEpoch,
-    revision: envelope.revision,
-    updatedAt: envelope.updatedAt,
-    kdf: {
-      alg: envelope.kdf.alg,
-      iterations: envelope.kdf.iterations,
-      salt: envelope.kdf.salt,
-    },
-    keyCheck: {
-      iv: envelope.keyCheck.iv,
-      ciphertext: envelope.keyCheck.ciphertext,
-    },
-    recoverySlot: cloneRecoverySlot(envelope.recoverySlot),
-    entries: envelope.entries.map(cloneEncryptedEntry),
-  };
-}
-
-function pickWinningRecoverySlot(
-  local: VaultEnvelope,
-  incoming: VaultEnvelope,
-): VaultRecoverySlot | null {
-  const localSlot = local.recoverySlot ?? null;
-  const incomingSlot = incoming.recoverySlot ?? null;
-  if (areRecoverySlotsEqual(localSlot, incomingSlot)) {
-    return cloneRecoverySlot(localSlot);
-  }
-  if (localSlot !== null && incomingSlot !== null) {
-    if (incomingSlot.createdAt !== localSlot.createdAt) {
-      return cloneRecoverySlot(
-        incomingSlot.createdAt > localSlot.createdAt ? incomingSlot : localSlot,
-      );
-    }
-    if (incomingSlot.wrappedMasterKey.iv !== localSlot.wrappedMasterKey.iv) {
-      return cloneRecoverySlot(
-        incomingSlot.wrappedMasterKey.iv > localSlot.wrappedMasterKey.iv
-          ? incomingSlot
-          : localSlot,
-      );
-    }
-    return cloneRecoverySlot(
-      incomingSlot.wrappedMasterKey.ciphertext > localSlot.wrappedMasterKey.ciphertext
-        ? incomingSlot
-        : localSlot,
-    );
-  }
-  if (incoming.updatedAt !== local.updatedAt) {
-    return cloneRecoverySlot(incoming.updatedAt > local.updatedAt ? incomingSlot : localSlot);
-  }
-  if (incoming.revision !== local.revision) {
-    return cloneRecoverySlot(incoming.revision > local.revision ? incomingSlot : localSlot);
-  }
-  return cloneRecoverySlot(localSlot ?? incomingSlot);
-}
-
-export type MergeVaultEnvelopesResult =
-  | {
-      readonly ok: true;
-      readonly envelope: VaultEnvelope;
-      readonly changed: boolean;
-      readonly epochUpgraded: boolean;
-    }
-  | {
-      readonly ok: false;
-      readonly message: string;
-    };
-
-/**
- * Deterministic pure-ciphertext LWW merge for two validated envelopes sharing the same `vaultId`
- * with `incoming.keyEpoch >= local.keyEpoch`.
- */
-export function mergeVaultEnvelopes(
-  local: VaultEnvelope,
-  incoming: VaultEnvelope,
-  nowMs: number,
-): MergeVaultEnvelopesResult {
-  if (incoming.keyEpoch > local.keyEpoch) {
-    return {
-      ok: true,
-      envelope: {
-        ...cloneEnvelope(incoming),
-        recoverySlot: cloneRecoverySlot(incoming.recoverySlot ?? null),
-      },
-      changed: true,
-      epochUpgraded: true,
-    };
-  }
-
-  if (
-    incoming.kdf.salt !== local.kdf.salt ||
-    incoming.kdf.iterations !== local.kdf.iterations
-  ) {
-    return {
-      ok: false,
-      message: '相同密钥纪元下的 KDF 参数不一致，已拒绝合并',
-    };
-  }
-
-  const localMap = new Map<string, VaultEncryptedEntry>();
-  for (const entry of local.entries) {
-    localMap.set(entry.id, entry);
-  }
-  const incomingMap = new Map<string, VaultEncryptedEntry>();
-  for (const entry of incoming.entries) {
-    incomingMap.set(entry.id, entry);
-  }
-
-  const allIds = Array.from(new Set([...localMap.keys(), ...incomingMap.keys()])).sort();
-  if (allIds.length > VAULT_MAX_ENTRIES) {
-    return {
-      ok: false,
-      message: `合并后条目数超过上限（${VAULT_MAX_ENTRIES} 条）`,
-    };
-  }
-
-  const mergedEntries: VaultEncryptedEntry[] = [];
-  let changed = false;
-
-  for (const id of allIds) {
-    const localEntry = localMap.get(id);
-    const incomingEntry = incomingMap.get(id);
-    if (localEntry && !incomingEntry) {
-      mergedEntries.push(cloneEncryptedEntry(localEntry));
-    } else if (!localEntry && incomingEntry) {
-      mergedEntries.push(cloneEncryptedEntry(incomingEntry));
-      changed = true;
-    } else if (localEntry && incomingEntry) {
-      const winner = pickWinningEncryptedEntry(localEntry, incomingEntry);
-      mergedEntries.push(cloneEncryptedEntry(winner));
-      if (!areEncryptedEntriesEqual(winner, localEntry)) {
-        changed = true;
-      }
-    }
-  }
-
-  const mergedRecoverySlot = pickWinningRecoverySlot(local, incoming);
-  if (!areRecoverySlotsEqual(mergedRecoverySlot, local.recoverySlot)) {
-    changed = true;
-  }
-
-  if (!changed) {
-    return {
-      ok: true,
-      envelope: cloneEnvelope(local),
-      changed: false,
-      epochUpgraded: false,
-    };
-  }
-
-  return {
-    ok: true,
-    envelope: {
-      schemaVersion: VAULT_SCHEMA_VERSION,
-      vaultId: local.vaultId,
-      keyEpoch: local.keyEpoch,
-      revision: Math.max(local.revision, incoming.revision) + 1,
-      updatedAt: Math.max(local.updatedAt, incoming.updatedAt, nowMs),
-      kdf: {
-        alg: local.kdf.alg,
-        iterations: local.kdf.iterations,
-        salt: local.kdf.salt,
-      },
-      keyCheck: {
-        iv: local.keyCheck.iv,
-        ciphertext: local.keyCheck.ciphertext,
-      },
-      recoverySlot: mergedRecoverySlot,
-      entries: mergedEntries,
-    },
-    changed: true,
-    epochUpgraded: false,
-  };
-}
-
-/**
- * Deterministic LWW conflict resolution for two encrypted entries sharing the same ID:
- * 1. Higher `updatedAt` wins.
- * 2. Tie on `updatedAt`: tombstones (`deletedAt !== null`) win over live entries; if both are
- *    tombstones, higher `deletedAt` wins.
- * 3. Tie on both active entries: lexicographically larger `ciphertext` (then `iv`) wins.
- */
-function pickWinningEncryptedEntry(
-  localEntry: VaultEncryptedEntry,
-  incomingEntry: VaultEncryptedEntry,
-): VaultEncryptedEntry {
-  if (incomingEntry.updatedAt !== localEntry.updatedAt) {
-    return incomingEntry.updatedAt > localEntry.updatedAt ? incomingEntry : localEntry;
-  }
-  const localDeleted = localEntry.deletedAt !== null;
-  const incomingDeleted = incomingEntry.deletedAt !== null;
-  if (localDeleted !== incomingDeleted) {
-    return incomingDeleted ? incomingEntry : localEntry;
-  }
-  if (localDeleted && incomingDeleted) {
-    return (incomingEntry.deletedAt ?? 0) > (localEntry.deletedAt ?? 0)
-      ? incomingEntry
-      : localEntry;
-  }
-  if (incomingEntry.ciphertext !== localEntry.ciphertext) {
-    return incomingEntry.ciphertext > localEntry.ciphertext ? incomingEntry : localEntry;
-  }
-  if (incomingEntry.iv !== localEntry.iv) {
-    return incomingEntry.iv > localEntry.iv ? incomingEntry : localEntry;
-  }
-  return localEntry;
-}
-
-function dedupeTrimmedStrings(values: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of values) {
-    const trimmed = raw.trim();
-    if (trimmed.length > 0 && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
-function formatBackupTimestamp(nowMs: number): string {
-  const d = new Date(nowMs);
-  const pad = (n: number): string => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-}
-
-interface ParsedSnapshotName {
-  readonly fileName: string;
-  readonly stamp: string;
-  readonly revision: number;
-  readonly sequence: number;
-}
-
-function parseSnapshotFileName(fileName: string): ParsedSnapshotName | null {
-  const match = VAULT_BACKUP_SNAPSHOT_RE.exec(fileName);
-  if (!match) {
-    return null;
-  }
-  return {
-    fileName,
-    stamp: `${match[1] ?? ''}-${match[2] ?? ''}`,
-    revision: Number(match[3] ?? 0),
-    sequence: Number(match[4] ?? 1),
-  };
-}
-
-function formatBackupError(err: unknown): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message.trim().slice(0, 500);
-  }
-  return '写入自动加密备份失败';
 }
 
 function createNoopClipboard(): VaultClipboardLike {
@@ -857,7 +411,7 @@ export class PasswordVaultService {
     if (!snapshot) {
       throw new Error('密码库尚未初始化');
     }
-    const validationErr = this.validateEnvelopeCryptoParams(snapshot);
+    const validationErr = validateEnvelopeCryptoParams(snapshot, this.minIterations);
     if (validationErr) {
       throw new Error(validationErr);
     }
@@ -909,7 +463,7 @@ export class PasswordVaultService {
       await this.clearSealedMasterKeyFile();
       throw new Error('未启用 Touch ID 快捷解锁或密钥纪元已变更，请使用主密码解锁');
     }
-    const validationErr = this.validateEnvelopeCryptoParams(snapshot);
+    const validationErr = validateEnvelopeCryptoParams(snapshot, this.minIterations);
     if (validationErr) {
       throw new Error(validationErr);
     }
@@ -980,8 +534,7 @@ export class PasswordVaultService {
       if (encryptedEntry.deletedAt !== null) {
         continue;
       }
-      const decoded = this.decryptEntryPayload(masterKey, envelope, encryptedEntry);
-      entries.push(decoded);
+      entries.push(decryptVaultEntryPayload(masterKey, envelope, encryptedEntry));
     }
     entries.sort((a, b) => {
       if (a.favorite !== b.favorite) {
@@ -1016,7 +569,7 @@ export class PasswordVaultService {
       if (existingEncrypted) {
         updatedAt = Math.max(nowMs, existingEncrypted.updatedAt + 1);
         if (existingEncrypted.deletedAt === null) {
-          const existingPayload = this.decryptEntryPayload(masterKey, envelope, existingEncrypted);
+          const existingPayload = decryptVaultEntryPayload(masterKey, envelope, existingEncrypted);
           createdAt = existingPayload.createdAt;
         }
       }
@@ -1045,17 +598,12 @@ export class PasswordVaultService {
         updatedAt,
       });
 
-      const plaintextBuf = Buffer.from(JSON.stringify(payload), 'utf8');
-      let encrypted: { readonly iv: string; readonly ciphertext: string };
-      try {
-        encrypted = encryptVaultBytes(
-          masterKey,
-          plaintextBuf,
-          buildVaultEntryAad(envelope.vaultId, envelope.keyEpoch, entryId),
-        );
-      } finally {
-        plaintextBuf.fill(0);
-      }
+      const encrypted = encryptVaultEntryPayload(
+        masterKey,
+        envelope.vaultId,
+        envelope.keyEpoch,
+        payload,
+      );
 
       const encryptedEntry: VaultEncryptedEntry = {
         id: entryId,
@@ -1168,7 +716,7 @@ export class PasswordVaultService {
       if (!envelope) {
         throw new Error('密码库尚未初始化');
       }
-      const validationErr = this.validateEnvelopeCryptoParams(envelope);
+      const validationErr = validateEnvelopeCryptoParams(envelope, this.minIterations);
       if (validationErr) {
         throw new Error(validationErr);
       }
@@ -1227,70 +775,50 @@ export class PasswordVaultService {
         throw new Error('密码库服务已关闭');
       }
       const { envelope } = this.requireUnlocked();
-      const rawKeyBytes = randomBytes(VAULT_RECOVERY_KEY_BYTES);
-      let recoveryKey: string;
-      let qrUri: string;
-      try {
-        recoveryKey = formatVaultRecoveryKey(rawKeyBytes);
-        qrUri = buildVaultRecoveryQrUri(recoveryKey);
-      } finally {
-        rawKeyBytes.fill(0);
-      }
+      const { recoveryKey, qrUri } = generateEmergencyRecoveryKeyMaterial();
 
-      const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
-      const recoveryWrappingKey = await deriveVaultMasterKey(
+      const nowMs = this.now();
+      const createdAt = Math.max(nowMs, (envelope.recoverySlot?.createdAt ?? 0) + 1);
+      const recoverySlot = await wrapMasterKeyIntoRecoverySlot({
+        getMasterKey: () => {
+          if (!this.masterKey) {
+            throw new VaultLockedError('密码库已锁定或状态已变更，请重新解锁后生成恢复码');
+          }
+          return this.masterKey;
+        },
+        vaultId: envelope.vaultId,
+        keyEpoch: envelope.keyEpoch,
         recoveryKey,
-        recoverySalt,
-        this.defaultIterations,
-      );
+        iterations: this.defaultIterations,
+        createdAt,
+        assertValidAfterKdf: () => {
+          if (this.disposed) {
+            throw new Error('密码库服务已关闭');
+          }
+          if (!this.masterKey || this.envelope !== envelope) {
+            throw new VaultLockedError('密码库已锁定或状态已变更，请重新解锁后生成恢复码');
+          }
+        },
+      });
 
-      try {
-        if (this.disposed) {
-          throw new Error('密码库服务已关闭');
-        }
-        if (!this.masterKey || this.envelope !== envelope) {
-          throw new VaultLockedError('密码库已锁定或状态已变更，请重新解锁后生成恢复码');
-        }
+      const nextEnvelope: VaultEnvelope = {
+        ...cloneEnvelope(envelope),
+        revision: envelope.revision + 1,
+        updatedAt: Math.max(envelope.updatedAt + 1, nowMs),
+        recoverySlot,
+      };
 
-        const wrappedMasterKey = encryptVaultBytes(
-          recoveryWrappingKey,
-          this.masterKey,
-          buildVaultRecoveryAad(envelope.vaultId, envelope.keyEpoch),
-        );
-        const nowMs = this.now();
-        const createdAt = Math.max(nowMs, (envelope.recoverySlot?.createdAt ?? 0) + 1);
-        const recoverySlot: VaultRecoverySlot = {
-          version: 1,
-          createdAt,
-          kdf: {
-            alg: VAULT_KDF_ALG,
-            iterations: this.defaultIterations,
-            salt: recoverySalt,
-          },
-          wrappedMasterKey,
-        };
-
-        const nextEnvelope: VaultEnvelope = {
-          ...cloneEnvelope(envelope),
-          revision: envelope.revision + 1,
-          updatedAt: Math.max(envelope.updatedAt + 1, nowMs),
-          recoverySlot,
-        };
-
-        await this.persistEnvelopeAtomic(nextEnvelope);
-        this.envelope = nextEnvelope;
-        this.armAutoLockTimer();
-        this.emitVaultUpdated(nextEnvelope);
-        this.scheduleAutoBackupIfEnabled(nextEnvelope);
-        return {
-          recoveryKey,
-          qrUri,
-          createdAt,
-          status: this.getStatus(),
-        };
-      } finally {
-        recoveryWrappingKey.fill(0);
-      }
+      await this.persistEnvelopeAtomic(nextEnvelope);
+      this.envelope = nextEnvelope;
+      this.armAutoLockTimer();
+      this.emitVaultUpdated(nextEnvelope);
+      this.scheduleAutoBackupIfEnabled(nextEnvelope);
+      return {
+        recoveryKey,
+        qrUri,
+        createdAt,
+        status: this.getStatus(),
+      };
     });
   }
 
@@ -1350,38 +878,22 @@ export class PasswordVaultService {
       if (!recoverySlot) {
         throw new Error('当前密码库未配置应急恢复码，无法通过恢复码重设主密码');
       }
-      const validationErr = this.validateEnvelopeCryptoParams(envelope);
+      const validationErr = validateEnvelopeCryptoParams(envelope, this.minIterations);
       if (validationErr) {
         throw new Error(validationErr);
       }
 
-      const recoveryWrappingKey = await deriveVaultMasterKey(
+      const recoveredMasterKey = await unwrapMasterKeyFromRecoverySlot({
+        envelope,
+        recoverySlot,
         canonicalRecoveryKey,
-        recoverySlot.kdf.salt,
-        recoverySlot.kdf.iterations,
-      );
-      let recoveredMasterKey: Buffer | null = null;
+        assertValidAfterKdf: () => {
+          if (this.disposed || this.envelope !== envelope) {
+            throw new Error('密码库状态已变更，请重试');
+          }
+        },
+      });
       try {
-        if (this.disposed || this.envelope !== envelope) {
-          throw new Error('密码库状态已变更，请重试');
-        }
-        try {
-          recoveredMasterKey = decryptVaultBytes(
-            recoveryWrappingKey,
-            recoverySlot.wrappedMasterKey.iv,
-            recoverySlot.wrappedMasterKey.ciphertext,
-            buildVaultRecoveryAad(envelope.vaultId, envelope.keyEpoch),
-          );
-        } catch {
-          throw new Error('应急恢复码错误或完整性校验失败');
-        }
-        if (recoveredMasterKey.length !== VAULT_KEY_BYTES) {
-          throw new Error('应急恢复槽解密出的主密钥长度异常');
-        }
-        if (!verifyKeyCheckWithMasterKey(recoveredMasterKey, envelope)) {
-          throw new Error('应急恢复码主密钥校验失败，已拒绝重设');
-        }
-
         const rotated = await this.rotateEnvelopeMasterKey({
           envelope,
           currentKey: recoveredMasterKey,
@@ -1395,8 +907,7 @@ export class PasswordVaultService {
         });
         return rotated.status;
       } finally {
-        recoveryWrappingKey.fill(0);
-        recoveredMasterKey?.fill(0);
+        recoveredMasterKey.fill(0);
       }
     });
   }
@@ -1413,15 +924,7 @@ export class PasswordVaultService {
       throw new Error('系统安全钥匙串（safeStorage）当前不可用，无法绑定本机恢复动态码');
     }
 
-    const rawSecret = randomBytes(RECOVERY_TOTP_SECRET_BYTES);
-    let secret: string;
-    try {
-      secret = encodeBase32Bytes(rawSecret);
-    } finally {
-      rawSecret.fill(0);
-    }
-
-    const otpauthUri = `otpauth://totp/Spacefold%20Vault:Master%20Recovery?secret=${secret}&issuer=Spacefold%20Vault&algorithm=${RECOVERY_TOTP_ALGORITHM}&digits=${RECOVERY_TOTP_DIGITS}&period=${RECOVERY_TOTP_PERIOD_SECONDS}`;
+    const { secret, otpauthUri } = generateRecoveryTotpSetupMaterial();
     this.pendingRecoveryTotp = {
       vaultId: envelope.vaultId,
       secret,
@@ -1448,7 +951,7 @@ export class PasswordVaultService {
       if (!pending || pending.vaultId !== envelope.vaultId) {
         throw new Error('尚未发起动态码绑定或会话已过期，请重新生成二维码');
       }
-      const verified = this.verifyTotpCodeConstantTime(pending.secret, rawCode, this.now());
+      const verified = verifyTotpCodeConstantTime(pending.secret, rawCode, this.now());
       if (!verified.valid) {
         throw new Error('动态码校验失败，请确认验证器时间已同步后重试');
       }
@@ -1541,7 +1044,7 @@ export class PasswordVaultService {
       if (!this.hasValidSealedMkForCurrentEnvelope()) {
         throw new Error('当前密码库未封存有效的 Touch ID 密钥，无法通过 Touch ID 原地重设主密码');
       }
-      const validationErr = this.validateEnvelopeCryptoParams(envelope);
+      const validationErr = validateEnvelopeCryptoParams(envelope, this.minIterations);
       if (validationErr) {
         throw new Error(validationErr);
       }
@@ -1657,7 +1160,7 @@ export class PasswordVaultService {
             message: schemaParsed.error.issues[0]?.message ?? '密码库信封格式无效',
           };
         }
-        const cryptoErr = this.validateEnvelopeCryptoParams(schemaParsed.data);
+        const cryptoErr = validateEnvelopeCryptoParams(schemaParsed.data, this.minIterations);
         if (cryptoErr) {
           return {
             ok: false,
@@ -1857,11 +1360,12 @@ export class PasswordVaultService {
         throw new Error('请先选择自动备份目录');
       }
       try {
-        const result = await this.performEncryptedBackup(
-          cloneEnvelope(currentEnvelope),
+        const result = await performEncryptedBackupOnDisk({
+          envelope: cloneEnvelope(currentEnvelope),
           dirPath,
-          this.backupConfig.maxSnapshots,
-        );
+          maxSnapshots: this.backupConfig.maxSnapshots,
+          nowMs: this.now(),
+        });
         const nextConfig: VaultAutoBackupConfig = {
           ...this.backupConfig,
           lastBackupAt: this.now(),
@@ -1939,10 +1443,7 @@ export class PasswordVaultService {
   /**
    * Creates a short-lived, single-use, in-memory-only QR handoff session that
    * wraps the currently unlocked 32-byte `masterKey` under a fresh ephemeral
-   * 256-bit `wrapKey`. The QR URI carries ONLY `(sessionId, wrapKey, vaultId,
-   * keyEpoch)` — never the master password or master key — and the wrapped
-   * ciphertext is served ONCE over the authenticated paired Companion channel
-   * before immediate destruction.
+   * 256-bit `wrapKey`.
    */
   createUnlockHandoff(ttlMs: number = VAULT_HANDOFF_DEFAULT_TTL_MS): {
     readonly sessionId: string;
@@ -2198,8 +1699,7 @@ export class PasswordVaultService {
       if (entry.deletedAt !== null) {
         continue;
       }
-      const payload = this.decryptEntryPayload(currentKey, envelope, entry);
-      decryptedActives.set(entry.id, payload);
+      decryptedActives.set(entry.id, decryptVaultEntryPayload(currentKey, envelope, entry));
     }
 
     const nextKeyEpoch = envelope.keyEpoch + 1;
@@ -2209,12 +1709,14 @@ export class PasswordVaultService {
       nextSalt,
       this.defaultIterations,
     );
-    let recoveryWrappingKey: Buffer | null = null;
 
     try {
-      if (this.disposed || this.envelope !== envelope) {
-        throw new Error('密码库状态已变更，请重试');
-      }
+      const assertUnchanged = (): void => {
+        if (this.disposed || this.envelope !== envelope) {
+          throw new Error('密码库状态已变更，请重试');
+        }
+      };
+      assertUnchanged();
 
       const nextKeyCheck = encryptVaultBytes(
         newKey,
@@ -2236,23 +1738,14 @@ export class PasswordVaultService {
         if (!payload) {
           throw new Error(`条目 ${entry.id} 重加密缺失`);
         }
-        const plaintextBuf = Buffer.from(JSON.stringify(payload), 'utf8');
-        try {
-          const encrypted = encryptVaultBytes(
-            newKey!,
-            plaintextBuf,
-            buildVaultEntryAad(envelope.vaultId, nextKeyEpoch, entry.id),
-          );
-          return {
-            id: entry.id,
-            updatedAt: entry.updatedAt,
-            deletedAt: null,
-            iv: encrypted.iv,
-            ciphertext: encrypted.ciphertext,
-          };
-        } finally {
-          plaintextBuf.fill(0);
-        }
+        const encrypted = encryptVaultEntryPayload(newKey!, envelope.vaultId, nextKeyEpoch, payload);
+        return {
+          id: entry.id,
+          updatedAt: entry.updatedAt,
+          deletedAt: null,
+          iv: encrypted.iv,
+          ciphertext: encrypted.ciphertext,
+        };
       });
 
       const nowMs = this.now();
@@ -2261,62 +1754,28 @@ export class PasswordVaultService {
       let generatedQrUri: string | undefined;
 
       if (recoveryStrategy.mode === 'generate_new') {
-        const rawKeyBytes = randomBytes(VAULT_RECOVERY_KEY_BYTES);
-        try {
-          generatedRecoveryKey = formatVaultRecoveryKey(rawKeyBytes);
-          generatedQrUri = buildVaultRecoveryQrUri(generatedRecoveryKey);
-        } finally {
-          rawKeyBytes.fill(0);
-        }
-        const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
-        recoveryWrappingKey = await deriveVaultMasterKey(
-          generatedRecoveryKey,
-          recoverySalt,
-          this.defaultIterations,
-        );
-        if (this.disposed || this.envelope !== envelope) {
-          throw new Error('密码库状态已变更，请重试');
-        }
-        const wrappedMasterKey = encryptVaultBytes(
-          recoveryWrappingKey,
-          newKey,
-          buildVaultRecoveryAad(envelope.vaultId, nextKeyEpoch),
-        );
-        nextRecoverySlot = {
-          version: 1,
+        const material = generateEmergencyRecoveryKeyMaterial();
+        generatedRecoveryKey = material.recoveryKey;
+        generatedQrUri = material.qrUri;
+        nextRecoverySlot = await wrapMasterKeyIntoRecoverySlot({
+          getMasterKey: () => newKey!,
+          vaultId: envelope.vaultId,
+          keyEpoch: nextKeyEpoch,
+          recoveryKey: generatedRecoveryKey,
+          iterations: this.defaultIterations,
           createdAt: Math.max(nowMs, (envelope.recoverySlot?.createdAt ?? 0) + 1),
-          kdf: {
-            alg: VAULT_KDF_ALG,
-            iterations: this.defaultIterations,
-            salt: recoverySalt,
-          },
-          wrappedMasterKey,
-        };
+          assertValidAfterKdf: assertUnchanged,
+        });
       } else if (recoveryStrategy.mode === 'rewrap_same_key') {
-        const recoverySalt = randomBytes(VAULT_SALT_BYTES).toString('base64');
-        recoveryWrappingKey = await deriveVaultMasterKey(
-          recoveryStrategy.canonicalRecoveryKey,
-          recoverySalt,
-          this.defaultIterations,
-        );
-        if (this.disposed || this.envelope !== envelope) {
-          throw new Error('密码库状态已变更，请重试');
-        }
-        const wrappedMasterKey = encryptVaultBytes(
-          recoveryWrappingKey,
-          newKey,
-          buildVaultRecoveryAad(envelope.vaultId, nextKeyEpoch),
-        );
-        nextRecoverySlot = {
-          version: 1,
+        nextRecoverySlot = await wrapMasterKeyIntoRecoverySlot({
+          getMasterKey: () => newKey!,
+          vaultId: envelope.vaultId,
+          keyEpoch: nextKeyEpoch,
+          recoveryKey: recoveryStrategy.canonicalRecoveryKey,
+          iterations: this.defaultIterations,
           createdAt: Math.max(nowMs, recoveryStrategy.previousCreatedAt + 1),
-          kdf: {
-            alg: VAULT_KDF_ALG,
-            iterations: this.defaultIterations,
-            salt: recoverySalt,
-          },
-          wrappedMasterKey,
-        };
+          assertValidAfterKdf: assertUnchanged,
+        });
       }
 
       const nextEnvelope: VaultEnvelope = {
@@ -2368,7 +1827,6 @@ export class PasswordVaultService {
           : {}),
       };
     } finally {
-      recoveryWrappingKey?.fill(0);
       newKey?.fill(0);
     }
   }
@@ -2455,43 +1913,6 @@ export class PasswordVaultService {
     return candidateKey;
   }
 
-  private verifyTotpCodeConstantTime(
-    secret: string,
-    rawCode: string,
-    nowMs: number,
-  ): { readonly valid: true; readonly matchedStep: number } | { readonly valid: false } {
-    const normalizedCode = rawCode.replace(/[\s-]+/g, '');
-    if (!/^\d{6}$/.test(normalizedCode)) {
-      return { valid: false };
-    }
-    const inputBuf = Buffer.from(normalizedCode, 'ascii');
-    const periodMs = RECOVERY_TOTP_PERIOD_SECONDS * 1000;
-    let matchedStep: number | null = null;
-    for (const offset of [-1, 0, 1] as const) {
-      const snap = generateTotpCode(
-        {
-          secret,
-          digits: RECOVERY_TOTP_DIGITS,
-          period: RECOVERY_TOTP_PERIOD_SECONDS,
-          algorithm: RECOVERY_TOTP_ALGORITHM,
-        },
-        nowMs + offset * periodMs,
-      );
-      const expectedBuf = Buffer.from(snap.code, 'ascii');
-      if (
-        expectedBuf.length === inputBuf.length &&
-        timingSafeEqual(inputBuf, expectedBuf) &&
-        matchedStep === null
-      ) {
-        matchedStep = snap.counter;
-      }
-    }
-    if (matchedStep !== null) {
-      return { valid: true, matchedStep };
-    }
-    return { valid: false };
-  }
-
   private resetRecoveryTotpVerifyState(): void {
     this.recoveryTotpFailureCount = 0;
     this.recoveryTotpLockedUntilMs = null;
@@ -2513,7 +1934,7 @@ export class PasswordVaultService {
     }
 
     const secret = await this.readAndUnsealRecoveryTotpSecret(expectedVaultId);
-    const result = this.verifyTotpCodeConstantTime(secret, rawCode, nowMs);
+    const result = verifyTotpCodeConstantTime(secret, rawCode, nowMs);
     if (!result.valid) {
       this.recoveryTotpFailureCount += 1;
       if (this.recoveryTotpFailureCount >= RECOVERY_TOTP_MAX_FAILURES) {
@@ -2547,36 +1968,7 @@ export class PasswordVaultService {
     } catch {
       throw new Error('未找到本机封存的恢复动态码配置，已拒绝绕过核验');
     }
-    let outerJson: unknown;
-    try {
-      outerJson = JSON.parse(rawFile);
-    } catch {
-      throw new Error('本机恢复动态码文件损坏，已拒绝绕过核验');
-    }
-    const outerParsed = SealedRecoveryTotpFileSchema.safeParse(outerJson);
-    if (!outerParsed.success || outerParsed.data.vaultId !== expectedVaultId) {
-      throw new Error('本机恢复动态码配置与当前密码库不匹配，已拒绝绕过核验');
-    }
-    const encryptedBuf = decodeStrictBase64(outerParsed.data.data);
-    if (!encryptedBuf || encryptedBuf.length === 0) {
-      throw new Error('本机恢复动态码密文格式无效，已拒绝绕过核验');
-    }
-    let decryptedJson: unknown;
-    try {
-      const decryptedStr = safeStorage.decryptString(encryptedBuf);
-      decryptedJson = JSON.parse(decryptedStr);
-    } catch {
-      throw new Error('系统钥匙串解密本机恢复动态码失败，已拒绝绕过核验');
-    }
-    const innerParsed = SealedRecoveryTotpInnerSchema.safeParse(decryptedJson);
-    if (
-      !innerParsed.success ||
-      innerParsed.data.vaultId !== expectedVaultId ||
-      !isValidBase32Secret(innerParsed.data.secret)
-    ) {
-      throw new Error('本机恢复动态码密钥校验失败，已拒绝绕过核验');
-    }
-    return innerParsed.data.secret;
+    return unsealRecoveryTotpSecretFromRaw(safeStorage, rawFile, expectedVaultId);
   }
 
   private async sealRecoveryTotpAtomic(
@@ -2587,29 +1979,15 @@ export class PasswordVaultService {
     if (!this.safeStorage || !this.safeStorage.isEncryptionAvailable()) {
       throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝明文存储恢复动态码密钥');
     }
-    const innerPayload = JSON.stringify({
-      version: 1 as const,
-      mode: 'safeStorage' as const,
-      vaultId,
-      secret,
-      createdAt,
-    });
-    const encrypted = this.safeStorage.encryptString(innerPayload);
-    const outerRecord = {
-      version: 1 as const,
-      mode: 'safeStorage' as const,
-      vaultId,
-      createdAt,
-      data: encrypted.toString('base64'),
-    };
-    await writeFileAtomic0600(this.recoveryTotpPath, `${JSON.stringify(outerRecord)}\n`);
+    const payload = serializeSealedRecoveryTotpRecord(this.safeStorage, vaultId, secret, createdAt);
+    await writeFileAtomic0600(this.recoveryTotpPath, payload);
     this.recoveryTotpMeta = { vaultId, createdAt };
   }
 
   private async clearRecoveryTotpFile(): Promise<void> {
     this.recoveryTotpMeta = null;
     await unlink(this.recoveryTotpPath).catch((err: unknown) => {
-      if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+      if (!isEnoent(err)) {
         // Ignore best-effort cleanup errors if file already gone
       }
     });
@@ -2637,100 +2015,13 @@ export class PasswordVaultService {
     this.autoLockTimer.unref();
   }
 
-  private decryptEntryPayload(
-    masterKey: Buffer,
-    envelope: VaultEnvelope,
-    encryptedEntry: VaultEncryptedEntry,
-  ): VaultEntryPayload {
-    const plainBuf = decryptVaultBytes(
-      masterKey,
-      encryptedEntry.iv,
-      encryptedEntry.ciphertext,
-      buildVaultEntryAad(envelope.vaultId, envelope.keyEpoch, encryptedEntry.id),
-    );
-    try {
-      const parsedJson: unknown = JSON.parse(plainBuf.toString('utf8'));
-      const validated = VaultEntryPayloadSchema.parse(parsedJson);
-      if (validated.id !== encryptedEntry.id) {
-        throw new Error(`条目 ID 不一致: ${encryptedEntry.id}`);
-      }
-      return validated;
-    } finally {
-      plainBuf.fill(0);
-    }
-  }
-
-  private validateEnvelopeCryptoParams(envelope: VaultEnvelope): string | null {
-    if (envelope.kdf.iterations < this.minIterations) {
-      return `KDF 迭代次数低于安全下限（要求 >= ${this.minIterations}）`;
-    }
-    if (envelope.kdf.iterations > VAULT_MAX_KDF_ITERATIONS) {
-      return `KDF 迭代次数超过安全上限（<= ${VAULT_MAX_KDF_ITERATIONS}）`;
-    }
-    const salt = decodeStrictBase64(envelope.kdf.salt);
-    if (!salt || salt.length !== VAULT_SALT_BYTES) {
-      return 'KDF 盐值格式无效（必须为 32 字节标准 Base64）';
-    }
-    const checkIv = decodeStrictBase64(envelope.keyCheck.iv);
-    if (!checkIv || checkIv.length !== VAULT_IV_BYTES) {
-      return 'keyCheck IV 格式或长度无效';
-    }
-    const checkCipher = decodeStrictBase64(envelope.keyCheck.ciphertext);
-    if (!checkCipher || checkCipher.length < VAULT_GCM_TAG_BYTES) {
-      return 'keyCheck 密文格式或长度无效';
-    }
-    if (envelope.recoverySlot !== null && envelope.recoverySlot !== undefined) {
-      const slot = envelope.recoverySlot;
-      if (slot.kdf.iterations < this.minIterations) {
-        return `应急恢复槽 KDF 迭代次数低于安全下限（要求 >= ${this.minIterations}）`;
-      }
-      if (slot.kdf.iterations > VAULT_MAX_KDF_ITERATIONS) {
-        return `应急恢复槽 KDF 迭代次数超过安全上限（<= ${VAULT_MAX_KDF_ITERATIONS}）`;
-      }
-      const slotSalt = decodeStrictBase64(slot.kdf.salt);
-      if (!slotSalt || slotSalt.length !== VAULT_SALT_BYTES) {
-        return '应急恢复槽 KDF 盐值格式无效（必须为 32 字节标准 Base64）';
-      }
-      const slotIv = decodeStrictBase64(slot.wrappedMasterKey.iv);
-      if (!slotIv || slotIv.length !== VAULT_IV_BYTES) {
-        return '应急恢复槽 IV 格式或长度无效';
-      }
-      const slotCipher = decodeStrictBase64(slot.wrappedMasterKey.ciphertext);
-      if (!slotCipher || slotCipher.length !== VAULT_KEY_BYTES + VAULT_GCM_TAG_BYTES) {
-        return '应急恢复槽密文格式或长度无效（必须为 48 字节 AES-GCM 密文与标签）';
-      }
-    }
-    const seenIds = new Set<string>();
-    for (const entry of envelope.entries) {
-      const entryParsed = VaultEncryptedEntrySchema.safeParse(entry);
-      if (!entryParsed.success) {
-        return entryParsed.error.issues[0]?.message ?? '条目格式无效';
-      }
-      if (seenIds.has(entry.id)) {
-        return `信封存在重复条目 ID: ${entry.id}`;
-      }
-      seenIds.add(entry.id);
-      if (entry.deletedAt === null) {
-        const entryIv = decodeStrictBase64(entry.iv);
-        if (!entryIv || entryIv.length !== VAULT_IV_BYTES) {
-          return `条目 ${entry.id} 的 IV 格式或长度无效`;
-        }
-        const entryCipher = decodeStrictBase64(entry.ciphertext);
-        if (!entryCipher || entryCipher.length < VAULT_GCM_TAG_BYTES) {
-          return `条目 ${entry.id} 的密文格式或长度无效`;
-        }
-      }
-    }
-    return null;
-  }
-
   private loadEnvelopeSync(): void {
     let raw: string;
     try {
       raw = readFileSync(this.vaultFilePath, 'utf8');
     } catch (err: unknown) {
       this.envelope = null;
-      if (isNodeErrno(err) && err.code === 'ENOENT') {
+      if (isEnoent(err)) {
         this.loadCorruptError = null;
       } else {
         this.loadCorruptError = err instanceof Error ? err.message : '无法读取磁盘文件';
@@ -2751,7 +2042,7 @@ export class PasswordVaultService {
       this.loadCorruptError = parsed.error.issues[0]?.message ?? '信封结构校验失败';
       return;
     }
-    const cryptoErr = this.validateEnvelopeCryptoParams(parsed.data);
+    const cryptoErr = validateEnvelopeCryptoParams(parsed.data, this.minIterations);
     if (cryptoErr !== null) {
       this.envelope = null;
       this.loadCorruptError = cryptoErr;
@@ -2872,7 +2163,12 @@ export class PasswordVaultService {
       const dirPath = this.backupConfig.dirPath;
       const maxSnapshots = this.backupConfig.maxSnapshots;
       try {
-        await this.performEncryptedBackup(frozenEnvelope, dirPath, maxSnapshots);
+        await performEncryptedBackupOnDisk({
+          envelope: frozenEnvelope,
+          dirPath,
+          maxSnapshots,
+          nowMs: this.now(),
+        });
         const nextConfig: VaultAutoBackupConfig = {
           ...this.backupConfig,
           lastBackupAt: this.now(),
@@ -2894,80 +2190,9 @@ export class PasswordVaultService {
     }).catch(() => undefined);
   }
 
-  private async performEncryptedBackup(
-    envelope: VaultEnvelope,
-    dirPath: string,
-    maxSnapshots: number,
-  ): Promise<{ readonly latestPath: string; readonly snapshotPath: string }> {
-    await mkdir(dirPath, { recursive: true });
-    const dirInfo = await stat(dirPath);
-    if (!dirInfo.isDirectory()) {
-      throw new Error('备份目标路径不是有效目录');
-    }
-
-    // Strictly ciphertext VaultEnvelope JSON — zero plaintext secrets
-    const payload = `${JSON.stringify(envelope, null, 2)}\n`;
-    const latestPath = join(dirPath, PASSWORD_VAULT_BACKUP_LATEST_FILENAME);
-    await writeFileAtomic0600(latestPath, payload);
-
-    const existingNames = new Set(await readdir(dirPath));
-    const stamp = formatBackupTimestamp(this.now());
-    const basePrefix = `spacefold-vault-${stamp}-r${envelope.revision}`;
-    let snapshotName = `${basePrefix}.sfvault`;
-    let suffix = 2;
-    while (existingNames.has(snapshotName) && suffix <= 100) {
-      snapshotName = `${basePrefix}-${suffix}.sfvault`;
-      suffix += 1;
-    }
-    const snapshotPath = join(dirPath, snapshotName);
-    await writeFileAtomic0600(snapshotPath, payload);
-
-    // Prune oldest rolling snapshots beyond maxSnapshots (never touches latest or unrelated files)
-    const dirEntries = await readdir(dirPath);
-    const snapshots: ParsedSnapshotName[] = [];
-    for (const fileName of dirEntries) {
-      const parsed = parseSnapshotFileName(fileName);
-      if (parsed) {
-        snapshots.push(parsed);
-      }
-    }
-    if (snapshots.length > maxSnapshots) {
-      snapshots.sort((a, b) => {
-        if (a.stamp !== b.stamp) {
-          return a.stamp < b.stamp ? -1 : 1;
-        }
-        if (a.revision !== b.revision) {
-          return a.revision - b.revision;
-        }
-        if (a.sequence !== b.sequence) {
-          return a.sequence - b.sequence;
-        }
-        return a.fileName.localeCompare(b.fileName);
-      });
-      const excessCount = snapshots.length - maxSnapshots;
-      for (let i = 0; i < excessCount; i += 1) {
-        const victim = snapshots[i];
-        if (victim) {
-          await unlink(join(dirPath, victim.fileName)).catch(() => undefined);
-        }
-      }
-    }
-
-    return { latestPath, snapshotPath };
-  }
-
   private async persistEnvelopeAtomic(envelope: VaultEnvelope): Promise<void> {
-    await mkdir(dirname(this.vaultFilePath), { recursive: true });
-    const tmpPath = `${this.vaultFilePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
     const payload = `${JSON.stringify(envelope, null, 2)}\n`;
-    try {
-      await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      await chmod(tmpPath, 0o600);
-      await rename(tmpPath, this.vaultFilePath);
-    } catch (err: unknown) {
-      await unlink(tmpPath).catch(() => undefined);
-      throw err;
-    }
+    await writeFileAtomic0600(this.vaultFilePath, payload);
   }
 
   private async sealMasterKeyAtomic(
@@ -2978,38 +2203,15 @@ export class PasswordVaultService {
     if (!this.safeStorage || !this.safeStorage.isEncryptionAvailable()) {
       throw new Error('系统安全钥匙串（safeStorage）当前不可用，拒绝明文封存主密钥');
     }
-    const innerPayload = JSON.stringify({
-      version: 1 as const,
-      vaultId,
-      keyEpoch,
-      masterKeyB64: masterKey.toString('base64'),
-    });
-    const encrypted = this.safeStorage.encryptString(innerPayload);
-    const outerRecord = {
-      version: 1 as const,
-      mode: 'safeStorage' as const,
-      vaultId,
-      keyEpoch,
-      data: encrypted.toString('base64'),
-    };
-    await mkdir(dirname(this.sealedMkPath), { recursive: true });
-    const tmpPath = `${this.sealedMkPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-    const payload = `${JSON.stringify(outerRecord)}\n`;
-    try {
-      await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      await chmod(tmpPath, 0o600);
-      await rename(tmpPath, this.sealedMkPath);
-      this.sealedMeta = { vaultId, keyEpoch };
-    } catch (err: unknown) {
-      await unlink(tmpPath).catch(() => undefined);
-      throw err;
-    }
+    const payload = serializeSealedMasterKeyRecord(this.safeStorage, masterKey, vaultId, keyEpoch);
+    await writeFileAtomic0600(this.sealedMkPath, payload);
+    this.sealedMeta = { vaultId, keyEpoch };
   }
 
   private async clearSealedMasterKeyFile(): Promise<void> {
     this.sealedMeta = null;
     await unlink(this.sealedMkPath).catch((err: unknown) => {
-      if (!isNodeErrno(err) || err.code !== 'ENOENT') {
+      if (!isEnoent(err)) {
         // Ignore best-effort cleanup errors if file already gone
       }
     });
