@@ -34,7 +34,13 @@ type SemanticIconKind =
   | 'forum'
   | 'sparkles'
   | 'git-branch'
-  | 'bot';
+  | 'git-pull-request'
+  | 'bot'
+  | 'workflow'
+  | 'target'
+  | 'activity'
+  | 'file-text'
+  | 'slack';
 
 const MASCOT_GLYPHS = new Set(['', 'sparkles', 'mascot', 'agent', 'cat', 'assistant']);
 
@@ -44,14 +50,30 @@ function resolveSemanticIcon(
   topic?: LocalImTopic | null,
 ): SemanticIconKind | null {
   const lower = rawGlyph.trim().toLowerCase();
+  if (lower === 'slack' || lower === 'slack-inbox' || lower === 'slack_inbox') {
+    return 'slack';
+  }
+  if (
+    lower === 'git-pull-request' ||
+    lower === 'git_pull_request' ||
+    lower === 'pull-request' ||
+    lower === 'pr'
+  ) {
+    return 'git-pull-request';
+  }
   if (
     lower === 'git-branch' ||
     lower === 'git_branch' ||
     lower === 'gitbranch' ||
-    lower === 'branch' ||
-    lower === 'pr'
+    lower === 'branch'
   ) {
     return 'git-branch';
+  }
+  if (lower === 'workflow' || lower === 'flow') return 'workflow';
+  if (lower === 'target' || lower === 'goal') return 'target';
+  if (lower === 'activity' || lower === 'pulse' || lower === 'post-deploy') return 'activity';
+  if (lower === 'file-text' || lower === 'file_text' || lower === 'digest' || lower === 'doc') {
+    return 'file-text';
   }
   if (lower === 'bot' || lower === 'automation' || lower === 'robot') {
     return 'bot';
@@ -71,20 +93,16 @@ function resolveSemanticIcon(
     return 'bell';
   }
   if (chat?.kind === 'forum' && !topic) {
-    if (chat.id === 'forum:engineering') return 'git-branch';
-    if (chat.id === 'forum:automation') return 'bot';
+    if (chat.id === 'forum:engineering') return 'git-pull-request';
+    if (chat.id === 'forum:automation') return 'workflow';
   }
   if (topic) {
-    if (topic.sourceKind === 'engineering_pr' || topic.sourceKind === 'post_deploy') {
-      return 'git-branch';
-    }
-    if (
-      topic.sourceKind === 'flow' ||
-      topic.sourceKind === 'goal' ||
-      topic.sourceKind === 'digest'
-    ) {
-      return 'bot';
-    }
+    if (topic.sourceKind === 'engineering_pr') return 'git-pull-request';
+    if (topic.sourceKind === 'post_deploy') return 'activity';
+    if (topic.sourceKind === 'flow') return 'workflow';
+    if (topic.sourceKind === 'goal') return 'target';
+    if (topic.sourceKind === 'digest') return 'file-text';
+    if (topic.sourceKind === 'system') return 'sparkles';
   }
   if (chat?.kind === 'forum' || topic) {
     return rawGlyph.trim().length === 0 || /^[a-z0-9_-]{3,}$/i.test(lower) ? 'forum' : null;
@@ -109,23 +127,34 @@ function shouldUseMascot(
 }
 
 function toneClassesForIcon(kind: SemanticIconKind): string {
+  const specular = 'shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]';
   switch (kind) {
     case 'bell':
-      return 'border-sf-crimson/25 bg-[var(--sf-crimson-soft)] text-sf-crimson';
+      return `border-sf-crimson/30 bg-[var(--sf-crimson-soft)] text-sf-crimson ${specular}`;
     case 'sun':
-      return 'border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber';
+      return `border-sf-amber/30 bg-[var(--sf-amber-soft)] text-sf-amber ${specular}`;
     case 'clock':
-      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+      return `border-cyan-500/25 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 ${specular}`;
     case 'radar':
-      return 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald';
-    case 'forum':
-      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
-    case 'sparkles':
-      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+      return `border-sf-emerald/30 bg-[var(--sf-emerald-soft)] text-sf-emerald ${specular}`;
     case 'git-branch':
-      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+    case 'git-pull-request':
+      return `border-sky-500/30 bg-sky-500/12 text-sky-600 dark:text-sky-400 ${specular}`;
     case 'bot':
-      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+    case 'workflow':
+      return `border-teal-500/30 bg-teal-500/12 text-teal-600 dark:text-teal-400 ${specular}`;
+    case 'target':
+      return `border-sf-amber/30 bg-[var(--sf-amber-soft)] text-sf-amber ${specular}`;
+    case 'activity':
+      return `border-sf-emerald/30 bg-[var(--sf-emerald-soft)] text-sf-emerald ${specular}`;
+    case 'file-text':
+      return `border-slate-400/30 bg-slate-400/12 text-slate-600 dark:text-slate-300 ${specular}`;
+    case 'slack':
+      return `border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text ${specular}`;
+    case 'forum':
+      return `border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text ${specular}`;
+    case 'sparkles':
+      return `border-sf-amber/25 bg-[var(--sf-amber-soft)] text-sf-amber ${specular}`;
   }
 }
 
@@ -136,7 +165,7 @@ function renderSemanticSvg(kind: SemanticIconKind, size: number): ReactElement {
     viewBox: '0 0 24 24',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.7,
+    strokeWidth: 1.75,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
     'aria-hidden': true as const,
@@ -146,32 +175,38 @@ function renderSemanticSvg(kind: SemanticIconKind, size: number): ReactElement {
     case 'bell':
       return (
         <svg {...shared}>
-          <path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 4.2 1.6 5.8 2.2 6.5H4.3c.6-.7 2.2-2.3 2.2-6.5Z" />
+          <path
+            d="M6.5 9.6a5.5 5.5 0 0 1 11 0c0 4.1 1.5 5.7 2.2 6.4H4.3c.7-.7 2.2-2.3 2.2-6.4Z"
+            fill="currentColor"
+            fillOpacity="0.14"
+          />
           <path d="M9.8 19a2.3 2.3 0 0 0 4.4 0" />
-          <circle cx="17.8" cy="5.8" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="18" cy="5.6" r="1.7" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'sun':
       return (
         <svg {...shared}>
-          <circle cx="12" cy="12" r="4.2" />
-          <path d="M12 3.2v2.1M12 18.7v2.1M4.8 4.8l1.5 1.5M17.7 17.7l1.5 1.5M3.2 12h2.1M18.7 12h2.1M4.8 19.2l1.5-1.5M17.7 6.3l1.5-1.5" />
+          <circle cx="12" cy="12" r="4.3" fill="currentColor" fillOpacity="0.18" />
+          <path d="M12 3v2.2M12 18.8V21M4.9 4.9l1.55 1.55M17.55 17.55 19.1 19.1M3 12h2.2M18.8 12H21M4.9 19.1l1.55-1.55M17.55 6.45 19.1 4.9" />
         </svg>
       );
     case 'clock':
       return (
         <svg {...shared}>
-          <circle cx="12" cy="12" r="8.2" />
-          <path d="M12 7.5V12l3.2 2" />
+          <circle cx="12" cy="12" r="8.2" fill="currentColor" fillOpacity="0.10" />
+          <path d="M12 7.4V12l3.3 2.1" />
+          <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'radar':
       return (
         <svg {...shared}>
-          <circle cx="12" cy="12" r="8.2" strokeOpacity="0.4" />
-          <circle cx="12" cy="12" r="4.6" strokeOpacity="0.7" />
-          <path d="M12 12 17.5 6.5" />
-          <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="8.4" strokeOpacity="0.38" />
+          <circle cx="12" cy="12" r="4.8" strokeOpacity="0.72" />
+          <path d="M12 12 17.8 6.2A8.4 8.4 0 0 1 20.4 12Z" fill="currentColor" fillOpacity="0.22" stroke="none" />
+          <path d="M12 12 17.8 6.2" />
+          <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'forum':
@@ -184,30 +219,81 @@ function renderSemanticSvg(kind: SemanticIconKind, size: number): ReactElement {
       return (
         <svg {...shared}>
           <path
-            d="M12 3.5c.8 4.2 2.3 5.7 6.5 6.5-4.2.8-5.7 2.3-6.5 6.5-.8-4.2-2.3-5.7-6.5-6.5 4.2-.8 5.7-2.3 6.5-6.5Z"
+            d="M12 3.4c.85 4.2 2.4 5.75 6.6 6.6-4.2.85-5.75 2.4-6.6 6.6-.85-4.2-2.4-5.75-6.6-6.6 4.2-.85 5.75-2.4 6.6-6.6Z"
             fill="currentColor"
-            fillOpacity="0.16"
+            fillOpacity="0.20"
           />
-          <circle cx="18.2" cy="17.8" r="1.3" fill="currentColor" stroke="none" />
+          <circle cx="18.3" cy="18" r="1.4" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'git-branch':
       return (
         <svg {...shared}>
-          <line x1="6" y1="3.5" x2="6" y2="15" />
-          <circle cx="18" cy="6.5" r="2.8" />
-          <circle cx="6" cy="17.8" r="2.8" />
-          <path d="M18 9.3a8.5 8.5 0 0 1-9.2 8.5" />
+          <line x1="6.5" y1="8.2" x2="6.5" y2="15.4" />
+          <circle cx="6.5" cy="5.8" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <circle cx="17.5" cy="7.2" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <circle cx="6.5" cy="18" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <path d="M17.5 9.6c0 4.6-3.4 7.8-8.6 8.2" />
+        </svg>
+      );
+    case 'git-pull-request':
+      return (
+        <svg {...shared}>
+          <circle cx="6.5" cy="6" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <circle cx="6.5" cy="18" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <circle cx="17.5" cy="18" r="2.4" fill="currentColor" fillOpacity="0.22" />
+          <line x1="6.5" y1="8.4" x2="6.5" y2="15.6" />
+          <path d="M13 6h2.2a2.3 2.3 0 0 1 2.3 2.3v7.3" />
+          <path d="M14.8 4.2 12.6 6l2.2 1.8" />
         </svg>
       );
     case 'bot':
+    case 'workflow':
       return (
         <svg {...shared}>
-          <path d="M12 7.5V4.2h-3" />
-          <rect x="4" y="7.5" width="16" height="11.5" rx="2.8" />
-          <path d="M2.2 13.3H4M20 13.3h1.8" />
-          <circle cx="9.4" cy="13.2" r="1.15" fill="currentColor" stroke="none" />
-          <circle cx="14.6" cy="13.2" r="1.15" fill="currentColor" stroke="none" />
+          <rect x="4" y="4.2" width="6" height="6" rx="1.8" fill="currentColor" fillOpacity="0.20" />
+          <rect x="14" y="13.8" width="6" height="6" rx="1.8" fill="currentColor" fillOpacity="0.20" />
+          <circle cx="17" cy="7.2" r="2.4" fill="currentColor" fillOpacity="0.16" />
+          <path d="M10 7.2h4.6M7 10.2v3.6a3 3 0 0 0 3 3h4" />
+        </svg>
+      );
+    case 'target':
+      return (
+        <svg {...shared}>
+          <circle cx="12" cy="12" r="8.2" strokeOpacity="0.45" />
+          <circle cx="12" cy="12" r="4.8" />
+          <circle cx="12" cy="12" r="1.9" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'activity':
+      return (
+        <svg {...shared}>
+          <path d="M3 12h4.2l2.3-6 4.4 12 2.4-6H21" />
+        </svg>
+      );
+    case 'file-text':
+      return (
+        <svg {...shared}>
+          <path
+            d="M14.5 3.5H7.2a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9.6a2 2 0 0 0 2-2V7.8L14.5 3.5Z"
+            fill="currentColor"
+            fillOpacity="0.12"
+          />
+          <path d="M14.2 3.5V8h4.6M8.8 12.5h6.4M8.8 16h4.2" />
+        </svg>
+      );
+    case 'slack':
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          {/* Geometric Slack hash mark in zero-purple semantic palette (cyan / emerald / amber / crimson) */}
+          <rect x="3.5" y="7.9" width="7.2" height="2.8" rx="1.4" fill="#36C5F0" />
+          <circle cx="9.3" cy="4.9" r="1.4" fill="#36C5F0" />
+          <rect x="13.3" y="3.5" width="2.8" height="7.2" rx="1.4" fill="#2EB67D" />
+          <circle cx="19.1" cy="9.3" r="1.4" fill="#2EB67D" />
+          <rect x="13.3" y="13.3" width="7.2" height="2.8" rx="1.4" fill="#ECB22E" />
+          <circle cx="14.7" cy="19.1" r="1.4" fill="#ECB22E" />
+          <rect x="7.9" y="13.3" width="2.8" height="7.2" rx="1.4" fill="#E01E5A" />
+          <circle cx="4.9" cy="14.7" r="1.4" fill="#E01E5A" />
         </svg>
       );
   }

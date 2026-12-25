@@ -461,29 +461,11 @@ export const ImChatList = memo(function ImChatList({
             type="button"
             aria-expanded={isExpanded}
             onClick={() => onToggleForumExpanded(chat.id)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 pl-2 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-2.5 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
           >
-            {/* Chevron indicator */}
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              className={`shrink-0 text-sf-muted transition-transform duration-150 ${
-                isExpanded ? 'rotate-90 text-sf-text' : ''
-              }`}
-            >
-              <path d="M6 3.5 10.5 8 6 12.5" />
-            </svg>
-
             <ImAvatar
               chat={chat}
-              size="sm"
+              size="md"
               isRunning={chat.isRunning}
               hasPendingApproval={hasPending}
             />
@@ -520,10 +502,26 @@ export const ImChatList = memo(function ImChatList({
                       {chat.unreadCount > 99 ? '99+' : chat.unreadCount}
                     </span>
                   ) : null}
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    className={`shrink-0 text-sf-muted transition-transform duration-150 ${
+                      isExpanded ? 'rotate-90 text-sf-text' : ''
+                    }`}
+                  >
+                    <path d="M6 3.5 10.5 8 6 12.5" />
+                  </svg>
                 </div>
               </div>
               {!isExpanded && preview ? (
-                <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">{preview}</p>
+                <p className="mt-1 truncate text-[12px] leading-snug text-sf-muted">{preview}</p>
               ) : null}
             </div>
           </button>
@@ -541,11 +539,11 @@ export const ImChatList = memo(function ImChatList({
           </button>
         </div>
 
-        {/* Inline Indented Child Threads Container */}
+        {/* Inline Indented Child Threads Container — vertical guide centered under 40px parent avatar */}
         {isExpanded ? (
           <div
             aria-label={`${chat.title} 专题列表`}
-            className="ml-3.5 space-y-1 border-l border-[var(--sf-border-subtle)] pl-2.5 pt-1 pb-1.5"
+            className="ml-[30px] space-y-1 border-l border-[var(--sf-border-subtle)] pl-3 pt-1 pb-1.5"
           >
             {/* Compact Sub-bar: 进行中 / 已归档 / 全部 + Quick Create */}
             {!hasQuickInboxFilter && localQuery.length === 0 ? (
@@ -778,32 +776,15 @@ export const ImChatList = memo(function ImChatList({
             type="button"
             aria-expanded={isExpanded}
             onClick={() => setSlackTreeExpandOverride(!isExpanded)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 pl-2 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-2.5 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
           >
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              className={`shrink-0 text-sf-muted transition-transform duration-150 ${
-                isExpanded ? 'rotate-90 text-sf-text' : ''
-              }`}
-            >
-              <path d="M6 3.5 10.5 8 6 12.5" />
-            </svg>
-
-            <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated text-sf-text">
-              <CosmicIcon glyph="slackInbox" size={14} />
+            <div className="relative shrink-0">
+              <ImAvatar glyphOverride="slack" size="md" />
               <span
                 aria-hidden="true"
-                className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-sf-bg ${listenerDotClass}`}
+                className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-sf-bg ${listenerDotClass}`}
               />
-            </span>
+            </div>
 
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-1.5">
@@ -820,10 +801,26 @@ export const ImChatList = memo(function ImChatList({
                       已清空
                     </span>
                   )}
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    className={`shrink-0 text-sf-muted transition-transform duration-150 ${
+                      isExpanded ? 'rotate-90 text-sf-text' : ''
+                    }`}
+                  >
+                    <path d="M6 3.5 10.5 8 6 12.5" />
+                  </svg>
                 </div>
               </div>
               {!isExpanded ? (
-                <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">
+                <p className="mt-1 truncate text-[12px] leading-snug text-sf-muted">
                   {slackIntegration.pendingCount > 0
                     ? `${slackIntegration.pendingCount} 条待处理提及与私信`
                     : '暂无待处理 Slack 待办'}
@@ -851,7 +848,7 @@ export const ImChatList = memo(function ImChatList({
         {isExpanded ? (
           <div
             aria-label="Slack 待办子列表"
-            className="ml-3.5 space-y-1 border-l border-[var(--sf-border-subtle)] pl-2.5 pt-1 pb-1.5"
+            className="ml-[30px] space-y-1 border-l border-[var(--sf-border-subtle)] pl-3 pt-1 pb-1.5"
           >
             {filteredSlackPendingTodos.length === 0 ? (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
