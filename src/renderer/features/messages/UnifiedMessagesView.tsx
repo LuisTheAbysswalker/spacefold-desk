@@ -12,6 +12,7 @@ import {
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DEFAULT_SLACK_SYNC_HOURS,
+  SLACK_SYNC_HOUR_OPTIONS,
   clampAgyEffortForModel,
   formatSlackSyncHoursLabel,
   normalizeSlackAssistContextMessages,
@@ -47,6 +48,7 @@ import {
 } from '../../components/ui';
 import { createClientId, getErrorMessage } from '../../lib/bridge';
 import { isEditableKeyboardTarget } from '../../lib/shortcuts';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import type { ImAttachmentImage } from '../im/ImAttachmentGallery';
 import { ImChannelPane } from '../im/ImChannelPane';
 import { ImChatList, type ImChatListSlackIntegration } from '../im/ImChatList';
@@ -68,7 +70,6 @@ import { SlackEmptyPane } from '../slack/SlackEmptyPane';
 import { SlackMessageThread, type SlackThreadSummaryState } from '../slack/SlackMessageThread';
 import { SlackReactionBar } from '../slack/SlackReactionBar';
 import { SlackReplyComposer } from '../slack/SlackReplyComposer';
-import { SlackSyncHoursControl } from '../slack/SlackSyncHoursControl';
 import { SlackTodoSidebar } from '../slack/SlackTodoSidebar';
 import {
   applyComposerAssistStream,
@@ -191,6 +192,16 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const [deletingChat, setDeletingChat] = useState(false);
   const [filePreviewTarget, setFilePreviewTarget] = useState<ImFilePreviewTarget | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
+  const [syncHoursMenuOpen, setSyncHoursMenuOpen] = useState<boolean>(false);
+  const syncHoursMenuRef = useRef<HTMLDivElement | null>(null);
+  const closeSyncHoursMenu = useCallback((): void => {
+    setSyncHoursMenuOpen(false);
+  }, []);
+  useDismissableLayer({
+    open: syncHoursMenuOpen,
+    containerRef: syncHoursMenuRef,
+    onDismiss: closeSyncHoursMenu,
+  });
 
   const imSearchInputRef = useRef<HTMLInputElement | null>(null);
   const slackSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1025,14 +1036,32 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   // -------------------------------------------------------------------------
 
   const renderSlackFolderBody = useCallback((): ReactElement => {
+    const statusDotClass =
+      listenerState.status === 'connected'
+        ? 'bg-sf-emerald'
+        : listenerState.status === 'connecting' ||
+            listenerState.status === 'paused_external_conflict'
+          ? 'bg-sf-amber'
+          : 'bg-sf-crimson';
+    const statusHeadline =
+      listenerState.status === 'connected'
+        ? listenerState.team.trim() || listenerState.userLabel.trim() || 'Slack 在线'
+        : listenerState.status === 'connecting'
+          ? '正在连接 Slack…'
+          : listenerState.status === 'paused_external_conflict'
+            ? '外部监听冲突'
+            : listenerState.status === 'unconfigured'
+              ? '未配置 Slack'
+              : 'Slack 连接异常';
+
     return (
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-        {/* Compact Slack Status Tabs + Sync/Restart/Doctor Strip */}
-        <div className="shrink-0 space-y-2 border-b border-[var(--sf-border-subtle)] px-3 py-2.5">
+        {/* Streamlined 2-row Slack Header: Single-line 5-tab bar + Compact live status & sync strip */}
+        <div className="shrink-0 space-y-2 border-b border-[var(--sf-border-subtle)] px-3 py-2">
           <div
             role="tablist"
             aria-label="Slack 待办分组"
-            className="flex flex-wrap items-center gap-1"
+            className="grid grid-cols-5 gap-0.5 rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-0.5"
           >
             {FILTER_TABS.map((tab) => {
               const active = slackData.activeFilter === tab.id;
@@ -1044,47 +1073,114 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  title={`${tab.label}（${badge}）`}
                   onClick={() => slackData.setActiveFilter(tab.id)}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-all duration-150 ${
+                  className={`inline-flex items-center justify-center gap-0.5 rounded-[9px] px-1 py-1 text-[10.5px] leading-none transition-all duration-150 whitespace-nowrap ${
                     active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-                      : 'border-transparent bg-sf-recessed text-sf-muted hover:text-sf-text'
+                      ? 'bg-sf-elevated font-semibold text-sf-text shadow-sm'
+                      : 'text-sf-muted hover:text-sf-text'
                   }`}
                 >
                   <span>{tab.label}</span>
-                  <span
-                    className={`rounded-full px-1 py-[1px] text-[9.5px] leading-none sf-tabular ${
-                      emphasizePending
-                        ? 'bg-[var(--sf-amber-soft)] text-sf-amber font-semibold'
-                        : active
-                          ? 'bg-sf-elevated text-sf-text'
-                          : 'bg-sf-elevated text-sf-muted'
-                    }`}
-                  >
-                    {badge}
-                  </span>
+                  {badge > 0 ? (
+                    <span
+                      className={`text-[9.5px] leading-none sf-tabular ${
+                        emphasizePending
+                          ? 'font-bold text-sf-amber'
+                          : active
+                            ? 'text-sf-text/80'
+                            : 'text-sf-muted/80'
+                      }`}
+                    >
+                      {badge > 99 ? '99+' : badge}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <SlackSyncHoursControl
-              value={activeSyncHours}
-              disabled={slackActions.syncing}
-              onChange={handleSelectSyncHours}
-            />
-            <div className="flex items-center gap-1">
+          <div className="flex items-center justify-between gap-1.5">
+            <div
+              className="flex min-w-0 items-center gap-1.5"
+              title={
+                listenerState.status === 'connected'
+                  ? `${listenerState.userLabel} · ${listenerState.team}（实时监听中）`
+                  : listenerState.status === 'connecting'
+                    ? 'Socket Mode 连接中'
+                    : listenerState.message
+              }
+            >
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`}
+              />
+              <span className="truncate text-[11px] font-medium text-sf-muted">
+                {statusHeadline}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <div ref={syncHoursMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-label="补拉时长"
+                  aria-haspopup="menu"
+                  aria-expanded={syncHoursMenuOpen}
+                  disabled={slackActions.syncing}
+                  onClick={() => setSyncHoursMenuOpen((prev) => !prev)}
+                  className="inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2 text-[10.5px] font-medium text-sf-text sf-tabular transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft disabled:opacity-50"
+                >
+                  <span>{activeSyncLabel}</span>
+                  <span aria-hidden="true" className="text-[9px] text-sf-muted">
+                    ▾
+                  </span>
+                </button>
+                {syncHoursMenuOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="选择补拉时长"
+                    className="sf-popover absolute right-0 top-full z-40 mt-1 w-24 rounded-xl border border-[var(--sf-border-strong)] p-1 shadow-sf-glass"
+                  >
+                    {SLACK_SYNC_HOUR_OPTIONS.map((hours) => {
+                      const selected = hours === activeSyncHours;
+                      return (
+                        <button
+                          key={hours}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setSyncHoursMenuOpen(false);
+                            void handleSelectSyncHours(hours);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] transition sf-tabular ${
+                            selected
+                              ? 'bg-sf-accent-soft font-semibold text-sf-text'
+                              : 'text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+                          }`}
+                        >
+                          <span>{formatSlackSyncHoursLabel(hours)}</span>
+                          {selected ? (
+                            <span aria-hidden="true" className="text-[10px] text-sf-emerald">
+                              ✓
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
               <SpacefoldButton
                 variant="secondary"
                 size="xs"
                 icon="orbitalSync"
                 loading={slackActions.syncing}
+                aria-label="同步 Slack"
                 title={`补拉最近 ${activeSyncLabel} 消息`}
                 onClick={handleTriggerSync}
-              >
-                同步
-              </SpacefoldButton>
+              />
               {listenerState.status === 'paused_external_conflict' ||
               listenerState.status === 'error' ? (
                 <SpacefoldButton
@@ -1186,6 +1282,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
     slackData.setSourceFilter,
     slackData.sourceFilter,
     slackData.toggleChannelGroup,
+    syncHoursMenuOpen,
   ]);
 
   const slackIntegration = useMemo<ImChatListSlackIntegration>(
@@ -1360,6 +1457,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                     sessionReactions={selectedSessionReactions}
                     removedReactions={selectedRemovedReactions}
                     submittingReaction={slackActions.submittingReaction}
+                    reactionOptions={slackData.reactionOptions}
                     customEmojiMap={slackData.customEmojiMap}
                     mutedChannelIds={mutedChannelIds}
                     mutedBotIds={mutedBotIds}
@@ -1393,6 +1491,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                       submittingReply={isReplySubmitting}
                       updatingStatus={slackActions.updatingStatus}
                       activePopover={activePopover}
+                      isAggregatedCluster={(slackData.selectedAggregatedTodos?.length ?? 0) > 1}
                       onSetActivePopover={setActivePopover}
                       onReact={slackActions.handleExplicitReaction}
                       onRefreshReactions={handleRefreshReactions}

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SlackTodoItem } from '../../../shared/types';
 import {
   aggregateTodosByConversation,
+  buildSlackContextMessagePermalink,
   groupClustersByChannel,
   groupTodosByChannel,
   isCompletedAggregateFilter,
@@ -266,5 +267,40 @@ describe('slack-ui-utils conversation aggregation', () => {
     const flatGroups = groupTodosByChannel(items);
     expect(flatGroups[0]!.items).toHaveLength(3);
     expect(flatGroups[1]!.items).toHaveLength(2);
+  });
+
+  it('builds verified per-message Slack permalinks and fails closed on non-Slack origins', () => {
+    expect(
+      buildSlackContextMessagePermalink(
+        'https://acme.slack.com/archives/C123/p1700000001000100',
+        'C123',
+        '1700000015.000200',
+        '1700000001.000100',
+      ),
+    ).toBe(
+      'https://acme.slack.com/archives/C123/p1700000015000200?thread_ts=1700000001.000100&cid=C123',
+    );
+    expect(
+      buildSlackContextMessagePermalink(
+        'https://acme.slack.com/archives/D99/p1700000001000100',
+        'D99',
+        '1700000015.000200',
+        null,
+      ),
+    ).toBe('https://acme.slack.com/archives/D99/p1700000015000200');
+    expect(
+      buildSlackContextMessagePermalink(
+        'https://evil.example.com/archives/C123/p1',
+        'C123',
+        '1700000015.000200',
+      ),
+    ).toBeNull();
+    expect(
+      buildSlackContextMessagePermalink(
+        'https://acme.slack.com/archives/C123/p1',
+        'C123',
+        'not-a-ts',
+      ),
+    ).toBeNull();
   });
 });

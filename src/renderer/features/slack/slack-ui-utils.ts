@@ -168,6 +168,47 @@ export function isCompletedAggregateFilter(filter: SlackTodoStatus): boolean {
   return filter === 'done' || filter === 'replied' || filter === 'ignored';
 }
 
+/**
+ * Derives an exact Slack message permalink for any `messageTs` in `channelId`
+ * using the verified `https://*.slack.com` workspace origin from `basePermalink`.
+ */
+export function buildSlackContextMessagePermalink(
+  basePermalink: string | null | undefined,
+  channelId: string,
+  messageTs: string,
+  threadTs?: string | null,
+): string | null {
+  const cleanChannel = channelId.trim();
+  const cleanTs = messageTs.trim();
+  if (!cleanChannel || !/^\d+(?:\.\d+)?$/.test(cleanTs)) {
+    return null;
+  }
+  const rawBase = basePermalink?.trim() ?? '';
+  if (!rawBase) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawBase);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'slack.com' && !host.endsWith('.slack.com')) {
+    return null;
+  }
+  const compactTs = cleanTs.replace('.', '');
+  const baseUrl = `https://${parsed.host}/archives/${encodeURIComponent(cleanChannel)}/p${compactTs}`;
+  const cleanThreadTs = threadTs?.trim() ?? '';
+  if (cleanThreadTs && /^\d+(?:\.\d+)?$/.test(cleanThreadTs)) {
+    return `${baseUrl}?thread_ts=${encodeURIComponent(cleanThreadTs)}&cid=${encodeURIComponent(cleanChannel)}`;
+  }
+  return baseUrl;
+}
+
 export function isDirectMessage(item: SlackTodoItem): boolean {
   return item.channelType === 'im' || item.source.toLowerCase() === 'dm';
 }

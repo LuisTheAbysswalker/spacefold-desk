@@ -11,7 +11,7 @@ import { useLocalStorageFlag } from '../../lib/useLocalStorageFlag';
 import { SlackEmojiPickerPopover, SlackEmojiVisual } from './SlackEmojiPickerPopover';
 import { SNOOZE_OPTIONS, type SlackActivePopover } from './slack-ui-utils';
 
-const INLINE_QUICK_REACTION_COUNT = 6;
+const INLINE_QUICK_REACTION_COUNT = 3;
 const SLACK_REACT_MARK_DONE_STORAGE_KEY = 'spacefold-desk:slack-react-mark-done';
 
 function formatDefaultCustomSnoozeValue(): string {
@@ -32,6 +32,7 @@ export interface SlackReactionBarProps {
   readonly submittingReply: boolean;
   readonly updatingStatus: boolean;
   readonly activePopover: SlackActivePopover;
+  readonly isAggregatedCluster?: boolean;
   readonly onSetActivePopover: (popover: SlackActivePopover) => void;
   readonly onReact: (todo: SlackTodoItem, emoji: string, markDone: boolean) => void;
   readonly onRefreshReactions: () => void;
@@ -52,6 +53,7 @@ export const SlackReactionBar = memo(function SlackReactionBar({
   submittingReply,
   updatingStatus,
   activePopover,
+  isAggregatedCluster = false,
   onSetActivePopover,
   onReact,
   onRefreshReactions,
@@ -70,6 +72,10 @@ export const SlackReactionBar = memo(function SlackReactionBar({
   const reactionPickerOpen = activePopover === 'reaction';
   const snoozeMenuOpen = activePopover === 'snooze';
   const reactionsDisabled = Boolean(todo.isDeleted);
+  const isClosed = todo.status === 'done' || todo.status === 'ignored';
+  const showMarkDoneCheckbox = todo.status === 'pending' || todo.status === 'snoozed';
+  const effectiveMarkDone = showMarkDoneCheckbox ? reactMarkDone : false;
+  const hideGlobalReactionStrip = isClosed && isAggregatedCluster;
 
   useEffect(() => {
     if (!snoozeMenuOpen) {
@@ -112,9 +118,9 @@ export const SlackReactionBar = memo(function SlackReactionBar({
 
   const handleSelectPickerEmoji = useCallback(
     (emoji: string): void => {
-      onReact(todo, emoji, reactMarkDone);
+      onReact(todo, emoji, effectiveMarkDone);
     },
-    [onReact, reactMarkDone, todo],
+    [effectiveMarkDone, onReact, todo],
   );
 
   return (
@@ -123,92 +129,102 @@ export const SlackReactionBar = memo(function SlackReactionBar({
         reactionPickerOpen || snoozeMenuOpen ? 'relative z-30' : 'relative z-10'
       }`}
     >
-      {/* Left: Flat Slack quick-reaction strip + subtle native checkbox */}
-      <div ref={reactionPickerAnchorRef} className="relative flex flex-wrap items-center gap-2">
-        <div role="group" aria-label="快捷表情回应" className="inline-flex items-center gap-0.5">
-          {reactionOptions.slice(0, INLINE_QUICK_REACTION_COUNT).map((reaction) => {
-            const accessibleLabel = formatReactionAccessibleLabel(reaction.emoji, reaction.aliasOf);
-            const isSubmittingThis = submittingReaction === reaction.emoji;
-            const tooltip =
-              reaction.source === 'frequent' && reaction.count > 0
-                ? `:${reaction.emoji}: · ${accessibleLabel}（常用 ${reaction.count} 次）`
-                : `:${reaction.emoji}: · ${accessibleLabel}`;
-            return (
-              <button
-                key={reaction.emoji}
-                type="button"
-                aria-label={accessibleLabel}
-                aria-busy={isSubmittingThis || undefined}
-                title={tooltip}
-                disabled={reactionsDisabled || submittingReaction !== null || submittingReply}
-                onClick={() => onReact(todo, reaction.emoji, reactMarkDone)}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sf-text transition-all duration-150 hover:scale-110 hover:bg-sf-recessed active:scale-95 disabled:opacity-45"
+      {/* Left: Flat 3-emoji Slack quick-reaction strip (hidden on closed multi-message clusters to avoid ambiguous target) */}
+      {hideGlobalReactionStrip ? (
+        <span className="text-[11px] text-sf-muted">
+          点击上方单条消息可单独贴表情或跳 Slack 原文
+        </span>
+      ) : (
+        <div ref={reactionPickerAnchorRef} className="relative flex flex-wrap items-center gap-2">
+          <div role="group" aria-label="快捷表情回应" className="inline-flex items-center gap-0.5">
+            {reactionOptions.slice(0, INLINE_QUICK_REACTION_COUNT).map((reaction) => {
+              const accessibleLabel = formatReactionAccessibleLabel(reaction.emoji, reaction.aliasOf);
+              const isSubmittingThis = submittingReaction === reaction.emoji;
+              const tooltip =
+                reaction.source === 'frequent' && reaction.count > 0
+                  ? `:${reaction.emoji}: · ${accessibleLabel}（常用 ${reaction.count} 次）`
+                  : `:${reaction.emoji}: · ${accessibleLabel}`;
+              return (
+                <button
+                  key={reaction.emoji}
+                  type="button"
+                  aria-label={accessibleLabel}
+                  aria-busy={isSubmittingThis || undefined}
+                  title={tooltip}
+                  disabled={reactionsDisabled || submittingReaction !== null || submittingReply}
+                  onClick={() => onReact(todo, reaction.emoji, effectiveMarkDone)}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sf-text transition-all duration-150 hover:scale-110 hover:bg-sf-recessed active:scale-95 disabled:opacity-45"
+                >
+                  {isSubmittingThis ? (
+                    <SpacefoldOrb size={13} />
+                  ) : (
+                    <SlackEmojiVisual
+                      emoji={reaction.emoji}
+                      imageUrl={reaction.imageUrl}
+                      aliasOf={reaction.aliasOf}
+                      customEmojiMap={customEmojiMap}
+                      size="md"
+                    />
+                  )}
+                </button>
+              );
+            })}
+
+            <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-[var(--sf-border-subtle)]" />
+
+            <button
+              type="button"
+              aria-expanded={reactionPickerOpen}
+              aria-haspopup="dialog"
+              aria-label="添加表情回应"
+              title={reactionsDisabled ? '原消息已撤回，无法添加表情' : '添加表情回应（Slack 表情选择器）'}
+              disabled={reactionsDisabled}
+              onClick={() => onSetActivePopover(reactionPickerOpen ? 'none' : 'reaction')}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-45 ${
+                reactionPickerOpen
+                  ? 'bg-sf-accent-soft text-sf-text'
+                  : 'text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+              }`}
+            >
+              <CosmicIcon glyph="addReaction" size={15} />
+            </button>
+          </div>
+
+          {showMarkDoneCheckbox ? (
+            <>
+              <span aria-hidden="true" className="h-3.5 w-px bg-[var(--sf-border-subtle)]" />
+
+              <label
+                className="inline-flex items-center gap-1.5 text-[11.5px] text-sf-muted transition hover:text-sf-text cursor-pointer select-none"
+                title="开启时，点击表情回应会自动将待办标为已完成；关闭则仅发送表情、保留待办"
               >
-                {isSubmittingThis ? (
-                  <SpacefoldOrb size={13} />
-                ) : (
-                  <SlackEmojiVisual
-                    emoji={reaction.emoji}
-                    imageUrl={reaction.imageUrl}
-                    aliasOf={reaction.aliasOf}
-                    customEmojiMap={customEmojiMap}
-                    size="md"
-                  />
-                )}
-              </button>
-            );
-          })}
+                <input
+                  type="checkbox"
+                  checked={reactMarkDone}
+                  onChange={(e) => setReactMarkDone(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-sf-border accent-[var(--sf-accent)]"
+                />
+                <span>回应后完成</span>
+              </label>
+            </>
+          ) : null}
 
-          <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-[var(--sf-border-subtle)]" />
-
-          <button
-            type="button"
-            aria-expanded={reactionPickerOpen}
-            aria-haspopup="dialog"
-            aria-label="添加表情回应"
-            title={reactionsDisabled ? '原消息已撤回，无法添加表情' : '添加表情回应（Slack 表情选择器）'}
-            disabled={reactionsDisabled}
-            onClick={() => onSetActivePopover(reactionPickerOpen ? 'none' : 'reaction')}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-45 ${
-              reactionPickerOpen
-                ? 'bg-sf-accent-soft text-sf-text'
-                : 'text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
-            }`}
-          >
-            <CosmicIcon glyph="addReaction" size={15} />
-          </button>
+          {/* Floating Slack-style Emoji Picker Popover (state fully isolated inside popover) */}
+          {reactionPickerOpen ? (
+            <SlackEmojiPickerPopover
+              reactionOptions={reactionOptions}
+              customEmojiMap={customEmojiMap}
+              hasCustomEmojiImages={hasCustomEmojiImages}
+              loadingReactions={loadingReactions}
+              submittingReaction={submittingReaction}
+              submittingReply={submittingReply}
+              reactMarkDone={effectiveMarkDone}
+              onSelectEmoji={handleSelectPickerEmoji}
+              onRefreshReactions={onRefreshReactions}
+            />
+          ) : null}
         </div>
-
-        <span aria-hidden="true" className="h-3.5 w-px bg-[var(--sf-border-subtle)]" />
-
-        <label
-          className="inline-flex items-center gap-1.5 text-[11.5px] text-sf-muted transition hover:text-sf-text cursor-pointer select-none"
-          title="开启时，点击表情回应会自动将待办标为已完成；关闭则仅发送表情、保留待办"
-        >
-          <input
-            type="checkbox"
-            checked={reactMarkDone}
-            onChange={(e) => setReactMarkDone(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-sf-border accent-[var(--sf-accent)]"
-          />
-          <span>回应后完成</span>
-        </label>
-
-        {/* Floating Slack-style Emoji Picker Popover (state fully isolated inside popover) */}
-        {reactionPickerOpen ? (
-          <SlackEmojiPickerPopover
-            reactionOptions={reactionOptions}
-            customEmojiMap={customEmojiMap}
-            hasCustomEmojiImages={hasCustomEmojiImages}
-            loadingReactions={loadingReactions}
-            submittingReaction={submittingReaction}
-            submittingReply={submittingReply}
-            reactMarkDone={reactMarkDone}
-            onSelectEmoji={handleSelectPickerEmoji}
-            onRefreshReactions={onRefreshReactions}
-          />
-        ) : null}
-      </div>
+      )}
 
       {/* Right: Unified Monochrome Segmented Triage Bar + Upward Snooze Popover */}
       <div

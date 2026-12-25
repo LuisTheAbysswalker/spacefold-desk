@@ -4,6 +4,7 @@ import type {
   LocalImManagedSlackChannel,
   LocalImSlackHandoffTarget,
   SlackMessageReaction,
+  SlackReactionOption,
   SlackTodoItem,
   SpacefoldDeskApi,
 } from '../../../shared/types';
@@ -27,6 +28,7 @@ import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
 import type { ToggleReactionOptions } from './hooks/useSlackInboxActions';
 import { SlackMessageContent } from './slack-mrkdwn';
 import {
+  buildSlackContextMessagePermalink,
   formatChannelDisplayName,
   formatFileSize,
   isDirectMessage,
@@ -55,6 +57,7 @@ export interface SlackMessageThreadProps {
   readonly sessionReactions: readonly string[];
   readonly removedReactions?: readonly string[];
   readonly submittingReaction?: string | null;
+  readonly reactionOptions?: readonly SlackReactionOption[];
   readonly customEmojiMap: Readonly<Record<string, string>>;
   readonly mutedChannelIds?: readonly string[];
   readonly mutedBotIds?: readonly string[];
@@ -160,6 +163,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   sessionReactions,
   removedReactions = [],
   submittingReaction = null,
+  reactionOptions = [],
   customEmojiMap,
   mutedChannelIds = [],
   mutedBotIds = [],
@@ -199,6 +203,18 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   });
 
   const selectedIsDm = isDirectMessage(todo);
+  const [openMsgReactTs, setOpenMsgReactTs] = useState<string | null>(null);
+  const quickMessageReactions = useMemo<readonly SlackReactionOption[]>(() => {
+    if (reactionOptions.length > 0) {
+      return reactionOptions.slice(0, 3);
+    }
+    return [
+      { emoji: 'white_check_mark', count: 0, source: 'preset' },
+      { emoji: 'eyes', count: 0, source: 'preset' },
+      { emoji: '+1', count: 0, source: 'preset' },
+    ];
+  }, [reactionOptions]);
+
   const statusMeta = todoStatusLabel(todo.status);
   const clusterAggregateKey = resolveConversationAggregateKey(todo);
   const isChannelMuted = !selectedIsDm && mutedChannelIds.includes(todo.channelId);
@@ -607,9 +623,36 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                           </StatusPill>
                         ) : null}
                       </div>
-                      <span className="shrink-0 font-mono text-[10.5px] text-sf-muted sf-tabular">
-                        {formatRelativeTime(item.messageCreatedAt)}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="font-mono text-[10.5px] text-sf-muted sf-tabular">
+                          {formatRelativeTime(item.messageCreatedAt)}
+                        </span>
+                        {(() => {
+                          const itemPermalink =
+                            item.permalink ||
+                            buildSlackContextMessagePermalink(
+                              todo.permalink,
+                              item.channelId,
+                              item.messageTs,
+                              item.threadTs,
+                            );
+                          if (!itemPermalink) return null;
+                          return (
+                            <button
+                              type="button"
+                              aria-label="在 Slack 中打开此条历史消息"
+                              title="在 Slack 中跳到此条原文"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onOpenUrl(itemPermalink);
+                              }}
+                              className="inline-flex h-5 w-5 items-center justify-center rounded-md text-sf-muted transition hover:bg-sf-elevated hover:text-sf-text"
+                            >
+                              <CosmicIcon glyph="externalLink" size={11} />
+                            </button>
+                          );
+                        })()}
+                      </div>
                     </div>
 
                     {hasDisplayText ? (
@@ -833,12 +876,22 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                       removedReactions,
                     )
                   : (msg.reactions ?? []);
+                const msgPermalink =
+                  archivedMatch?.permalink ||
+                  (msg.isTarget && todo.permalink) ||
+                  buildSlackContextMessagePermalink(
+                    todo.permalink,
+                    todo.channelId,
+                    msg.ts,
+                    todo.threadTs,
+                  );
+                const msgReactOpen = openMsgReactTs === msg.ts;
                 return (
                   <div
                     key={msg.ts}
                     data-slack-target-message={msg.isTarget ? 'true' : undefined}
                     data-slack-archived-message={isArchivedInCluster ? 'true' : undefined}
-                    className={`rounded-xl border px-3 py-2 transition-colors ${
+                    className={`group rounded-xl border px-3 py-2 transition-colors ${
                       msg.isTarget
                         ? isArchivedInCluster
                           ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-1 ring-sf-emerald/25'
@@ -882,9 +935,73 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                           </StatusPill>
                         ) : null}
                       </span>
-                      <span className="shrink-0 font-mono text-sf-muted sf-tabular">
-                        {msg.time}
-                      </span>
+                      <div className="relative flex shrink-0 items-center gap-1">
+                        {onToggleReaction ? (
+                          <button
+                            type="button"
+                            aria-label="给此消息贴表情"
+                            aria-expanded={msgReactOpen}
+                            title="给此条消息贴表情"
+                            disabled={submittingReaction !== null}
+                            onClick={() =>
+                              setOpenMsgReactTs((prev) => (prev === msg.ts ? null : msg.ts))
+                            }
+                            className={`inline-flex h-5 w-5 items-center justify-center rounded-md transition ${
+                              msgReactOpen
+                                ? 'bg-sf-elevated text-sf-text opacity-100'
+                                : 'text-sf-muted opacity-65 hover:bg-sf-elevated hover:text-sf-text group-hover:opacity-100'
+                            }`}
+                          >
+                            <CosmicIcon glyph="addReaction" size={12} />
+                          </button>
+                        ) : null}
+                        {msgPermalink ? (
+                          <button
+                            type="button"
+                            aria-label="在 Slack 中打开此条消息"
+                            title="在 Slack 中跳到此条原文"
+                            onClick={() => onOpenUrl(msgPermalink)}
+                            className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 font-mono text-sf-muted transition hover:bg-sf-elevated hover:text-sf-text sf-tabular"
+                          >
+                            <span>{msg.time}</span>
+                            <CosmicIcon glyph="externalLink" size={10.5} />
+                          </button>
+                        ) : (
+                          <span className="font-mono text-sf-muted sf-tabular">{msg.time}</span>
+                        )}
+                        {msgReactOpen && onToggleReaction ? (
+                          <div
+                            role="group"
+                            aria-label="单条消息快捷表情"
+                            className="sf-popover absolute right-0 top-full z-30 mt-1 inline-flex items-center gap-0.5 rounded-lg border border-[var(--sf-border-strong)] p-0.5 shadow-sf-glass"
+                          >
+                            {quickMessageReactions.map((reaction) => (
+                              <button
+                                key={reaction.emoji}
+                                type="button"
+                                aria-label={`贴表情 :${reaction.emoji}:`}
+                                title={`:${reaction.emoji}:`}
+                                onClick={() => {
+                                  setOpenMsgReactTs(null);
+                                  onToggleReaction(todo, reaction.emoji, {
+                                    targetTs: msg.ts,
+                                    remove: false,
+                                  });
+                                }}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-md transition hover:scale-110 hover:bg-sf-accent-soft"
+                              >
+                                <SlackEmojiVisual
+                                  emoji={reaction.emoji}
+                                  imageUrl={reaction.imageUrl}
+                                  aliasOf={reaction.aliasOf}
+                                  customEmojiMap={customEmojiMap}
+                                  size="sm"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
                     </div>
                     <SlackMessageContent
                       text={msg.text}

@@ -728,145 +728,158 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
           : 'flex w-[260px] lg:w-[296px] xl:w-[324px] shrink-0 flex-col border-r border-[var(--sf-border-subtle)] bg-[var(--sf-sidebar)] backdrop-blur-md'
       }
     >
-      <div className="border-b border-[var(--sf-border-subtle)] px-3 py-2.5">
-        {renderSidebarProfile(listenerState)}
+      {!embedded ||
+      rawItems.length > 0 ||
+      listState.status === 'loading' ||
+      hasActiveSearchFilter ? (
+        <div className="border-b border-[var(--sf-border-subtle)] px-3 py-2">
+          {!embedded ? renderSidebarProfile(listenerState) : null}
 
-        {rawItems.length > 0 || listState.status === 'loading' || hasActiveSearchFilter ? (
-          <div className="mt-2.5 space-y-2 border-t border-[var(--sf-border-subtle)] pt-2">
-            {/* Compact Instant Search Box */}
-            <div className="relative flex items-center">
-              <CosmicIcon
-                glyph="search"
-                size={12}
-                className="pointer-events-none absolute left-2.5 text-sf-muted"
-              />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={searchQuery}
-                aria-label="搜索待办"
-                placeholder="搜索发送人、频道或正文… (⌘F)"
-                onChange={(e) => onChangeSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) {
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    if (searchQuery.length > 0) {
-                      e.preventDefault();
-                      onChangeSearchQuery('');
-                    } else {
-                      e.currentTarget.blur();
+          {rawItems.length > 0 || listState.status === 'loading' || hasActiveSearchFilter ? (
+            <div
+              className={
+                embedded
+                  ? 'space-y-1.5'
+                  : 'mt-2.5 space-y-2 border-t border-[var(--sf-border-subtle)] pt-2'
+              }
+            >
+              {/* Compact Instant Search Box */}
+              <div className="relative flex items-center">
+                <CosmicIcon
+                  glyph="search"
+                  size={12}
+                  className="pointer-events-none absolute left-2.5 text-sf-muted"
+                />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  aria-label="搜索待办"
+                  placeholder="搜索发送人、频道或正文… (⌘F)"
+                  onChange={(e) => onChangeSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                      return;
                     }
-                  }
-                }}
-                className="h-7 w-full rounded-lg border border-[var(--sf-border)] bg-sf-recessed pl-7 pr-7 text-[11.5px] text-sf-text placeholder:text-sf-muted/75 transition focus:border-[var(--sf-border-strong)] focus:outline-none"
-              />
-              {searchQuery.length > 0 ? (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => onChangeSearchQuery('')}
-                  className="absolute right-1.5 inline-flex h-4 w-4 items-center justify-center rounded text-sf-muted transition hover:text-sf-text"
-                >
-                  <CosmicIcon glyph="closeX" size={11} />
-                </button>
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute right-2 font-mono text-[10px] text-sf-muted/65"
-                >
-                  /
-                </span>
-              )}
-            </div>
+                    if (e.key === 'Escape') {
+                      if (searchQuery.length > 0) {
+                        e.preventDefault();
+                        onChangeSearchQuery('');
+                      } else {
+                        e.currentTarget.blur();
+                      }
+                    }
+                  }}
+                  className="h-7 w-full rounded-lg border border-[var(--sf-border)] bg-sf-recessed pl-7 pr-7 text-[11.5px] text-sf-text placeholder:text-sf-muted/75 transition focus:border-[var(--sf-border-strong)] focus:outline-none"
+                />
+                {searchQuery.length > 0 ? (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    onClick={() => onChangeSearchQuery('')}
+                    className="absolute right-1.5 inline-flex h-4 w-4 items-center justify-center rounded text-sf-muted transition hover:text-sf-text"
+                  >
+                    <CosmicIcon glyph="closeX" size={11} />
+                  </button>
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute right-2 font-mono text-[10px] text-sf-muted/65"
+                  >
+                    /
+                  </span>
+                )}
+              </div>
 
-            {/* Source Filter Pills + View Mode Toggle */}
-            <div className="flex items-center justify-between gap-2">
-              <div
-                role="group"
-                aria-label="来源筛选"
-                className="inline-flex items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed p-0.5"
-              >
-                {SOURCE_FILTER_OPTIONS.map((opt) => {
-                  const active = sourceFilter === opt.id;
-                  return (
+              {/* Source Filter Pills + View Mode Toggle */}
+              <div className="flex items-center justify-between gap-2">
+                <div
+                  role="group"
+                  aria-label="来源筛选"
+                  className="inline-flex items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed p-0.5"
+                >
+                  {SOURCE_FILTER_OPTIONS.map((opt) => {
+                    const active = sourceFilter === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onChangeSourceFilter(opt.id)}
+                        className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
+                          active
+                            ? 'bg-sf-elevated font-medium text-sf-text shadow-sm'
+                            : 'text-sf-muted hover:text-sf-text'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="列表视图模式"
+                  className="inline-flex items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed p-0.5 shrink-0"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={groupByChannel}
+                    onClick={() => onSetGroupByChannel(true)}
+                    className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
+                      groupByChannel
+                        ? 'bg-sf-elevated text-sf-text font-medium shadow-sm'
+                        : 'text-sf-muted hover:text-sf-text'
+                    }`}
+                  >
+                    按频道
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={!groupByChannel}
+                    onClick={() => onSetGroupByChannel(false)}
+                    className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
+                      !groupByChannel
+                        ? 'bg-sf-elevated text-sf-text font-medium shadow-sm'
+                        : 'text-sf-muted hover:text-sf-text'
+                    }`}
+                  >
+                    按时间
+                  </button>
+                </div>
+              </div>
+
+              {!embedded || hasActiveSearchFilter || listState.status === 'loading' ? (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-sf-muted sf-tabular truncate">
+                    {listState.status === 'loading'
+                      ? '加载列表中…'
+                      : hasActiveSearchFilter
+                        ? isAggregatedView
+                          ? `命中 ${clusters.length} 个会话 · ${filteredItems.length} / ${rawItems.length} 条`
+                          : `命中 ${filteredItems.length} / ${rawItems.length} 条`
+                        : isAggregatedView
+                          ? `${clusters.length} 个会话 · ${filteredItems.length} 条`
+                          : groupByChannel
+                            ? `${channelGroups.length} 个会话 · ${filteredItems.length} 条`
+                            : `按时间倒序 · ${filteredItems.length} 条`}
+                  </span>
+                  {hasActiveSearchFilter ? (
                     <button
-                      key={opt.id}
                       type="button"
-                      aria-pressed={active}
-                      onClick={() => onChangeSourceFilter(opt.id)}
-                      className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
-                        active
-                          ? 'bg-sf-elevated font-medium text-sf-text shadow-sm'
-                          : 'text-sf-muted hover:text-sf-text'
-                      }`}
+                      onClick={onResetSearchFilter}
+                      className="shrink-0 text-[10.5px] text-sf-muted transition hover:text-sf-text"
                     >
-                      {opt.label}
+                      重置
                     </button>
-                  );
-                })}
-              </div>
-
-              <div
-                role="group"
-                aria-label="列表视图模式"
-                className="inline-flex items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed p-0.5 shrink-0"
-              >
-                <button
-                  type="button"
-                  aria-pressed={groupByChannel}
-                  onClick={() => onSetGroupByChannel(true)}
-                  className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
-                    groupByChannel
-                      ? 'bg-sf-elevated text-sf-text font-medium shadow-sm'
-                      : 'text-sf-muted hover:text-sf-text'
-                  }`}
-                >
-                  按频道
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={!groupByChannel}
-                  onClick={() => onSetGroupByChannel(false)}
-                  className={`rounded-md px-2 py-0.5 text-[10.5px] leading-none transition ${
-                    !groupByChannel
-                      ? 'bg-sf-elevated text-sf-text font-medium shadow-sm'
-                      : 'text-sf-muted hover:text-sf-text'
-                  }`}
-                >
-                  按时间
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-sf-muted sf-tabular truncate">
-                {listState.status === 'loading'
-                  ? '加载列表中…'
-                  : hasActiveSearchFilter
-                    ? isAggregatedView
-                      ? `命中 ${clusters.length} 个会话 · ${filteredItems.length} / ${rawItems.length} 条`
-                      : `命中 ${filteredItems.length} / ${rawItems.length} 条`
-                    : isAggregatedView
-                      ? `${clusters.length} 个会话 · ${filteredItems.length} 条`
-                      : groupByChannel
-                        ? `${channelGroups.length} 个会话 · ${filteredItems.length} 条`
-                        : `按时间倒序 · ${filteredItems.length} 条`}
-              </span>
-              {hasActiveSearchFilter ? (
-                <button
-                  type="button"
-                  onClick={onResetSearchFilter}
-                  className="shrink-0 text-[10.5px] text-sf-muted transition hover:text-sf-text"
-                >
-                  重置
-                </button>
+                  ) : null}
+                </div>
               ) : null}
             </div>
-          </div>
-        ) : null}
-      </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div ref={listContainerRef} className="flex-1 overflow-y-auto">
         {renderLeftList()}
