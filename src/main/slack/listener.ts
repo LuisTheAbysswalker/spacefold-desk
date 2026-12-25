@@ -25,7 +25,11 @@ import {
   parseSlackTsToMs,
   type SlackFilterOptions,
 } from './filter';
-import type { SlackInboxStore } from './store';
+import {
+  enrichSlackMentionLabelsLocally,
+  hasUnresolvedSlackMentionTag,
+  type SlackInboxStore,
+} from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -644,10 +648,21 @@ export class SlackSocketListener {
         getPersistedWatermarks: (scopeKeys) => this.store.getReplyWatermarkMap(scopeKeys),
       });
 
-      const reconcile = this.store.recordMyReplyWatermarksBatch(
-        result.discoveredWatermarks,
-        this.now(),
+      const enrichedWatermarks = await Promise.all(
+        result.discoveredWatermarks.map(async (wm) => {
+          if (!wm.replyText) {
+            return wm;
+          }
+          const locallyEnriched = enrichSlackMentionLabelsLocally(wm.replyText, this.store);
+          if (!hasUnresolvedSlackMentionTag(locallyEnriched)) {
+            return locallyEnriched === wm.replyText ? wm : { ...wm, replyText: locallyEnriched };
+          }
+          const fullyEnriched = await api.enrichDisplayText(locallyEnriched);
+          return fullyEnriched === wm.replyText ? wm : { ...wm, replyText: fullyEnriched };
+        }),
       );
+
+      const reconcile = this.store.recordMyReplyWatermarksBatch(enrichedWatermarks, this.now());
 
       const insertedTodos: SlackTodoItem[] = [];
       let skippedByWatermarkCount = 0;
@@ -1207,7 +1222,20 @@ export class SlackSocketListener {
     //    local reply watermarks and auto-resolve matching pending/snoozed todos in real time.
     const myReply = extractMyReplyWatermark(event, identity.userId);
     if (myReply !== null) {
-      const reconcile = this.store.recordMyReplyWatermark(myReply, this.now());
+      let effectiveReplyText = myReply.replyText;
+      if (effectiveReplyText.length > 0) {
+        effectiveReplyText = enrichSlackMentionLabelsLocally(effectiveReplyText, this.store);
+        if (hasUnresolvedSlackMentionTag(effectiveReplyText)) {
+          effectiveReplyText = await api.enrichDisplayText(effectiveReplyText);
+          if (this.stopped) return;
+        }
+      }
+      const reconcile = this.store.recordMyReplyWatermark(
+        effectiveReplyText === myReply.replyText
+          ? myReply
+          : { ...myReply, replyText: effectiveReplyText },
+        this.now(),
+      );
       this.store.advanceLastEventTs(myReply.replyTs);
       this.recordActivityAndMaybeBroadcastState(this.now());
       if (reconcile.resolvedIds.length > 0) {
@@ -1433,14 +1461,22 @@ export class SlackSocketListener {
         const nextSenderName = needsSender
           ? await api.resolveUserName(row.senderId)
           : row.senderName;
-        const nextDisplayText = await api.enrichDisplayText(row.text);
+        const nextDisplayText = hasUnresolvedSlackMentionTag(row.displayText)
+          ? await api.enrichDisplayText(row.text)
+          : row.displayText;
+        const nextReplyText =
+          row.replyText && hasUnresolvedSlackMentionTag(row.replyText)
+            ? await api.enrichDisplayText(row.replyText)
+            : row.replyText;
 
         const senderChanged = nextSenderName !== row.senderName;
         const displayChanged = nextDisplayText !== row.displayText;
-        if (senderChanged || displayChanged) {
+        const replyChanged = nextReplyText !== row.replyText;
+        if (senderChanged || displayChanged || replyChanged) {
           this.store.updateTodoDisplay(row.id, {
             senderName: senderChanged ? nextSenderName : undefined,
             displayText: displayChanged ? nextDisplayText : undefined,
+            replyText: replyChanged ? nextReplyText : undefined,
           });
           updatedCount += 1;
         }

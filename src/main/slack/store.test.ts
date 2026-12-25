@@ -1101,4 +1101,134 @@ describe('SlackInboxStore (SQLite WAL)', () => {
     expect(store.listTodosForDisplayBackfill(10).map((r) => r.id)).toContain(emptyPending.id);
     expect(store.listEmptyTextTodos(20)).toEqual([]);
   });
+
+  it('enriches bot/user mentions in reply_text & reply_watermarks on ingest, tracks unresolved reply_text for backfill, and heals legacy rows on reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spacefold-slack-reply-backfill-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'inbox.sqlite');
+
+    const store = new SlackInboxStore(dbPath);
+    store.upsertUser({
+      userId: 'U0CEV58BZL3',
+      displayName: 'troy-agent',
+      realName: 'troy-agent',
+      username: 'troyagent',
+      isBot: true,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    const first = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C_REVIEW',
+      channelName: '#review',
+      channelType: 'channel',
+      messageTs: '1700060000.000100',
+      threadTs: null,
+      senderId: 'U0CEV58BZL3',
+      senderName: 'troy-agent',
+      botId: 'B_TROY',
+      text: '<@U0> please check PR',
+      displayText: '<@U0|Me> please check PR',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1_700_060_000_000,
+      nowMs: 1_700_060_000_000,
+    });
+    expect(first.inserted).toBe(true);
+
+    // Watermark reconciliation MUST enrich known bot mention `<@U0CEV58BZL3>` immediately
+    const wmKnown = store.recordMyReplyWatermark(
+      {
+        scopeKey: 'thread:C_REVIEW:1700060000.000100',
+        scopeKind: 'thread',
+        channelId: 'C_REVIEW',
+        channelType: 'channel',
+        threadTs: '1700060000.000100',
+        replyTs: '1700060010.000100',
+        replyMicros: 1_700_060_010_000_100,
+        replyText: '<@U0CEV58BZL3> A — split out and merge',
+      },
+      1_700_060_010_000,
+    );
+    expect(wmKnown.resolvedIds).toEqual([first.id]);
+    expect(store.getTodoById(first.id)?.replyText).toBe(
+      '<@U0CEV58BZL3|troy-agent> A — split out and merge',
+    );
+    expect(store.listTodosForDisplayBackfill(20)).toEqual([]);
+
+    // Unknown user mention in reply_text stays flagged for API backfill until updated
+    const second = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C_REVIEW',
+      channelName: '#review',
+      channelType: 'channel',
+      messageTs: '1700060100.000100',
+      threadTs: null,
+      senderId: 'U0CEV58BZL3',
+      senderName: 'troy-agent',
+      text: '<@U0> second item',
+      displayText: '<@U0|Me> second item',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1_700_060_100_000,
+      nowMs: 1_700_060_100_000,
+    });
+    store.recordMyReplyWatermark(
+      {
+        scopeKey: 'thread:C_REVIEW:1700060100.000100',
+        scopeKind: 'thread',
+        channelId: 'C_REVIEW',
+        channelType: 'channel',
+        threadTs: '1700060100.000100',
+        replyTs: '1700060110.000100',
+        replyMicros: 1_700_060_110_000_100,
+        replyText: '<@U0UNKNOWN99> please take a look',
+      },
+      1_700_060_110_000,
+    );
+    const pendingBackfill = store.listTodosForDisplayBackfill(20);
+    expect(pendingBackfill.map((r) => r.id)).toEqual([second.id]);
+    expect(pendingBackfill[0]?.replyText).toBe('<@U0UNKNOWN99> please take a look');
+
+    store.updateTodoDisplay(second.id, {
+      replyText: '<@U0UNKNOWN99|New Bot> please take a look',
+    });
+    expect(store.getTodoById(second.id)?.replyText).toBe(
+      '<@U0UNKNOWN99|New Bot> please take a look',
+    );
+    expect(store.listTodosForDisplayBackfill(20)).toEqual([]);
+    store.close();
+
+    // Simulate legacy pre-upgrade DB rows with raw `<@U0CEV58BZL3>` in reply_text,
+    // self-ID `<@U0CEV58BZL3|U0CEV58BZL3>` in display_text, and raw watermark text
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`DELETE FROM meta WHERE key = 'reply_text_mention_backfill_v1'`);
+    rawDb.exec(`
+      UPDATE todos
+      SET display_text = 'cc <@U0CEV58BZL3|U0CEV58BZL3>',
+          reply_text = '<@U0CEV58BZL3> legacy raw reply',
+          needs_display_backfill = 0
+      WHERE id = ${first.id};
+      UPDATE reply_watermarks
+      SET last_reply_text = '<@U0CEV58BZL3> legacy watermark'
+      WHERE scope_key = 'thread:C_REVIEW:1700060000.000100';
+    `);
+    rawDb.close();
+
+    // Reopening runs one-time migration and heals both todos and reply_watermarks from slack_users
+    const migrated = new SlackInboxStore(dbPath);
+    const healed = migrated.getTodoById(first.id);
+    expect(healed?.displayText).toBe('cc <@U0CEV58BZL3|troy-agent>');
+    expect(healed?.replyText).toBe('<@U0CEV58BZL3|troy-agent> legacy raw reply');
+    migrated.close();
+
+    const checkDb = new DatabaseSync(dbPath);
+    const wmRow = checkDb
+      .prepare(
+        `SELECT last_reply_text FROM reply_watermarks WHERE scope_key = 'thread:C_REVIEW:1700060000.000100'`,
+      )
+      .get() as { last_reply_text: string };
+    expect(wmRow.last_reply_text).toBe('<@U0CEV58BZL3|troy-agent> legacy watermark');
+    checkDb.close();
+  });
 });

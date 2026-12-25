@@ -34,6 +34,7 @@ const FilesJsonRowSchema = z.object({
 const MessageChangedLookupRowSchema = z.object({
   id: z.number(),
   sender_name: z.string(),
+  reply_text: z.string().nullable(),
   has_files: z.number(),
   files_json: z.string().nullable(),
 });
@@ -43,6 +44,7 @@ const EmptyTodoBackfillLookupRowSchema = z.object({
   sender_name: z.string(),
   text: z.string(),
   display_text: z.string(),
+  reply_text: z.string().nullable(),
   has_files: z.number(),
   files_json: z.string().nullable(),
   is_deleted: z.number(),
@@ -83,6 +85,7 @@ const NextSnoozeRowSchema = z.object({
 const TodoDisplayStateRowSchema = z.object({
   sender_name: z.string(),
   display_text: z.string(),
+  reply_text: z.string().nullable(),
 });
 
 const ExistingWatermarkRowSchema = z.object({
@@ -110,6 +113,7 @@ const BackfillTodoRowSchema = z.object({
   sender_name: z.string(),
   text: z.string(),
   display_text: z.string(),
+  reply_text: z.string().nullable().optional(),
 });
 
 const TableInfoColumnSchema = z.object({
@@ -165,6 +169,7 @@ export interface TodoDisplayBackfillRow {
   senderName: string;
   text: string;
   displayText: string;
+  replyText: string | null;
 }
 
 const ENTITY_CACHE_MAX_ENTRIES = 2000;
@@ -193,14 +198,34 @@ export interface InsertTodoInput {
 }
 
 const RAW_SENDER_ID_RE = /^[UW][A-Z0-9]{7,}$/;
-const BARE_SLACK_TAG_RE = /<@[A-Z0-9_]+>|<!subteam\^[A-Z0-9_]+>|<#[CG][A-Z0-9_]+>/;
+const UNRESOLVED_SLACK_TAG_RE =
+  /<@([A-Z0-9_]+)(?:\|(?:\1|@?\1)?)?>|<!subteam\^([A-Z0-9_]+)(?:\|(?:\2|@?\2)?)?>|<#([CG][A-Z0-9_]+)(?:\|(?:\3|#?\3)?)?>/;
 
 /**
- * Returns true when a todo still has an unresolved raw sender ID or bare Slack mention/channel tag
- * in `display_text` (e.g. `<@U123>`, `<!subteam^S123>`, `<#C123>` without `|label`).
+ * Returns true when `text` contains any bare, empty-labeled, or self-ID-labeled Slack mention/group/channel tag
+ * (e.g. `<@U123>`, `<@U123|>`, `<@U123|U123>`, `<!subteam^S123>`, `<#C123>`).
  */
-export function needsTodoDisplayBackfill(senderName: string, displayText: string): boolean {
-  return RAW_SENDER_ID_RE.test(senderName) || BARE_SLACK_TAG_RE.test(displayText);
+export function hasUnresolvedSlackMentionTag(text: string | null | undefined): boolean {
+  if (!text) {
+    return false;
+  }
+  return UNRESOLVED_SLACK_TAG_RE.test(text);
+}
+
+/**
+ * Returns true when a todo still has an unresolved raw sender ID or unresolved Slack mention/channel tag
+ * in `display_text` or `reply_text` (e.g. `<@U123>`, `<@U123|U123>`, `<!subteam^S123>`, `<#C123>`).
+ */
+export function needsTodoDisplayBackfill(
+  senderName: string,
+  displayText: string,
+  replyText?: string | null,
+): boolean {
+  return (
+    RAW_SENDER_ID_RE.test(senderName) ||
+    hasUnresolvedSlackMentionTag(displayText) ||
+    hasUnresolvedSlackMentionTag(replyText)
+  );
 }
 
 export type InsertTodoResult =
@@ -671,11 +696,14 @@ export class SlackInboxStore {
           WHERE display_text NOT LIKE '%<@%'
             AND display_text NOT LIKE '%<!subteam^%'
             AND display_text NOT LIKE '%<#%'
+            AND COALESCE(reply_text, '') NOT LIKE '%<@%'
+            AND COALESCE(reply_text, '') NOT LIKE '%<!subteam^%'
+            AND COALESCE(reply_text, '') NOT LIKE '%<#%'
             AND sender_name NOT GLOB '[UW][A-Z0-9]*'
         `);
         const remaining = this.db
           .prepare(
-            `SELECT id, sender_id, sender_name, text, display_text
+            `SELECT id, sender_id, sender_name, text, display_text, reply_text
              FROM todos
              WHERE needs_display_backfill = 1`,
           )
@@ -685,7 +713,14 @@ export class SlackInboxStore {
         );
         for (const raw of remaining) {
           const parsed = BackfillTodoRowSchema.safeParse(raw);
-          if (parsed.success && !needsTodoDisplayBackfill(parsed.data.sender_name, parsed.data.display_text)) {
+          if (
+            parsed.success &&
+            !needsTodoDisplayBackfill(
+              parsed.data.sender_name,
+              parsed.data.display_text,
+              parsed.data.reply_text ?? null,
+            )
+          ) {
             clearStmt.run(parsed.data.id);
           }
         }
@@ -697,6 +732,95 @@ export class SlackInboxStore {
         ON todos (message_created_at DESC)
         WHERE needs_display_backfill = 1;
     `);
+
+    // One-time upgrade backfill: heal any persisted bare/self-ID Slack mentions in `reply_text`,
+    // `display_text`, and `reply_watermarks.last_reply_text` immediately using the local `slack_users`
+    // / `slack_usergroups` directory, and mark any still-unresolved todos for API backfill.
+    const replyBackfillMigrated = this.getStmt(
+      'get_meta',
+      `SELECT value FROM meta WHERE key = ?`,
+    ).get('reply_text_mention_backfill_v1');
+    if (replyBackfillMigrated === undefined) {
+      this.withImmediateTx(() => {
+        const candidateTodos = this.db
+          .prepare(
+            `SELECT id, sender_name, display_text, reply_text, needs_display_backfill
+             FROM todos
+             WHERE reply_text LIKE '%<@%'
+                OR reply_text LIKE '%<!subteam^%'
+                OR reply_text LIKE '%<#%'
+                OR display_text LIKE '%<@%'
+                OR display_text LIKE '%<!subteam^%'
+                OR display_text LIKE '%<#%'`,
+          )
+          .all();
+        const updateTodoStmt = this.db.prepare(
+          `UPDATE todos
+           SET display_text = ?, reply_text = ?, needs_display_backfill = ?
+           WHERE id = ?`,
+        );
+        for (const raw of candidateTodos) {
+          const row = asSqlRow(raw);
+          if (
+            !row ||
+            typeof row.id !== 'number' ||
+            typeof row.sender_name !== 'string' ||
+            typeof row.display_text !== 'string'
+          ) {
+            continue;
+          }
+          const currentDisplay = row.display_text;
+          const currentReply = asNullableString(row.reply_text);
+          const nextDisplay = enrichSlackMentionLabelsLocally(currentDisplay, this);
+          const nextReply =
+            currentReply !== null ? enrichSlackMentionLabelsLocally(currentReply, this) : null;
+          const nextNeedsBackfill = needsTodoDisplayBackfill(
+            row.sender_name,
+            nextDisplay,
+            nextReply,
+          )
+            ? 1
+            : 0;
+          const currentNeedsBackfill =
+            typeof row.needs_display_backfill === 'number' ? row.needs_display_backfill : 0;
+          if (
+            nextDisplay !== currentDisplay ||
+            nextReply !== currentReply ||
+            nextNeedsBackfill !== currentNeedsBackfill
+          ) {
+            updateTodoStmt.run(nextDisplay, nextReply, nextNeedsBackfill, row.id);
+          }
+        }
+
+        const candidateWatermarks = this.db
+          .prepare(
+            `SELECT scope_key, last_reply_text
+             FROM reply_watermarks
+             WHERE last_reply_text LIKE '%<@%'
+                OR last_reply_text LIKE '%<!subteam^%'`,
+          )
+          .all();
+        const updateWmStmt = this.db.prepare(
+          `UPDATE reply_watermarks SET last_reply_text = ? WHERE scope_key = ?`,
+        );
+        for (const raw of candidateWatermarks) {
+          const row = asSqlRow(raw);
+          if (
+            !row ||
+            typeof row.scope_key !== 'string' ||
+            typeof row.last_reply_text !== 'string'
+          ) {
+            continue;
+          }
+          const nextText = enrichSlackMentionLabelsLocally(row.last_reply_text, this);
+          if (nextText !== row.last_reply_text) {
+            updateWmStmt.run(nextText, row.scope_key);
+          }
+        }
+
+        this.setMeta('reply_text_mention_backfill_v1', '1');
+      });
+    }
 
     this.nextSnoozeDueAtMs = this.queryNextSnoozeDueAtMsRaw();
   }
@@ -1096,12 +1220,20 @@ export class SlackInboxStore {
           nextDue: null,
         };
       }
+      const enrichedReplyText = enrichSlackMentionLabelsLocally(replyText, this);
+      const nextNeedsBackfill = needsTodoDisplayBackfill(
+        existing.senderName,
+        existing.displayText,
+        enrichedReplyText,
+      )
+        ? 1
+        : 0;
       this.getStmt(
         'mark_replied',
         `UPDATE todos
-         SET status = 'replied', snoozed_until = NULL, reply_ts = ?, reply_text = ?, updated_at = ?
+         SET status = 'replied', snoozed_until = NULL, reply_ts = ?, reply_text = ?, needs_display_backfill = ?, updated_at = ?
          WHERE id = ?`,
-      ).run(replyTs, replyText, nowMs, todoId);
+      ).run(replyTs, enrichedReplyText, nextNeedsBackfill, nowMs, todoId);
 
       // Clear any persisted draft for this todo inside the same transaction
       this.getStmt('delete_todo_draft', `DELETE FROM todo_drafts WHERE todo_id = ?`).run(todoId);
@@ -1267,7 +1399,7 @@ export class SlackInboxStore {
     return this.withImmediateTx(() => {
       const existingRaw = this.getStmt(
         'select_todo_for_message_changed',
-        `SELECT id, sender_name, has_files, files_json FROM todos WHERE dedup_key = ?`,
+        `SELECT id, sender_name, reply_text, has_files, files_json FROM todos WHERE dedup_key = ?`,
       ).get(dedupKey);
       if (existingRaw === undefined) {
         return { updated: false };
@@ -1289,7 +1421,11 @@ export class SlackInboxStore {
               ? 1
               : 0
             : existing.has_files;
-      const needsBackfill = needsTodoDisplayBackfill(existing.sender_name, patch.displayText)
+      const needsBackfill = needsTodoDisplayBackfill(
+        existing.sender_name,
+        patch.displayText,
+        existing.reply_text,
+      )
         ? 1
         : 0;
 
@@ -1531,7 +1667,7 @@ export class SlackInboxStore {
     return this.withImmediateTx(() => {
       const existingRaw = this.getStmt(
         'select_todo_for_empty_backfill',
-        `SELECT id, sender_name, text, display_text, has_files, files_json, is_deleted
+        `SELECT id, sender_name, text, display_text, reply_text, has_files, files_json, is_deleted
          FROM todos
          WHERE dedup_key = ?`,
       ).get(dedupKey);
@@ -1557,7 +1693,11 @@ export class SlackInboxStore {
       if (!hasIncomingText && !changedFiles) {
         return false;
       }
-      const needsBackfill = needsTodoDisplayBackfill(existing.sender_name, patch.displayText)
+      const needsBackfill = needsTodoDisplayBackfill(
+        existing.sender_name,
+        patch.displayText,
+        existing.reply_text,
+      )
         ? 1
         : 0;
 
@@ -1663,7 +1803,10 @@ export class SlackInboxStore {
     ).get(input.scopeKey);
 
     let updated = false;
-    const trimmedText = input.replyText.trim();
+    const rawTrimmedText = input.replyText.trim();
+    const trimmedText =
+      rawTrimmedText.length > 0 ? enrichSlackMentionLabelsLocally(rawTrimmedText, this) : '';
+    const replyNeedsBackfill = hasUnresolvedSlackMentionTag(trimmedText) ? 1 : 0;
     if (existingRaw === undefined) {
       this.getStmt(
         'insert_watermark',
@@ -1732,6 +1875,7 @@ export class SlackInboxStore {
            snoozed_until = NULL,
            reply_ts = ?,
            reply_text = COALESCE(NULLIF(?, ''), reply_text),
+           needs_display_backfill = CASE WHEN ? = 1 THEN 1 ELSE needs_display_backfill END,
            updated_at = ?
        WHERE id = ?`,
     );
@@ -1741,7 +1885,7 @@ export class SlackInboxStore {
       if (!parsed.success) continue;
       const msgMicros = parseSlackTsToMicros(parsed.data.message_ts);
       if (msgMicros > 0 && msgMicros < input.replyMicros) {
-        resolveStmt.run(input.replyTs, trimmedText, nowMs, parsed.data.id);
+        resolveStmt.run(input.replyTs, trimmedText, replyNeedsBackfill, nowMs, parsed.data.id);
         resolvedIds.push(parsed.data.id);
       }
     }
@@ -2044,13 +2188,16 @@ export class SlackInboxStore {
     const bounded = Math.max(1, Math.min(300, Math.floor(limit)));
     const rows = this.getStmt(
       'list_todos_backfill',
-      `SELECT id, sender_id, sender_name, text, display_text
+      `SELECT id, sender_id, sender_name, text, display_text, reply_text
        FROM todos
        WHERE needs_display_backfill = 1
          AND (
            display_text LIKE '%<@%'
            OR display_text LIKE '%<!subteam^%'
            OR display_text LIKE '%<#%'
+           OR COALESCE(reply_text, '') LIKE '%<@%'
+           OR COALESCE(reply_text, '') LIKE '%<!subteam^%'
+           OR COALESCE(reply_text, '') LIKE '%<#%'
            OR sender_name GLOB '[UW][A-Z0-9]*'
          )
        ORDER BY message_created_at DESC
@@ -2061,13 +2208,15 @@ export class SlackInboxStore {
     for (const raw of rows) {
       const parsed = BackfillTodoRowSchema.safeParse(raw);
       if (!parsed.success) continue;
-      if (needsTodoDisplayBackfill(parsed.data.sender_name, parsed.data.display_text)) {
+      const replyText = parsed.data.reply_text ?? null;
+      if (needsTodoDisplayBackfill(parsed.data.sender_name, parsed.data.display_text, replyText)) {
         out.push({
           id: parsed.data.id,
           senderId: parsed.data.sender_id,
           senderName: parsed.data.sender_name,
           text: parsed.data.text,
           displayText: parsed.data.display_text,
+          replyText,
         });
       } else {
         alreadyEnrichedIds.push(parsed.data.id);
@@ -2089,26 +2238,19 @@ export class SlackInboxStore {
 
   updateTodoDisplay(
     todoId: number,
-    fields: { senderName?: string; displayText?: string },
+    fields: { senderName?: string; displayText?: string; replyText?: string | null },
   ): void {
-    if (fields.senderName === undefined && fields.displayText === undefined) {
+    if (
+      fields.senderName === undefined &&
+      fields.displayText === undefined &&
+      fields.replyText === undefined
+    ) {
       return;
     }
     this.withImmediateTx(() => {
-      if (fields.senderName !== undefined && fields.displayText !== undefined) {
-        const needsBackfill = needsTodoDisplayBackfill(fields.senderName, fields.displayText)
-          ? 1
-          : 0;
-        this.getStmt(
-          'update_todo_display_both',
-          `UPDATE todos SET sender_name = ?, display_text = ?, needs_display_backfill = ? WHERE id = ?`,
-        ).run(fields.senderName, fields.displayText, needsBackfill, todoId);
-        return;
-      }
-
       const currentRaw = this.getStmt(
         'select_todo_display_state',
-        `SELECT sender_name, display_text FROM todos WHERE id = ?`,
+        `SELECT sender_name, display_text, reply_text FROM todos WHERE id = ?`,
       ).get(todoId);
       if (currentRaw === undefined) {
         return;
@@ -2116,19 +2258,22 @@ export class SlackInboxStore {
       const current = TodoDisplayStateRowSchema.parse(currentRaw);
       const nextSenderName = fields.senderName ?? current.sender_name;
       const nextDisplayText = fields.displayText ?? current.display_text;
-      const needsBackfill = needsTodoDisplayBackfill(nextSenderName, nextDisplayText) ? 1 : 0;
+      const nextReplyText =
+        fields.replyText !== undefined ? fields.replyText : current.reply_text;
+      const needsBackfill = needsTodoDisplayBackfill(
+        nextSenderName,
+        nextDisplayText,
+        nextReplyText,
+      )
+        ? 1
+        : 0;
 
-      if (fields.senderName !== undefined) {
-        this.getStmt(
-          'update_todo_display_sender',
-          `UPDATE todos SET sender_name = ?, needs_display_backfill = ? WHERE id = ?`,
-        ).run(fields.senderName, needsBackfill, todoId);
-      } else if (fields.displayText !== undefined) {
-        this.getStmt(
-          'update_todo_display_text',
-          `UPDATE todos SET display_text = ?, needs_display_backfill = ? WHERE id = ?`,
-        ).run(fields.displayText, needsBackfill, todoId);
-      }
+      this.getStmt(
+        'update_todo_display_all',
+        `UPDATE todos
+         SET sender_name = ?, display_text = ?, reply_text = ?, needs_display_backfill = ?
+         WHERE id = ?`,
+      ).run(nextSenderName, nextDisplayText, nextReplyText, needsBackfill, todoId);
     });
   }
 
@@ -2202,14 +2347,27 @@ export function enrichSlackMentionLabelsLocally(
   const sanitizeLabel = (value: string): string => value.replace(/[<>|]/g, '').trim();
 
   return rawText
-    .replace(/<@([UW][A-Z0-9_]+)>/g, (full, uid: string) => {
+    .replace(/<@([UW][A-Z0-9_]+)(?:\|([^>]*))?>/g, (full, uid: string, existingLabel?: string) => {
+      const trimmedExisting = existingLabel?.trim() ?? '';
+      if (trimmedExisting && trimmedExisting !== uid && trimmedExisting !== `@${uid}`) {
+        return full;
+      }
       const user = lookup.getUser(uid);
       const label = user ? sanitizeLabel(user.displayName) : '';
-      return label ? `<@${uid}|${label}>` : full;
+      return label && label !== uid ? `<@${uid}|${label}>` : `<@${uid}>`;
     })
-    .replace(/<!subteam\^([A-Z0-9_]+)>/g, (full, gid: string) => {
-      const group = lookup.getUserGroup(gid);
-      const handle = group ? sanitizeLabel((group.handle || group.name).replace(/^@+/, '')) : '';
-      return handle ? `<!subteam^${gid}|@${handle}>` : full;
-    });
+    .replace(
+      /<!subteam\^([A-Z0-9_]+)(?:\|([^>]*))?>/g,
+      (full, gid: string, existingLabel?: string) => {
+        const trimmedExisting = existingLabel?.trim() ?? '';
+        if (trimmedExisting && trimmedExisting !== gid && trimmedExisting !== `@${gid}`) {
+          return full;
+        }
+        const group = lookup.getUserGroup(gid);
+        const handle = group
+          ? sanitizeLabel((group.handle || group.name).replace(/^@+/, ''))
+          : '';
+        return handle && handle !== gid ? `<!subteam^${gid}|@${handle}>` : `<!subteam^${gid}>`;
+      },
+    );
 }

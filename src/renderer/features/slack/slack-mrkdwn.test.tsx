@@ -79,4 +79,27 @@ describe('Slack mrkdwn parser & renderer', () => {
     expect(unresolvedGroup).toBeInTheDocument();
     expect(unresolvedGroup).toHaveAttribute('title', expect.stringContaining('usergroups:read'));
   });
+
+  it('formats enriched Slack mention/channel tags inside code blocks, inline code, and previews without raw IDs while keeping regular code intact', () => {
+    const handoffMsg = [
+      '可直接复制的 Handoff 草稿：',
+      '```<@U0CEV58BZL3|troy-agent> Please review https://github.com/getBigDog/office-agent/pull/1809 in <#C01ENG|eng> cc <!subteam^S01QA|@qa-team>```',
+      'Inline `<@U0CEV58BZL3|troy-agent>` and normal `Array<string>` `a < b && c > d` stay safe.',
+    ].join('\n');
+
+    const { container } = render(<SlackMessageContent text={handoffMsg} />);
+    const preCode = container.querySelector('pre code')?.textContent ?? '';
+    expect(preCode).toContain('@troy-agent Please review');
+    expect(preCode).toContain('#eng');
+    expect(preCode).toContain('@qa-team');
+    expect(preCode).not.toContain('U0CEV58BZL3');
+    expect(preCode).not.toContain('<@');
+
+    const inlineCodes = Array.from(container.querySelectorAll('p code')).map((n) => n.textContent);
+    expect(inlineCodes).toEqual(['@troy-agent', 'Array<string>', 'a < b && c > d']);
+
+    const preview = formatSlackPlainPreview(handoffMsg);
+    expect(preview).toContain('[代码: @troy-agent Please review');
+    expect(preview).not.toContain('U0CEV58BZL3');
+  });
 });

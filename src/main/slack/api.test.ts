@@ -10,8 +10,10 @@ import {
   SlackApiClient,
   type FetchLike,
   type FetchLikeResponse,
+  type SlackDirectoryAdapter,
   type StoredSlackFileAttachment,
 } from './api';
+import type { SlackDirectoryUser } from './store';
 
 function makeResponse(
   body: unknown,
@@ -1519,5 +1521,68 @@ describe('SlackApiClient safety redlines', () => {
     await expect(
       client.fetchSingleMessageText('D_RATE', '1700001000.000100', null),
     ).rejects.toThrow('429');
+  });
+
+  it('leaves unresolved mentions bare instead of self-poisoning `<@UID|UID>` and heals legacy self-ID tags once users.info succeeds', async () => {
+    let failLookup = true;
+    const usersDb = new Map<string, SlackDirectoryUser>();
+    const directory: SlackDirectoryAdapter = {
+      getUser: (uid) => usersDb.get(uid) ?? null,
+      upsertUser: (user) => {
+        usersDb.set(user.userId, user);
+      },
+      upsertUsersBatch: (users) => {
+        for (const u of users) usersDb.set(u.userId, u);
+        return users.length;
+      },
+      getUserGroup: () => null,
+      upsertUserGroup: () => undefined,
+      upsertUserGroupsBatch: () => 0,
+    };
+
+    const fetchMock = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('users.info')) {
+        if (failLookup) {
+          return makeResponse({ ok: false, error: 'user_not_found' });
+        }
+        return makeResponse({
+          ok: true,
+          user: {
+            id: 'U0CEV58BZL3',
+            name: 'troyagent',
+            is_bot: true,
+            profile: { display_name: '', real_name: 'troy-agent' },
+          },
+        });
+      }
+      return makeResponse({ ok: true });
+    });
+
+    let clock = 1_700_000_000_000;
+    const client = new SlackApiClient({
+      userToken: 'xoxp-test-secret-token',
+      fetchImpl: fetchMock,
+      directory,
+      now: () => clock,
+    });
+
+    // 1. Transient failure MUST keep `<@U0CEV58BZL3>` bare (never `<@U0CEV58BZL3|U0CEV58BZL3>`)
+    //    and MUST NOT poison the directory with a self-ID display name.
+    const failed = await client.enrichDisplayText('<@U0CEV58BZL3> please review');
+    expect(failed).toBe('<@U0CEV58BZL3> please review');
+    expect(usersDb.has('U0CEV58BZL3')).toBe(false);
+
+    // 2. Once negative-miss TTL expires and users.info succeeds, legacy `<@UID|UID>` and `<@UID|>`
+    //    tokens are both healed to `<@U0CEV58BZL3|troy-agent>`.
+    clock += 15 * 60 * 1000;
+    failLookup = false;
+    const healed = await client.enrichDisplayText(
+      '<@U0CEV58BZL3|U0CEV58BZL3> and <@U0CEV58BZL3|> please review',
+    );
+    expect(healed).toBe(
+      '<@U0CEV58BZL3|troy-agent> and <@U0CEV58BZL3|troy-agent> please review',
+    );
+    expect(usersDb.get('U0CEV58BZL3')?.displayName).toBe('troy-agent');
+    expect(usersDb.get('U0CEV58BZL3')?.isBot).toBe(true);
   });
 });

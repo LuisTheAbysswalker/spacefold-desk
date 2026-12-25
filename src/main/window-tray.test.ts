@@ -317,6 +317,21 @@ describe('WindowTrayController.showSlackNotification', () => {
     expect(createdNotifications[1]?.options.body).toContain('Carol、Dave');
     expect(createdNotifications[1]?.options.body).not.toContain('Alice');
   });
+
+  it('formats Slack mention and link markup into readable plain text for desktop notifications', () => {
+    const controller = createController();
+    const richTodo = makeTodo({
+      id: 42,
+      channelName: '#eng',
+      senderName: 'Troy',
+      displayText:
+        '<@U0CEV58BZL3|troy-agent> Please review <https://github.com/getBigDog/office-agent/pull/1809|PR #1809>',
+    });
+
+    controller.showSlackNotification([richTodo], 'realtime');
+    expect(createdNotifications).toHaveLength(1);
+    expect(createdNotifications[0]?.options.body).toBe('@troy-agent Please review PR #1809');
+  });
 });
 
 describe('WindowTrayController Quick Access floating window', () => {

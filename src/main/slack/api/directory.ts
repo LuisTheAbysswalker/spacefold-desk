@@ -225,25 +225,30 @@ export class SlackDirectoryService {
 
     const nowMs = this.now();
     const cached = this.userNameCache.get(userId, nowMs);
-    if (cached !== undefined) {
+    if (cached !== undefined && cached !== userId) {
       return cached;
     }
 
     const dirUser = this.directory?.getUser(userId);
-    if (dirUser && nowMs - dirUser.updatedAt < DIRECTORY_FRESH_TTL_MS) {
+    const hasResolvedDirName =
+      dirUser !== null &&
+      dirUser !== undefined &&
+      dirUser.displayName.trim().length > 0 &&
+      dirUser.displayName !== userId;
+    if (hasResolvedDirName && nowMs - dirUser.updatedAt < DIRECTORY_FRESH_TTL_MS) {
       this.userNameCache.set(userId, dirUser.displayName, nowMs);
       return dirUser.displayName;
     }
 
     const persistedRaw = this.persistentCache?.get(`user:${userId}`, nowMs);
     const persisted = CachedUserSchema.safeParse(persistedRaw);
-    if (persisted.success) {
+    if (persisted.success && persisted.data.name !== userId) {
       this.userNameCache.set(userId, persisted.data.name, nowMs);
       return persisted.data.name;
     }
 
     if (this.negativeMissCache.get(`user:${userId}`, nowMs) !== undefined) {
-      return dirUser?.displayName ?? userId;
+      return hasResolvedDirName ? dirUser.displayName : userId;
     }
 
     try {
@@ -257,20 +262,29 @@ export class SlackDirectoryService {
       if (data.ok && data.user) {
         const display = formatSlackUserDisplay(data.user, userId);
         const stamp = this.now();
-        this.userNameCache.set(userId, display, stamp);
-        this.directory?.upsertUser(
-          {
-            userId,
-            displayName: display,
-            realName: data.user.profile?.real_name?.trim() || data.user.real_name?.trim() || null,
-            username: data.user.name?.trim() || null,
-            avatarUrl: extractSlackUserAvatar(data.user),
-            isBot: Boolean(data.user.is_bot),
-            updatedAt: stamp,
-          },
-          stamp,
-        );
-        this.persistentCache?.set(`user:${userId}`, { name: display }, ENTITY_PERSIST_TTL_MS, stamp);
+        if (display !== userId) {
+          this.userNameCache.set(userId, display, stamp);
+          this.directory?.upsertUser(
+            {
+              userId,
+              displayName: display,
+              realName: data.user.profile?.real_name?.trim() || data.user.real_name?.trim() || null,
+              username: data.user.name?.trim() || null,
+              avatarUrl: extractSlackUserAvatar(data.user),
+              isBot: Boolean(data.user.is_bot),
+              updatedAt: stamp,
+            },
+            stamp,
+          );
+          this.persistentCache?.set(
+            `user:${userId}`,
+            { name: display },
+            ENTITY_PERSIST_TTL_MS,
+            stamp,
+          );
+        } else {
+          this.negativeMissCache.set(`user:${userId}`, true, stamp);
+        }
         return display;
       }
       this.negativeMissCache.set(`user:${userId}`, true, this.now());
@@ -278,7 +292,7 @@ export class SlackDirectoryService {
       // Fall back to stale directory entry or user ID on missing scope / transient error
     }
 
-    return dirUser?.displayName ?? userId;
+    return hasResolvedDirName ? dirUser.displayName : userId;
   }
 
   async resolveChannelInfo(
@@ -354,30 +368,46 @@ export class SlackDirectoryService {
     const channelIdsToResolve = new Set<string>();
     const nowMs = this.now();
 
+    const sanitizeInlineLabel = (value: string): string => value.replace(/[<>|]/g, '').trim();
+    const isResolvedInlineLabel = (
+      id: string,
+      rawLabel: string | undefined,
+      prefix: '@' | '#',
+    ): string => {
+      const clean = rawLabel ? sanitizeInlineLabel(rawLabel) : '';
+      if (!clean) return '';
+      const bare = prefix === '@' ? clean.replace(/^@+/, '') : clean.replace(/^#+/, '');
+      if (!bare || bare === id) {
+        return '';
+      }
+      return bare;
+    };
+
     // 1. Scan `<@U...>` / `<@W...>` user mentions and `<@S...>` search-rewritten user groups
     const mentionScanRe = /<@([A-Z0-9_]+)(?:\|([^>]*))?>/g;
     let match = mentionScanRe.exec(rawText);
     while (match !== null) {
       const id = match[1];
-      const inlineLabel = match[2]?.trim();
+      const inlineLabel = match[2];
       if (id) {
+        const resolvedInline = isResolvedInlineLabel(id, inlineLabel, '@');
         if (id.startsWith('S')) {
-          if (inlineLabel) {
-            const cleanHandle = inlineLabel.replace(/^@+/, '');
-            this.userGroupCache.set(id, cleanHandle, nowMs);
+          if (resolvedInline) {
+            this.userGroupCache.set(id, resolvedInline, nowMs);
             this.directory?.upsertUserGroup(
-              { groupId: id, handle: cleanHandle, name: cleanHandle, updatedAt: nowMs },
+              { groupId: id, handle: resolvedInline, name: resolvedInline, updatedAt: nowMs },
               nowMs,
             );
           } else {
             groupIdsToResolve.add(id);
           }
-        } else if (inlineLabel) {
-          if (!this.directory?.getUser(id)) {
+        } else if (resolvedInline) {
+          const existing = this.directory?.getUser(id);
+          if (!existing || existing.displayName === id) {
             this.directory?.upsertUser(
               {
                 userId: id,
-                displayName: inlineLabel,
+                displayName: resolvedInline,
                 realName: null,
                 username: null,
                 isBot: false,
@@ -398,13 +428,13 @@ export class SlackDirectoryService {
     let subMatch = subteamScanRe.exec(rawText);
     while (subMatch !== null) {
       const gid = subMatch[1];
-      const inlineLabel = subMatch[2]?.trim();
+      const inlineLabel = subMatch[2];
       if (gid) {
-        if (inlineLabel) {
-          const cleanHandle = inlineLabel.replace(/^@+/, '');
-          this.userGroupCache.set(gid, cleanHandle, nowMs);
+        const resolvedInline = isResolvedInlineLabel(gid, inlineLabel, '@');
+        if (resolvedInline) {
+          this.userGroupCache.set(gid, resolvedInline, nowMs);
           this.directory?.upsertUserGroup(
-            { groupId: gid, handle: cleanHandle, name: cleanHandle, updatedAt: nowMs },
+            { groupId: gid, handle: resolvedInline, name: resolvedInline, updatedAt: nowMs },
             nowMs,
           );
         } else {
@@ -419,8 +449,8 @@ export class SlackDirectoryService {
     let chMatch = channelScanRe.exec(rawText);
     while (chMatch !== null) {
       const cid = chMatch[1];
-      const inlineLabel = chMatch[2]?.trim();
-      if (cid && !inlineLabel) {
+      const inlineLabel = chMatch[2];
+      if (cid && !isResolvedInlineLabel(cid, inlineLabel, '#')) {
         channelIdsToResolve.add(cid);
       }
       chMatch = channelScanRe.exec(rawText);
@@ -432,42 +462,48 @@ export class SlackDirectoryService {
 
     await Promise.all([
       ...Array.from(userIdsToResolve).map(async (uid) => {
-        const name = await this.resolveUserName(uid);
-        resolvedUsers.set(uid, name);
+        const name = sanitizeInlineLabel(await this.resolveUserName(uid));
+        if (name && name !== uid) {
+          resolvedUsers.set(uid, name);
+        }
       }),
       ...Array.from(groupIdsToResolve).map(async (gid) => {
         const handle = await this.resolveUserGroupHandle(gid);
-        if (handle) {
-          resolvedGroups.set(gid, handle);
+        const clean = handle ? sanitizeInlineLabel(handle).replace(/^@+/, '') : '';
+        if (clean && clean !== gid) {
+          resolvedGroups.set(gid, clean);
         }
       }),
       ...Array.from(channelIdsToResolve).map(async (cid) => {
         const info = await this.resolveChannelInfo(cid);
-        resolvedChannels.set(cid, info.name.replace(/^#+/, ''));
+        const clean = sanitizeInlineLabel(info.name).replace(/^#+/, '');
+        if (clean && clean !== cid) {
+          resolvedChannels.set(cid, clean);
+        }
       }),
     ]);
 
     // Preserve structured Slack `<@UID|Full Name>` & `<!subteam^SID|@handle>` tokens so
     // `slack-mrkdwn.tsx` renders multi-word names (e.g. `jordan wu`, `Noah(devon) Wu`) as ONE intact pill.
+    // Leave unresolved tokens bare (`<@UID>`) rather than `<@UID|UID>` so future backfill retries automatically.
     return rawText
       .replace(/<@([A-Z0-9_]+)(?:\|([^>]*))?>/g, (_full, id: string, label?: string) => {
-        const cleanLabel = label?.trim();
+        const inlineLabel = isResolvedInlineLabel(id, label, '@');
         if (id.startsWith('S')) {
-          const handle = (cleanLabel ? cleanLabel.replace(/^@+/, '') : resolvedGroups.get(id)) ?? '';
+          const handle = inlineLabel || resolvedGroups.get(id) || '';
           return handle ? `<!subteam^${id}|@${handle}>` : `<!subteam^${id}>`;
         }
-        const display =
-          cleanLabel && cleanLabel.length > 0 ? cleanLabel : resolvedUsers.get(id) ?? id;
-        return `<@${id}|${display}>`;
+        const display = inlineLabel || resolvedUsers.get(id) || '';
+        return display ? `<@${id}|${display}>` : `<@${id}>`;
       })
       .replace(/<!subteam\^([A-Z0-9_]+)(?:\|([^>]*))?>/g, (_full, gid: string, label?: string) => {
-        const cleanLabel = label?.trim();
-        const handle = (cleanLabel ? cleanLabel.replace(/^@+/, '') : resolvedGroups.get(gid)) ?? '';
+        const inlineLabel = isResolvedInlineLabel(gid, label, '@');
+        const handle = inlineLabel || resolvedGroups.get(gid) || '';
         return handle ? `<!subteam^${gid}|@${handle}>` : `<!subteam^${gid}>`;
       })
       .replace(/<#([CG][A-Z0-9_]+)(?:\|([^>]*))?>/g, (_full, cid: string, label?: string) => {
-        const cleanLabel = label?.trim().replace(/^#+/, '');
-        const resolved = cleanLabel && cleanLabel.length > 0 ? cleanLabel : resolvedChannels.get(cid);
+        const inlineLabel = isResolvedInlineLabel(cid, label, '#');
+        const resolved = inlineLabel || resolvedChannels.get(cid) || '';
         return resolved ? `<#${cid}|${resolved}>` : `<#${cid}>`;
       });
   }

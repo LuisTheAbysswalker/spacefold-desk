@@ -1106,7 +1106,9 @@ export class SlackInboxService {
     const threadTsRaw = input.threadTs?.trim() ?? '';
     const messageTsRaw = input.messageTs?.trim() ?? '';
     const executedAtRaw = input.executedAt?.trim() ?? '';
-    const replyText = input.summary?.trim() ?? '';
+    const rawReplyText = input.summary?.trim() ?? '';
+    const replyText =
+      rawReplyText.length > 0 ? enrichSlackMentionLabelsLocally(rawReplyText, store) : '';
 
     const msgTsMicros = messageTsRaw.length > 0 ? parseSlackTsToMicros(messageTsRaw) : 0;
     const threadTsMicros = threadTsRaw.length > 0 ? parseSlackTsToMicros(threadTsRaw) : 0;

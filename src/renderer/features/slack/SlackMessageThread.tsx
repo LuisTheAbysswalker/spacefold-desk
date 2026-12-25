@@ -678,10 +678,14 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                     ) : null}
 
                     {item.replyText ? (
-                      <p className="mt-1.5 rounded-lg border border-sf-emerald/20 bg-sf-recessed px-2 py-1 text-[11px] text-sf-muted">
+                      <div className="mt-1.5 rounded-lg border border-sf-emerald/20 bg-sf-recessed px-2 py-1 text-[11px] text-sf-muted">
                         <span className="font-medium text-sf-emerald">已回复：</span>
-                        {item.replyText}
-                      </p>
+                        <SlackMessageContent
+                          text={item.replyText}
+                          onOpenUrl={onOpenUrl}
+                          className="mt-0.5 text-[11px] text-sf-text/90"
+                        />
+                      </div>
                     ) : null}
                   </div>
                 );

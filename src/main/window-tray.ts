@@ -12,6 +12,7 @@ import {
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
+import { formatSlackPlainPreview } from '../shared/slack-plain-preview';
 import {
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
@@ -452,12 +453,13 @@ export class WindowTrayController {
     let title: string;
     let body: string;
 
+    const cleanPreview = formatSlackPlainPreview(primaryTodo.displayText);
     if (effectiveTodos.length === 1 && source === 'realtime') {
       title = `${primaryTodo.channelName} · ${primaryTodo.senderName}`;
-      body = primaryTodo.displayText.replace(/\s+/g, ' ').trim().slice(0, 140) || '(无文本内容)';
+      body = cleanPreview.slice(0, 140) || '(无文本内容)';
     } else if (effectiveTodos.length === 1) {
       title = `离线补拉 · ${primaryTodo.channelName}`;
-      body = `${primaryTodo.senderName}: ${primaryTodo.displayText.replace(/\s+/g, ' ').trim().slice(0, 120)}`;
+      body = `${primaryTodo.senderName}: ${cleanPreview.slice(0, 120) || '(无文本内容)'}`;
     } else {
       title = `Spacefold Desk · ${effectiveTodos.length} 条新 Slack 待办`;
       const previewSenders = Array.from(new Set(effectiveTodos.map((t) => t.senderName)))

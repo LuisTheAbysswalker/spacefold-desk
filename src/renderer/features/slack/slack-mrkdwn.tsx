@@ -1,22 +1,13 @@
 import { Fragment, memo, type ReactElement, type ReactNode } from 'react';
-import { SLACK_EMOJI_MAP } from '../../../shared/slack-emoji';
+import {
+  decodeSlackEntities,
+  formatEnrichedSlackTagsInCode,
+  formatSlackLinkLabel,
+  formatSlackPlainPreview,
+  replaceSlackEmojiShortcodes,
+} from '../../../shared/slack-plain-preview';
 
-function decodeSlackEntities(text: string): string {
-  return text
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
-
-function replaceSlackEmojiShortcodes(text: string): string {
-  // Drop standalone skin-tone modifier tokens following an emoji
-  return text
-    .replace(/:skin-tone-[2-6]:/gi, '')
-    .replace(/:([a-z0-9_+-]+):/gi, (match, code: string) => {
-      const mapped = SLACK_EMOJI_MAP[code.toLowerCase()];
-      return mapped ?? match;
-    });
-}
+export { formatEnrichedSlackTagsInCode, formatSlackPlainPreview };
 
 function isSafeHttpUrl(raw: string): boolean {
   try {
@@ -25,87 +16,6 @@ function isSafeHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
-}
-
-function formatLinkLabel(url: string, explicitLabel?: string): string {
-  if (explicitLabel && explicitLabel.trim().length > 0) {
-    return decodeSlackEntities(replaceSlackEmojiShortcodes(explicitLabel.trim()));
-  }
-  try {
-    const parsed = new URL(url);
-    const compact = `${parsed.host}${parsed.pathname}${parsed.search}`.replace(/\/$/, '');
-    return compact.length > 64 ? `${compact.slice(0, 61)}…` : compact;
-  } catch {
-    return url.length > 64 ? `${url.slice(0, 61)}…` : url;
-  }
-}
-
-/**
- * Produces a clean single-paragraph plain-text preview for the left todo list card,
- * stripping raw Slack `<url|label>`, `<#C...|name>`, `<!subteam^...|@team>`, entities, and emphasis markers.
- */
-export function formatSlackPlainPreview(rawText: string): string {
-  if (!rawText) {
-    return '';
-  }
-
-  let out = rawText
-    // Fenced code blocks -> compact inline marker
-    .replace(/```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)```/g, (_m, code: string) => {
-      const compact = code.trim().replace(/\s+/g, ' ');
-      return compact.length > 0 ? `[代码: ${compact.slice(0, 48)}]` : '[代码片段]';
-    })
-    // Slack angle-bracket tokens
-    .replace(/<([^<>]+)>/g, (full, inner: string) => {
-      const pipeIdx = inner.indexOf('|');
-      const target = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
-      const label = pipeIdx >= 0 ? inner.slice(pipeIdx + 1) : undefined;
-
-      if (target.startsWith('@')) {
-        return label ? `@${label.replace(/^@/, '')}` : `@${target.slice(1)}`;
-      }
-      if (target.startsWith('#')) {
-        return label ? `#${label.replace(/^#/, '')}` : `#${target.slice(1)}`;
-      }
-      if (target.startsWith('!')) {
-        if (target === '!here') return '@here';
-        if (target === '!channel') return '@channel';
-        if (target === '!everyone') return '@everyone';
-        if (target.startsWith('!subteam^')) {
-          const gid = target.slice('!subteam^'.length);
-          const cleanLabel = label?.trim();
-          if (cleanLabel) {
-            return cleanLabel.startsWith('@') ? cleanLabel : `@${cleanLabel}`;
-          }
-          return gid ? `@${gid}` : '@team';
-        }
-        if (target.startsWith('!date^')) {
-          return label ?? '';
-        }
-        return label ?? target.slice(1);
-      }
-      if (target.startsWith('mailto:')) {
-        return label ?? target.slice('mailto:'.length);
-      }
-      if (isSafeHttpUrl(target)) {
-        return formatLinkLabel(target, label);
-      }
-      return full;
-    });
-
-  out = decodeSlackEntities(out);
-  out = replaceSlackEmojiShortcodes(out);
-
-  // Strip block quotes and emphasis markers gently for compact list preview
-  out = out
-    .replace(/^>{1,3}\s?/gm, '')
-    .replace(/(^|[\s(（【])\*([^*\n]+)\*(?=$|[\s.,!?;:)\]}，。！？；：）])/g, '$1$2')
-    .replace(/(^|[\s(（【])~([^~\n]+)~(?=$|[\s.,!?;:)\]}，。！？；：）])/g, '$1$2')
-    .replace(/`([^`\n]+)`/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  return out;
 }
 
 type BlockNode =
@@ -198,7 +108,9 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
       pushTextSegment(normalized.slice(lastIndex, match.index));
     }
     const lang = (match[1] ?? '').trim();
-    const code = decodeSlackEntities((match[2] ?? '').replace(/^\n+|\n+$/g, ''));
+    const code = decodeSlackEntities(
+      formatEnrichedSlackTagsInCode((match[2] ?? '').replace(/^\n+|\n+$/g, '')),
+    );
     blocks.push({ kind: 'code', lang, code });
     lastIndex = match.index + match[0].length;
   }
@@ -258,7 +170,7 @@ function renderEmphasisAndMentions(
             onClick={() => opts.onOpenUrl?.(cleanedUrl)}
             className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
           >
-            {formatLinkLabel(cleanedUrl)}
+            {formatSlackLinkLabel(cleanedUrl)}
           </button>,
         );
         if (trailing) {
@@ -345,16 +257,17 @@ function renderInlineMrkdwn(
           key={`${keyPrefix}-c-${idx}`}
           className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
         >
-          {decodeSlackEntities(inlineCode)}
+          {decodeSlackEntities(formatEnrichedSlackTagsInCode(inlineCode))}
         </code>,
       );
     } else if (angleInner !== undefined) {
       const pipeIdx = angleInner.indexOf('|');
       const target = pipeIdx >= 0 ? angleInner.slice(0, pipeIdx) : angleInner;
       const label = pipeIdx >= 0 ? angleInner.slice(pipeIdx + 1) : undefined;
+      const trimmedLabel = label?.trim();
 
       if (target.startsWith('@')) {
-        const name = label ? `@${label.replace(/^@/, '')}` : `@${target.slice(1)}`;
+        const name = trimmedLabel ? `@${trimmedLabel.replace(/^@/, '')}` : `@${target.slice(1)}`;
         nodes.push(
           <span
             key={`${keyPrefix}-at-${idx}`}
@@ -364,7 +277,7 @@ function renderInlineMrkdwn(
           </span>,
         );
       } else if (target.startsWith('#')) {
-        const ch = label ? `#${label.replace(/^#/, '')}` : `#${target.slice(1)}`;
+        const ch = trimmedLabel ? `#${trimmedLabel.replace(/^#/, '')}` : `#${target.slice(1)}`;
         nodes.push(
           <span
             key={`${keyPrefix}-ch-${idx}`}
@@ -431,7 +344,7 @@ function renderInlineMrkdwn(
             onClick={() => opts.onOpenUrl?.(target)}
             className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
           >
-            {formatLinkLabel(target, label)}
+            {formatSlackLinkLabel(target, label)}
           </button>,
         );
       } else {
