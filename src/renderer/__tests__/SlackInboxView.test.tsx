@@ -1564,7 +1564,7 @@ describe('SlackInboxView', () => {
       expect(textarea.value).toBe('@Noah(devon) Wu please verify release window');
     });
     expect(onNotify).toHaveBeenLastCalledWith(
-      expect.stringContaining('AGY 已转为英语'),
+      expect.stringContaining('AI 助手已转为英语'),
       'emerald',
     );
 
@@ -2037,8 +2037,8 @@ describe('SlackInboxView', () => {
       });
       expect(textarea.value).toBe('手机端刚刚修改的新草稿');
 
-      // 4. AGY 摘要 streams into local read-only summary card without overwriting composer
-      fireEvent.click(screen.getByRole('button', { name: 'AGY 摘要' }));
+      // 4. AI 摘要 streams into local read-only summary card without overwriting composer
+      fireEvent.click(screen.getByRole('button', { name: 'AI 摘要' }));
       await waitFor(() => {
         expect(assistSlackReply).toHaveBeenCalledWith(
           expect.objectContaining({ todoId: 102, action: 'summarize', draftText: '' }),
@@ -2056,7 +2056,7 @@ describe('SlackInboxView', () => {
           done: false,
         });
       });
-      expect(screen.getByLabelText('AGY 线程摘要')).toHaveTextContent('• 争论点：PR #42 边界处理');
+      expect(screen.getByLabelText('AI 线程摘要')).toHaveTextContent('• 争论点：PR #42 边界处理');
       expect(textarea.value).toBe('手机端刚刚修改的新草稿');
 
       resolveSummaryAssist!({
@@ -2066,7 +2066,7 @@ describe('SlackInboxView', () => {
         durationMs: 420,
       });
       await waitFor(() => {
-        expect(screen.getByLabelText('AGY 线程摘要')).toHaveTextContent('• 需拍板项：是否合并');
+        expect(screen.getByLabelText('AI 线程摘要')).toHaveTextContent('• 需拍板项：是否合并');
       });
       expect(textarea.value).toBe('手机端刚刚修改的新草稿');
 
@@ -2096,7 +2096,7 @@ describe('SlackInboxView', () => {
           done: false,
         });
       });
-      expect(screen.getByText('AGY 生成中…')).toBeInTheDocument();
+      expect(screen.getByText('AI 生成中…')).toBeInTheDocument();
       expect(textarea.value).toBe('收到，马上看');
 
       resolveDraftAssist!({
@@ -2159,18 +2159,18 @@ describe('SlackInboxView', () => {
       expect(screen.getByRole('option', { name: /Bob/ })).toBeInTheDocument();
     });
 
-    // 1. Trigger AGY 摘要 while context fetch is pending -> composer AGY actions are disabled
-    const summaryBtn = screen.getByRole('button', { name: 'AGY 摘要' });
+    // 1. Trigger AI 摘要 while context fetch is pending -> composer actions are disabled
+    const summaryBtn = screen.getByRole('button', { name: 'AI 摘要' });
     const draftBtn = screen.getByRole('button', { name: 'AGY 拟草稿' });
     fireEvent.click(summaryBtn);
 
-    expect(screen.getByLabelText('AGY 线程摘要')).toBeInTheDocument();
+    expect(screen.getByLabelText('AI 线程摘要')).toBeInTheDocument();
     expect(draftBtn).toBeDisabled();
     expect(screen.getByRole('button', { name: '选择 AGY 回复语气' })).toBeDisabled();
 
     // 2. Click 停止 during pre-flight context fetch -> exits streaming immediately and never calls assistSlackReply
     fireEvent.click(screen.getByRole('button', { name: '停止' }));
-    expect(screen.queryByLabelText('AGY 线程摘要')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('AI 线程摘要')).not.toBeInTheDocument();
     expect(harness.api.cancelSlackReplyAssist).toHaveBeenCalledTimes(1);
     expect(draftBtn).not.toBeDisabled();
 
@@ -2187,14 +2187,14 @@ describe('SlackInboxView', () => {
     });
     expect(assistSlackReply).not.toHaveBeenCalled();
 
-    // 3. Reverse mutual exclusion: while AGY 拟草稿 is running, AGY 摘要 is disabled
+    // 3. Reverse mutual exclusion: while AGY 拟草稿 is running, AI 摘要 is disabled
     fireEvent.click(draftBtn);
     await waitFor(() => {
       expect(assistSlackReply).toHaveBeenCalledTimes(1);
     });
-    expect(screen.getByRole('button', { name: 'AGY 摘要' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'AI 摘要' })).toBeDisabled();
 
-    fireEvent.click(screen.getByRole('button', { name: 'AGY 摘要' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 摘要' }));
     expect(assistSlackReply).toHaveBeenCalledTimes(1);
 
     resolveAssist!({
@@ -2204,7 +2204,7 @@ describe('SlackInboxView', () => {
       durationMs: 300,
     });
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'AGY 摘要' })).not.toBeDisabled();
+      expect(screen.getByRole('button', { name: 'AI 摘要' })).not.toBeDisabled();
     });
   });
 

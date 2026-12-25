@@ -1,6 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { canonicalReactionKey } from '../../../shared/slack-emoji';
 import type {
+  LocalImManagedSlackChannel,
+  LocalImSlackHandoffTarget,
   SlackMessageReaction,
   SlackTodoItem,
   SpacefoldDeskApi,
@@ -14,6 +16,7 @@ import {
   StatusPill,
 } from '../../components/ui';
 import { formatRelativeTime, formatSnoozeUntil } from '../../lib/bridge';
+import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import {
   SlackAttachments,
   type CachedFilePreview,
@@ -52,8 +55,11 @@ export interface SlackMessageThreadProps {
   readonly customEmojiMap: Readonly<Record<string, string>>;
   readonly mutedChannelIds?: readonly string[];
   readonly mutedBotIds?: readonly string[];
+  readonly managedChannel?: LocalImManagedSlackChannel | null;
   readonly summaryState?: SlackThreadSummaryState;
   readonly agyBusy?: boolean;
+  readonly handoffBusy?: boolean;
+  readonly imConnected?: boolean;
   readonly onOpenUrl: (url: string) => void;
   readonly onToggleContext: (todo: SlackTodoItem) => void;
   readonly onCollapseContext: () => void;
@@ -68,7 +74,21 @@ export interface SlackMessageThreadProps {
   readonly onTriggerSummary?: (todo: SlackTodoItem) => void;
   readonly onCancelSummary?: (todoId: number) => void;
   readonly onToggleSummaryCollapse?: (todoId: number) => void;
+  readonly onHandoffToIm?: (
+    todo: SlackTodoItem,
+    target: LocalImSlackHandoffTarget,
+  ) => void | Promise<void>;
 }
+
+const HANDOFF_TARGET_OPTIONS: readonly {
+  readonly target: LocalImSlackHandoffTarget;
+  readonly label: string;
+  readonly description: string;
+}[] = [
+  { target: 'assistant', label: '交给主助手分析', description: '发送至主助手会话继续分析或追问' },
+  { target: 'engineering', label: '转交工程交付', description: '自动收敛到工程交付 PR / Slack 专题' },
+  { target: 'automation', label: '转交自动化中心', description: '转入自动化中心流程专题处理' },
+];
 
 function mergeTargetReactions(
   baseReactions: readonly SlackMessageReaction[] | undefined,
@@ -137,8 +157,11 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   customEmojiMap,
   mutedChannelIds = [],
   mutedBotIds = [],
+  managedChannel = null,
   summaryState,
   agyBusy = false,
+  handoffBusy = false,
+  imConnected = true,
   onOpenUrl,
   onToggleContext,
   onCollapseContext,
@@ -149,10 +172,23 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   onTriggerSummary,
   onCancelSummary,
   onToggleSummaryCollapse,
+  onHandoffToIm,
 }: SlackMessageThreadProps): ReactElement {
   const messageBodyRef = useRef<HTMLDivElement | null>(null);
+  const handoffAnchorRef = useRef<HTMLDivElement | null>(null);
   const previewCacheRef = useRef<Map<string, CachedFilePreview>>(new Map());
   const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
+  const [handoffMenuOpen, setHandoffMenuOpen] = useState<boolean>(false);
+
+  const closeHandoffMenu = useCallback((): void => {
+    setHandoffMenuOpen(false);
+  }, []);
+
+  useDismissableLayer({
+    open: handoffMenuOpen,
+    containerRef: handoffAnchorRef,
+    onDismiss: closeHandoffMenu,
+  });
 
   const selectedIsDm = isDirectMessage(todo);
   const statusMeta = todoStatusLabel(todo.status);
@@ -164,9 +200,10 @@ export const SlackMessageThread = memo(function SlackMessageThread({
     [removedReactions, sessionReactions, todo.reactions],
   );
 
-  // Close lightbox when switching todos
+  // Close lightbox & handoff popover when switching todos
   useEffect(() => {
     setLightboxImage(null);
+    setHandoffMenuOpen(false);
   }, [todo.id]);
 
   // When expanding thread/channel context, scroll the target message smoothly into view
@@ -257,10 +294,13 @@ export const SlackMessageThread = memo(function SlackMessageThread({
 
     if (summaryState.collapsed) {
       return (
-        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-1.5 text-[11px]">
+        <div
+          data-testid="slack-ai-summary-card"
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-1.5 text-[11px]"
+        >
           <span className="inline-flex items-center gap-1.5 text-sf-muted">
             <CosmicIcon glyph="sparkle" size={12} className="text-sf-text/80" />
-            <span>AGY 线程摘要（已收起 · 本地只读）</span>
+            <span>AI 线程摘要（已收起 · 本地只读）</span>
           </span>
           <button
             type="button"
@@ -277,7 +317,8 @@ export const SlackMessageThread = memo(function SlackMessageThread({
 
     return (
       <section
-        aria-label="AGY 线程摘要"
+        data-testid="slack-ai-summary-card"
+        aria-label="AI 线程摘要"
         className="relative mt-2.5 overflow-hidden rounded-xl border border-[var(--sf-border-strong)] bg-sf-recessed px-3.5 py-2.5"
       >
         <SpacefoldProgressBar active={isStreaming} className="absolute inset-x-0 top-0 rounded-none" />
@@ -288,7 +329,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
             ) : (
               <CosmicIcon glyph="sparkle" size={12} className="text-sf-text/85" />
             )}
-            <span>AGY 线程摘要</span>
+            <span>AI 线程摘要</span>
             <span className="rounded bg-sf-elevated px-1.5 py-0.5 text-[10px] font-normal text-sf-muted">
               {isStreaming ? '生成中…' : '本地只读'}
             </span>
@@ -428,7 +469,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                   ) : (
                     <CosmicIcon glyph="sparkle" size={11} className="text-sf-text/80" />
                   )}
-                  <span>AGY 摘要</span>
+                  <span>AI 摘要</span>
                 </button>
               ) : null}
             </div>
@@ -467,7 +508,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
               title="仅在本地生成 3 点线程摘要，不覆盖草稿框"
               onClick={() => onTriggerSummary(todo)}
             >
-              AGY 摘要
+              AI 摘要
             </SpacefoldButton>
           ) : null}
           <SpacefoldButton
@@ -652,6 +693,14 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                 含附件
               </span>
             ) : null}
+            {managedChannel ? (
+              <span
+                title={`自动化托管 · ${managedChannel.sourceName || managedChannel.reason}`}
+                className="shrink-0 rounded-full border border-[var(--sf-border-strong)] bg-sf-accent-soft px-2 py-0.5 text-[10px] font-medium text-sf-text"
+              >
+                自动化托管
+              </span>
+            ) : null}
             {todo.status === 'snoozed' ? (
               <span className="shrink-0 text-[11px] text-sf-amber sf-tabular">
                 · {formatSnoozeUntil(todo.snoozedUntil)}
@@ -662,6 +711,54 @@ export const SlackMessageThread = memo(function SlackMessageThread({
             <StatusPill tone={statusMeta.tone} indicator="dot">
               {statusMeta.label}
             </StatusPill>
+            {onHandoffToIm ? (
+              <div ref={handoffAnchorRef} className="relative">
+                <SpacefoldButton
+                  variant="secondary"
+                  size="xs"
+                  icon="agentIm"
+                  loading={handoffBusy}
+                  disabled={handoffBusy || !imConnected}
+                  aria-haspopup="menu"
+                  aria-expanded={handoffMenuOpen}
+                  title={
+                    imConnected
+                      ? '一键转交该 Slack 消息及上下文到 Agent IM 协作跟进'
+                      : '本地 Agent IM 引擎未连接，无法转交'
+                  }
+                  onClick={() => setHandoffMenuOpen((prev) => !prev)}
+                >
+                  转交 IM
+                </SpacefoldButton>
+
+                {handoffMenuOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="转交至 Agent IM"
+                    className="sf-popover absolute right-0 top-full z-40 mt-1.5 w-[212px] rounded-xl border border-[var(--sf-border-strong)] p-1 shadow-sf-glass"
+                  >
+                    {HANDOFF_TARGET_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.target}
+                        type="button"
+                        role="menuitem"
+                        disabled={handoffBusy}
+                        onClick={() => {
+                          setHandoffMenuOpen(false);
+                          void onHandoffToIm(todo, opt.target);
+                        }}
+                        className="flex w-full flex-col rounded-lg px-2.5 py-2 text-left transition hover:bg-sf-accent-soft disabled:opacity-50"
+                      >
+                        <span className="text-xs font-medium text-sf-text">{opt.label}</span>
+                        <span className="mt-0.5 text-[10.5px] leading-snug text-sf-muted">
+                          {opt.description}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {!selectedIsDm && onMuteChannel ? (
               <SpacefoldButton
                 variant="ghost"

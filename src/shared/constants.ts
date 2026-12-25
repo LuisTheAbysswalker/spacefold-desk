@@ -113,18 +113,22 @@ export function formatAgyModelEffortSummary(modelId: string, effort: AgyEffortLe
 }
 
 // ---------------------------------------------------------------------------
-// AGY Slack Reply Context Bounds & Normalization
+// AI Slack Reply Context Bounds & Normalization
 // ---------------------------------------------------------------------------
 
-/** Normalized context budget passed downstream to AGY prompt builder. */
-export const SLACK_ASSIST_CONTEXT_MAX_ITEMS = 20;
+/** Normalized context budget passed downstream to unified AI prompt builder. */
+export const SLACK_ASSIST_CONTEXT_MAX_ITEMS = 30;
 /** Hard input DoS cap well above getTodoContext() fetch limit (30). */
 export const SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS = 100;
 export const SLACK_ASSIST_CONTEXT_MAX_SENDER_CHARS = 128;
 export const SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS = 512;
-export const SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS = 1500;
+export const SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS = 4000;
 /** Hard input DoS cap above Slack's 40,000-character single-message limit. */
 export const SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS = 50_000;
+/** Normalized draft budget passed downstream to unified AI prompt builder. */
+export const SLACK_ASSIST_DRAFT_MAX_CHARS = 8000;
+/** Hard input DoS cap for raw draftText input. */
+export const SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS = 50_000;
 
 export interface SlackAssistContextMessageLike {
   readonly senderName: string;
@@ -138,7 +142,7 @@ export interface NormalizedSlackAssistContextMessage {
   readonly isTarget: boolean;
 }
 
-function sliceSafeUtf16(input: string, maxChars: number): string {
+export function sliceSafeUtf16(input: string, maxChars: number): string {
   if (input.length <= maxChars) {
     return input;
   }
@@ -150,6 +154,10 @@ function sliceSafeUtf16(input: string, maxChars: number): string {
     return input.slice(0, maxChars - 1);
   }
   return input.slice(0, maxChars);
+}
+
+export function normalizeSlackAssistDraftText(input: string): string {
+  return sliceSafeUtf16(input, SLACK_ASSIST_DRAFT_MAX_CHARS);
 }
 
 export function normalizeSlackAssistContextItem(

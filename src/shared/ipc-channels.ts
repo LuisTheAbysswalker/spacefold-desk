@@ -116,6 +116,8 @@ export const IPC_CHANNELS = {
   IM_RUN_CHANNEL_ACTION: 'spacefold:im:run-channel-action',
   IM_READ_LOCAL_FILE_PREVIEW: 'spacefold:im:read-local-file-preview',
   IM_REVEAL_LOCAL_FILE: 'spacefold:im:reveal-local-file',
+  LOCAL_IM_SLACK_HANDOFF: 'spacefold:im:slack-handoff',
+  LOCAL_IM_SLACK_MANAGED_CHANNELS: 'spacefold:im:slack-managed-channels',
   IM_EVENT: 'spacefold:im:event',
 
   // Unified E2EE Password Vault

@@ -988,6 +988,23 @@ export function createMockDeskApi(
       runChannelAction: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       readLocalFilePreview: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       revealLocalFile: vi.fn(async () => ({ ok: true as const })),
+      handoffSlackTodo: vi.fn(async (input) => ({
+        ok: true as const,
+        chatId:
+          input.target === 'engineering'
+            ? 'forum:engineering'
+            : input.target === 'automation'
+              ? 'forum:automation'
+              : 'assistant:main',
+        topicId: input.target === 'assistant' ? null : `topic-${input.target}-1`,
+        messageId: 'msg-handoff-1',
+        createdTopic: input.target !== 'assistant',
+      })),
+      getManagedSlackChannels: vi.fn(async () => ({
+        ok: true as const,
+        channels: [],
+        updatedAt: null,
+      })),
       onEvent: vi.fn((listener: (event: LocalImPushEvent) => void) => {
         localImListeners.add(listener);
         return () => {

@@ -322,15 +322,15 @@ export const AGY_ASSIST_ACTIONS: readonly AgyAssistActionSpec[] = [
 function assistSuccessLabel(action: SlackReplyAssistAction): string {
   switch (action) {
     case 'draft':
-      return 'AGY 已拟好回复草稿';
+      return 'AI 助手已拟好回复草稿';
     case 'translate_en':
-      return 'AGY 已转为英语';
+      return 'AI 助手已转为英语';
     case 'translate_zh':
-      return 'AGY 已转为中文';
+      return 'AI 助手已转为中文';
     case 'polish':
-      return 'AGY 已完成润色精简';
+      return 'AI 助手已完成润色精简';
     case 'summarize':
-      return 'AGY 已生成线程摘要';
+      return 'AI 助手已生成线程摘要';
     default:
       return assertNever(action, 'Unhandled SlackReplyAssistAction');
   }
@@ -1183,7 +1183,7 @@ export function useSlackComposer({
       const targetTodoId = todoId;
       const priorDraft = cache.draftsByTodoId[targetTodoId] ?? '';
       if (action !== 'draft' && action !== 'summarize' && priorDraft.trim().length === 0) {
-        onNotify('请先输入草稿内容，或点击「AGY 拟草稿」', 'amber');
+        onNotify('请先输入草稿内容，或点击「拟草稿」', 'amber');
         return;
       }
 
@@ -1261,7 +1261,7 @@ export function useSlackComposer({
         if (!isStillCurrent()) {
           return;
         }
-        onNotify(getErrorMessage(error, 'AGY 助手调用失败'), 'crimson');
+        onNotify(getErrorMessage(error, 'AI 助手调用失败'), 'crimson');
       } finally {
         if (isStillCurrent()) {
           cache.assistInFlight = null;

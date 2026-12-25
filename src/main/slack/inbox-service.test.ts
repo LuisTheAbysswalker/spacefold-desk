@@ -944,17 +944,17 @@ describe('SlackInboxService', () => {
     expect(finalTodo?.reactions?.map((r) => r.emoji).sort()).toEqual(['eyes', 'rocket']);
   });
 
-  it('normalizes long Slack assist context messages (>1500 chars and >20 items) without rejecting valid threads, while failing closed on abusive payloads', async () => {
+  it('normalizes long Slack assist context messages (>4000 chars, >30 items, >8000 draftText) without rejecting valid threads, while failing closed on abusive payloads', async () => {
     const store = createMemoryStore();
     const todo = store.insertTodoIfNew({
       source: 'mention',
       channelId: 'C_LONG',
-      channelName: '#bigdog-harness',
+      channelName: '#eng-reports',
       channelType: 'channel',
       messageTs: '1700020000.000100',
       threadTs: '1700020000.000000',
       senderId: 'U_BOT',
-      senderName: 'HarnessBot',
+      senderName: 'ReportBot',
       text: 'Long report in thread',
       displayText: 'Long report in thread',
       permalink: null,
@@ -965,6 +965,7 @@ describe('SlackInboxService', () => {
 
     const assistMock = vi.fn(
       async (req: {
+        readonly draftText: string;
         readonly contextMessages: readonly {
           readonly senderName: string;
           readonly text: string;
@@ -972,7 +973,7 @@ describe('SlackInboxService', () => {
         }[];
       }) => ({
         ok: true as const,
-        text: `ok:${req.contextMessages.length}`,
+        text: `ok:${req.contextMessages.length}:${req.draftText.length}`,
         model: 'gemini-4-neon',
         durationMs: 120,
       }),
@@ -987,10 +988,11 @@ describe('SlackInboxService', () => {
       },
     });
 
-    // 1. Thread with 30 messages (matching getTodoContext limit), an earlier target, and a >1500-char
-    //    message with a surrogate-pair emoji straddling index 1500 must succeed and normalize safely.
-    const emojiAtBoundary = `${'a'.repeat(1499)}🚀${'b'.repeat(2500)}`;
-    const thirtyMessages = Array.from({ length: 30 }, (_, idx) => ({
+    // 1. Thread with 40 messages, an earlier target, a >4000-char message with a surrogate-pair emoji
+    //    straddling index 4000, and a >8000-char draftText must succeed and normalize safely.
+    const emojiAtBoundary = `${'a'.repeat(3999)}🚀${'b'.repeat(2500)}`;
+    const draftEmojiAtBoundary = `${'d'.repeat(7999)}🚀${'z'.repeat(1000)}`;
+    const fortyMessages = Array.from({ length: 40 }, (_, idx) => ({
       senderName: idx === 2 ? `Sender-${'x'.repeat(200)}` : `User-${idx}`,
       text: idx === 2 ? emojiAtBoundary : `message-${idx}`,
       isTarget: idx === 2,
@@ -999,21 +1001,24 @@ describe('SlackInboxService', () => {
     const res = await service.assistReply({
       todoId: todo.id,
       action: 'draft',
-      draftText: '',
-      contextMessages: thirtyMessages,
+      draftText: draftEmojiAtBoundary,
+      contextMessages: fortyMessages,
     });
     expect(res.ok).toBe(true);
     expect(assistMock).toHaveBeenCalledTimes(1);
 
-    const passedContext = assistMock.mock.calls[0]?.[0]?.contextMessages ?? [];
-    expect(passedContext).toHaveLength(20);
-    // Earlier target preserved at index 0, followed by the latest 19 messages (indices 11..29)
+    const passedReq = assistMock.mock.calls[0]?.[0];
+    const passedContext = passedReq?.contextMessages ?? [];
+    expect(passedContext).toHaveLength(30);
+    // Earlier target preserved at index 0, followed by the latest 29 messages (indices 11..39)
     expect(passedContext[0]?.isTarget).toBe(true);
     expect(passedContext[0]?.senderName.length).toBe(128);
-    // Surrogate pair at index 1499..1500 must NOT leave a dangling high surrogate
-    expect(passedContext[0]?.text.length).toBe(1499);
+    // Surrogate pair at index 3999..4000 must NOT leave a dangling high surrogate
+    expect(passedContext[0]?.text.length).toBe(3999);
     expect(passedContext[1]?.text).toBe('message-11');
-    expect(passedContext[19]?.text).toBe('message-29');
+    expect(passedContext[29]?.text).toBe('message-39');
+    // Surrogate pair at index 7999..8000 in draftText must NOT leave a dangling high surrogate
+    expect(passedReq?.draftText.length).toBe(7999);
 
     // 2. Truly abusive input (>50,000 chars or >100 messages) must still fail closed with field path
     const abusiveTextRes = await service.assistReply({
@@ -1042,5 +1047,142 @@ describe('SlackInboxService', () => {
       expect(abusiveCountRes.message).toContain('contextMessages');
     }
     expect(assistMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconcileExternalReply auto-resolves matching thread & DM pending todos and broadcasts updated counts', () => {
+    const store = createMemoryStore();
+    const countBroadcasts: Array<{ pending: number; replied: number; broadcast: boolean }> = [];
+
+    const threadTodo = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C_ENG_01',
+      channelName: '#eng-pr',
+      channelType: 'channel',
+      messageTs: '1700030000.000100',
+      threadTs: '1700030000.000100',
+      senderId: 'U_ALICE',
+      senderName: 'Alice',
+      text: 'Please review PR #88',
+      displayText: 'Please review PR #88',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700030000000,
+    });
+    const newerThreadTodo = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C_ENG_01',
+      channelName: '#eng-pr',
+      channelType: 'channel',
+      messageTs: '1700030000.000900',
+      threadTs: '1700030000.000100',
+      senderId: 'U_ALICE',
+      senderName: 'Alice',
+      text: 'Follow-up question after reply',
+      displayText: 'Follow-up question after reply',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700030000900,
+    });
+    const dmTodo = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D_DM_01',
+      channelName: 'DM · Bob',
+      channelType: 'im',
+      messageTs: '1700030010.000100',
+      threadTs: null,
+      senderId: 'U_BOB',
+      senderName: 'Bob',
+      text: 'Can we deploy?',
+      displayText: 'Can we deploy?',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700030010000,
+    });
+    expect(threadTodo.inserted && newerThreadTodo.inserted && dmTodo.inserted).toBe(true);
+
+    const service = new SlackInboxService({
+      store,
+      listener: createStubListener(createStubApi()),
+      onCountsChanged: (counts, opts) => {
+        countBroadcasts.push({
+          pending: counts.pending,
+          replied: counts.replied,
+          broadcast: opts.broadcast,
+        });
+      },
+    });
+
+    // 1. Thread reply at .000500 auto-resolves .000100 while preserving newer .000900
+    const resThread = service.reconcileExternalReply({
+      channelId: 'C_ENG_01',
+      threadTs: '1700030000.000100',
+      messageTs: '1700030000.000500',
+      summary: 'Approved and posted review comment',
+    });
+    expect(resThread.ok).toBe(true);
+    expect(resThread.resolvedIds).toEqual([threadTodo.id]);
+    expect(store.getTodoById(threadTodo.id)?.status).toBe('replied');
+    expect(store.getTodoById(threadTodo.id)?.replyText).toBe('Approved and posted review comment');
+    expect(store.getTodoById(newerThreadTodo.id)?.status).toBe('pending');
+    expect(countBroadcasts).toEqual([{ pending: 2, replied: 1, broadcast: true }]);
+
+    // 2. DM reply using ISO executedAt auto-resolves pending DM todo
+    const resDm = service.reconcileExternalReply({
+      channelId: 'D_DM_01',
+      executedAt: '2026-12-25T08:00:00.000Z',
+      summary: 'Replied via Agent IM approval',
+    });
+    expect(resDm.ok).toBe(true);
+    expect(resDm.resolvedIds).toEqual([dmTodo.id]);
+    expect(store.getTodoById(dmTodo.id)?.status).toBe('replied');
+    expect(countBroadcasts).toHaveLength(2);
+    expect(countBroadcasts[1]).toEqual({ pending: 1, replied: 2, broadcast: true });
+
+    // 3. Replaying an already-reconciled reply does NOT trigger spurious broadcasts
+    const resReplay = service.reconcileExternalReply({
+      channelId: 'C_ENG_01',
+      threadTs: '1700030000.000100',
+      messageTs: '1700030000.000500',
+    });
+    expect(resReplay.ok).toBe(true);
+    expect(resReplay.resolvedIds).toEqual([]);
+    expect(countBroadcasts).toHaveLength(2);
+
+    // 4. Regression (P0): when flow approval emits the *incoming trigger* messageTs
+    //    (equal to todo.messageTs), both thread-reply and DM todos MUST resolve cleanly.
+    const resTriggerThread = service.reconcileExternalReply({
+      channelId: 'C_ENG_01',
+      threadTs: '1700030000.000100',
+      messageTs: '1700030000.000900',
+      summary: 'Approved reply to triggering thread message',
+    });
+    expect(resTriggerThread.ok).toBe(true);
+    expect(resTriggerThread.resolvedIds).toEqual([newerThreadTodo.id]);
+    expect(store.getTodoById(newerThreadTodo.id)?.status).toBe('replied');
+
+    const dmTriggerTodo = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D_DM_02',
+      channelName: 'DM · Bob',
+      channelType: 'im',
+      messageTs: '1700031000.000200',
+      threadTs: null,
+      senderId: 'U_BOB',
+      senderName: 'Bob',
+      text: 'Ping about deployment',
+      displayText: 'Ping about deployment',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700031000000,
+    });
+    expect(dmTriggerTodo.inserted).toBe(true);
+    const resTriggerDm = service.reconcileExternalReply({
+      channelId: 'D_DM_02',
+      messageTs: '1700031000.000200',
+      summary: 'Approved DM reply',
+    });
+    expect(resTriggerDm.ok).toBe(true);
+    expect(resTriggerDm.resolvedIds).toEqual([dmTriggerTodo.id]);
+    expect(store.getTodoById(dmTriggerTodo.id)?.status).toBe('replied');
   });
 });

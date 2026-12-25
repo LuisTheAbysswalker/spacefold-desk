@@ -244,6 +244,26 @@ export interface SlackInboxAgyAssistLike {
   cancelActive(): boolean;
 }
 
+export interface ReconcileExternalReplyInput {
+  readonly channelId: string;
+  readonly threadTs?: string | null;
+  readonly messageTs?: string | null;
+  readonly summary?: string | null;
+  readonly executedAt?: string | null;
+}
+
+export interface ReconcileExternalReplyResult {
+  readonly ok: boolean;
+  readonly resolvedIds: number[];
+  readonly counts?: SlackTodoCounts;
+}
+
+function formatMicrosToSlackTs(micros: number): string {
+  const sec = Math.floor(micros / 1_000_000);
+  const frac = Math.abs(micros % 1_000_000);
+  return `${sec}.${String(frac).padStart(6, '0')}`;
+}
+
 export interface SlackInboxServiceDeps {
   readonly store?: SlackInboxStore | null | (() => SlackInboxStore | null);
   readonly listener?: SlackInboxListenerLike | null | (() => SlackInboxListenerLike | null);
@@ -1052,5 +1072,110 @@ export class SlackInboxService {
   cancelAssist(): ActionResult {
     this.agyAssistProvider()?.cancelActive();
     return { ok: true };
+  }
+
+  /**
+   * Reconciles matching pending/snoozed Slack todos when an external Agent IM approval
+   * executes a Slack reply (`im_slack_bridge` `slack_reply_executed`), reusing the SQLite
+   * watermark reconciliation pipeline and broadcasting updated counts if any todo resolved.
+   */
+  reconcileExternalReply(input: ReconcileExternalReplyInput): ReconcileExternalReplyResult {
+    const channelId = input.channelId?.trim() ?? '';
+    if (channelId.length === 0) {
+      return { ok: false, resolvedIds: [] };
+    }
+    const store = this.storeProvider();
+    if (!store) {
+      return { ok: false, resolvedIds: [] };
+    }
+
+    const threadTsRaw = input.threadTs?.trim() ?? '';
+    const messageTsRaw = input.messageTs?.trim() ?? '';
+    const executedAtRaw = input.executedAt?.trim() ?? '';
+    const replyText = input.summary?.trim() ?? '';
+
+    const msgTsMicros = messageTsRaw.length > 0 ? parseSlackTsToMicros(messageTsRaw) : 0;
+    const threadTsMicros = threadTsRaw.length > 0 ? parseSlackTsToMicros(threadTsRaw) : 0;
+    const executedAtMs = executedAtRaw.length > 0 ? Date.parse(executedAtRaw) : Number.NaN;
+    const executedAtMicros =
+      Number.isFinite(executedAtMs) && executedAtMs > 0 ? Math.floor(executedAtMs * 1000) : 0;
+
+    const channelType = inferChannelType(undefined, channelId);
+
+    let scopeKind: 'dm' | 'thread';
+    let scopeKey: string;
+    let effectiveThreadTs: string | null;
+    let replyMicros: number;
+    let replyTs: string;
+
+    if (threadTsRaw.length > 0) {
+      scopeKind = 'thread';
+      scopeKey = buildThreadScopeKey(channelId, threadTsRaw);
+      effectiveThreadTs = threadTsRaw;
+      const anchorMicros = Math.max(msgTsMicros, threadTsMicros);
+      if (executedAtMicros > anchorMicros) {
+        replyMicros = executedAtMicros;
+      } else if (anchorMicros > 0) {
+        // Strictly advance past the triggering message timestamp so strict `<`
+        // watermark reconciliation always resolves the triggering todo itself.
+        replyMicros = anchorMicros + 1;
+      } else {
+        replyMicros = this.now() * 1000;
+      }
+      replyTs = formatMicrosToSlackTs(replyMicros);
+    } else if (channelType === 'im') {
+      scopeKind = 'dm';
+      scopeKey = buildDmScopeKey(channelId);
+      effectiveThreadTs = null;
+      if (executedAtMicros > msgTsMicros) {
+        replyMicros = executedAtMicros;
+      } else if (msgTsMicros > 0) {
+        replyMicros = msgTsMicros + 1;
+      } else {
+        replyMicros = this.now() * 1000;
+      }
+      replyTs = formatMicrosToSlackTs(replyMicros);
+    } else if (messageTsRaw.length > 0) {
+      scopeKind = 'thread';
+      scopeKey = buildThreadScopeKey(channelId, messageTsRaw);
+      effectiveThreadTs = messageTsRaw;
+      replyMicros =
+        executedAtMicros > msgTsMicros
+          ? executedAtMicros
+          : msgTsMicros > 0
+            ? msgTsMicros + 1
+            : this.now() * 1000;
+      replyTs = formatMicrosToSlackTs(replyMicros);
+    } else {
+      return { ok: false, resolvedIds: [] };
+    }
+
+    if (replyMicros <= 0) {
+      return { ok: false, resolvedIds: [] };
+    }
+
+    const reconcile = store.recordMyReplyWatermark(
+      {
+        scopeKey,
+        scopeKind,
+        channelId,
+        channelType,
+        threadTs: effectiveThreadTs,
+        replyTs,
+        replyMicros,
+        replyText,
+      },
+      this.now(),
+    );
+
+    if (reconcile.resolvedIds.length > 0) {
+      this.onCountsChanged?.(reconcile.counts, { broadcast: true });
+    }
+
+    return {
+      ok: true,
+      resolvedIds: reconcile.resolvedIds,
+      counts: reconcile.counts,
+    };
   }
 }

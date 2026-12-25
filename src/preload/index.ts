@@ -31,6 +31,7 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImManagedSlackChannelsData,
   type LocalImMarkAllReadData,
   type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
@@ -53,6 +54,8 @@ import {
   type LocalImServiceActionResult,
   type LocalImServiceLogsResult,
   type LocalImServiceStatus,
+  type LocalImSlackHandoffData,
+  type LocalImSlackHandoffInput,
   type LocalImStatus,
   type LocalImSyncResponse,
   type LocalImUploadAttachmentData,
@@ -253,6 +256,7 @@ const LOCAL_IM_PUSH_EVENT_TYPES = new Set<LocalImPushEvent['type']>([
   'im_pts',
   'im_stream',
   'im_navigate',
+  'im_slack_bridge',
 ]);
 
 // Lightweight tag/shape guard for trusted Main->Preload push events (already Zod-validated at the
@@ -283,6 +287,8 @@ function isLocalImPushEvent(rawPayload: unknown): rawPayload is LocalImPushEvent
       return typeof rec.frame === 'object' && rec.frame !== null;
     case 'im_navigate':
       return typeof rec.chatId === 'string' && rec.chatId.length > 0;
+    case 'im_slack_bridge':
+      return typeof rec.event === 'object' && rec.event !== null;
     default:
       return false;
   }
@@ -646,6 +652,12 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.IM_READ_LOCAL_FILE_PREVIEW, filePath),
     revealLocalFile: (filePath: string): Promise<ActionResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_REVEAL_LOCAL_FILE, filePath),
+    handoffSlackTodo: (
+      input: LocalImSlackHandoffInput,
+    ): Promise<LocalImResult<LocalImSlackHandoffData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.LOCAL_IM_SLACK_HANDOFF, input),
+    getManagedSlackChannels: (): Promise<LocalImResult<LocalImManagedSlackChannelsData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.LOCAL_IM_SLACK_MANAGED_CHANNELS),
     onEvent: (listener: (event: LocalImPushEvent) => void): (() => void) => {
       const entry: LocalImListenerEntry = { fn: listener };
       if (localImEventListeners.size === 0) {

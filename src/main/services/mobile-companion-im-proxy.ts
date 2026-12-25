@@ -14,6 +14,7 @@ import {
   LocalImPatchTopicBodySchema,
   LocalImSaveDraftBodySchema,
   LocalImSendMessageBodySchema,
+  LocalImSlackHandoffInputSchema,
   LocalImUploadAttachmentInputSchema,
   type LocalImActionInput,
   type LocalImActionResponseData,
@@ -32,6 +33,7 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImManagedSlackChannelsData,
   type LocalImMarkAllReadData,
   type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
@@ -49,6 +51,8 @@ import {
   type LocalImSearchInput,
   type LocalImSendMessageData,
   type LocalImSendMessageInput,
+  type LocalImSlackHandoffData,
+  type LocalImSlackHandoffInput,
   type LocalImStatus,
   type LocalImSyncResponse,
   type LocalImUploadAttachmentData,
@@ -127,6 +131,13 @@ export interface LocalImBridgeLike {
     input: LocalImRunChannelActionInput,
     options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<LocalImChannelActionResponseData>>;
+  handoffSlackTodo?(
+    input: LocalImSlackHandoffInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSlackHandoffData>>;
+  getManagedSlackChannels?(
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImManagedSlackChannelsData>>;
 }
 
 export interface MobileCompanionImProxyDeps {
@@ -154,6 +165,8 @@ const UPSTREAM_AUTH_FAILED_BODY = {
   message: '本机 Agent IM 令牌认证失败，请在 Mac 端设置检查 Agent IM 访问令牌',
 } as const;
 
+const MAX_SLACK_BRIDGE_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB — matches local-im-agent Slack assist/handoff cap
+
 function normalizeHeaderMime(rawHeader: string | string[] | undefined): string {
   const first = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
   if (!first) return '';
@@ -174,7 +187,8 @@ export function formatImSseEventPayload(event: LocalImPushEvent): string | null 
   if (
     event.type !== 'im_pts' &&
     event.type !== 'im_stream' &&
-    event.type !== 'im_status'
+    event.type !== 'im_status' &&
+    event.type !== 'im_slack_bridge'
   ) {
     return null;
   }
@@ -1089,6 +1103,55 @@ async function handleMobileCompanionImRequestInner(
         { signal },
       ),
     );
+    return true;
+  }
+
+  // POST /api/v1/im/slack/handoff
+  if (pathname === '/api/v1/im/slack/handoff' && method === 'POST') {
+    const active = requireBridgeOr503();
+    if (!active) return true;
+    if (typeof active.handoffSlackTodo !== 'function') {
+      req.resume();
+      sendJson(res, 501, {
+        ok: false,
+        error: 'im_not_supported',
+        message: '当前桥接实例不支持 Slack 转交 Agent IM',
+      });
+      return true;
+    }
+    const body = await deps.readJsonBodyOrRespond(
+      req,
+      res,
+      false,
+      MAX_SLACK_BRIDGE_JSON_BODY_BYTES,
+    );
+    if (body === undefined) return true;
+    const parsed = LocalImSlackHandoffInputSchema.safeParse(body);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_request',
+        message: `Slack 转交参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+      });
+      return true;
+    }
+    replyIm(await active.handoffSlackTodo(parsed.data, { signal }));
+    return true;
+  }
+
+  // GET /api/v1/im/slack/managed-channels
+  if (pathname === '/api/v1/im/slack/managed-channels' && method === 'GET') {
+    const active = requireBridgeOr503();
+    if (!active) return true;
+    if (typeof active.getManagedSlackChannels !== 'function') {
+      sendJson(res, 501, {
+        ok: false,
+        error: 'im_not_supported',
+        message: '当前桥接实例不支持查询托管 Slack 频道',
+      });
+      return true;
+    }
+    replyIm(await active.getManagedSlackChannels({ signal }));
     return true;
   }
 

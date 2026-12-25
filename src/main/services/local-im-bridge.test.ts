@@ -1393,4 +1393,201 @@ describe('LocalImBridgeService', () => {
       s.destroy();
     }
   });
+
+  it('streams NDJSON from /api/im/v1/slack/assist, calls handoff/managed-channels, and dispatches SSE im_slack_bridge events', async () => {
+    const activeSse: ServerResponse[] = [];
+    const seenPaths: string[] = [];
+    const assistBodies: Array<{ stream?: boolean }> = [];
+
+    const { url } = await startMockAgentServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      seenPaths.push(`${req.method} ${reqUrl}`);
+
+      if (reqUrl === '/api/im/v1/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+        });
+        res.write(`event: im_ready\ndata: ${JSON.stringify({ latestPts: 5 })}\n\n`);
+        activeSse.push(res);
+        return;
+      }
+
+      if (reqUrl === '/api/im/v1/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '1.1.0', latestPts: 5, unreadTotal: 0, activeRunsCount: 0 }));
+        return;
+      }
+
+      if (reqUrl === '/api/im/v1/slack/assist' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          assistBodies.push(
+            JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stream?: boolean },
+          );
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+          res.write(`${JSON.stringify({ type: 'delta', delta: '收到，' })}\n`);
+          res.write(`${JSON.stringify({ type: 'delta', delta: '今晚确认。' })}\n`);
+          res.write(
+            `${JSON.stringify({
+              type: 'done',
+              ok: true,
+              text: '收到，今晚确认。',
+              model: 'gemini-4-neon-medium',
+              durationMs: 185,
+            })}\n`,
+          );
+          res.end();
+        });
+        return;
+      }
+
+      if (reqUrl === '/api/im/v1/slack/handoff' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            chatId: 'forum:engineering',
+            topicId: 'topic-pr-99',
+            messageId: 'msg-99',
+            createdTopic: true,
+          }),
+        );
+        return;
+      }
+
+      if (reqUrl === '/api/im/v1/slack/managed-channels' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            channels: [
+              {
+                channelId: 'C_AUTO_1',
+                reason: 'engineering_handoff',
+                sourceId: 'repo-1',
+                sourceName: 'sample/repo',
+                suppressInboxNotifications: true,
+              },
+            ],
+            updatedAt: '2026-12-25T08:00:00.000Z',
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ latestPts: 5, chats: [] }));
+    });
+
+    const pushEvents: LocalImPushEvent[] = [];
+    const bridgeEvents: unknown[] = [];
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => 'bridge-secret-token',
+      onEvent: (ev) => pushEvents.push(ev),
+      onSlackBridgeEvent: (ev) => bridgeEvents.push(ev),
+    });
+    bridges.push(bridge);
+
+    await bridge.start();
+    await waitForCondition(() => activeSse.length === 1 && bridge.getStatus().connected);
+
+    // 1. Streaming NDJSON assistSlackReply with >1500 char context
+    const streamed: Array<{ delta: string; full: string }> = [];
+    const assistRes = await bridge.assistSlackReply(
+      {
+        action: 'draft',
+        todo: {
+          channelId: 'C_AUTO_1',
+          channelName: 'eng-pr',
+          channelType: 'channel',
+          source: 'mention',
+          senderName: 'Alice',
+          displayText: 'Can you confirm release window?',
+        },
+        draftText: '',
+        contextMessages: [{ senderName: 'Alice', text: 'x'.repeat(2500), isTarget: true }],
+      },
+      {
+        onStreamDelta: (delta, full) => streamed.push({ delta, full }),
+      },
+    );
+    expect(assistRes).toEqual({
+      ok: true,
+      text: '收到，今晚确认。',
+      model: 'gemini-4-neon-medium',
+      durationMs: 185,
+    });
+    expect(streamed).toEqual([
+      { delta: '收到，', full: '收到，' },
+      { delta: '今晚确认。', full: '收到，今晚确认。' },
+    ]);
+    expect(assistBodies[0]?.stream).toBe(true);
+
+    // 2. handoffSlackTodo & getManagedSlackChannels
+    const handoffRes = await bridge.handoffSlackTodo({
+      target: 'engineering',
+      channelId: 'C_AUTO_1',
+      channelName: 'eng-pr',
+      messageTs: '1700000100.000100',
+      senderName: 'Alice',
+      text: 'Check PR #99',
+    });
+    expect(handoffRes).toEqual({
+      ok: true,
+      chatId: 'forum:engineering',
+      topicId: 'topic-pr-99',
+      messageId: 'msg-99',
+      createdTopic: true,
+    });
+
+    const managedRes = await bridge.getManagedSlackChannels();
+    expect(managedRes.ok).toBe(true);
+    if (managedRes.ok) {
+      expect(managedRes.channels).toHaveLength(1);
+      expect(managedRes.channels[0]?.channelId).toBe('C_AUTO_1');
+    }
+
+    // 3. SSE im_slack_bridge frames forwarded to both onEvent and onSlackBridgeEvent
+    const sse = activeSse[0]!;
+    sse.write(
+      `event: im_slack_bridge\ndata: ${JSON.stringify({
+        type: 'slack_reply_executed',
+        approvalId: 'apr_55',
+        source: 'engineering_handoff',
+        channelId: 'C_AUTO_1',
+        threadTs: '1700000100.000100',
+        messageTs: '1700000100.000800',
+        summary: 'Replied to PR #99',
+        executedAt: '2026-12-25T08:10:00.000Z',
+      })}\n\n`,
+    );
+    sse.write(
+      `event: im_slack_bridge\ndata: ${JSON.stringify({
+        type: 'managed_channels_changed',
+        updatedAt: '2026-12-25T08:11:00.000Z',
+      })}\n\n`,
+    );
+
+    await waitForCondition(() => bridgeEvents.length === 2);
+    expect(bridgeEvents[0]).toMatchObject({
+      type: 'slack_reply_executed',
+      approvalId: 'apr_55',
+      channelId: 'C_AUTO_1',
+    });
+    expect(bridgeEvents[1]).toEqual({
+      type: 'managed_channels_changed',
+      updatedAt: '2026-12-25T08:11:00.000Z',
+    });
+    expect(pushEvents.filter((e) => e.type === 'im_slack_bridge')).toHaveLength(2);
+    expect(seenPaths).toContain('POST /api/im/v1/slack/assist');
+    expect(seenPaths).toContain('POST /api/im/v1/slack/handoff');
+    expect(seenPaths).toContain('GET /api/im/v1/slack/managed-channels');
+
+    for (const s of activeSse) {
+      s.destroy();
+    }
+  });
 });

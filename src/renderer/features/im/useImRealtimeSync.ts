@@ -571,6 +571,7 @@ export function useImRealtimeSync({
           break;
         }
         case 'im_navigate':
+        case 'im_slack_bridge':
           break;
         default:
           assertNever(event, 'Unhandled LocalImPushEvent');

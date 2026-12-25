@@ -11,12 +11,18 @@ import {
 import type {
   LocalImChat,
   LocalImFolder,
+  LocalImManagedSlackChannel,
   LocalImSearchResultItem,
   LocalImStatus,
   LocalImTopic,
 } from '../../../shared/local-im-types';
+import type { SlackListenerState, SlackTodoItem } from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { formatRelativeTime } from '../../lib/bridge';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
+import { SlackAvatar } from '../slack/SlackAvatar';
+import { formatSlackPlainPreview } from '../slack/slack-mrkdwn';
+import { formatChannelDisplayName, isDirectMessage } from '../slack/slack-ui-utils';
 import { ImAvatar } from './ImAvatar';
 import { formatImPlainPreview } from './im-markdown';
 import {
@@ -35,7 +41,25 @@ import {
 
 type ForumTopicFilter = 'open' | 'closed' | 'all';
 
+export interface ImChatListSlackIntegration {
+  readonly isSlackFolderActive: boolean;
+  readonly isSlackPaneActive: boolean;
+  readonly onSelectSlackFolder: () => void;
+  readonly pendingCount: number;
+  readonly pendingTodos: readonly SlackTodoItem[];
+  readonly selectedTodoId: number | null;
+  readonly managedChannelMap: ReadonlyMap<string, LocalImManagedSlackChannel>;
+  readonly listenerState: SlackListenerState;
+  readonly syncing: boolean;
+  readonly onSync: () => void;
+  readonly onSelectTodo: (todoId: number) => void;
+  readonly onOpenAllSlack: () => void;
+  readonly renderSlackFolderBody: () => ReactElement;
+}
+
 export interface ImChatListProps {
+  readonly title?: string;
+  readonly slackIntegration?: ImChatListSlackIntegration;
   readonly activeFolder: LocalImFolder;
   readonly folderCounts: ImFolderCounts;
   readonly status: LocalImStatus | null;
@@ -93,6 +117,8 @@ function chatHasPendingApproval(chat: LocalImChat): boolean {
 }
 
 export const ImChatList = memo(function ImChatList({
+  title = 'Agent IM',
+  slackIntegration,
   activeFolder,
   folderCounts,
   status,
@@ -131,12 +157,40 @@ export const ImChatList = memo(function ImChatList({
 }: ImChatListProps): ReactElement {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [pendingApprovalOnly, setPendingApprovalOnly] = useState(false);
+  const [slackTreeExpandOverride, setSlackTreeExpandOverride] = useState<boolean | null>(null);
   const [forumSubFilterByChatId, setForumSubFilterByChatId] = useState<
     Record<string, ForumTopicFilter>
   >({});
 
+  const isSlackFolderActive = slackIntegration?.isSlackFolderActive === true;
+  const isSlackPaneActive = slackIntegration?.isSlackPaneActive === true;
   const localQuery = ftsMode ? '' : searchQuery.trim().toLowerCase();
   const hasQuickInboxFilter = unreadOnly || pendingApprovalOnly;
+
+  const filteredSlackPendingTodos = useMemo<readonly SlackTodoItem[]>(() => {
+    if (!slackIntegration || activeFolder !== 'all' || isSlackFolderActive) {
+      return [];
+    }
+    if (pendingApprovalOnly) {
+      return [];
+    }
+    if (localQuery.length === 0) {
+      return slackIntegration.pendingTodos;
+    }
+    return slackIntegration.pendingTodos.filter((item) => {
+      if (item.senderName.toLowerCase().includes(localQuery)) return true;
+      if (item.channelName.toLowerCase().includes(localQuery)) return true;
+      if (item.displayText.toLowerCase().includes(localQuery)) return true;
+      return formatSlackPlainPreview(item.displayText).toLowerCase().includes(localQuery);
+    });
+  }, [activeFolder, isSlackFolderActive, localQuery, pendingApprovalOnly, slackIntegration]);
+
+  const showSlackTreeInAll =
+    Boolean(slackIntegration) &&
+    activeFolder === 'all' &&
+    !isSlackFolderActive &&
+    !pendingApprovalOnly &&
+    (localQuery.length === 0 || filteredSlackPendingTodos.length > 0);
 
   const filteredChats = useMemo(() => {
     const byFolder =
@@ -233,7 +287,7 @@ export const ImChatList = memo(function ImChatList({
   );
 
   const renderTopicRow = (forum: LocalImChat, topic: LocalImTopic): ReactElement => {
-    const active = selectedChatId === forum.id && selectedTopicId === topic.id;
+    const active = !isSlackPaneActive && selectedChatId === forum.id && selectedTopicId === topic.id;
     const scope = chatScopeKey(forum.id, topic.id);
     const draftText = (localDraftTextByScope[scope] ?? topic.draftText ?? '').trim();
     const preview =
@@ -386,7 +440,8 @@ export const ImChatList = memo(function ImChatList({
       }),
     );
 
-    const forumHasActiveChild = selectedChatId === chat.id && selectedTopicId !== null;
+    const forumHasActiveChild =
+      !isSlackPaneActive && selectedChatId === chat.id && selectedTopicId !== null;
     const preview = formatImPlainPreview(chat.lastMessagePreview ?? '') || chat.subtitle || '';
 
     return (
@@ -395,7 +450,7 @@ export const ImChatList = memo(function ImChatList({
         <div
           onContextMenu={(e) => openChatRowMenu(chat, e)}
           className={`group relative flex w-full items-center gap-1 rounded-xl border pr-1.5 transition-all duration-150 ${
-            selectedChatId === chat.id && !selectedTopicId
+            !isSlackPaneActive && selectedChatId === chat.id && !selectedTopicId
               ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
               : forumHasActiveChild
                 ? 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text'
@@ -592,7 +647,7 @@ export const ImChatList = memo(function ImChatList({
       return renderForumTree(chat);
     }
 
-    const selected = selectedChatId === chat.id && selectedTopicId === null;
+    const selected = !isSlackPaneActive && selectedChatId === chat.id && selectedTopicId === null;
     const muted = isChatMuted(chat);
     const scope = chatScopeKey(chat.id, null);
     const draftText = (localDraftTextByScope[scope] ?? chat.draftText ?? '').trim();
@@ -686,6 +741,256 @@ export const ImChatList = memo(function ImChatList({
   const connected = status?.connected === true;
   const activeRunsCount = status?.activeRunsCount ?? 0;
 
+  const renderSlackTreeGroup = (): ReactElement | null => {
+    if (!slackIntegration || !showSlackTreeInAll) {
+      return null;
+    }
+    const autoExpanded =
+      slackIntegration.pendingCount > 0 ||
+      slackIntegration.isSlackPaneActive ||
+      localQuery.length > 0;
+    const isExpanded =
+      slackTreeExpandOverride !== null ? slackTreeExpandOverride : autoExpanded;
+
+    const listenerDotClass =
+      slackIntegration.listenerState.status === 'connected'
+        ? 'bg-sf-emerald'
+        : slackIntegration.listenerState.status === 'error'
+          ? 'bg-sf-crimson'
+          : slackIntegration.listenerState.status === 'unconfigured'
+            ? 'bg-sf-muted/60'
+            : 'bg-sf-amber';
+
+    return (
+      <div
+        data-testid="unified-slack-tree-group"
+        aria-label="Slack 待办分组"
+        className="space-y-0.5 pt-1"
+      >
+        <div
+          className={`group relative flex w-full items-center gap-1 rounded-xl border pr-1.5 transition-all duration-150 ${
+            slackIntegration.isSlackPaneActive
+              ? 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text'
+              : 'border-transparent hover:bg-sf-recessed text-sf-text'
+          }`}
+        >
+          <button
+            type="button"
+            aria-expanded={isExpanded}
+            onClick={() => setSlackTreeExpandOverride(!isExpanded)}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 pl-2 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className={`shrink-0 text-sf-muted transition-transform duration-150 ${
+                isExpanded ? 'rotate-90 text-sf-text' : ''
+              }`}
+            >
+              <path d="M6 3.5 10.5 8 6 12.5" />
+            </svg>
+
+            <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated text-sf-text">
+              <CosmicIcon glyph="slackInbox" size={14} />
+              <span
+                aria-hidden="true"
+                className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-sf-bg ${listenerDotClass}`}
+              />
+            </span>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="truncate text-[12.5px] font-semibold tracking-tight text-sf-text">
+                  Slack 待办
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  {slackIntegration.pendingCount > 0 ? (
+                    <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--sf-amber-soft)] px-1.5 text-[10px] font-semibold leading-none text-sf-amber sf-tabular">
+                      {slackIntegration.pendingCount > 99 ? '99+' : slackIntegration.pendingCount}
+                    </span>
+                  ) : (
+                    <span className="rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted">
+                      已清空
+                    </span>
+                  )}
+                </div>
+              </div>
+              {!isExpanded ? (
+                <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">
+                  {slackIntegration.pendingCount > 0
+                    ? `${slackIntegration.pendingCount} 条待处理提及与私信`
+                    : '暂无待处理 Slack 待办'}
+                </p>
+              ) : null}
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={slackIntegration.syncing}
+            onClick={slackIntegration.onSync}
+            title="同步 Slack 待办"
+            aria-label="同步 Slack 待办"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-sf-muted opacity-80 transition hover:bg-sf-elevated hover:text-sf-text hover:opacity-100 disabled:pointer-events-none disabled:opacity-45"
+          >
+            {slackIntegration.syncing ? (
+              <SpacefoldOrb size={12} />
+            ) : (
+              <CosmicIcon glyph="orbitalSync" size={12} />
+            )}
+          </button>
+        </div>
+
+        {isExpanded ? (
+          <div
+            aria-label="Slack 待办子列表"
+            className="ml-3.5 space-y-1 border-l border-[var(--sf-border-subtle)] pl-2.5 pt-1 pb-1.5"
+          >
+            {filteredSlackPendingTodos.length === 0 ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
+                <span>
+                  {localQuery.length > 0 ? '无匹配 Slack 待办' : '暂无待处理 Slack 待办'}
+                </span>
+                <button
+                  type="button"
+                  onClick={slackIntegration.onOpenAllSlack}
+                  className="shrink-0 font-medium text-sf-text underline decoration-sf-muted/60 underline-offset-2 hover:decoration-sf-text"
+                >
+                  查看全部
+                </button>
+              </div>
+            ) : (
+              filteredSlackPendingTodos.map((item) => {
+                const active =
+                  slackIntegration.isSlackPaneActive && slackIntegration.selectedTodoId === item.id;
+                const dm = isDirectMessage(item);
+                const managed = slackIntegration.managedChannelMap.get(item.channelId);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? 'true' : undefined}
+                    data-unified-slack-todo-id={item.id}
+                    onClick={() => slackIntegration.onSelectTodo(item.id)}
+                    className={`group relative flex w-full cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
+                      active
+                        ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                        : 'border-transparent hover:bg-sf-recessed text-sf-text'
+                    }`}
+                  >
+                    {active ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0.5 top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-sf-amber"
+                      />
+                    ) : null}
+
+                    <SlackAvatar
+                      name={item.senderName}
+                      avatarUrl={item.senderAvatarUrl}
+                      sizeClass="mt-0.5 h-5 w-5 text-[9.5px]"
+                      radiusClass="rounded-md"
+                    />
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <span
+                            className={`truncate text-[12px] tracking-tight ${
+                              active ? 'font-semibold text-sf-text' : 'font-medium text-sf-text/90'
+                            }`}
+                          >
+                            {item.senderName}
+                          </span>
+                          <span className="truncate text-[10px] text-sf-muted">
+                            {dm ? '私信' : formatChannelDisplayName(item.channelName)}
+                          </span>
+                          {managed ? (
+                            <span
+                              title={`自动化托管 · ${managed.sourceName || managed.reason}`}
+                              className="shrink-0 rounded border border-[var(--sf-border)] bg-sf-elevated px-1 py-[1px] text-[8.5px] font-medium leading-none text-sf-muted"
+                            >
+                              托管
+                            </span>
+                          ) : null}
+                        </div>
+                        <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
+                          {formatRelativeTime(item.messageCreatedAt)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">
+                        {formatSlackPlainPreview(item.displayText)}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const folderTabItems: ReadonlyArray<{
+    readonly id: LocalImFolder | 'slack';
+    readonly label: string;
+    readonly description: string;
+    readonly badge: number;
+    readonly emphasizeAmber: boolean;
+  }> = slackIntegration
+    ? [
+        {
+          id: 'all',
+          label: '全部',
+          description: '全部 Agent IM 会话与 Slack 待办',
+          badge: folderCounts.all + slackIntegration.pendingCount,
+          emphasizeAmber: folderCounts.approvalByFolder.all || slackIntegration.pendingCount > 0,
+        },
+        {
+          id: 'chats',
+          label: '对话',
+          description: '独立助手私聊对话',
+          badge: folderCounts.chats,
+          emphasizeAmber: folderCounts.approvalByFolder.chats,
+        },
+        {
+          id: 'topics',
+          label: '专题',
+          description: '多专题 Forum 群组',
+          badge: folderCounts.topics,
+          emphasizeAmber: folderCounts.approvalByFolder.topics,
+        },
+        {
+          id: 'slack',
+          label: 'Slack',
+          description: 'Slack 待办收件箱',
+          badge: slackIntegration.pendingCount,
+          emphasizeAmber: slackIntegration.pendingCount > 0,
+        },
+        {
+          id: 'channels',
+          label: '推送',
+          description: '早报、告警、定时与情报推送',
+          badge: folderCounts.channels,
+          emphasizeAmber: folderCounts.approvalByFolder.channels,
+        },
+      ]
+    : IM_FOLDERS.map((folder) => ({
+        id: folder.id,
+        label: folder.label,
+        description: folder.description,
+        badge: folderCounts[folder.id],
+        emphasizeAmber: folderCounts.approvalByFolder[folder.id],
+      }));
+
   return (
     <section
       aria-label="会话列表"
@@ -696,11 +1001,13 @@ export const ImChatList = memo(function ImChatList({
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-sf-text">
-              Agent IM
+              {title}
             </h2>
-            <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
-              {filteredChats.length}
-            </span>
+            {!isSlackFolderActive ? (
+              <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
+                {filteredChats.length + (showSlackTreeInAll ? filteredSlackPendingTodos.length : 0)}
+              </span>
+            ) : null}
             {activeRunsCount > 0 ? (
               <span className="rounded-full border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] font-medium text-sf-emerald sf-tabular">
                 {activeRunsCount} 运行中
@@ -708,7 +1015,7 @@ export const ImChatList = memo(function ImChatList({
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {folderCounts.all > 0 ? (
+            {!isSlackFolderActive && folderCounts.all > 0 ? (
               <button
                 type="button"
                 disabled={markAllReadBusy || disconnected}
@@ -742,59 +1049,72 @@ export const ImChatList = memo(function ImChatList({
           </div>
         </div>
 
-        {/* Search input with local / FTS5 mode switch */}
-        <div className="relative flex items-center">
-          <CosmicIcon
-            glyph="search"
-            size={13}
-            className="pointer-events-none absolute left-2.5 text-sf-muted"
-          />
-          <input
-            ref={searchInputRef}
-            type="search"
-            value={searchQuery}
-            onChange={(e) => onChangeSearchQuery(e.target.value)}
-            placeholder={ftsMode ? '全文检索消息 (FTS5)…' : '搜索会话或专题 (⌘F)'}
-            aria-label="搜索会话或消息"
-            className="sf-input h-8 w-full rounded-xl pl-8 pr-16 text-xs"
-          />
-          <div className="absolute right-1.5 flex items-center gap-1">
-            {searchQuery.length > 0 ? (
+        {/* Search input with local / FTS5 mode switch (hidden in dedicated Slack filter tab) */}
+        {!isSlackFolderActive ? (
+          <div className="relative flex items-center">
+            <CosmicIcon
+              glyph="search"
+              size={13}
+              className="pointer-events-none absolute left-2.5 text-sf-muted"
+            />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onChange={(e) => onChangeSearchQuery(e.target.value)}
+              placeholder={
+                ftsMode
+                  ? '全文检索消息 (FTS5)…'
+                  : slackIntegration
+                    ? '搜索会话、专题或 Slack (⌘F)'
+                    : '搜索会话或专题 (⌘F)'
+              }
+              aria-label="搜索会话或消息"
+              className="sf-input h-8 w-full rounded-xl pl-8 pr-16 text-xs"
+            />
+            <div className="absolute right-1.5 flex items-center gap-1">
+              {searchQuery.length > 0 ? (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={handleClearSearch}
+                  className="rounded p-0.5 text-sf-muted hover:text-sf-text"
+                >
+                  <CosmicIcon glyph="closeX" size={11} />
+                </button>
+              ) : null}
               <button
                 type="button"
-                aria-label="清空搜索"
-                onClick={handleClearSearch}
-                className="rounded p-0.5 text-sf-muted hover:text-sf-text"
+                aria-pressed={ftsMode}
+                title={ftsMode ? '当前：全文消息搜索 (FTS5)，点击切回本地筛选' : '点击启用 FTS5 全文消息搜索'}
+                onClick={() => onToggleFtsMode(!ftsMode)}
+                className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
+                  ftsMode
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
+                    : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
+                }`}
               >
-                <CosmicIcon glyph="closeX" size={11} />
+                全文
               </button>
-            ) : null}
-            <button
-              type="button"
-              aria-pressed={ftsMode}
-              title={ftsMode ? '当前：全文消息搜索 (FTS5)，点击切回本地筛选' : '点击启用 FTS5 全文消息搜索'}
-              onClick={() => onToggleFtsMode(!ftsMode)}
-              className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
-                ftsMode
-                  ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
-                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:text-sf-text'
-              }`}
-            >
-              全文
-            </button>
+            </div>
           </div>
-        </div>
+        ) : null}
 
-        {/* Horizontal Telegram-style Folder Tabs */}
+        {/* Horizontal Folder Tabs */}
         <div
           role="tablist"
-          aria-label="Agent IM 会话分组"
-          className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5 select-none"
+          aria-label={slackIntegration ? '消息中心分组' : 'Agent IM 会话分组'}
+          className={`grid gap-0.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5 select-none ${
+            slackIntegration ? 'grid-cols-5' : 'grid-cols-4'
+          }`}
         >
-          {IM_FOLDERS.map((folder) => {
-            const active = activeFolder === folder.id;
-            const unread = folderCounts[folder.id];
-            const hasApproval = folderCounts.approvalByFolder[folder.id];
+          {folderTabItems.map((folder) => {
+            const active =
+              folder.id === 'slack'
+                ? isSlackFolderActive
+                : !isSlackFolderActive && activeFolder === folder.id;
+            const badge = folder.badge;
+            const hasApproval = folder.emphasizeAmber;
             return (
               <button
                 key={folder.id}
@@ -802,17 +1122,25 @@ export const ImChatList = memo(function ImChatList({
                 role="tab"
                 aria-selected={active}
                 title={folder.description}
-                onClick={() => onSelectFolder(folder.id)}
-                className={`relative flex h-7 items-center justify-center gap-1 rounded-[9px] border px-1 text-[11.5px] font-medium transition-all duration-150 ${
+                onClick={() => {
+                  if (folder.id === 'slack') {
+                    slackIntegration?.onSelectSlackFolder();
+                  } else {
+                    onSelectFolder(folder.id);
+                  }
+                }}
+                className={`relative flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[9px] border font-medium transition-all duration-150 ${
+                  slackIntegration ? 'px-0.5 text-[10.5px]' : 'px-1 text-[11px]'
+                } ${
                   active
                     ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                     : 'border-transparent text-sf-muted hover:text-sf-text'
                 }`}
               >
-                <span>{folder.label}</span>
-                {unread > 0 || hasApproval ? (
+                <span className="truncate">{folder.label}</span>
+                {badge > 0 || (folder.id !== 'slack' && hasApproval) ? (
                   <span
-                    className={`inline-flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
+                    className={`shrink-0 inline-flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
                       hasApproval
                         ? 'bg-sf-amber text-sf-on-accent'
                         : active
@@ -820,7 +1148,7 @@ export const ImChatList = memo(function ImChatList({
                           : 'bg-sf-elevated text-sf-muted border border-[var(--sf-border)]'
                     }`}
                   >
-                    {unread > 99 ? '99+' : unread > 0 ? unread : '!'}
+                    {badge > 99 ? '99+' : badge > 0 ? badge : '!'}
                   </span>
                 ) : null}
               </button>
@@ -829,187 +1157,203 @@ export const ImChatList = memo(function ImChatList({
         </div>
 
         {/* Quick Inbox Filter Toggles: 未读 / 待审批 */}
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-pressed={unreadOnly}
-              onClick={() => setUnreadOnly((prev) => !prev)}
-              className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
-                unreadOnly
-                  ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
-                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
-              }`}
-            >
-              <span>未读</span>
-              {folderCounts.all > 0 ? (
-                <span
-                  className={`text-[9.5px] font-semibold leading-none sf-tabular ${
-                    unreadOnly ? 'text-sf-on-accent opacity-85' : 'text-sf-text'
-                  }`}
-                >
-                  {folderCounts.all > 99 ? '99+' : folderCounts.all}
-                </span>
-              ) : null}
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={pendingApprovalOnly}
-              onClick={() => setPendingApprovalOnly((prev) => !prev)}
-              className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
-                pendingApprovalOnly
-                  ? 'border-sf-amber/50 bg-[var(--sf-amber-soft)] text-sf-amber'
-                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
-              }`}
-            >
-              {folderCounts.pendingApprovalTotal > 0 ? (
-                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sf-amber" />
-              ) : null}
-              <span>待审批</span>
-              {folderCounts.pendingApprovalTotal > 0 ? (
-                <span className="text-[9.5px] font-semibold leading-none text-sf-amber sf-tabular">
-                  {folderCounts.pendingApprovalTotal > 99 ? '99+' : folderCounts.pendingApprovalTotal}
-                </span>
-              ) : null}
-            </button>
-          </div>
-
-          {hasQuickInboxFilter ? (
-            <button
-              type="button"
-              onClick={() => {
-                setUnreadOnly(false);
-                setPendingApprovalOnly(false);
-              }}
-              className="text-[10.5px] text-sf-muted transition hover:text-sf-text"
-            >
-              重置
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Main Scrollable Body: FTS5 Results OR Inline 2-Level Collapsible Tree */}
-      <div onScroll={closeRowMenu} className="flex-1 overflow-y-auto p-2 space-y-1">
-        {ftsMode && searchQuery.trim().length > 0 ? (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-1.5 py-0.5">
-              <span className="text-[10px] font-medium uppercase tracking-wider text-sf-muted">
-                FTS5 全文检索结果
-              </span>
-              {ftsLoading ? <SpacefoldOrb size={13} /> : null}
-            </div>
-            {ftsError ? (
-              <p className="rounded-xl border border-sf-crimson/20 bg-[var(--sf-crimson-soft)] px-2.5 py-2 text-[11px] text-sf-crimson">
-                {ftsError}
-              </p>
-            ) : !ftsLoading && ftsResults.length === 0 ? (
-              <EmptyErrorState
-                kind="empty"
-                variant="bare"
-                size="sm"
-                title="未找到匹配消息"
-                description={`未在历史消息中检索到「${searchQuery.trim()}」`}
-              />
-            ) : (
-              ftsResults.map((item) => (
-                <button
-                  key={`${item.chatId}-${item.topicId ?? ''}-${item.message.id}`}
-                  type="button"
-                  onClick={() => onSelectSearchResult(item)}
-                  className="w-full rounded-xl border border-transparent p-2.5 text-left transition-colors hover:border-[var(--sf-border)] hover:bg-sf-recessed"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[11.5px] font-semibold text-sf-text">
-                      {item.chatTitle}
-                      {item.topicTitle ? (
-                        <span className="ml-1 font-normal text-sf-muted">/ {item.topicTitle}</span>
-                      ) : null}
-                    </span>
-                    <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
-                      {formatImListTime(item.message.createdAt)}
-                    </span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-sf-muted">
-                    {formatImPlainPreview(item.snippet || item.message.textMd)}
-                  </p>
-                </button>
-              ))
-            )}
-          </div>
-        ) : loadingChats && chats.length === 0 ? (
-          <div className="space-y-2 p-1" aria-label="正在加载会话列表">
-            {[0, 1, 2, 3, 4].map((idx) => (
-              <div
-                key={idx}
-                className="flex items-center gap-2.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5"
+        {!isSlackFolderActive ? (
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-pressed={unreadOnly}
+                onClick={() => setUnreadOnly((prev) => !prev)}
+                className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  unreadOnly
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
+                    : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                }`}
               >
-                <div className="h-9 w-9 shrink-0 rounded-xl bg-sf-accent-soft" />
-                <div className="flex-1 space-y-1.5">
-                  <div className="h-3 w-24 rounded bg-sf-accent-soft" />
-                  <div className="h-2.5 w-36 rounded bg-sf-accent-soft" />
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : filteredChats.length === 0 ? (
-          <EmptyErrorState
-            kind="empty"
-            variant="bare"
-            size="sm"
-            title={
-              disconnected && !searchQuery.trim() && !hasQuickInboxFilter
-                ? '等待连接引擎'
-                : pendingApprovalOnly
-                  ? '暂无待审批项'
-                  : unreadOnly
-                    ? '暂无未读会话'
-                    : searchQuery.trim()
-                      ? '无匹配会话'
-                      : '当前分组暂无会话'
-            }
-            description={
-              disconnected && !searchQuery.trim() && !hasQuickInboxFilter
-                ? '连接本地 local-im-agent 后自动同步全部对话、专题与主动推送频道。'
-                : hasQuickInboxFilter
-                  ? '所有会话已处理完毕，可清除筛选查看全部对话与专题。'
-                  : searchQuery.trim()
-                    ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
-                    : '点击上方「+」按钮新建独立助手对话或专题群组。'
-            }
-            actions={
-              searchQuery.trim() || hasQuickInboxFilter ? (
-                <SpacefoldButton variant="secondary" size="xs" onClick={handleClearFilters}>
-                  清除筛选
-                </SpacefoldButton>
-              ) : undefined
-            }
-          />
-        ) : (
-          <>
-            {pinnedChats.length > 0 ? (
-              <div className="space-y-0.5">
-                <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
-                  置顶
-                </p>
-                {pinnedChats.map(renderChatRow)}
-              </div>
-            ) : null}
-
-            {regularChats.length > 0 ? (
-              <div className="space-y-0.5">
-                {pinnedChats.length > 0 ? (
-                  <p className="px-2 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
-                    最近对话
-                  </p>
+                <span>未读</span>
+                {folderCounts.all > 0 ? (
+                  <span
+                    className={`text-[9.5px] font-semibold leading-none sf-tabular ${
+                      unreadOnly ? 'text-sf-on-accent opacity-85' : 'text-sf-text'
+                    }`}
+                  >
+                    {folderCounts.all > 99 ? '99+' : folderCounts.all}
+                  </span>
                 ) : null}
-                {regularChats.map(renderChatRow)}
-              </div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={pendingApprovalOnly}
+                onClick={() => setPendingApprovalOnly((prev) => !prev)}
+                className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  pendingApprovalOnly
+                    ? 'border-sf-amber/50 bg-[var(--sf-amber-soft)] text-sf-amber'
+                    : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+                }`}
+              >
+                {folderCounts.pendingApprovalTotal > 0 ? (
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sf-amber" />
+                ) : null}
+                <span>待审批</span>
+                {folderCounts.pendingApprovalTotal > 0 ? (
+                  <span className="text-[9.5px] font-semibold leading-none text-sf-amber sf-tabular">
+                    {folderCounts.pendingApprovalTotal > 99 ? '99+' : folderCounts.pendingApprovalTotal}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+
+            {hasQuickInboxFilter ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setUnreadOnly(false);
+                  setPendingApprovalOnly(false);
+                }}
+                className="text-[10.5px] text-sf-muted transition hover:text-sf-text"
+              >
+                重置
+              </button>
             ) : null}
-          </>
-        )}
+          </div>
+        ) : null}
       </div>
+
+      {/* Main Scrollable Body: Dedicated Slack Folder OR FTS5 Results OR Inline 2-Level Collapsible Tree */}
+      {isSlackFolderActive && slackIntegration ? (
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          {slackIntegration.renderSlackFolderBody()}
+        </div>
+      ) : (
+        <div onScroll={closeRowMenu} className="flex-1 overflow-y-auto p-2 space-y-1">
+          {ftsMode && searchQuery.trim().length > 0 ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between px-1.5 py-0.5">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                  FTS5 全文检索结果
+                </span>
+                {ftsLoading ? <SpacefoldOrb size={13} /> : null}
+              </div>
+              {ftsError ? (
+                <p className="rounded-xl border border-sf-crimson/20 bg-[var(--sf-crimson-soft)] px-2.5 py-2 text-[11px] text-sf-crimson">
+                  {ftsError}
+                </p>
+              ) : !ftsLoading && ftsResults.length === 0 ? (
+                <EmptyErrorState
+                  kind="empty"
+                  variant="bare"
+                  size="sm"
+                  title="未找到匹配消息"
+                  description={`未在历史消息中检索到「${searchQuery.trim()}」`}
+                />
+              ) : (
+                ftsResults.map((item) => (
+                  <button
+                    key={`${item.chatId}-${item.topicId ?? ''}-${item.message.id}`}
+                    type="button"
+                    onClick={() => onSelectSearchResult(item)}
+                    className="w-full rounded-xl border border-transparent p-2.5 text-left transition-colors hover:border-[var(--sf-border)] hover:bg-sf-recessed"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[11.5px] font-semibold text-sf-text">
+                        {item.chatTitle}
+                        {item.topicTitle ? (
+                          <span className="ml-1 font-normal text-sf-muted">/ {item.topicTitle}</span>
+                        ) : null}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
+                        {formatImListTime(item.message.createdAt)}
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-sf-muted">
+                      {formatImPlainPreview(item.snippet || item.message.textMd)}
+                    </p>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : loadingChats && chats.length === 0 && !showSlackTreeInAll ? (
+            <div className="space-y-2 p-1" aria-label="正在加载会话列表">
+              {[0, 1, 2, 3, 4].map((idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center gap-2.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5"
+                >
+                  <div className="h-9 w-9 shrink-0 rounded-xl bg-sf-accent-soft" />
+                  <div className="flex-1 space-y-1.5">
+                    <div className="h-3 w-24 rounded bg-sf-accent-soft" />
+                    <div className="h-2.5 w-36 rounded bg-sf-accent-soft" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : filteredChats.length === 0 && !showSlackTreeInAll ? (
+            <EmptyErrorState
+              kind="empty"
+              variant="bare"
+              size="sm"
+              title={
+                disconnected && !searchQuery.trim() && !hasQuickInboxFilter
+                  ? '等待连接引擎'
+                  : pendingApprovalOnly
+                    ? '暂无待审批项'
+                    : unreadOnly
+                      ? '暂无未读会话'
+                      : searchQuery.trim()
+                        ? '无匹配会话'
+                        : '当前分组暂无会话'
+              }
+              description={
+                disconnected && !searchQuery.trim() && !hasQuickInboxFilter
+                  ? '连接本地 local-im-agent 后自动同步全部对话、专题与主动推送频道。'
+                  : hasQuickInboxFilter
+                    ? '所有会话已处理完毕，可清除筛选查看全部对话与专题。'
+                    : searchQuery.trim()
+                      ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
+                      : '点击上方「+」按钮新建独立助手对话或专题群组。'
+              }
+              actions={
+                searchQuery.trim() || hasQuickInboxFilter ? (
+                  <SpacefoldButton variant="secondary" size="xs" onClick={handleClearFilters}>
+                    清除筛选
+                  </SpacefoldButton>
+                ) : undefined
+              }
+            />
+          ) : (
+            <>
+              {disconnected && chats.length === 0 && showSlackTreeInAll ? (
+                <div className="mb-1.5 rounded-xl border border-sf-amber/25 bg-[var(--sf-amber-soft)] px-2.5 py-2 text-[11px] text-sf-amber">
+                  Agent IM 引擎暂未连接，Slack 待办仍可正常收发。
+                </div>
+              ) : null}
+
+              {pinnedChats.length > 0 ? (
+                <div className="space-y-0.5">
+                  <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                    置顶
+                  </p>
+                  {pinnedChats.map(renderChatRow)}
+                </div>
+              ) : null}
+
+              {regularChats.length > 0 ? (
+                <div className="space-y-0.5">
+                  {pinnedChats.length > 0 ? (
+                    <p className="px-2 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-sf-muted">
+                      最近对话
+                    </p>
+                  ) : null}
+                  {regularChats.map(renderChatRow)}
+                </div>
+              ) : null}
+
+              {renderSlackTreeGroup()}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Right-Click Telegram-Style Chat / Topic Context Menu */}
       {rowMenu ? (

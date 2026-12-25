@@ -31,6 +31,7 @@ import {
   SlackPreferencesPatchSchema,
   SlackReplyAssistActionSchema,
   SlackReplyAssistContextMessagesSchema,
+  SlackReplyAssistDraftTextSchema,
   SlackReplyAssistToneSchema,
   SlackTodoFilterSchema,
   SlackTodoStatusSchema,
@@ -280,11 +281,7 @@ const ReactBodySchema = z.object({
 const AssistBodySchema = z.object({
   todoId: z.number().int().positive(),
   action: SlackReplyAssistActionSchema,
-  draftText: z
-    .string()
-    .max(4000)
-    .nullish()
-    .transform((v) => v ?? ''),
+  draftText: SlackReplyAssistDraftTextSchema.nullish().transform((v) => v ?? ''),
   contextMessages: SlackReplyAssistContextMessagesSchema.nullish().transform((v) => v ?? []),
   tone: SlackReplyAssistToneSchema.nullish().transform((v) => v ?? undefined),
   requestId: z
@@ -2576,14 +2573,14 @@ export class MobileCompanionServer {
     }
 
     if (pathname === '/api/v1/slack/assist' && method === 'POST') {
-      const body = await this.readJsonBodyOrRespond(req, res, false);
+      const body = await this.readJsonBodyOrRespond(req, res, false, 1024 * 1024);
       if (body === undefined) return;
       const parsed = AssistBodySchema.safeParse(body);
       if (!parsed.success) {
         this.sendJson(res, 400, {
           ok: false,
           error: 'invalid_request',
-          message: `AGY 助手参数无效: ${formatFirstZodIssue(parsed.error)}`,
+          message: `AI 助手参数无效: ${formatFirstZodIssue(parsed.error)}`,
         });
         return;
       }

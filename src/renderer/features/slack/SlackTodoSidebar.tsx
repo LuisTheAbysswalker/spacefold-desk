@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, type ReactElement, type RefObject } from 'react';
 import type {
+  LocalImManagedSlackChannel,
   SlackListenerState,
   SlackTodoItem,
   SlackTodoStatus,
@@ -41,6 +42,8 @@ export interface SlackTodoSidebarProps {
   readonly hasActiveSearchFilter: boolean;
   readonly searchInputRef?: RefObject<HTMLInputElement | null>;
   readonly batchUpdating?: boolean;
+  readonly embedded?: boolean;
+  readonly managedChannelMap?: ReadonlyMap<string, LocalImManagedSlackChannel>;
   readonly onChangeSearchQuery: (query: string) => void;
   readonly onChangeSourceFilter: (filter: SlackSourceFilter) => void;
   readonly onResetSearchFilter: () => void;
@@ -168,6 +171,8 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   hasActiveSearchFilter,
   searchInputRef,
   batchUpdating = false,
+  embedded = false,
+  managedChannelMap,
   onChangeSearchQuery,
   onChangeSourceFilter,
   onResetSearchFilter,
@@ -195,6 +200,7 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   const renderTodoRow = (item: SlackTodoItem, showChannelSubline: boolean): ReactElement => {
     const selected = effectiveSelectedId === item.id;
     const dm = isDirectMessage(item);
+    const managed = managedChannelMap?.get(item.channelId);
     return (
       <button
         key={item.id}
@@ -221,6 +227,14 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
             <StatusPill tone={dm ? 'emerald' : 'amber'} indicator="none">
               {dm ? '私信' : '@你'}
             </StatusPill>
+            {managed ? (
+              <span
+                title={`自动化托管 · ${managed.sourceName || managed.reason}`}
+                className="shrink-0 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-sf-muted"
+              >
+                托管
+              </span>
+            ) : null}
           </div>
           <span className="shrink-0 text-[11px] text-sf-muted sf-tabular">
             {formatRelativeTime(item.messageCreatedAt)}
@@ -482,7 +496,11 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   return (
     <aside
       aria-label="Slack 待办列表栏"
-      className="flex w-[260px] lg:w-[296px] xl:w-[324px] shrink-0 flex-col border-r border-[var(--sf-border-subtle)] bg-[var(--sf-sidebar)] backdrop-blur-md"
+      className={
+        embedded
+          ? 'flex flex-1 min-h-0 w-full flex-col overflow-hidden'
+          : 'flex w-[260px] lg:w-[296px] xl:w-[324px] shrink-0 flex-col border-r border-[var(--sf-border-subtle)] bg-[var(--sf-sidebar)] backdrop-blur-md'
+      }
     >
       <div className="border-b border-[var(--sf-border-subtle)] px-3 py-2.5">
         {renderSidebarProfile(listenerState)}

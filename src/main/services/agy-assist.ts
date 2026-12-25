@@ -50,7 +50,8 @@ export interface AgyAssistRequest {
   readonly todo: Pick<
     SlackTodoItem,
     'senderName' | 'channelName' | 'channelType' | 'source' | 'displayText'
-  >;
+  > &
+    Partial<Pick<SlackTodoItem, 'channelId' | 'messageTs' | 'threadTs' | 'permalink'>>;
   readonly draftText: string;
   readonly contextMessages: readonly AgyContextExcerpt[];
   readonly model?: string;

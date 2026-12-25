@@ -368,34 +368,45 @@ export function useLocalImStore({
   // Handle focusTarget forwarded from App.tsx (e.g. macOS notification click)
   const { highlightMessage } = search;
   const { hydrateChats, loadMessagesForScope, loadTopicsForForum } = loader;
+
+  const focusScope = useCallback(
+    (chatId: string, topicId?: string | null, messageId?: string | null): void => {
+      flushDraftPreviews();
+      const selToken = ++selectionTokenRef.current;
+      const normalizedTopicId = topicId ?? null;
+      selectedChatIdRef.current = chatId;
+      selectedTopicIdRef.current = normalizedTopicId;
+      setSelectedChatId(chatId);
+      setSelectedTopicId(normalizedTopicId);
+      if (!chatsRef.current.some((c) => c.id === chatId)) {
+        void hydrateChats(chatId);
+      }
+      if (normalizedTopicId) {
+        ensureForumExpanded(chatId);
+        void loadTopicsForForum(chatId);
+      }
+      const targetMessageId = messageId ?? null;
+      void loadMessagesForScope(chatId, normalizedTopicId).then((loaded) => {
+        if (loaded && targetMessageId && mountedRef.current && selectionTokenRef.current === selToken) {
+          highlightMessage(targetMessageId);
+        }
+      });
+    },
+    [
+      ensureForumExpanded,
+      flushDraftPreviews,
+      highlightMessage,
+      hydrateChats,
+      loadMessagesForScope,
+      loadTopicsForForum,
+    ],
+  );
+
   useEffect(() => {
     if (!focusTarget) return;
-    flushDraftPreviews();
-    const selToken = ++selectionTokenRef.current;
-    selectedChatIdRef.current = focusTarget.chatId;
-    selectedTopicIdRef.current = focusTarget.topicId ?? null;
-    setSelectedChatId(focusTarget.chatId);
-    setSelectedTopicId(focusTarget.topicId ?? null);
-    if (focusTarget.topicId) {
-      ensureForumExpanded(focusTarget.chatId);
-      void loadTopicsForForum(focusTarget.chatId);
-    }
-    const targetMessageId = focusTarget.messageId ?? null;
-    void loadMessagesForScope(focusTarget.chatId, focusTarget.topicId ?? null).then((loaded) => {
-      if (loaded && targetMessageId && mountedRef.current && selectionTokenRef.current === selToken) {
-        highlightMessage(targetMessageId);
-      }
-    });
+    focusScope(focusTarget.chatId, focusTarget.topicId ?? null, focusTarget.messageId ?? null);
     onClearFocusTarget();
-  }, [
-    ensureForumExpanded,
-    flushDraftPreviews,
-    focusTarget,
-    highlightMessage,
-    loadMessagesForScope,
-    loadTopicsForForum,
-    onClearFocusTarget,
-  ]);
+  }, [focusScope, focusTarget, onClearFocusTarget]);
 
   const folderCounts = useMemo(() => computeFolderCounts(chats), [chats]);
 
@@ -556,6 +567,7 @@ export function useLocalImStore({
     localDraftTextByScope,
     handleSelectChat,
     handleSelectTopic,
+    focusScope,
     handleToggleForumExpanded,
     handleSelectSearchResult: search.handleSelectSearchResult,
     handleLoadEarlier: mutations.handleLoadEarlier,

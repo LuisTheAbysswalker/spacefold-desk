@@ -585,7 +585,7 @@ export function useSlackInboxActions({
           const saved = await api.setSlackAgyConfig({ model: cleanModel, effort: clampedEffort });
           onLocalAgyUpdated(saved.slackAgyModel, saved.slackAgyEffort);
           onNotify(
-            `AGY 助手已切换至 ${formatAgyModelEffortSummary(saved.slackAgyModel, saved.slackAgyEffort)}`,
+            `AI 助手已切换至 ${formatAgyModelEffortSummary(saved.slackAgyModel, saved.slackAgyEffort)}`,
             'emerald',
           );
         }

@@ -620,6 +620,18 @@ function createImTestHarness(options?: { readonly connected?: boolean }) {
       sizeBytes: 42,
     })),
     revealLocalFile: vi.fn(async () => ({ ok: true as const })),
+    handoffSlackTodo: vi.fn(async (input) => ({
+      ok: true as const,
+      chatId: input.target === 'assistant' ? 'assistant:main' : `forum:${input.target}`,
+      topicId: input.target === 'assistant' ? null : `topic-${input.target}-1`,
+      messageId: 'msg-handoff-1',
+      createdTopic: input.target !== 'assistant',
+    })),
+    getManagedSlackChannels: vi.fn(async () => ({
+      ok: true as const,
+      channels: [],
+      updatedAt: null,
+    })),
     onEvent: vi.fn((listener: (event: LocalImPushEvent) => void) => {
       listeners.add(listener);
       return () => {

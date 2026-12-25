@@ -160,11 +160,18 @@ export interface SlackListenerFilterPrefs {
   readonly allowedBotIds: readonly string[];
 }
 
+export interface SlackManagedChannelSuppression {
+  readonly channelId: string;
+  readonly reason: 'managed_handoff';
+  readonly todos: readonly SlackTodoItem[];
+}
+
 export interface SlackSocketListenerOptions {
   store: SlackInboxStore;
   loadEnv?: () => SlackEnvConfig;
   getSyncHours?: () => number;
   getFilterPrefs?: () => SlackListenerFilterPrefs;
+  getManagedHandoffChannelIds?: () => ReadonlySet<string>;
   detectExternalListener?: () => Promise<boolean>;
   createWebSocket?: WebSocketFactory;
   fetchImpl?: FetchLike;
@@ -181,6 +188,7 @@ export interface SlackSocketListenerOptions {
   onStateChange?: (state: SlackListenerState) => void;
   onTodosUpdated?: (counts: SlackTodoCounts) => void;
   onNewTodos?: (todos: SlackTodoItem[], source: 'realtime' | 'sync') => void;
+  onManagedChannelSuppressed?: (info: SlackManagedChannelSuppression) => void;
 }
 
 function defaultCreateWebSocket(url: string): SocketLike {
@@ -232,6 +240,7 @@ export class SlackSocketListener {
   private readonly loadEnv: () => SlackEnvConfig;
   private readonly getSyncHours: () => number;
   private readonly getFilterPrefs?: () => SlackListenerFilterPrefs;
+  private readonly getManagedHandoffChannelIds?: () => ReadonlySet<string>;
   private readonly detectExternalListener: () => Promise<boolean>;
   private readonly createWebSocket: WebSocketFactory;
   private readonly fetchImpl?: FetchLike;
@@ -250,6 +259,7 @@ export class SlackSocketListener {
   private readonly onStateChange?: (state: SlackListenerState) => void;
   private readonly onTodosUpdated?: (counts: SlackTodoCounts) => void;
   private readonly onNewTodos?: (todos: SlackTodoItem[], source: 'realtime' | 'sync') => void;
+  private readonly onManagedChannelSuppressed?: (info: SlackManagedChannelSuppression) => void;
 
   private readonly envelopeDedup = new BoundedEnvelopeDedup(MAX_ENVELOPE_DEDUP);
 
@@ -287,6 +297,7 @@ export class SlackSocketListener {
     this.loadEnv = options.loadEnv ?? (() => loadSlackEnv());
     this.getSyncHours = options.getSyncHours ?? (() => DEFAULT_SLACK_SYNC_HOURS);
     this.getFilterPrefs = options.getFilterPrefs;
+    this.getManagedHandoffChannelIds = options.getManagedHandoffChannelIds;
     this.detectExternalListener = options.detectExternalListener ?? detectExternalSlackListener;
     this.createWebSocket = options.createWebSocket ?? defaultCreateWebSocket;
     this.fetchImpl = options.fetchImpl;
@@ -318,6 +329,45 @@ export class SlackSocketListener {
     this.onStateChange = options.onStateChange;
     this.onTodosUpdated = options.onTodosUpdated;
     this.onNewTodos = options.onNewTodos;
+    this.onManagedChannelSuppressed = options.onManagedChannelSuppressed;
+  }
+
+  private emitNotifiableNewTodos(todos: SlackTodoItem[], source: 'realtime' | 'sync'): void {
+    if (todos.length === 0) {
+      return;
+    }
+    const managedIds = this.getManagedHandoffChannelIds?.();
+    if (!managedIds || managedIds.size === 0) {
+      this.onNewTodos?.(todos, source);
+      return;
+    }
+    const notifiable: SlackTodoItem[] = [];
+    const suppressedByChannel = new Map<string, SlackTodoItem[]>();
+    for (const todo of todos) {
+      if (managedIds.has(todo.channelId)) {
+        const list = suppressedByChannel.get(todo.channelId) ?? [];
+        list.push(todo);
+        suppressedByChannel.set(todo.channelId, list);
+      } else {
+        notifiable.push(todo);
+      }
+    }
+    if (this.onManagedChannelSuppressed) {
+      for (const [channelId, suppressedTodos] of suppressedByChannel) {
+        try {
+          this.onManagedChannelSuppressed({
+            channelId,
+            reason: 'managed_handoff',
+            todos: suppressedTodos,
+          });
+        } catch {
+          // Isolate suppression observer errors
+        }
+      }
+    }
+    if (notifiable.length > 0) {
+      this.onNewTodos?.(notifiable, source);
+    }
   }
 
   getState(): SlackListenerState {
@@ -616,7 +666,7 @@ export class SlackSocketListener {
         this.onTodosUpdated?.(counts);
       }
       if (insertedTodos.length > 0) {
-        this.onNewTodos?.(insertedTodos, 'sync');
+        this.emitNotifiableNewTodos(insertedTodos, 'sync');
       }
 
       const totalSkippedReplied = result.skippedRepliedCount + skippedByWatermarkCount;
@@ -1186,7 +1236,7 @@ export class SlackSocketListener {
     if (insertRes.inserted) {
       const counts = this.store.getCounts(this.now());
       this.onTodosUpdated?.(counts);
-      this.onNewTodos?.([insertRes.todo], 'realtime');
+      this.emitNotifiableNewTodos([insertRes.todo], 'realtime');
     }
   }
 

@@ -26,6 +26,7 @@ import {
   type LocalImServiceActionResult,
   type LocalImServiceLogsResult,
   type LocalImServiceStatus,
+  type LocalImSlackHandoffInput,
   type LocalImStatus,
   type LocalImUploadAttachmentInput,
 } from '../../shared/types';
@@ -321,6 +322,12 @@ export function registerLocalImIpc(container: MainServiceContainer): void {
   );
   registerBridgeIpc(container, IPC_CHANNELS.IM_RUN_CHANNEL_ACTION, (bridge, raw) =>
     bridge.runChannelAction(raw as LocalImRunChannelActionInput),
+  );
+  registerBridgeIpc(container, IPC_CHANNELS.LOCAL_IM_SLACK_HANDOFF, (bridge, raw) =>
+    bridge.handoffSlackTodo(raw as LocalImSlackHandoffInput),
+  );
+  registerBridgeIpc(container, IPC_CHANNELS.LOCAL_IM_SLACK_MANAGED_CHANNELS, (bridge) =>
+    bridge.getManagedSlackChannels(),
   );
 
   handleTrustedIpc(

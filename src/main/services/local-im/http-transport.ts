@@ -1,4 +1,5 @@
 import http, { type ClientRequest, type IncomingMessage } from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import type { z } from 'zod';
 import {
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
@@ -271,6 +272,295 @@ export class LocalImHttpTransport {
       };
     }
     return { ok: true, data: parsed.data };
+  }
+
+  /**
+   * Streams a POST JSON request returning either NDJSON lines (`application/x-ndjson` /
+   * `application/ndjson` / `text/plain`) or a single JSON object, invoking `onLine` for each
+   * parsed JSON record while enforcing loopback origin, Bearer auth, redaction, timeout, and AbortSignal.
+   */
+  async requestNdjsonStream(options: {
+    readonly path: string;
+    readonly body: unknown;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+    readonly onLine: (parsedJson: unknown) => void;
+  }): Promise<
+    | { ok: true }
+    | { ok: false; message: string; statusCode?: number; errorCode?: string }
+  > {
+    if (options.signal?.aborted) {
+      return { ok: false, message: 'Agent IM 请求已取消', statusCode: 499 };
+    }
+    await this.ensureTokenLoaded();
+    if (options.signal?.aborted) {
+      return { ok: false, message: 'Agent IM 请求已取消', statusCode: 499 };
+    }
+    const ctx = this.getContext();
+    if (!ctx.enabled) {
+      return { ok: false, message: 'Agent IM 连接已在设置中停用', statusCode: 503 };
+    }
+    const parsedTarget = parseLoopbackTarget(ctx.url);
+    if (!parsedTarget.ok) {
+      return { ok: false, message: parsedTarget.message, statusCode: 400 };
+    }
+    if (!options.path.startsWith('/api/im/v1/')) {
+      return { ok: false, message: '非法的 Agent IM 请求路径', statusCode: 400 };
+    }
+
+    const bodyBuffer = Buffer.from(JSON.stringify(options.body), 'utf8');
+    const reqHeaders: Record<string, string | number> = {
+      Host: parsedTarget.target.hostHeader,
+      Accept: 'application/x-ndjson, application/json',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': bodyBuffer.length,
+    };
+    if (ctx.token) {
+      reqHeaders.Authorization = `Bearer ${ctx.token}`;
+    }
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CHANNEL_ACTION_TIMEOUT_MS;
+    const redact = (text: string): string => redactBearerSecret(text, this.getContext().token);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      let req: ClientRequest | null = null;
+      let activeRes: IncomingMessage | null = null;
+
+      const finish = (
+        result:
+          | { ok: true }
+          | { ok: false; message: string; statusCode?: number; errorCode?: string },
+      ): void => {
+        if (settled) return;
+        settled = true;
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
+        if (req) {
+          this.activeRequests.delete(req);
+        }
+        resolve(result);
+      };
+
+      const onExternalAbort = (): void => {
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (req && !req.destroyed) {
+          req.destroy();
+        }
+        finish({ ok: false, message: 'Agent IM 请求已取消', statusCode: 499 });
+      };
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          finish({ ok: false, message: 'Agent IM 请求已取消', statusCode: 499 });
+          return;
+        }
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      req = http.request(
+        {
+          protocol: 'http:',
+          hostname: parsedTarget.target.connectHost,
+          port: parsedTarget.target.port,
+          method: 'POST',
+          path: options.path,
+          headers: reqHeaders,
+        },
+        (res) => {
+          activeRes = res;
+
+          // Always attach persistent error listener immediately ([node/stream-error-listener])
+          res.on('error', (err: Error) => {
+            finish({
+              ok: false,
+              message: redact(err.message || '读取 Agent IM 流式响应失败'),
+              statusCode: 502,
+            });
+          });
+
+          const statusCode = res.statusCode ?? 0;
+          if (statusCode < 200 || statusCode >= 300) {
+            const errChunks: Buffer[] = [];
+            let errLen = 0;
+            res.on('data', (chunk: Buffer | string) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+              if (errLen < 16_384) {
+                errChunks.push(buf);
+                errLen += buf.length;
+              }
+            });
+            const settleError = (): void => {
+              const errInfo = extractErrorInfo(
+                Buffer.concat(errChunks).toString('utf8'),
+                statusCode,
+              );
+              finish({
+                ok: false,
+                message: redact(errInfo.message),
+                statusCode: statusCode || 502,
+                ...(errInfo.errorCode ? { errorCode: redact(errInfo.errorCode) } : {}),
+              });
+            };
+            res.once('end', settleError);
+            res.once('close', settleError);
+            return;
+          }
+
+          const contentTypeHeader = res.headers['content-type'];
+          const baseContentType =
+            typeof contentTypeHeader === 'string'
+              ? (contentTypeHeader.split(';')[0]?.trim().toLowerCase() ?? '')
+              : '';
+          const isSingleJsonResponse = baseContentType === 'application/json';
+
+          if (isSingleJsonResponse) {
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            res.on('data', (chunk: Buffer | string) => {
+              if (settled) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+              totalBytes += buf.length;
+              if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
+                res.destroy();
+                finish({
+                  ok: false,
+                  message: 'Agent IM 响应体积超出上限',
+                  statusCode: 413,
+                });
+                return;
+              }
+              chunks.push(buf);
+            });
+            res.once('end', () => {
+              if (settled) return;
+              const text = Buffer.concat(chunks).toString('utf8').trim();
+              if (text.length > 0) {
+                try {
+                  options.onLine(JSON.parse(text));
+                } catch {
+                  finish({
+                    ok: false,
+                    message: 'Agent IM 返回了无效的 JSON 响应',
+                    statusCode: 502,
+                  });
+                  return;
+                }
+              }
+              finish({ ok: true });
+            });
+            res.once('close', () => {
+              if (!settled && !res.complete) {
+                finish({ ok: false, message: 'Agent IM 流式连接意外中断', statusCode: 502 });
+              }
+            });
+            return;
+          }
+
+          const decoder = new StringDecoder('utf8');
+          let lineBuffer = '';
+          let totalBytes = 0;
+
+          const emitRawLine = (rawLine: string): void => {
+            const clean = rawLine.trim();
+            if (clean.length === 0) return;
+            const jsonText = clean.startsWith('data:') ? clean.slice(5).trim() : clean;
+            if (jsonText.length === 0 || jsonText === '[DONE]') return;
+            try {
+              const parsedJson: unknown = JSON.parse(jsonText);
+              options.onLine(parsedJson);
+            } catch {
+              // Ignore malformed/non-JSON keepalive lines
+            }
+          };
+
+          res.on('data', (chunk: Buffer | string) => {
+            if (settled) return;
+            const chunkBytes = Buffer.isBuffer(chunk)
+              ? chunk.length
+              : Buffer.byteLength(chunk, 'utf8');
+            totalBytes += chunkBytes;
+            if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
+              res.destroy();
+              finish({
+                ok: false,
+                message: 'Agent IM 流式响应体积超出上限',
+                statusCode: 413,
+              });
+              return;
+            }
+            const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : chunk;
+            lineBuffer += text;
+            let nl = lineBuffer.indexOf('\n');
+            while (nl !== -1) {
+              const line = lineBuffer.slice(0, nl);
+              lineBuffer = lineBuffer.slice(nl + 1);
+              emitRawLine(line);
+              nl = lineBuffer.indexOf('\n');
+            }
+          });
+
+          res.once('end', () => {
+            if (settled) return;
+            const tail = decoder.end();
+            if (tail.length > 0) {
+              lineBuffer += tail;
+            }
+            if (lineBuffer.trim().length > 0) {
+              emitRawLine(lineBuffer);
+              lineBuffer = '';
+            }
+            finish({ ok: true });
+          });
+
+          res.once('close', () => {
+            if (!settled && !res.complete) {
+              finish({ ok: false, message: 'Agent IM 流式连接意外中断', statusCode: 502 });
+            }
+          });
+        },
+      );
+
+      this.activeRequests.add(req);
+
+      req.on('error', (err: Error) => {
+        finish({
+          ok: false,
+          message: redact(
+            err.message && err.message.length > 0
+              ? `连接 Agent IM 失败: ${err.message}`
+              : '连接 Agent IM 失败',
+          ),
+          statusCode: 503,
+        });
+      });
+
+      timeoutHandle = setTimeout(() => {
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (req && !req.destroyed) {
+          req.destroy();
+        }
+        finish({
+          ok: false,
+          message: 'Agent IM AI 辅助响应超时，请重试',
+          statusCode: 504,
+        });
+      }, timeoutMs);
+      timeoutHandle.unref();
+
+      req.write(bodyBuffer);
+      req.end();
+    });
   }
 
   async uploadAttachmentBuffer(input: {

@@ -378,7 +378,7 @@ export const SlackReplyComposer = memo(function SlackReplyComposer({
 
             <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-[var(--sf-border-subtle)]" />
 
-            {/* Inline AGY Model & Effort Selector (Antigravity composer bar style) */}
+            {/* Inline AI Model & Effort Selector (Antigravity composer bar style) */}
             <div ref={agyConfigAnchorRef} className="relative flex items-center">
               <button
                 type="button"
@@ -387,7 +387,7 @@ export const SlackReplyComposer = memo(function SlackReplyComposer({
                 aria-haspopup="dialog"
                 disabled={composer.assistingState !== null || externalAgyBusy || savingAgyConfig}
                 onClick={() => onSetActivePopover(agyConfigOpen ? 'none' : 'agy')}
-                title="切换 AGY 回复助手模型与思考深度（AGY 仅填本地草稿，不自动发送）"
+                title="切换 AI 助手模型与思考深度（AI 仅填本地草稿，不自动发送）"
                 className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition disabled:opacity-50 ${
                   agyConfigOpen
                     ? 'bg-sf-accent-soft text-sf-text'
@@ -539,7 +539,7 @@ export const SlackReplyComposer = memo(function SlackReplyComposer({
             {composer.assistingState !== null ? (
               <div className="inline-flex items-center gap-1.5">
                 {isAssistingThisTodo ? (
-                  <span className="text-[11px] text-sf-muted">AGY 生成中…</span>
+                  <span className="text-[11px] text-sf-muted">AI 生成中…</span>
                 ) : null}
                 <button
                   type="button"

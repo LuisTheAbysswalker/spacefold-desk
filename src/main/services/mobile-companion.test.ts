@@ -119,6 +119,16 @@ function sendHttpRequest(options: {
       }
     }
 
+    let settled = false;
+    let receivedResponse = false;
+    let writeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearWriteTimer = (): void => {
+      if (writeTimer !== null) {
+        clearTimeout(writeTimer);
+        writeTimer = null;
+      }
+    };
+
     const req = httpRequest(
       {
         host: '127.0.0.1',
@@ -128,9 +138,14 @@ function sendHttpRequest(options: {
         headers,
       },
       (res) => {
+        receivedResponse = true;
+        clearWriteTimer();
         const chunks: Buffer[] = [];
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          clearWriteTimer();
           const rawBuffer = Buffer.concat(chunks);
           const rawText = rawBuffer.toString('utf8');
           let parsed: unknown = null;
@@ -150,11 +165,51 @@ function sendHttpRequest(options: {
       },
     );
 
-    req.on('error', reject);
-    if (payload !== undefined) {
-      req.write(payload);
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      clearWriteTimer();
+      if (settled) return;
+      if (receivedResponse && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    });
+
+    if (payload === undefined || payload.length <= 64 * 1024) {
+      if (payload !== undefined) {
+        req.write(payload);
+      }
+      req.end();
+    } else {
+      // Stream >64KB bodies in chunks across poll ticks so early 413 + Connection: close
+      // responses on loopback are read cleanly before saturating socket buffers (macOS EPIPE).
+      const chunkSize = 64 * 1024;
+      let offset = 0;
+      const scheduleNext = (): void => {
+        if (settled || receivedResponse || req.destroyed) return;
+        writeTimer = setTimeout(writeNext, 5);
+        writeTimer.unref();
+      };
+      const writeNext = (): void => {
+        writeTimer = null;
+        if (settled || receivedResponse || req.destroyed) return;
+        if (offset >= payload.length) {
+          req.end();
+          return;
+        }
+        const chunk = payload.subarray(offset, Math.min(offset + chunkSize, payload.length));
+        offset += chunk.length;
+        const canContinue = req.write(chunk);
+        if (offset >= payload.length) {
+          req.end();
+        } else if (canContinue) {
+          scheduleNext();
+        } else {
+          req.once('drain', scheduleNext);
+        }
+      };
+      writeNext();
     }
-    req.end();
   });
 }
 
@@ -1603,11 +1658,11 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     });
     expect(afterDeleteDrafts.body).toEqual({ ok: true, drafts: [] });
 
-    // 5. POST /api/v1/slack/assist with summarize + tone + requestId (including >1500-char & >20-item context)
-    const longContext = Array.from({ length: 25 }, (_, idx) => ({
+    // 5. POST /api/v1/slack/assist with summarize + tone + requestId (including >4000-char, >30-item context, >8000 draftText)
+    const longContext = Array.from({ length: 35 }, (_, idx) => ({
       senderName: 'Alice',
-      text: idx === 24 ? `Should we ship today? ${'z'.repeat(2400)}` : `ctx-${idx}`,
-      isTarget: idx === 24,
+      text: idx === 34 ? `Should we ship today? ${'z'.repeat(4500)}` : `ctx-${idx}`,
+      isTarget: idx === 34,
     }));
     const summarizeRes = await sendHttpRequest({
       port: status.port,
@@ -1640,9 +1695,9 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         | { contextMessages?: Array<{ text: string; isTarget: boolean }> }
         | undefined
     )?.contextMessages;
-    expect(forwardedCtx).toHaveLength(20);
-    expect(forwardedCtx?.[19]?.text.length).toBe(1500);
-    expect(forwardedCtx?.[19]?.isTarget).toBe(true);
+    expect(forwardedCtx).toHaveLength(30);
+    expect(forwardedCtx?.[29]?.text.length).toBe(4000);
+    expect(forwardedCtx?.[29]?.isTarget).toBe(true);
 
     // 6. GET & PATCH /api/v1/slack/preferences
     const getPrefs = await sendHttpRequest({
@@ -4137,6 +4192,166 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         mobileVault.drainWrites(),
         otherVault.drainWrites(),
       ]);
+    }
+  });
+
+  it('proxies POST /api/v1/im/slack/handoff and GET /api/v1/im/slack/managed-channels with token auth and Zod validation', async () => {
+    const dir = await makeTempDir();
+    const seenRequests: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    const upstreamServer = createServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      if (reqUrl === '/api/im/v1/slack/managed-channels' && req.method === 'GET') {
+        seenRequests.push({ method: 'GET', url: reqUrl });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            channels: [
+              {
+                channelId: 'C_MANAGED_1',
+                reason: 'engineering_handoff',
+                sourceId: 'repo-demo',
+                sourceName: 'demo/repo',
+                suppressInboxNotifications: true,
+              },
+            ],
+            updatedAt: '2026-12-25T08:00:00.000Z',
+          }),
+        );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/slack/handoff' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          seenRequests.push({ method: 'POST', url: reqUrl, body: parsedBody });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              chatId: 'forum:engineering',
+              topicId: 'topic-pr-77',
+              messageId: 'msg-77',
+              createdTopic: true,
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'not found' }));
+    });
+
+    await new Promise<void>((resolve) => {
+      upstreamServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const upstreamAddr = upstreamServer.address();
+    if (!upstreamAddr || typeof upstreamAddr === 'string') {
+      throw new Error('Expected TCP address');
+    }
+
+    const imBridge = new LocalImBridgeService({
+      enabled: true,
+      url: `http://127.0.0.1:${upstreamAddr.port}`,
+      loadToken: async () => 'upstream-im-token',
+    });
+
+    const { server } = createHarness(dir, { localImBridge: imBridge });
+    try {
+      const status = await server.setEnabled(true);
+      const pair = await server.createPairingSession();
+      if (!pair.ok) throw new Error('pair failed');
+      const dev = PairSuccessBodySchema.parse(
+        (
+          await sendHttpRequest({
+            port: status.port,
+            method: 'POST',
+            path: '/api/v1/pair',
+            body: { code: pair.pairing.code, deviceName: 'Test Phone' },
+          })
+        ).body,
+      );
+      const token = dev.deviceToken;
+
+      // 1. Unauthenticated access rejected with 401
+      const unauth = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/slack/managed-channels',
+      });
+      expect(unauth.status).toBe(401);
+
+      // 2. GET /api/v1/im/slack/managed-channels returns upstream list
+      const managedRes = await sendHttpRequest({
+        port: status.port,
+        method: 'GET',
+        path: '/api/v1/im/slack/managed-channels',
+        token,
+      });
+      expect(managedRes.status).toBe(200);
+      expect(managedRes.body).toMatchObject({
+        ok: true,
+        channels: [
+          {
+            channelId: 'C_MANAGED_1',
+            reason: 'engineering_handoff',
+            suppressInboxNotifications: true,
+          },
+        ],
+      });
+
+      // 3. Invalid handoff target fails closed with 400
+      const badHandoff = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/slack/handoff',
+        token,
+        body: {
+          target: 'invalid_target',
+          channelId: 'C_MANAGED_1',
+          channelName: 'eng',
+          messageTs: '1700000100.000100',
+          senderName: 'Alice',
+          text: 'Check PR',
+        },
+      });
+      expect(badHandoff.status).toBe(400);
+
+      // 4. Valid POST /api/v1/im/slack/handoff proxies cleanly
+      const goodHandoff = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/slack/handoff',
+        token,
+        body: {
+          target: 'engineering',
+          channelId: 'C_MANAGED_1',
+          channelName: 'eng',
+          messageTs: '1700000100.000100',
+          senderName: 'Alice',
+          text: 'Please review PR #77',
+          autoRun: true,
+        },
+      });
+      expect(goodHandoff.status).toBe(200);
+      expect(goodHandoff.body).toEqual({
+        ok: true,
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-77',
+        messageId: 'msg-77',
+        createdTopic: true,
+      });
+      expect(seenRequests.some((r) => r.url === '/api/im/v1/slack/handoff')).toBe(true);
+    } finally {
+      imBridge.dispose();
+      await server.dispose();
+      await new Promise<void>((resolve) => {
+        upstreamServer.close(() => resolve());
+        if (typeof upstreamServer.closeAllConnections === 'function') {
+          upstreamServer.closeAllConnections();
+        }
+      });
     }
   });
 });

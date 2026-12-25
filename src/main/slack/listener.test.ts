@@ -1100,4 +1100,136 @@ describe('SlackSocketListener protocol resilience', () => {
 
     await listener.stopAndDrain(500);
   });
+
+  it('suppresses desktop onNewTodos notifications for managedHandoffChannelIds without deleting stored SQLite todos', async () => {
+    const store = new SlackInboxStore(':memory:');
+    stores.push(store);
+    let socket: FakeWebSocket | null = null;
+    const newTodoNotifications: string[] = [];
+    const suppressedEvents: Array<{ channelId: string; reason: string; count: number }> = [];
+    let todosUpdatedCount = 0;
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes('auth.test')) {
+        return jsonResp({
+          ok: true,
+          user_id: 'U_ME',
+          user: 'dev',
+          team: 'DemoTeam',
+          url: 'https://demo.slack.com/',
+        });
+      }
+      if (url.includes('apps.connections.open')) {
+        return jsonResp({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' });
+      }
+      if (url.includes('users.info')) {
+        return jsonResp({
+          ok: true,
+          user: { id: 'U_ALICE', name: 'alice', profile: { display_name: 'Alice' } },
+        });
+      }
+      if (url.includes('conversations.info')) {
+        const ch = url.includes('C_MANAGED') ? 'C_MANAGED' : 'C_NORMAL';
+        return jsonResp({
+          ok: true,
+          channel: { id: ch, name: ch === 'C_MANAGED' ? 'eng-pr' : 'general', is_channel: true },
+        });
+      }
+      if (url.includes('users.list')) {
+        return jsonResp({ ok: true, members: [] });
+      }
+      if (url.includes('usergroups.list')) {
+        return jsonResp({ ok: true, usergroups: [] });
+      }
+      if (url.includes('search.messages')) {
+        return jsonResp({ ok: true, messages: { matches: [] } });
+      }
+      if (url.includes('conversations.list')) {
+        return jsonResp({ ok: true, channels: [] });
+      }
+      return jsonResp({ ok: true });
+    };
+
+    const listener = new SlackSocketListener({
+      store,
+      loadEnv: () => VALID_ENV,
+      detectExternalListener: async () => false,
+      fetchImpl,
+      createWebSocket: () => {
+        socket = new FakeWebSocket();
+        return socket;
+      },
+      getManagedHandoffChannelIds: () => new Set(['C_MANAGED']),
+      onTodosUpdated: () => {
+        todosUpdatedCount += 1;
+      },
+      onNewTodos: (todos) => {
+        for (const t of todos) {
+          newTodoNotifications.push(t.channelId);
+        }
+      },
+      onManagedChannelSuppressed: (info) => {
+        suppressedEvents.push({
+          channelId: info.channelId,
+          reason: info.reason,
+          count: info.todos.length,
+        });
+      },
+    });
+    listeners.push(listener);
+
+    await listener.start();
+    const ws = socket as FakeWebSocket | null;
+    if (!ws) throw new Error('Expected FakeWebSocket');
+    ws.emit('message', { data: JSON.stringify({ type: 'hello' }) });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Message in managed channel -> stored in SQLite + counts updated, but desktop notification suppressed
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'events_api',
+        envelope_id: 'env-managed-1',
+        payload: {
+          event: {
+            type: 'message',
+            channel: 'C_MANAGED',
+            channel_type: 'channel',
+            user: 'U_ALICE',
+            text: '<@U_ME> PR review ping in managed channel',
+            ts: '1700090001.000100',
+          },
+        },
+      }),
+    });
+
+    // Message in normal channel -> stored AND notifies normally
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'events_api',
+        envelope_id: 'env-normal-1',
+        payload: {
+          event: {
+            type: 'message',
+            channel: 'C_NORMAL',
+            channel_type: 'channel',
+            user: 'U_ALICE',
+            text: '<@U_ME> Normal mention ping',
+            ts: '1700090002.000100',
+          },
+        },
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    const stored = store.listTodos('pending');
+    expect(stored.items.map((it) => it.channelId).sort()).toEqual(['C_MANAGED', 'C_NORMAL']);
+    expect(todosUpdatedCount).toBeGreaterThanOrEqual(2);
+    expect(newTodoNotifications).toEqual(['C_NORMAL']);
+    expect(suppressedEvents).toEqual([
+      { channelId: 'C_MANAGED', reason: 'managed_handoff', count: 1 },
+    ]);
+
+    await listener.stopAndDrain(500);
+  });
 });

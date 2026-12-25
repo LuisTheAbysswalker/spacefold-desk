@@ -16,6 +16,7 @@ import {
   LocalImPtsEventSchema,
   LocalImSearchResultItemSchema,
   LocalImSessionRuntimeSchema,
+  LocalImSlackBridgeEventSchema,
   LocalImStatusSchema,
   LocalImStreamFrameSchema,
   LocalImTopicBadgeStateSchema,
@@ -23,6 +24,9 @@ import {
   LocalImUrlSchema,
   type LocalImAttachment,
   type LocalImFolder,
+  type LocalImManagedSlackChannelsData,
+  type LocalImSlackHandoffData,
+  type LocalImSlackHandoffInput,
   type LocalImStatus,
   type LocalImSyncResponse,
 } from './protocol-core';
@@ -87,6 +91,10 @@ export const LocalImPushEventSchema = z.discriminatedUnion('type', [
     chatId: z.string().min(1),
     topicId: z.string().nullish(),
     messageId: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal('im_slack_bridge'),
+    event: LocalImSlackBridgeEventSchema,
   }),
 ]);
 export type LocalImPushEvent = z.infer<typeof LocalImPushEventSchema>;
@@ -512,5 +520,9 @@ export interface SpacefoldDeskImApi {
   ) => Promise<LocalImResult<LocalImChannelActionResponseData>>;
   readLocalFilePreview: (filePath: string) => Promise<LocalImFilePreviewResult>;
   revealLocalFile: (filePath: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+  handoffSlackTodo: (
+    input: LocalImSlackHandoffInput,
+  ) => Promise<LocalImResult<LocalImSlackHandoffData>>;
+  getManagedSlackChannels: () => Promise<LocalImResult<LocalImManagedSlackChannelsData>>;
   onEvent: (listener: (event: LocalImPushEvent) => void) => () => void;
 }

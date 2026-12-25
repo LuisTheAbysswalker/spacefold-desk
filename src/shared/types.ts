@@ -6,8 +6,10 @@ import {
   SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS,
   SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS,
   SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS,
+  SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS,
   normalizeSlackAssistContextItem,
   normalizeSlackAssistContextMessages,
+  normalizeSlackAssistDraftText,
 } from './constants';
 import {
   DEFAULT_LOCAL_IM_URL,
@@ -33,8 +35,7 @@ export function formatFirstZodIssue(error: z.ZodError, fallback = 'invalid'): st
 export const NavTabSchema = z.enum([
   'devices',
   'terminal',
-  'slack',
-  'im',
+  'messages',
   'vault',
   'settings',
 ]);
@@ -78,6 +79,8 @@ export {
   SLACK_ASSIST_CONTEXT_MAX_ITEMS,
   SLACK_ASSIST_CONTEXT_MAX_SENDER_CHARS,
   SLACK_ASSIST_CONTEXT_MAX_TEXT_CHARS,
+  SLACK_ASSIST_DRAFT_MAX_CHARS,
+  SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS,
   SLACK_SYNC_HOUR_OPTIONS,
   clampAgyEffortForModel,
   formatAgyModelEffortSummary,
@@ -85,6 +88,8 @@ export {
   getAgyModelSpec,
   normalizeSlackAssistContextItem,
   normalizeSlackAssistContextMessages,
+  normalizeSlackAssistDraftText,
+  sliceSafeUtf16,
   stripAgyEffortSuffix,
   type AgyEffortLevel,
   type AgyEffortOptionSpec,
@@ -803,15 +808,20 @@ export const SlackReplyAssistContextMessagesSchema = z
   .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS)
   .transform((items) => normalizeSlackAssistContextMessages(items));
 
+export const SlackReplyAssistDraftTextSchema = z
+  .string()
+  .max(SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS)
+  .transform((text) => normalizeSlackAssistDraftText(text));
+
 export const SlackReplyAssistInputSchema = z.object({
   todoId: z.number().int().positive(),
   action: SlackReplyAssistActionSchema,
-  draftText: z.string().max(4000).default(''),
+  draftText: SlackReplyAssistDraftTextSchema.default(''),
   contextMessages: SlackReplyAssistContextMessagesSchema.default([]),
   tone: SlackReplyAssistToneSchema.optional(),
   requestId: z.string().max(64).optional(),
 });
-export type SlackReplyAssistInput = z.infer<typeof SlackReplyAssistInputSchema>;
+export type SlackReplyAssistInput = z.input<typeof SlackReplyAssistInputSchema>;
 
 export const SlackReplyAssistResultSchema = z.discriminatedUnion('ok', [
   z.object({

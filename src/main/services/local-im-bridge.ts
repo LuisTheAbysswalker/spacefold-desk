@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   DEFAULT_LOCAL_IM_URL,
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
@@ -20,6 +20,7 @@ import {
   LocalImIdSchema,
   LocalImListChatsDataSchema,
   LocalImListTopicsDataSchema,
+  LocalImManagedSlackChannelsDataSchema,
   LocalImMarkAllReadDataSchema,
   LocalImMarkAllReadInputSchema,
   LocalImMarkReadDataSchema,
@@ -36,6 +37,10 @@ import {
   LocalImSearchInputSchema,
   LocalImSendMessageDataSchema,
   LocalImSendMessageInputSchema,
+  LocalImSlackAssistInputSchema,
+  LocalImSlackBridgeEventSchema,
+  LocalImSlackHandoffDataSchema,
+  LocalImSlackHandoffInputSchema,
   LocalImStreamFrameSchema,
   LocalImSyncResponseSchema,
   LocalImUploadAttachmentInputSchema,
@@ -58,6 +63,7 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImManagedSlackChannelsData,
   type LocalImMarkAllReadData,
   type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
@@ -75,11 +81,17 @@ import {
   type LocalImSearchInput,
   type LocalImSendMessageData,
   type LocalImSendMessageInput,
+  type LocalImSlackAssistInput,
+  type LocalImSlackAssistResult,
+  type LocalImSlackBridgeEvent,
+  type LocalImSlackHandoffData,
+  type LocalImSlackHandoffInput,
   type LocalImStatus,
   type LocalImSyncResponse,
   type LocalImUploadAttachmentData,
   type LocalImUploadAttachmentInput,
 } from '../../shared/local-im-types';
+import { redactSlackTokens } from '../slack/env';
 import {
   DEFAULT_CHANNEL_ACTION_TIMEOUT_MS,
   LocalImHttpTransport,
@@ -108,6 +120,30 @@ export {
 };
 
 const DEFAULT_STATUS_REFRESH_DEBOUNCE_MS = 300;
+const DEFAULT_SLACK_ASSIST_TIMEOUT_MS = 90_000;
+const DEFAULT_SLACK_HANDOFF_TIMEOUT_MS = 30_000;
+
+const SlackAssistStreamFrameSchema = z.object({
+  type: z.string().optional(),
+  ok: z.boolean().optional(),
+  delta: z.string().optional(),
+  textDelta: z.string().optional(),
+  fullText: z.string().optional(),
+  text: z.string().optional(),
+  model: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+  message: z.string().optional(),
+  error: z.string().optional(),
+  result: z
+    .object({
+      ok: z.boolean().optional(),
+      text: z.string().optional(),
+      model: z.string().optional(),
+      durationMs: z.number().nonnegative().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
 
 export interface LocalImBridgeServiceOptions {
   readonly enabled?: boolean;
@@ -115,6 +151,7 @@ export interface LocalImBridgeServiceOptions {
   readonly loadToken: () => Promise<string | null>;
   readonly onEvent?: (event: LocalImPushEvent) => void;
   readonly onNotification?: (payload: LocalImNotificationPayload) => void;
+  readonly onSlackBridgeEvent?: (event: LocalImSlackBridgeEvent) => void;
   readonly requestTimeoutMs?: number;
   readonly uploadTimeoutMs?: number;
   readonly sseConnectTimeoutMs?: number;
@@ -136,6 +173,8 @@ export class LocalImBridgeService {
   private readonly loadTokenFn: () => Promise<string | null>;
   private readonly onEvent?: (event: LocalImPushEvent) => void;
   private readonly onNotification?: (payload: LocalImNotificationPayload) => void;
+  private readonly onSlackBridgeEvent?: (event: LocalImSlackBridgeEvent) => void;
+  private readonly now: () => number;
   private readonly statusRefreshDebounceMs: number;
   private readonly transport: LocalImHttpTransport;
   private readonly sse: LocalImSseClient;
@@ -161,6 +200,8 @@ export class LocalImBridgeService {
     this.loadTokenFn = options.loadToken;
     this.onEvent = options.onEvent;
     this.onNotification = options.onNotification;
+    this.onSlackBridgeEvent = options.onSlackBridgeEvent;
+    this.now = options.now ?? (() => Date.now());
     this.statusRefreshDebounceMs =
       options.statusRefreshDebounceMs ?? DEFAULT_STATUS_REFRESH_DEBOUNCE_MS;
 
@@ -795,6 +836,180 @@ export class LocalImBridgeService {
     });
   }
 
+  /**
+   * Streams read-only Slack reply/summary assistance from `local-im-agent`
+   * (`POST /api/im/v1/slack/assist` with `stream: true`), forwarding NDJSON `delta` frames
+   * to `onStreamDelta` and returning the final validated result.
+   */
+  async assistSlackReply(
+    input: LocalImSlackAssistInput,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly onStreamDelta?: (delta: string, fullText: string) => void;
+    },
+  ): Promise<LocalImSlackAssistResult> {
+    const parsed = LocalImSlackAssistInputSchema.safeParse(input);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        message: `AI 助手参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+      };
+    }
+
+    const data = parsed.data;
+    const baseModel = data.model?.replace(/-(low|medium|high|xhigh|max|ultra)$/i, '');
+    const fallbackModel =
+      baseModel && data.effort
+        ? `${baseModel}-${data.effort}`
+        : (data.model ?? this.status.defaultModel ?? 'local-im-agent');
+    const startedAt = this.now();
+
+    let accumulatedText = '';
+    let finalResult: LocalImSlackAssistResult | null = null;
+
+    const payload = {
+      action: data.action,
+      todo: data.todo,
+      ...(data.todo.channelId ? { channelId: data.todo.channelId } : {}),
+      channelName: data.todo.channelName,
+      channelType: data.todo.channelType,
+      source: data.todo.source,
+      senderName: data.todo.senderName,
+      text: data.todo.displayText,
+      displayText: data.todo.displayText,
+      ...(data.todo.messageTs ? { messageTs: data.todo.messageTs } : {}),
+      ...(data.todo.threadTs ? { threadTs: data.todo.threadTs } : {}),
+      ...(data.todo.permalink ? { permalink: data.todo.permalink } : {}),
+      draftText: data.draftText,
+      contextMessages: data.contextMessages,
+      ...(data.model ? { model: data.model } : {}),
+      ...(data.effort ? { effort: data.effort } : {}),
+      ...(data.tone ? { tone: data.tone } : {}),
+      ...(data.stylePrompt ? { stylePrompt: data.stylePrompt } : {}),
+      stream: data.stream ?? true,
+    };
+
+    const streamRes = await this.transport.requestNdjsonStream({
+      path: '/api/im/v1/slack/assist',
+      body: payload,
+      timeoutMs: DEFAULT_SLACK_ASSIST_TIMEOUT_MS,
+      signal: options?.signal,
+      onLine: (rawJson) => {
+        const frameRes = SlackAssistStreamFrameSchema.safeParse(rawJson);
+        if (!frameRes.success) {
+          return;
+        }
+        const frame = frameRes.data;
+
+        if (frame.type === 'delta') {
+          const rawDelta = frame.delta ?? frame.textDelta ?? '';
+          if (rawDelta.length > 0 || (frame.fullText && frame.fullText.length > accumulatedText.length)) {
+            accumulatedText =
+              frame.fullText !== undefined ? frame.fullText : `${accumulatedText}${rawDelta}`;
+            const safeDelta = redactSlackTokens(rawDelta);
+            const safeFull = redactSlackTokens(accumulatedText);
+            try {
+              options?.onStreamDelta?.(safeDelta, safeFull);
+            } catch {
+              // Isolate consumer stream errors
+            }
+          }
+          return;
+        }
+
+        if (frame.type === 'error' || frame.ok === false || frame.result?.ok === false) {
+          const rawMsg =
+            frame.message ??
+            frame.error ??
+            frame.result?.message ??
+            'AI 助手生成失败';
+          finalResult = {
+            ok: false,
+            message: redactSlackTokens(rawMsg),
+          };
+          return;
+        }
+
+        if (frame.type === 'done' || frame.ok === true) {
+          const src = frame.result ?? frame;
+          const candidateText = redactSlackTokens((src.text ?? accumulatedText).trim());
+          if (candidateText.length === 0) {
+            finalResult = { ok: false, message: 'AI 助手生成内容为空' };
+            return;
+          }
+          finalResult = {
+            ok: true,
+            text: candidateText,
+            model: src.model?.trim() || fallbackModel,
+            durationMs:
+              typeof src.durationMs === 'number' && Number.isFinite(src.durationMs)
+                ? src.durationMs
+                : Math.max(0, this.now() - startedAt),
+          };
+        }
+      },
+    });
+
+    if (!streamRes.ok) {
+      if (options?.signal?.aborted || streamRes.statusCode === 499) {
+        return { ok: false, message: '已取消 AI 生成' };
+      }
+      return { ok: false, message: redactSlackTokens(streamRes.message) };
+    }
+
+    if (finalResult !== null) {
+      return finalResult;
+    }
+
+    const fallbackText = redactSlackTokens(accumulatedText.trim());
+    if (fallbackText.length > 0) {
+      return {
+        ok: true,
+        text: fallbackText,
+        model: fallbackModel,
+        durationMs: Math.max(0, this.now() - startedAt),
+      };
+    }
+
+    return { ok: false, message: 'AI 助手未返回有效内容' };
+  }
+
+  handoffSlackTodo(
+    input: LocalImSlackHandoffInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImSlackHandoffData>> {
+    return this.callEndpoint({
+      method: 'POST',
+      input,
+      inputSchema: LocalImSlackHandoffInputSchema,
+      invalidInputMessage: '转交 Agent IM 参数无效',
+      buildRequest: (body) => ({
+        path: '/api/im/v1/slack/handoff',
+        body,
+        timeoutMs: DEFAULT_SLACK_HANDOFF_TIMEOUT_MS,
+      }),
+      responseSchema: LocalImSlackHandoffDataSchema,
+      signal: options?.signal,
+    });
+  }
+
+  async getManagedSlackChannels(
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImManagedSlackChannelsData>> {
+    const res = await this.transport.requestJson(
+      'GET',
+      '/api/im/v1/slack/managed-channels',
+      LocalImManagedSlackChannelsDataSchema,
+      undefined,
+      undefined,
+      options?.signal,
+    );
+    if (!res.ok) {
+      return res;
+    }
+    return { ok: true, ...res.data };
+  }
+
   // -------------------------------------------------------------------------
   // Internal Endpoint, SSE Frame & Status Coordination
   // -------------------------------------------------------------------------
@@ -905,6 +1120,20 @@ export class LocalImBridgeService {
       const parsed = LocalImStreamFrameSchema.safeParse(parsedJson);
       if (!parsed.success) return;
       this.emitEvent({ type: 'im_stream', frame: parsed.data });
+      return;
+    }
+
+    if (eventName === 'im_slack_bridge') {
+      const parsed = LocalImSlackBridgeEventSchema.safeParse(parsedJson);
+      if (!parsed.success) return;
+      this.emitEvent({ type: 'im_slack_bridge', event: parsed.data });
+      if (this.onSlackBridgeEvent) {
+        try {
+          this.onSlackBridgeEvent(parsed.data);
+        } catch {
+          // Isolate Slack bridge listener failures
+        }
+      }
     }
   }
 

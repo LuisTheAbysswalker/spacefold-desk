@@ -1,4 +1,14 @@
 import { z } from 'zod';
+import {
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS,
+  SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS,
+  SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS,
+  normalizeSlackAssistContextItem,
+  normalizeSlackAssistContextMessages,
+  normalizeSlackAssistDraftText,
+  sliceSafeUtf16,
+} from '../constants';
 
 // ---------------------------------------------------------------------------
 // Constants & Loopback URL Guard
@@ -507,3 +517,165 @@ export const LocalImSearchResultItemSchema = z.object({
   snippet: z.string(),
 });
 export type LocalImSearchResultItem = z.infer<typeof LocalImSearchResultItemSchema>;
+
+// ---------------------------------------------------------------------------
+// Unified Slack <-> Agent IM Bridge Schemas (/api/im/v1/slack/*)
+// ---------------------------------------------------------------------------
+
+export const LocalImSlackAssistActionSchema = z.enum([
+  'draft',
+  'translate_en',
+  'translate_zh',
+  'polish',
+  'summarize',
+]);
+export type LocalImSlackAssistAction = z.infer<typeof LocalImSlackAssistActionSchema>;
+
+export const LocalImSlackAssistToneSchema = z.enum([
+  'default',
+  'concise',
+  'polite_decline',
+  'ask_details',
+  'pro_en',
+]);
+export type LocalImSlackAssistTone = z.infer<typeof LocalImSlackAssistToneSchema>;
+
+export const LocalImSlackAssistContextItemSchema = z
+  .object({
+    senderName: z.string().max(SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS),
+    text: z.string().max(SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS),
+    isTarget: z.boolean().default(false),
+  })
+  .transform((item) => normalizeSlackAssistContextItem(item));
+
+export const LocalImSlackAssistInputSchema = z.object({
+  action: LocalImSlackAssistActionSchema,
+  todo: z.object({
+    channelId: z.string().max(128).optional(),
+    channelName: z.string().max(256),
+    channelType: z.string().max(32),
+    source: z.string().max(32),
+    senderName: z.string().max(SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS),
+    displayText: z
+      .string()
+      .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS)
+      .transform((value) => sliceSafeUtf16(value, 8000)),
+    messageTs: z.string().max(64).optional(),
+    threadTs: z.string().max(64).nullish(),
+    permalink: z.string().max(2048).nullish(),
+  }),
+  draftText: z
+    .string()
+    .max(SLACK_ASSIST_DRAFT_MAX_INPUT_CHARS)
+    .default('')
+    .transform((value) => normalizeSlackAssistDraftText(value)),
+  contextMessages: z
+    .array(LocalImSlackAssistContextItemSchema)
+    .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS)
+    .default([])
+    .transform((items) => normalizeSlackAssistContextMessages(items)),
+  model: z.string().trim().min(1).max(96).optional(),
+  effort: LocalImEffortSchema.optional(),
+  tone: LocalImSlackAssistToneSchema.optional(),
+  stylePrompt: z.string().max(2000).optional(),
+  stream: z.boolean().optional(),
+});
+export type LocalImSlackAssistInput = z.input<typeof LocalImSlackAssistInputSchema>;
+export type NormalizedLocalImSlackAssistInput = z.infer<typeof LocalImSlackAssistInputSchema>;
+
+export const LocalImSlackAssistResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    text: z.string().min(1),
+    model: z.string(),
+    durationMs: z.number().nonnegative(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+  }),
+]);
+export type LocalImSlackAssistResult = z.infer<typeof LocalImSlackAssistResultSchema>;
+
+export const LocalImSlackHandoffTargetSchema = z.enum(['assistant', 'engineering', 'automation']);
+export type LocalImSlackHandoffTarget = z.infer<typeof LocalImSlackHandoffTargetSchema>;
+
+export const LocalImSlackHandoffInputSchema = z.object({
+  target: LocalImSlackHandoffTargetSchema,
+  channelId: z.string().trim().min(1, 'Slack 频道 ID 不能为空').max(128),
+  channelName: z.string().trim().min(1, 'Slack 频道名称不能为空').max(256),
+  channelType: z.string().trim().max(32).optional(),
+  threadTs: z.string().trim().max(64).nullish(),
+  messageTs: z.string().trim().min(1, 'Slack 消息时间戳不能为空').max(64),
+  permalink: z.string().trim().max(2048).nullish(),
+  senderName: z.string().trim().min(1, '发送人名称不能为空').max(256),
+  text: z
+    .string()
+    .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_TEXT_CHARS)
+    .transform((value) => sliceSafeUtf16(value, 8000)),
+  contextMessages: z
+    .array(LocalImSlackAssistContextItemSchema)
+    .max(SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS)
+    .optional()
+    .transform((items) => (items ? normalizeSlackAssistContextMessages(items) : undefined)),
+  note: z.string().max(4000).optional(),
+  autoRun: z.boolean().optional(),
+  clientMsgId: z.string().trim().min(1).max(128).optional(),
+});
+export type LocalImSlackHandoffInput = z.input<typeof LocalImSlackHandoffInputSchema>;
+export type NormalizedLocalImSlackHandoffInput = z.infer<typeof LocalImSlackHandoffInputSchema>;
+
+export const LocalImSlackHandoffDataSchema = z.object({
+  ok: z.literal(true).default(true),
+  chatId: z.string().min(1),
+  topicId: z
+    .string()
+    .nullish()
+    .transform((value) => value ?? null),
+  messageId: z.string().min(1),
+  createdTopic: z.boolean().default(false),
+});
+export type LocalImSlackHandoffData = z.infer<typeof LocalImSlackHandoffDataSchema>;
+
+export const LocalImManagedSlackChannelSchema = z
+  .object({
+    channelId: z.string().min(1),
+    reason: z.string().min(1),
+    sourceId: z.string().default(''),
+    sourceName: z.string().optional(),
+    label: z.string().optional(),
+    suppressInboxNotifications: z.boolean().default(false),
+  })
+  .transform((entry) => ({
+    channelId: entry.channelId,
+    reason: entry.reason,
+    sourceId: entry.sourceId,
+    sourceName: (entry.sourceName ?? entry.label ?? '').trim(),
+    suppressInboxNotifications: entry.suppressInboxNotifications,
+  }));
+export type LocalImManagedSlackChannel = z.infer<typeof LocalImManagedSlackChannelSchema>;
+
+export const LocalImManagedSlackChannelsDataSchema = z.object({
+  channels: z.array(LocalImManagedSlackChannelSchema).default([]),
+  updatedAt: z.string().nullish(),
+});
+export type LocalImManagedSlackChannelsData = z.infer<typeof LocalImManagedSlackChannelsDataSchema>;
+
+export const LocalImSlackBridgeEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('slack_reply_executed'),
+    approvalId: z.string().min(1),
+    source: z.string().min(1),
+    channelId: z.string().min(1),
+    threadTs: z.string().nullish(),
+    messageTs: z.string().nullish(),
+    sentLink: z.string().nullish(),
+    summary: z.string().nullish(),
+    executedAt: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('managed_channels_changed'),
+    updatedAt: z.string().min(1),
+  }),
+]);
+export type LocalImSlackBridgeEvent = z.infer<typeof LocalImSlackBridgeEventSchema>;

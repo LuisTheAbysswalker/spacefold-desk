@@ -73,6 +73,7 @@ export function isWithinDndWindow(start: string, end: string, nowDate?: Date): b
 
 export interface SlackNotificationFilter {
   readonly notifyDmOnly?: boolean;
+  readonly suppressedChannelIds?: ReadonlySet<string>;
   readonly dndStart?: string;
   readonly dndEnd?: string;
   readonly nowDate?: Date;
@@ -431,10 +432,15 @@ export class WindowTrayController {
       return;
     }
 
-    const effectiveTodos =
-      filter?.notifyDmOnly === true
-        ? todos.filter((item) => item.source === 'dm' || item.channelType === 'im')
-        : todos;
+    const effectiveTodos = todos.filter((item) => {
+      if (filter?.suppressedChannelIds?.has(item.channelId)) {
+        return false;
+      }
+      if (filter?.notifyDmOnly === true) {
+        return item.source === 'dm' || item.channelType === 'im';
+      }
+      return true;
+    });
 
     if (effectiveTodos.length === 0 || !Notification.isSupported()) {
       return;

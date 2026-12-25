@@ -509,4 +509,47 @@ describe('preload bridge (window.spacefoldDesk)', () => {
     unsubscribe();
     expect(listenersByChannel.get(IPC_CHANNELS.VAULT_EVENT)?.size ?? 0).toBe(0);
   });
+
+  it('routes im Slack handoff & managed-channels IPC calls and forwards im_slack_bridge push events', async () => {
+    if (!exposedApi) throw new Error('expected exposedApi');
+
+    invokeMock.mockResolvedValue({ ok: true });
+    await exposedApi.im.handoffSlackTodo({
+      target: 'engineering',
+      channelId: 'C_ENG_1',
+      channelName: 'eng-reviews',
+      messageTs: '1700000100.000200',
+      senderName: 'Alice',
+      text: 'Please check PR #12',
+    });
+    await exposedApi.im.getManagedSlackChannels();
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, IPC_CHANNELS.LOCAL_IM_SLACK_HANDOFF, {
+      target: 'engineering',
+      channelId: 'C_ENG_1',
+      channelName: 'eng-reviews',
+      messageTs: '1700000100.000200',
+      senderName: 'Alice',
+      text: 'Please check PR #12',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, IPC_CHANNELS.LOCAL_IM_SLACK_MANAGED_CHANNELS);
+
+    const received: unknown[] = [];
+    const off = exposedApi.im.onEvent((event) => received.push(event));
+    const bridgeEvent = {
+      type: 'im_slack_bridge' as const,
+      event: {
+        type: 'slack_reply_executed' as const,
+        approvalId: 'apr_1',
+        source: 'engineering_handoff',
+        channelId: 'C_ENG_1',
+        threadTs: '1700000100.000200',
+        messageTs: '1700000100.000900',
+        executedAt: '2026-12-25T08:00:00.000Z',
+      },
+    };
+    emitChannel(IPC_CHANNELS.IM_EVENT, bridgeEvent);
+    expect(received).toEqual([bridgeEvent]);
+    off();
+  });
 });

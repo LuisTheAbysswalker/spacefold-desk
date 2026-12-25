@@ -21,6 +21,7 @@ import {
   createEmptySlackCounts,
   type AgyEffortLevel,
   type DeskPreferences,
+  type LocalImManagedSlackChannel,
   type MobileDropBatchSendResult,
   type SlackAgyConfigInput,
   type SlackPreferencesPatch,
@@ -36,6 +37,7 @@ import {
   LocalImBridgeService,
 } from './services/local-im-bridge';
 import { LocalImLauncherService } from './services/local-im-launcher';
+import { LocalImSlackAssistService } from './services/local-im-slack-assist';
 import { MacFsBrowserService } from './services/mac-fs-browser';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
@@ -213,6 +215,7 @@ export class MainServiceContainer {
   slackStore: SlackInboxStore | null = null;
   slackListener: SlackSocketListener | null = null;
   agyAssistService: AgyAssistService | null = null;
+  localImSlackAssistService: LocalImSlackAssistService | null = null;
   macFsBrowser: MacFsBrowserService | null = null;
   macPowerControl: MacPowerControl | null = null;
   mobileCompanionServer: MobileCompanionServer | null = null;
@@ -221,6 +224,9 @@ export class MainServiceContainer {
   localImLauncher: LocalImLauncherService | null = null;
   passwordVault: PasswordVaultService | null = null;
   vaultGitSync: VaultGitSyncService | null = null;
+
+  managedSlackChannels: LocalImManagedSlackChannel[] = [];
+  managedHandoffChannelIds = new Set<string>();
 
   configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
@@ -278,7 +284,7 @@ export class MainServiceContainer {
     this.slackInboxService = new SlackInboxService({
       store: () => this.slackStore,
       listener: () => this.slackListener,
-      agyAssist: () => this.agyAssistService,
+      agyAssist: () => this.localImSlackAssistService ?? this.agyAssistService,
       getAgyConfig: () => ({
         model: this.configuredSlackAgyModel,
         effort: this.configuredSlackAgyEffort,
@@ -527,6 +533,30 @@ export class MainServiceContainer {
     void this.localImBridge?.start().catch(() => undefined);
   }
 
+  async refreshManagedSlackChannels(): Promise<void> {
+    if (this.disposed) return;
+    const bridge = this.localImBridge;
+    if (!bridge || !bridge.getStatus().connected) {
+      return;
+    }
+    try {
+      const res = await bridge.getManagedSlackChannels();
+      if (this.disposed || !res.ok) {
+        return;
+      }
+      this.managedSlackChannels = [...res.channels];
+      const nextSuppressed = new Set<string>();
+      for (const item of res.channels) {
+        if (item.suppressInboxNotifications && item.channelId.trim().length > 0) {
+          nextSuppressed.add(item.channelId.trim());
+        }
+      }
+      this.managedHandoffChannelIds = nextSuppressed;
+    } catch {
+      // Non-fatal: keep last known managed channel set until next refresh
+    }
+  }
+
   startVaultGitSync(): void {
     if (this.disposed) return;
     this.vaultGitSync?.start();
@@ -636,6 +666,7 @@ export class MainServiceContainer {
               mutedBotIds: this.configuredSlackMutedBotIds,
               allowedBotIds: this.configuredSlackAllowedBotIds,
             }),
+            getManagedHandoffChannelIds: () => this.managedHandoffChannelIds,
             onStateChange: (state) => {
               this.emitSlackEvent({
                 type: 'listener_state',
@@ -652,6 +683,7 @@ export class MainServiceContainer {
             onNewTodos: (todos, source) => {
               this.windowTray.showSlackNotification(todos, source, {
                 notifyDmOnly: this.configuredSlackNotifyDmOnly,
+                suppressedChannelIds: this.managedHandoffChannelIds,
                 dndStart: this.configuredSlackDndStart,
                 dndEnd: this.configuredSlackDndEnd,
               });
@@ -760,6 +792,10 @@ export class MainServiceContainer {
     });
 
     this.agyAssistService = new AgyAssistService();
+    this.localImSlackAssistService = new LocalImSlackAssistService({
+      bridge: () => this.localImBridge,
+      fallbackAgyAssist: () => this.agyAssistService,
+    });
     this.macFsBrowser = new MacFsBrowserService({
       userDataDir: this.userDataPath,
     });
@@ -785,6 +821,30 @@ export class MainServiceContainer {
       onEvent: (event) => {
         this.windowTray.sendToRenderer(IPC_CHANNELS.IM_EVENT, event);
         this.mobileCompanionServer?.broadcastImEvent(event);
+        if (event.type === 'im_status') {
+          if (event.status.connected) {
+            void this.refreshManagedSlackChannels();
+          } else {
+            this.managedHandoffChannelIds = new Set();
+          }
+        } else if (event.type === 'im_ready') {
+          void this.refreshManagedSlackChannels();
+        }
+      },
+      onSlackBridgeEvent: (bridgeEvent) => {
+        if (bridgeEvent.type === 'slack_reply_executed') {
+          void this.runTrackedSlackOp(async () => {
+            this.slackInboxService.reconcileExternalReply({
+              channelId: bridgeEvent.channelId,
+              threadTs: bridgeEvent.threadTs,
+              messageTs: bridgeEvent.messageTs,
+              summary: bridgeEvent.summary,
+              executedAt: bridgeEvent.executedAt,
+            });
+          }).catch(() => undefined);
+        } else if (bridgeEvent.type === 'managed_channels_changed') {
+          void this.refreshManagedSlackChannels();
+        }
       },
       onNotification: (notice) => {
         this.windowTray.showLocalImNotification(notice);
@@ -1011,6 +1071,7 @@ export class MainServiceContainer {
     }
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
+    this.localImSlackAssistService?.dispose();
     this.macPowerControl?.dispose();
     this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
