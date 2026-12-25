@@ -236,6 +236,24 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
 
   const handleCopyPasswordAndHide = useCallback(
     async (entry: VaultEntryPayload): Promise<void> => {
+      if (entry.password.length === 0 && entry.totp !== null) {
+        setErrorText(null);
+        try {
+          const snapshot = generateTotpCode(entry.totp, Date.now());
+          const res = await api.vault.copySecret({ text: snapshot.code });
+          if (!mountedRef.current) return;
+          if (res.ok) {
+            await api.vault.hideQuickAccess();
+          } else {
+            setErrorText(res.message);
+          }
+        } catch (err: unknown) {
+          if (mountedRef.current) {
+            setErrorText(err instanceof Error ? err.message : '复制 2FA 验证码失败');
+          }
+        }
+        return;
+      }
       setErrorText(null);
       try {
         const res = await api.vault.copySecret({ text: entry.password });
@@ -683,7 +701,7 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
 
                     {selected ? (
                       <StatusPill tone="neutral" indicator="none" size="sm">
-                        ↵ 密码
+                        {entry.password.length === 0 && entry.totp !== null ? '↵ 2FA' : '↵ 密码'}
                       </StatusPill>
                     ) : null}
                   </div>

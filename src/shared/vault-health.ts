@@ -59,15 +59,18 @@ export function analyzeVaultHealth(entries: readonly VaultEntryPayload[]): Vault
   const weakIds: string[] = [];
   const passwordBuckets = new Map<string, string[]>();
   let totpCount = 0;
+  let passwordEntryCount = 0;
 
   for (const entry of entries) {
     if (entry.totp !== null) {
       totpCount += 1;
     }
-    if (isWeakVaultPassword(entry.password)) {
-      weakIds.push(entry.id);
-    }
+    // Pure 2FA entries without a password are not audited as weak passwords.
     if (entry.password.length > 0) {
+      passwordEntryCount += 1;
+      if (isWeakVaultPassword(entry.password)) {
+        weakIds.push(entry.id);
+      }
       const bucket = passwordBuckets.get(entry.password);
       if (bucket) {
         bucket.push(entry.id);
@@ -92,11 +95,15 @@ export function analyzeVaultHealth(entries: readonly VaultEntryPayload[]): Vault
     .filter((entry) => reusedIdSet.has(entry.id))
     .map((entry) => entry.id);
 
+  const denominator = Math.max(1, passwordEntryCount);
   const weakPenalty =
-    weakIds.length > 0 ? Math.max(5, Math.round((weakIds.length / totalEntries) * 55)) : 0;
+    weakIds.length > 0 ? Math.max(5, Math.round((weakIds.length / denominator) * 55)) : 0;
   const reusedPenalty =
-    reusedIds.length > 0 ? Math.max(5, Math.round((reusedIds.length / totalEntries) * 45)) : 0;
-  const score = Math.max(0, Math.min(100, 100 - weakPenalty - reusedPenalty));
+    reusedIds.length > 0 ? Math.max(5, Math.round((reusedIds.length / denominator) * 45)) : 0;
+  const score =
+    passwordEntryCount === 0
+      ? 100
+      : Math.max(0, Math.min(100, 100 - weakPenalty - reusedPenalty));
 
   return {
     score,

@@ -26,6 +26,7 @@ export interface NormalizedVaultTotpConfig {
 
 export interface TotpCodeSnapshot {
   readonly code: string;
+  readonly nextCode: string;
   readonly remainingSeconds: number;
   readonly period: number;
   readonly expiresAtMs: number;
@@ -533,11 +534,10 @@ export function generateTotpCode(
   const remainingSeconds = period - elapsed;
   const expiresAtMs = (counter + 1) * period * 1000;
 
-  const counterBytes = new Uint8Array(8);
-  const counterView = new DataView(counterBytes.buffer);
-  counterView.setBigUint64(0, BigInt(Math.max(0, counter)), false);
-
-  try {
+  const computeForCounter = (stepCounter: number): string => {
+    const counterBytes = new Uint8Array(8);
+    const counterView = new DataView(counterBytes.buffer);
+    counterView.setBigUint64(0, BigInt(Math.max(0, stepCounter)), false);
     const digest = computeHmac(algorithm, keyBytes, counterBytes);
     const offset = (digest[digest.length - 1] ?? 0) & 0x0f;
     const binCode =
@@ -546,9 +546,15 @@ export function generateTotpCode(
       (((digest[offset + 2] ?? 0) & 0xff) << 8) |
       ((digest[offset + 3] ?? 0) & 0xff);
     const mod = digits === 8 ? 100_000_000 : 1_000_000;
-    const code = String((binCode >>> 0) % mod).padStart(digits, '0');
+    return String((binCode >>> 0) % mod).padStart(digits, '0');
+  };
+
+  try {
+    const code = computeForCounter(counter);
+    const nextCode = computeForCounter(counter + 1);
     return {
       code,
+      nextCode,
       remainingSeconds,
       period,
       expiresAtMs,

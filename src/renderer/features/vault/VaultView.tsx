@@ -44,6 +44,7 @@ import {
   type StatusTone,
 } from '../../components/ui';
 import { VaultEntryModal } from './VaultEntryModal';
+import { VaultQuickTotpModal } from './VaultQuickTotpModal';
 import {
   VaultBackupSettingsModal,
   VaultChangePasswordModal,
@@ -55,6 +56,7 @@ import {
   VaultRecoveryModal,
   getGitSyncStateBadge,
 } from './VaultSettingsModals';
+import { VaultTotpAuthenticatorView } from './VaultTotpAuthenticatorView';
 import {
   VAULT_CATEGORY_FILTER_OPTIONS,
   VAULT_CATEGORY_LABEL_MAP,
@@ -184,6 +186,7 @@ export const VaultView = memo(function VaultView({
   const [unlockPassword, setUnlockPassword] = useState<string>('');
 
   // Unlocked filter & visibility state
+  const [activeViewMode, setActiveViewMode] = useState<'credentials' | 'totp'>('credentials');
   const [categoryFilter, setCategoryFilter] = useState<VaultCategoryFilter>('all');
   const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
   const [healthIssuesOnly, setHealthIssuesOnly] = useState<boolean>(false);
@@ -200,6 +203,7 @@ export const VaultView = memo(function VaultView({
   const [entryModalTarget, setEntryModalTarget] = useState<
     { readonly open: false } | { readonly open: true; readonly entry: VaultEntryPayload | null }
   >({ open: false });
+  const [quickTotpModalOpen, setQuickTotpModalOpen] = useState<boolean>(false);
   const [deleteTarget, setDeleteTarget] = useState<VaultEntryPayload | null>(null);
   const [changePasswordOpen, setChangePasswordOpen] = useState<boolean>(false);
   const [backupSettingsOpen, setBackupSettingsOpen] = useState<boolean>(false);
@@ -230,6 +234,7 @@ export const VaultView = memo(function VaultView({
     setRevealedIds(new Set());
     setRevealedCustomFieldKeys(new Set());
     setEntryModalTarget({ open: false });
+    setQuickTotpModalOpen(false);
     setDeleteTarget(null);
     setChangePasswordOpen(false);
     setBackupSettingsOpen(false);
@@ -1349,6 +1354,52 @@ export const VaultView = memo(function VaultView({
               PBKDF2-SHA256 (600,000) · AES-256-GCM · 桌面与移动端零明文同步
             </p>
           </div>
+          {currentStatus.initialized && currentStatus.unlocked ? (
+            <div
+              role="tablist"
+              aria-label="密码库视图切换"
+              data-testid="vault-view-switcher"
+              className="ml-2 inline-flex shrink-0 items-center rounded-xl border border-[var(--sf-border)] bg-sf-recessed p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeViewMode === 'credentials'}
+                data-testid="vault-segment-credentials"
+                onClick={() => setActiveViewMode('credentials')}
+                className={`inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1 text-xs font-medium transition-colors ${
+                  activeViewMode === 'credentials'
+                    ? 'bg-sf-elevated text-sf-text shadow-sm'
+                    : 'text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                <span>凭证</span>
+                <span className="font-mono text-[10.5px] sf-tabular opacity-75">
+                  {entries.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeViewMode === 'totp'}
+                data-testid="vault-segment-totp"
+                onClick={() => setActiveViewMode('totp')}
+                className={`inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1 text-xs font-medium transition-colors ${
+                  activeViewMode === 'totp'
+                    ? 'bg-sf-elevated text-sf-text shadow-sm'
+                    : 'text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                {healthReport.totpCount > 0 ? (
+                  <span className="h-1.5 w-1.5 rounded-full bg-sf-emerald" />
+                ) : null}
+                <span>动态码 2FA</span>
+                <span className="font-mono text-[10.5px] sf-tabular opacity-75">
+                  {healthReport.totpCount}
+                </span>
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -1393,9 +1444,15 @@ export const VaultView = memo(function VaultView({
                 size="sm"
                 icon="plus"
                 disabled={busy}
-                onClick={() => setEntryModalTarget({ open: true, entry: null })}
+                onClick={() => {
+                  if (activeViewMode === 'totp') {
+                    setQuickTotpModalOpen(true);
+                  } else {
+                    setEntryModalTarget({ open: true, entry: null });
+                  }
+                }}
               >
-                新增凭据
+                {activeViewMode === 'totp' ? '绑定 2FA' : '新增凭据'}
               </SpacefoldButton>
               <SpacefoldButton
                 variant="secondary"
@@ -1810,8 +1867,20 @@ export const VaultView = memo(function VaultView({
         </div>
       ) : null}
 
-      {/* State 3: Unlocked — Full-Bleed Dual-Pane Vault Workspace */}
+      {/* State 3: Unlocked — Full-Bleed Dual-Pane Vault Workspace or Authy 2FA View */}
       {currentStatus.initialized && currentStatus.unlocked ? (
+        activeViewMode === 'totp' ? (
+          <VaultTotpAuthenticatorView
+            entries={entries}
+            nowMs={nowMs}
+            busy={busy}
+            onCopyTotp={handleCopyTotp}
+            onToggleFavorite={handleToggleFavorite}
+            onEditEntry={(entry) => setEntryModalTarget({ open: true, entry })}
+            onDeleteEntry={(entry) => setDeleteTarget(entry)}
+            onOpenQuickAdd={() => setQuickTotpModalOpen(true)}
+          />
+        ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden">
           {/* Left Filter & Vault Security Rail */}
           <aside className="flex w-[248px] shrink-0 flex-col justify-between overflow-y-auto border-r border-[var(--sf-border-subtle)] bg-[var(--sf-im-backdrop)] p-3.5">
@@ -2277,7 +2346,12 @@ export const VaultView = memo(function VaultView({
                                 >
                                   {VAULT_CATEGORY_LABEL_MAP[entry.category]}
                                 </StatusPill>
-                                {entry.autoSubmit ? (
+                                {entry.password.length === 0 && entry.totp !== null ? (
+                                  <StatusPill tone="emerald" indicator="none" size="sm">
+                                    仅 2FA
+                                  </StatusPill>
+                                ) : null}
+                                {entry.autoSubmit && entry.password.length > 0 ? (
                                   <span className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] text-sf-muted">
                                     自动回车
                                   </span>
@@ -2411,43 +2485,51 @@ export const VaultView = memo(function VaultView({
                               </div>
                             ) : null}
 
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0 flex items-center gap-2 text-xs">
-                                <span className="shrink-0 text-[11px] text-sf-muted">密码</span>
-                                <span
-                                  data-testid={`vault-password-value-${entry.id}`}
-                                  className="truncate font-mono text-sf-text"
-                                >
-                                  {isRevealed ? entry.password : '••••••••••••'}
-                                </span>
+                            {entry.password.length > 0 ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 flex items-center gap-2 text-xs">
+                                  <span className="shrink-0 text-[11px] text-sf-muted">密码</span>
+                                  <span
+                                    data-testid={`vault-password-value-${entry.id}`}
+                                    className="truncate font-mono text-sf-text"
+                                  >
+                                    {isRevealed ? entry.password : '••••••••••••'}
+                                  </span>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label={
+                                      isRevealed
+                                        ? `隐藏 ${entry.title} 密码`
+                                        : `显示 ${entry.title} 密码`
+                                    }
+                                    onClick={() => toggleRevealPassword(entry.id)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
+                                  >
+                                    <EyeIcon visible={isRevealed} />
+                                  </button>
+                                  <SpacefoldButton
+                                    variant="secondary"
+                                    size="xs"
+                                    icon="holoCopy"
+                                    aria-label={`复制 ${entry.title} 密码`}
+                                    onClick={() => void handleCopyPassword(entry)}
+                                  >
+                                    复制
+                                  </SpacefoldButton>
+                                </div>
                               </div>
-                              <div className="flex shrink-0 items-center gap-1">
-                                <button
-                                  type="button"
-                                  aria-label={
-                                    isRevealed
-                                      ? `隐藏 ${entry.title} 密码`
-                                      : `显示 ${entry.title} 密码`
-                                  }
-                                  onClick={() => toggleRevealPassword(entry.id)}
-                                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sf-muted transition-colors hover:bg-sf-accent-soft hover:text-sf-text"
-                                >
-                                  <EyeIcon visible={isRevealed} />
-                                </button>
-                                <SpacefoldButton
-                                  variant="secondary"
-                                  size="xs"
-                                  icon="holoCopy"
-                                  aria-label={`复制 ${entry.title} 密码`}
-                                  onClick={() => void handleCopyPassword(entry)}
-                                >
-                                  复制
-                                </SpacefoldButton>
-                              </div>
-                            </div>
+                            ) : null}
 
                             {totpSnap ? (
-                              <div className="flex items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] pt-1.5">
+                              <div
+                                className={`flex items-center justify-between gap-2 ${
+                                  entry.password.length > 0 || entry.username
+                                    ? 'border-t border-[var(--sf-border-subtle)] pt-1.5'
+                                    : ''
+                                }`}
+                              >
                                 <div className="min-w-0 flex items-center gap-2 text-xs">
                                   <span className="shrink-0 text-[11px] text-sf-muted">2FA</span>
                                   <span
@@ -2552,9 +2634,19 @@ export const VaultView = memo(function VaultView({
             </div>
           </div>
         </div>
+        )
       ) : null}
 
       {/* Modals */}
+      {quickTotpModalOpen ? (
+        <VaultQuickTotpModal
+          existingEntries={entries}
+          busy={busy}
+          onSubmit={handleUpsertEntry}
+          onClose={() => setQuickTotpModalOpen(false)}
+        />
+      ) : null}
+
       {entryModalTarget.open ? (
         <VaultEntryModal
           entry={entryModalTarget.entry}

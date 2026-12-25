@@ -1211,4 +1211,163 @@ describe('VaultQuickAccessView — Locked/Unlocked keyboard navigation & Esc hid
     expect(await screen.findByTestId('vault-handoff-consumed-state')).toBeInTheDocument();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('手机已完成扫码解锁'), 'emerald');
   });
+
+  it('switches to Authy-style 2FA Authenticator view, copies token on card click, and creates passwordless pure-2FA entry via quick bind modal', async () => {
+    const notify = vi.fn();
+    const pureTotpEntry = makeEntry({
+      id: 'entry-pure-2fa',
+      title: 'Cloudflare',
+      category: 'web_app',
+      username: 'ops@example.com',
+      password: '',
+      totp: {
+        secret: 'JBSWY3DPEHPK3PXP',
+        issuer: 'Cloudflare',
+        account: 'ops@example.com',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+      favorite: true,
+    });
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-totp-ui-1',
+      keyEpoch: 1,
+      revision: 2,
+      entryCount: 1,
+      updatedAt: Date.now(),
+      lockAt: Date.now() + 300_000,
+    });
+
+    let currentEntries: VaultEntryPayload[] = [pureTotpEntry];
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: currentEntries,
+      status: { ...unlockedStatus, entryCount: currentEntries.length },
+    }));
+    harness.api.vault.upsertEntry = vi.fn(async (input) => {
+      const created = makeEntry({
+        id: input.id ?? 'entry-new-2fa',
+        title: input.title,
+        category: input.category ?? 'web_app',
+        username: input.username ?? '',
+        password: input.password ?? '',
+        totp: input.totp ?? null,
+        favorite: input.favorite ?? false,
+      });
+      currentEntries = [...currentEntries, created];
+      return {
+        ok: true as const,
+        entry: created,
+        status: { ...unlockedStatus, entryCount: currentEntries.length },
+      };
+    });
+
+    render(
+      <VaultView
+        api={harness.api}
+        peers={[SAMPLE_SELF_PEER, SAMPLE_PEER]}
+        peerConfigs={{}}
+        onNotify={notify}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-view-switcher')).toBeInTheDocument();
+    });
+
+    // In credentials view, pure-2FA entry hides empty password row and shows "仅 2FA"
+    expect(screen.queryByTestId('vault-password-value-entry-pure-2fa')).not.toBeInTheDocument();
+
+    // Switch to Authy-style 2FA Authenticator segment
+    fireEvent.click(screen.getByTestId('vault-segment-totp'));
+    expect(screen.getByTestId('vault-totp-authenticator-view')).toBeInTheDocument();
+    expect(screen.getByTestId('vault-auth-card-entry-pure-2fa')).toBeInTheDocument();
+    expect(screen.getByTestId('vault-auth-next-entry-pure-2fa')).toHaveTextContent('下期');
+
+    // Clicking the whole card copies the fresh unspaced 6-digit code and shows "已复制"
+    const expectedCode = generateTotpCode(pureTotpEntry.totp!, Date.now()).code;
+    fireEvent.click(screen.getByTestId('vault-auth-card-entry-pure-2fa'));
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({ text: expectedCode });
+      expect(screen.getByTestId('vault-auth-copied-entry-pure-2fa')).toBeInTheDocument();
+    });
+
+    // Open Quick Bind 2FA modal -> paste otpauth:// URI -> auto-fills title & saves passwordless pure-2FA
+    fireEvent.click(screen.getByTestId('vault-totp-quick-add-btn'));
+    expect(await screen.findByRole('dialog', { name: '绑定 2FA 动态码' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('vault-totp-quick-secret-input'), {
+      target: {
+        value: 'otpauth://totp/GitHub:lu@example.com?secret=GEZDGNBVGY3TQOJQ&issuer=GitHub',
+      },
+    });
+    expect(screen.getByTestId('vault-quick-totp-preview')).toBeInTheDocument();
+    expect(screen.getByTestId('vault-totp-quick-title-input')).toHaveValue('GitHub');
+    expect(screen.getByTestId('vault-totp-quick-account-input')).toHaveValue('lu@example.com');
+
+    fireEvent.click(screen.getByTestId('vault-quick-totp-submit'));
+    await waitFor(() => {
+      expect(harness.api.vault.upsertEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'GitHub',
+          username: 'lu@example.com',
+          password: '',
+          totp: expect.objectContaining({
+            secret: 'GEZDGNBVGY3TQOJQ',
+            issuer: 'GitHub',
+          }),
+        }),
+      );
+    });
+  });
+
+  it('VaultQuickAccessView copies live 2FA on Enter when entry is pure-2FA without password', async () => {
+    const pureTotpEntry = makeEntry({
+      id: 'qa-pure-2fa',
+      title: 'AWS Root 2FA',
+      category: 'web_app',
+      username: 'root@aws',
+      password: '',
+      totp: {
+        secret: 'JBSWY3DPEHPK3PXP',
+        issuer: 'AWS',
+        account: 'root@aws',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+    });
+    const unlockedStatus = makeStatus({
+      initialized: true,
+      unlocked: true,
+      vaultId: 'vault-qa-pure-2fa',
+      entryCount: 1,
+    });
+    const harness = createMockDeskApi();
+    harness.api.vault.getStatus = vi.fn(async () => unlockedStatus);
+    harness.api.vault.listEntries = vi.fn(async () => ({
+      ok: true as const,
+      entries: [pureTotpEntry],
+      status: unlockedStatus,
+    }));
+
+    render(<VaultQuickAccessView api={harness.api} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-vault-row-qa-pure-2fa')).toBeInTheDocument();
+    });
+    expect(screen.getByText('↵ 2FA')).toBeInTheDocument();
+
+    const expectedTotp = generateTotpCode(pureTotpEntry.totp!, Date.now()).code;
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await waitFor(() => {
+      expect(harness.api.vault.copySecret).toHaveBeenCalledWith({ text: expectedTotp });
+      expect(harness.api.vault.hideQuickAccess).toHaveBeenCalledTimes(1);
+    });
+  });
 });

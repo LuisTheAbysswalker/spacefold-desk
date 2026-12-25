@@ -10,7 +10,12 @@ import {
   parseOtpAuthUri,
   type VaultTotpAlgorithm,
 } from './vault-totp';
-import { VaultOpenMacPasswordsInputSchema, type VaultEntryPayload } from './vault-types';
+import {
+  VaultOpenMacPasswordsInputSchema,
+  VaultUpsertEntryInputSchema,
+  type VaultEntryPayload,
+} from './vault-types';
+import { parseTotpQrPayload } from '../renderer/features/vault/qr-image-decoder';
 
 // Official RFC 6238 Appendix B test seeds (ASCII "1234567890..." encoded in RFC 4648 Base32)
 const RFC6238_SHA1_SECRET_B32 = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // 20 bytes
@@ -276,5 +281,104 @@ describe('VaultOpenMacPasswordsInputSchema', () => {
         otpauthUri: 'otpauth://totp/Spacefold Desk:Vault?secret=JBSWY3DPEHPK3PXP',
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('Pure-2FA entries, nextCode preview & QR payload parser', () => {
+  it('computes accurate nextCode for counter + 1', () => {
+    const nowMs = 1_700_000_005_000;
+    const snap = generateTotpCode(
+      { secret: RFC6238_SHA1_SECRET_B32, digits: 6, period: 30, algorithm: 'SHA1' },
+      nowMs,
+    );
+    const nextSnap = generateTotpCode(
+      { secret: RFC6238_SHA1_SECRET_B32, digits: 6, period: 30, algorithm: 'SHA1' },
+      nowMs + 30_000,
+    );
+    expect(snap.nextCode).toBe(nextSnap.code);
+  });
+
+  it('allows passwordless pure-2FA entries in VaultUpsertEntryInputSchema while rejecting empty password + null totp', () => {
+    const pureTotp = VaultUpsertEntryInputSchema.safeParse({
+      title: 'GitHub 2FA',
+      category: 'web_app',
+      username: 'lu@example.com',
+      password: '',
+      totp: {
+        secret: 'JBSWY3DPEHPK3PXP',
+        issuer: 'GitHub',
+        account: 'lu@example.com',
+        digits: 6,
+        period: 30,
+        algorithm: 'SHA1',
+      },
+    });
+    expect(pureTotp.success).toBe(true);
+
+    const neither = VaultUpsertEntryInputSchema.safeParse({
+      title: 'Empty',
+      category: 'web_app',
+      password: '',
+      totp: null,
+    });
+    expect(neither.success).toBe(false);
+  });
+
+  it('excludes pure-2FA entries with empty passwords from weak-password health penalties', () => {
+    const report = analyzeVaultHealth([
+      makeHealthEntry({
+        id: 'pure-2fa-1',
+        password: '',
+        totp: {
+          secret: 'JBSWY3DPEHPK3PXP',
+          issuer: 'GitHub',
+          account: 'lu@example.com',
+          digits: 6,
+          period: 30,
+          algorithm: 'SHA1',
+        },
+      }),
+      makeHealthEntry({
+        id: 'strong-1',
+        password: 'Alpha-Super-Strong!9876',
+      }),
+    ]);
+    expect(report.score).toBe(100);
+    expect(report.weakIds).toEqual([]);
+    expect(report.reusedIds).toEqual([]);
+    expect(report.totpCount).toBe(1);
+
+    // Vault containing ONLY pure-2FA entries also scores 100
+    const totpOnlyReport = analyzeVaultHealth([
+      makeHealthEntry({
+        id: 'pure-2fa-only',
+        password: '',
+        totp: {
+          secret: 'JBSWY3DPEHPK3PXP',
+          issuer: 'AWS',
+          account: 'root',
+          digits: 6,
+          period: 30,
+          algorithm: 'SHA1',
+        },
+      }),
+    ]);
+    expect(totpOnlyReport.score).toBe(100);
+    expect(totpOnlyReport.weakIds).toEqual([]);
+    expect(totpOnlyReport.totpCount).toBe(1);
+  });
+
+  it('parseTotpQrPayload accepts otpauth://totp/ and rejects non-TOTP QR payloads', () => {
+    const ok = parseTotpQrPayload(
+      'otpauth://totp/Cloudflare:lu@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Cloudflare',
+    );
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.config.issuer).toBe('Cloudflare');
+      expect(ok.config.account).toBe('lu@example.com');
+    }
+
+    const bad = parseTotpQrPayload('https://example.com/not-totp');
+    expect(bad.ok).toBe(false);
   });
 });

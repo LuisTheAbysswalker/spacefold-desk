@@ -652,23 +652,33 @@ export const VaultSetTouchIdEnabledInputSchema = z.object({
 });
 export type VaultSetTouchIdEnabledInput = z.infer<typeof VaultSetTouchIdEnabledInputSchema>;
 
-export const VaultUpsertEntryInputSchema = z.object({
-  id: VaultIdSchema.optional(),
-  title: z.string().trim().min(1, '标题不能为空').max(120, '标题过长'),
-  category: VaultCategorySchema.default('general'),
-  username: z.string().max(256).default(''),
-  password: z.string().min(1, '密码不能为空').max(4096, '密码过长'),
-  peerIds: z.array(z.string().trim().min(1).max(128)).max(64).default([]),
-  peerHosts: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
-  urls: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
-  appPackages: z.array(z.string().trim().min(1).max(256)).max(32).default([]),
-  totp: VaultTotpConfigSchema.nullable().default(null),
-  customFields: z.array(VaultCustomFieldSchema).max(20).default([]),
-  tags: z.array(z.string().trim().min(1).max(40)).max(16).default([]),
-  favorite: z.boolean().default(false),
-  notes: z.string().max(4000).default(''),
-  autoSubmit: z.boolean().default(true),
-});
+export const VaultUpsertEntryInputSchema = z
+  .object({
+    id: VaultIdSchema.optional(),
+    title: z.string().trim().min(1, '标题不能为空').max(120, '标题过长'),
+    category: VaultCategorySchema.default('general'),
+    username: z.string().max(256).default(''),
+    password: z.string().max(4096, '密码过长').default(''),
+    peerIds: z.array(z.string().trim().min(1).max(128)).max(64).default([]),
+    peerHosts: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
+    urls: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
+    appPackages: z.array(z.string().trim().min(1).max(256)).max(32).default([]),
+    totp: VaultTotpConfigSchema.nullable().default(null),
+    customFields: z.array(VaultCustomFieldSchema).max(20).default([]),
+    tags: z.array(z.string().trim().min(1).max(40)).max(16).default([]),
+    favorite: z.boolean().default(false),
+    notes: z.string().max(4000).default(''),
+    autoSubmit: z.boolean().default(true),
+  })
+  .superRefine((input, ctx) => {
+    if (input.password.length === 0 && input.totp === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['password'],
+        message: '密码或 2FA 动态码密钥至少填写一项',
+      });
+    }
+  });
 export type VaultUpsertEntryInput = z.input<typeof VaultUpsertEntryInputSchema>;
 
 export const VaultUpdateBackupConfigInputSchema = z.object({

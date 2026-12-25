@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactElement } from 'react';
 import {
   formatTotpCode,
   parseOtpAuthUri,
@@ -12,6 +12,7 @@ import {
   type VaultUpsertEntryInput,
 } from '../../../shared/types';
 import { CosmicIcon, SpacefoldButton, SpacefoldModal, StatusPill } from '../../components/ui';
+import { decodeTotpFromImageBlob } from './qr-image-decoder';
 import {
   VAULT_ENTRY_CATEGORY_OPTIONS,
   evaluatePasswordStrength,
@@ -109,6 +110,8 @@ export function VaultEntryModal({
   const [notes, setNotes] = useState<string>(entry?.notes ?? '');
   const [autoSubmit, setAutoSubmit] = useState<boolean>(entry?.autoSubmit ?? true);
   const [formError, setFormError] = useState<string | null>(null);
+  const [decodingQr, setDecodingQr] = useState<boolean>(false);
+  const totpQrFileRef = useRef<HTMLInputElement | null>(null);
 
   // Progressive disclosure: expand advanced fields automatically only when
   // editing an entry that already has hidden advanced data populated.
@@ -220,6 +223,30 @@ export function VaultEntryModal({
     setTotpAlgorithm('SHA1');
   };
 
+  const handleTotpQrFileChange = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || decodingQr) return;
+    setDecodingQr(true);
+    setFormError(null);
+    try {
+      const res = await decodeTotpFromImageBlob(file);
+      if (!res.ok) {
+        setFormError(res.message);
+        return;
+      }
+      handleTotpInputChange(res.rawText);
+      if (!isEditing && title.trim().length === 0 && res.config.issuer) {
+        setTitle(res.config.issuer);
+      }
+      if (username.trim().length === 0 && res.config.account) {
+        setUsername(res.config.account);
+      }
+    } finally {
+      setDecodingQr(false);
+    }
+  };
+
   const handleAddCustomField = (): void => {
     if (customFields.length >= 20) return;
     const seq = nextFieldSeq + 1;
@@ -300,8 +327,8 @@ export function VaultEntryModal({
       setFormError('请输入凭据标题（例如：Mac Studio 锁屏密码 / GitHub）');
       return;
     }
-    if (password.length === 0) {
-      setFormError('请输入密码内容');
+    if (password.length === 0 && totpDraftState.state !== 'valid') {
+      setFormError('请输入密码内容（若为纯 2FA 动态码可先填写下方 2FA 密钥）');
       return;
     }
     if (totpDraftState.state === 'invalid') {
@@ -483,25 +510,45 @@ export function VaultEntryModal({
 
   const renderTotpBlock = (): ReactElement => (
     <div className="space-y-2 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-3">
-      <div className="flex items-center justify-between gap-2">
+      <input
+        ref={totpQrFileRef}
+        type="file"
+        accept="image/*"
+        data-testid="vault-entry-totp-qr-file-input"
+        onChange={(e) => void handleTotpQrFileChange(e)}
+        className="hidden"
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <label htmlFor="vault-entry-totp" className="text-xs font-medium text-sf-text">
           2FA 动态验证码（TOTP · 可选）
         </label>
-        {liveTotpPreview ? (
-          <div className="flex items-center gap-1.5">
-            <StatusPill tone="emerald" indicator="none" size="sm">
-              预览 {formatTotpCode(liveTotpPreview.code)} · {liveTotpPreview.remainingSeconds}s
-            </StatusPill>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleClearTotp}
-              className="text-[11px] text-sf-muted hover:text-sf-text"
-            >
-              清除
-            </button>
-          </div>
-        ) : null}
+        <div className="flex items-center gap-1.5">
+          {liveTotpPreview ? (
+            <>
+              <StatusPill tone="emerald" indicator="none" size="sm">
+                预览 {formatTotpCode(liveTotpPreview.code)} · {liveTotpPreview.remainingSeconds}s
+              </StatusPill>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleClearTotp}
+                className="text-[11px] text-sf-muted hover:text-sf-text"
+              >
+                清除
+              </button>
+            </>
+          ) : null}
+          <SpacefoldButton
+            variant="secondary"
+            size="xs"
+            icon="fileUpload"
+            disabled={busy || decodingQr}
+            data-testid="vault-entry-import-totp-qr-btn"
+            onClick={() => totpQrFileRef.current?.click()}
+          >
+            {decodingQr ? '识别中…' : '导入二维码'}
+          </SpacefoldButton>
+        </div>
       </div>
 
       <input
@@ -693,7 +740,7 @@ export function VaultEntryModal({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="vault-entry-password" className="text-xs font-medium text-sf-text">
-                密码
+                {totpDraftState.state === 'valid' ? '密码（可选 · 已绑 2FA）' : '密码'}
               </label>
               <div className="flex items-center gap-1.5">
                 <SpacefoldButton
