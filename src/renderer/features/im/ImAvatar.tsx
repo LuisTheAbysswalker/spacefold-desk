@@ -26,9 +26,17 @@ const SIZE_CLASSES: Record<
   lg: { box: 'h-16 w-16 rounded-2xl', icon: 28, text: 'text-xl', dot: 'h-3 w-3' },
 };
 
-type SemanticIconKind = 'bell' | 'sun' | 'clock' | 'radar' | 'forum' | 'sparkles';
+type SemanticIconKind =
+  | 'bell'
+  | 'sun'
+  | 'clock'
+  | 'radar'
+  | 'forum'
+  | 'sparkles'
+  | 'git-branch'
+  | 'bot';
 
-const MASCOT_GLYPHS = new Set(['', 'sparkles', 'mascot', 'agent', 'cat', 'bot', 'assistant']);
+const MASCOT_GLYPHS = new Set(['', 'sparkles', 'mascot', 'agent', 'cat', 'assistant']);
 
 function resolveSemanticIcon(
   rawGlyph: string,
@@ -36,6 +44,18 @@ function resolveSemanticIcon(
   topic?: LocalImTopic | null,
 ): SemanticIconKind | null {
   const lower = rawGlyph.trim().toLowerCase();
+  if (
+    lower === 'git-branch' ||
+    lower === 'git_branch' ||
+    lower === 'gitbranch' ||
+    lower === 'branch' ||
+    lower === 'pr'
+  ) {
+    return 'git-branch';
+  }
+  if (lower === 'bot' || lower === 'automation' || lower === 'robot') {
+    return 'bot';
+  }
   if (lower === 'bell' || lower === 'alert' || lower === 'alerts') return 'bell';
   if (lower === 'sun' || lower === 'briefing' || lower === 'sunrise') return 'sun';
   if (lower === 'clock' || lower === 'cron' || lower === 'schedule' || lower === 'timer') return 'clock';
@@ -49,6 +69,22 @@ function resolveSemanticIcon(
     if (chat.id.includes('cron')) return 'clock';
     if (chat.id.includes('intel')) return 'radar';
     return 'bell';
+  }
+  if (chat?.kind === 'forum' && !topic) {
+    if (chat.id === 'forum:engineering') return 'git-branch';
+    if (chat.id === 'forum:automation') return 'bot';
+  }
+  if (topic) {
+    if (topic.sourceKind === 'engineering_pr' || topic.sourceKind === 'post_deploy') {
+      return 'git-branch';
+    }
+    if (
+      topic.sourceKind === 'flow' ||
+      topic.sourceKind === 'goal' ||
+      topic.sourceKind === 'digest'
+    ) {
+      return 'bot';
+    }
   }
   if (chat?.kind === 'forum' || topic) {
     return rawGlyph.trim().length === 0 || /^[a-z0-9_-]{3,}$/i.test(lower) ? 'forum' : null;
@@ -85,6 +121,10 @@ function toneClassesForIcon(kind: SemanticIconKind): string {
     case 'forum':
       return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
     case 'sparkles':
+      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+    case 'git-branch':
+      return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
+    case 'bot':
       return 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text';
   }
 }
@@ -149,6 +189,25 @@ function renderSemanticSvg(kind: SemanticIconKind, size: number): ReactElement {
             fillOpacity="0.16"
           />
           <circle cx="18.2" cy="17.8" r="1.3" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'git-branch':
+      return (
+        <svg {...shared}>
+          <line x1="6" y1="3.5" x2="6" y2="15" />
+          <circle cx="18" cy="6.5" r="2.8" />
+          <circle cx="6" cy="17.8" r="2.8" />
+          <path d="M18 9.3a8.5 8.5 0 0 1-9.2 8.5" />
+        </svg>
+      );
+    case 'bot':
+      return (
+        <svg {...shared}>
+          <path d="M12 7.5V4.2h-3" />
+          <rect x="4" y="7.5" width="16" height="11.5" rx="2.8" />
+          <path d="M2.2 13.3H4M20 13.3h1.8" />
+          <circle cx="9.4" cy="13.2" r="1.15" fill="currentColor" stroke="none" />
+          <circle cx="14.6" cy="13.2" r="1.15" fill="currentColor" stroke="none" />
         </svg>
       );
   }

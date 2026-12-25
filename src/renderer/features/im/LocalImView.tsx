@@ -119,9 +119,13 @@ export const LocalImView = memo(function LocalImView({
     onNotify,
   });
 
-  const { handleDeleteChat, setErrorBanner, setFtsMode } = store;
+  const { handleDeleteChat, handleMarkAllRead, setErrorBanner, setFtsMode } = store;
 
   // Stable callbacks for React.memo child components (per [react/memo-callback-stability])
+  const handleMarkAllReadAll = useCallback((): void => {
+    void handleMarkAllRead({ folder: 'all' });
+  }, [handleMarkAllRead]);
+
   const handleOpenCreateChatModal = useCallback((): void => {
     setCreateModalMode({ kind: 'chat' });
   }, []);
@@ -218,9 +222,10 @@ export const LocalImView = memo(function LocalImView({
           topicsByChatId={store.topicsByChatId}
           selectedChatId={store.selectedChatId}
           selectedTopicId={store.selectedTopicId}
-          drilledForumChatId={store.drilledForumChatId}
+          forumExpandOverrides={store.forumExpandOverrides}
           loadingChats={store.loadingChats || store.initialLoading}
-          loadingTopics={store.loadingTopics}
+          loadingTopicsChatIds={store.loadingTopicsChatIds}
+          markAllReadBusy={store.markAllReadBusy}
           disconnected={isDisconnected}
           localDraftTextByScope={store.localDraftTextByScope}
           searchQuery={store.searchQuery}
@@ -230,13 +235,14 @@ export const LocalImView = memo(function LocalImView({
           ftsError={store.ftsError}
           searchInputRef={searchInputRef}
           onSelectFolder={store.setActiveFolder}
+          onMarkAllRead={handleMarkAllReadAll}
           onOpenCreateModal={handleOpenCreateChatModal}
           onOpenSettings={onOpenSettings}
           onChangeSearchQuery={store.setSearchQuery}
           onToggleFtsMode={store.setFtsMode}
           onSelectChat={store.handleSelectChat}
           onSelectTopic={store.handleSelectTopic}
-          onExitForumDrill={store.handleExitForumDrill}
+          onToggleForumExpanded={store.handleToggleForumExpanded}
           onSelectSearchResult={store.handleSelectSearchResult}
           onOpenCreateTopic={handleOpenCreateTopicModal}
           onTogglePinChat={store.handleTogglePinChat}
@@ -340,10 +346,9 @@ export const LocalImView = memo(function LocalImView({
                 onSelectEffort={actions.handleSelectEffort}
                 onSetWorkspace={actions.handleSetWorkspace}
                 onStopRun={actions.handleStopRun}
-                onReopenTopic={
-                  store.selectedTopic?.status === 'closed'
-                    ? actions.handleReopenSelectedTopic
-                    : undefined
+                onOpenUrl={actions.handleOpenUrl}
+                onToggleArchiveTopic={
+                  store.selectedTopic ? actions.handleToggleArchiveSelectedTopic : undefined
                 }
                 onTogglePin={actions.handleHeaderTogglePin}
                 onToggleMute={actions.handleHeaderToggleMute}
@@ -361,6 +366,7 @@ export const LocalImView = memo(function LocalImView({
                 hasMore={store.activeHasMore}
                 actionBusy={store.actionBusy}
                 stopBusy={store.stopBusy}
+                busyApprovalIds={store.busyApprovalIds}
                 composerDisabled={composerDisabled}
                 highlightedMessageId={store.highlightedMessageId}
                 highlightNonce={store.highlightNonce}
@@ -373,6 +379,7 @@ export const LocalImView = memo(function LocalImView({
                 onOpenFileChip={handleOpenFileChip}
                 onOpenLightbox={setLightboxImage}
                 onApprovalDecision={actions.handleApprovalDecision}
+                onUnifiedApprovalDecision={actions.handleUnifiedApprovalDecision}
                 onPickerSelectModel={actions.handlePickerSelectModel}
                 onPickerSelectEffort={actions.handlePickerSelectEffort}
                 onRetryAction={actions.handleRetryAction}

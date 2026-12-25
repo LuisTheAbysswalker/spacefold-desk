@@ -5,6 +5,7 @@ import {
   LocalImTopicSchema,
   type LocalImChat,
   type LocalImFolder,
+  type LocalImMarkAllReadInput,
   type LocalImMessage,
   type LocalImPtsEvent,
   type LocalImReactionState,
@@ -449,12 +450,73 @@ export function reduceSessionForStreamFrame(
   };
 }
 
+function resolveApprovalStatePatch(
+  entity: {
+    readonly hasPendingApproval: boolean;
+    readonly pendingApprovalCount?: number;
+  },
+  msg: LocalImMessage,
+  options?: {
+    readonly isCreated?: boolean;
+    readonly alreadySeen?: boolean;
+    readonly wasPendingUnifiedApproval?: boolean;
+  },
+): { readonly hasPendingApproval: boolean; readonly pendingApprovalCount?: number } {
+  const unified = msg.card?.unifiedApproval;
+  if (unified) {
+    if (unified.status === 'pending') {
+      const nextCount =
+        options?.isCreated && !options?.alreadySeen
+          ? (entity.pendingApprovalCount ?? 0) + 1
+          : entity.pendingApprovalCount;
+      return {
+        hasPendingApproval: true,
+        ...(nextCount !== undefined ? { pendingApprovalCount: nextCount } : {}),
+      };
+    }
+    if (options?.wasPendingUnifiedApproval) {
+      const nextCount =
+        entity.pendingApprovalCount !== undefined
+          ? Math.max(0, entity.pendingApprovalCount - 1)
+          : 0;
+      return {
+        hasPendingApproval: nextCount > 0,
+        ...(entity.pendingApprovalCount !== undefined ? { pendingApprovalCount: nextCount } : {}),
+      };
+    }
+    return {
+      hasPendingApproval: entity.hasPendingApproval,
+      ...(entity.pendingApprovalCount !== undefined
+        ? { pendingApprovalCount: entity.pendingApprovalCount }
+        : {}),
+    };
+  }
+  if (msg.card?.approval) {
+    return {
+      hasPendingApproval: msg.card.approval.status === 'pending',
+      ...(entity.pendingApprovalCount !== undefined
+        ? { pendingApprovalCount: entity.pendingApprovalCount }
+        : {}),
+    };
+  }
+  return {
+    hasPendingApproval: entity.hasPendingApproval,
+    ...(entity.pendingApprovalCount !== undefined
+      ? { pendingApprovalCount: entity.pendingApprovalCount }
+      : {}),
+  };
+}
+
 export function reduceChatsForMessage(
   prev: LocalImChat[],
   msg: LocalImMessage,
   shouldIncrementUnread: boolean,
   nextChatRunning: boolean | undefined,
-  options?: { readonly isCreated?: boolean },
+  options?: {
+    readonly isCreated?: boolean;
+    readonly alreadySeen?: boolean;
+    readonly wasPendingUnifiedApproval?: boolean;
+  },
 ): LocalImChat[] {
   const preview = formatImPlainPreview(msg.textMd);
   const isUserCreated = options?.isCreated === true && msg.senderRole === 'user';
@@ -462,27 +524,25 @@ export function reduceChatsForMessage(
   return patchChatInList(
     prev,
     msg.chatId,
-    (c) => ({
-      ...c,
-      lastSeq: Math.max(c.lastSeq, msg.seq),
-      lastMessagePreview: preview || c.lastMessagePreview,
-      lastMessageAt: msg.createdAt,
-      readSeq: clearChatScopeDraft ? Math.max(c.readSeq, msg.seq) : c.readSeq,
-      unreadCount: clearChatScopeDraft
-        ? 0
-        : shouldIncrementUnread
-          ? c.unreadCount + 1
-          : c.unreadCount,
-      draftText: clearChatScopeDraft ? null : c.draftText,
-      draftReplyToId: clearChatScopeDraft ? null : c.draftReplyToId,
-      isRunning: nextChatRunning !== undefined ? nextChatRunning : c.isRunning,
-      hasPendingApproval:
-        msg.card?.approval?.status === 'pending'
-          ? true
-          : msg.card?.approval
-            ? false
-            : c.hasPendingApproval,
-    }),
+    (c) => {
+      const approvalPatch = resolveApprovalStatePatch(c, msg, options);
+      return {
+        ...c,
+        lastSeq: Math.max(c.lastSeq, msg.seq),
+        lastMessagePreview: preview || c.lastMessagePreview,
+        lastMessageAt: msg.createdAt,
+        readSeq: clearChatScopeDraft ? Math.max(c.readSeq, msg.seq) : c.readSeq,
+        unreadCount: clearChatScopeDraft
+          ? 0
+          : shouldIncrementUnread
+            ? c.unreadCount + 1
+            : c.unreadCount,
+        draftText: clearChatScopeDraft ? null : c.draftText,
+        draftReplyToId: clearChatScopeDraft ? null : c.draftReplyToId,
+        isRunning: nextChatRunning !== undefined ? nextChatRunning : c.isRunning,
+        ...approvalPatch,
+      };
+    },
     { sort: true },
   );
 }
@@ -492,7 +552,11 @@ export function reduceTopicsForMessage(
   msg: LocalImMessage,
   shouldIncrementUnread: boolean,
   isTerminalAssistant: boolean,
-  options?: { readonly isCreated?: boolean },
+  options?: {
+    readonly isCreated?: boolean;
+    readonly alreadySeen?: boolean;
+    readonly wasPendingUnifiedApproval?: boolean;
+  },
 ): Record<string, LocalImTopic[]> {
   if (!msg.topicId) return prev;
   const preview = formatImPlainPreview(msg.textMd);
@@ -501,25 +565,86 @@ export function reduceTopicsForMessage(
     prev,
     msg.chatId,
     msg.topicId,
-    (t) => ({
-      ...t,
-      lastSeq: Math.max(t.lastSeq, msg.seq),
-      lastMessagePreview: preview || t.lastMessagePreview,
-      lastMessageAt: msg.createdAt,
-      readSeq: isUserCreated ? Math.max(t.readSeq, msg.seq) : t.readSeq,
-      unreadCount: isUserCreated ? 0 : shouldIncrementUnread ? t.unreadCount + 1 : t.unreadCount,
-      draftText: isUserCreated ? null : t.draftText,
-      draftReplyToId: isUserCreated ? null : t.draftReplyToId,
-      isRunning: isTerminalAssistant ? false : t.isRunning,
-      hasPendingApproval:
-        msg.card?.approval?.status === 'pending'
-          ? true
-          : msg.card?.approval
-            ? false
-            : t.hasPendingApproval,
-    }),
+    (t) => {
+      const approvalPatch = resolveApprovalStatePatch(t, msg, options);
+      return {
+        ...t,
+        lastSeq: Math.max(t.lastSeq, msg.seq),
+        lastMessagePreview: preview || t.lastMessagePreview,
+        lastMessageAt: msg.createdAt,
+        readSeq: isUserCreated ? Math.max(t.readSeq, msg.seq) : t.readSeq,
+        unreadCount: isUserCreated
+          ? 0
+          : shouldIncrementUnread
+            ? t.unreadCount + 1
+            : t.unreadCount,
+        draftText: isUserCreated ? null : t.draftText,
+        draftReplyToId: isUserCreated ? null : t.draftReplyToId,
+        isRunning: isTerminalAssistant ? false : t.isRunning,
+        ...approvalPatch,
+      };
+    },
     { sort: true },
   );
+}
+
+export function doesChatMatchMarkAllRead(
+  chat: Pick<LocalImChat, 'id' | 'folder'>,
+  options?: LocalImMarkAllReadInput,
+): boolean {
+  if (options?.chatId) return chat.id === options.chatId;
+  if (!options?.folder || options.folder === 'all') return true;
+  return chat.folder === options.folder;
+}
+
+export function reduceMarkAllReadInChats(
+  prev: LocalImChat[],
+  options?: LocalImMarkAllReadInput,
+): LocalImChat[] {
+  let changed = false;
+  const next = prev.map((c) => {
+    if (!doesChatMatchMarkAllRead(c, options)) return c;
+    const nextReadSeq = c.kind === 'forum' ? c.readSeq : Math.max(c.readSeq, c.lastSeq);
+    if (c.unreadCount === 0 && c.readSeq === nextReadSeq) return c;
+    changed = true;
+    return { ...c, unreadCount: 0, readSeq: nextReadSeq };
+  });
+  return changed ? next : prev;
+}
+
+export function reduceMarkAllReadInTopics(
+  prev: Record<string, LocalImTopic[]>,
+  chats: readonly LocalImChat[],
+  options?: LocalImMarkAllReadInput,
+): Record<string, LocalImTopic[]> {
+  const matchedForumIds = new Set(
+    chats
+      .filter((c) => c.kind === 'forum' && doesChatMatchMarkAllRead(c, options))
+      .map((c) => c.id),
+  );
+  if (options?.chatId) matchedForumIds.add(options.chatId);
+  let changed = false;
+  const next: Record<string, LocalImTopic[]> = {};
+  for (const [chatId, list] of Object.entries(prev)) {
+    if (!matchedForumIds.has(chatId)) {
+      next[chatId] = list;
+      continue;
+    }
+    let listChanged = false;
+    const nextList = list.map((t) => {
+      const nextReadSeq = Math.max(t.readSeq, t.lastSeq);
+      if (t.unreadCount === 0 && t.readSeq === nextReadSeq) return t;
+      listChanged = true;
+      return { ...t, unreadCount: 0, readSeq: nextReadSeq };
+    });
+    if (listChanged) {
+      changed = true;
+      next[chatId] = nextList;
+    } else {
+      next[chatId] = list;
+    }
+  }
+  return changed ? next : prev;
 }
 
 export function computeFolderCounts(chats: readonly LocalImChat[]): ImFolderCounts {
@@ -527,6 +652,7 @@ export function computeFolderCounts(chats: readonly LocalImChat[]): ImFolderCoun
   let chatsCount = 0;
   let topicsCount = 0;
   let channelsCount = 0;
+  let pendingApprovalTotal = 0;
   const approvalByFolder: Record<LocalImFolder, boolean> = {
     all: false,
     chats: false,
@@ -538,7 +664,14 @@ export function computeFolderCounts(chats: readonly LocalImChat[]): ImFolderCoun
     if (chat.folder === 'chats') chatsCount += chat.unreadCount;
     if (chat.folder === 'topics') topicsCount += chat.unreadCount;
     if (chat.folder === 'channels') channelsCount += chat.unreadCount;
-    if (chat.hasPendingApproval) {
+    const pendingForChat =
+      chat.pendingApprovalCount !== undefined
+        ? chat.pendingApprovalCount
+        : chat.hasPendingApproval
+          ? 1
+          : 0;
+    pendingApprovalTotal += pendingForChat;
+    if (chat.hasPendingApproval || pendingForChat > 0) {
       approvalByFolder.all = true;
       approvalByFolder[chat.folder] = true;
     }
@@ -548,6 +681,7 @@ export function computeFolderCounts(chats: readonly LocalImChat[]): ImFolderCoun
     chats: chatsCount,
     topics: topicsCount,
     channels: channelsCount,
+    pendingApprovalTotal,
     approvalByFolder,
   };
 }

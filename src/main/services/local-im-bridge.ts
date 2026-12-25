@@ -20,6 +20,8 @@ import {
   LocalImIdSchema,
   LocalImListChatsDataSchema,
   LocalImListTopicsDataSchema,
+  LocalImMarkAllReadDataSchema,
+  LocalImMarkAllReadInputSchema,
   LocalImMarkReadDataSchema,
   LocalImMarkReadInputSchema,
   LocalImPatchChatDataSchema,
@@ -56,6 +58,8 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImMarkAllReadData,
+  type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
   type LocalImMarkReadInput,
   type LocalImPatchChatData,
@@ -451,6 +455,9 @@ export class LocalImBridgeService {
     if (res.data.snapshot?.chats) {
       this.notifications.ingestChatList(res.data.snapshot.chats);
     }
+    if (res.data.snapshot?.topics) {
+      this.notifications.ingestTopicList(res.data.snapshot.topics);
+    }
     return { ok: true, ...res.data };
   }
 
@@ -517,6 +524,7 @@ export class LocalImBridgeService {
       invalidInputMessage: '会话 ID 无效',
       buildRequest: (id) => ({ path: `/api/im/v1/chats/${encodeURIComponent(id)}/topics` }),
       responseSchema: LocalImListTopicsDataSchema,
+      onSuccess: (data) => this.notifications.ingestTopicList(data.topics),
     });
   }
 
@@ -531,6 +539,7 @@ export class LocalImBridgeService {
         body,
       }),
       responseSchema: LocalImCreateTopicDataSchema,
+      onSuccess: (data) => this.notifications.ingestTopic(data.topic),
     });
   }
 
@@ -545,6 +554,7 @@ export class LocalImBridgeService {
         body,
       }),
       responseSchema: LocalImPatchTopicDataSchema,
+      onSuccess: (data) => this.notifications.ingestTopic(data.topic),
     });
   }
 
@@ -633,6 +643,29 @@ export class LocalImBridgeService {
         body,
       }),
       responseSchema: LocalImMarkReadDataSchema,
+    });
+  }
+
+  markAllRead(
+    input: LocalImMarkAllReadInput = {},
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImMarkAllReadData>> {
+    return this.callEndpoint({
+      method: 'POST',
+      input: input ?? {},
+      inputSchema: LocalImMarkAllReadInputSchema,
+      invalidInputMessage: '全部已读参数无效',
+      buildRequest: (body) => ({
+        path: '/api/im/v1/read-all',
+        body,
+      }),
+      responseSchema: LocalImMarkAllReadDataSchema,
+      onSuccess: (data) => {
+        if (data.unreadTotal !== this.status.unreadTotal) {
+          this.updateStatus({ unreadTotal: data.unreadTotal });
+        }
+      },
+      signal: options?.signal,
     });
   }
 

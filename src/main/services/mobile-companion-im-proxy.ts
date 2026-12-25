@@ -8,6 +8,7 @@ import {
   LocalImFolderSchema,
   LocalImIdSchema,
   LocalImManagedChannelIdSchema,
+  LocalImMarkAllReadInputSchema,
   LocalImMarkReadBodySchema,
   LocalImPatchChatBodySchema,
   LocalImPatchTopicBodySchema,
@@ -31,6 +32,8 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImMarkAllReadData,
+  type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
   type LocalImMarkReadInput,
   type LocalImPatchChatData,
@@ -88,6 +91,10 @@ export interface LocalImBridgeLike {
     options?: { readonly signal?: AbortSignal },
   ): Promise<LocalImResult<LocalImActionResponseData>>;
   markRead(input: LocalImMarkReadInput): Promise<LocalImResult<LocalImMarkReadData>>;
+  markAllRead?(
+    input?: LocalImMarkAllReadInput,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<LocalImResult<LocalImMarkAllReadData>>;
   saveDraft(input: LocalImSaveDraftInput): Promise<LocalImResult<LocalImSaveDraftData>>;
   uploadAttachment(
     input: LocalImUploadAttachmentInput,
@@ -199,6 +206,7 @@ function sendLocalImResult<T extends object>(
   sendJson(res, status, {
     ok: false,
     error: 'im_bridge_error',
+    ...(result.errorCode ? { code: result.errorCode } : {}),
     message: result.message,
   });
 }
@@ -329,6 +337,34 @@ async function handleMobileCompanionImRequestInner(
       return true;
     }
     replyIm(await active.listChats(parsedFolder.data, { signal }));
+    return true;
+  }
+
+  // POST /api/v1/im/read-all
+  if (pathname === '/api/v1/im/read-all' && method === 'POST') {
+    const active = requireBridgeOr503();
+    if (!active) return true;
+    if (typeof active.markAllRead !== 'function') {
+      req.resume();
+      sendJson(res, 501, {
+        ok: false,
+        error: 'im_not_supported',
+        message: '当前桥接实例不支持全部已读操作',
+      });
+      return true;
+    }
+    const body = await deps.readJsonBodyOrRespond(req, res, true);
+    if (body === undefined) return true;
+    const parsed = LocalImMarkAllReadInputSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_request',
+        message: `全部已读参数无效: ${parsed.error.issues[0]?.message ?? 'invalid'}`,
+      });
+      return true;
+    }
+    replyIm(await active.markAllRead(parsed.data, { signal }));
     return true;
   }
 

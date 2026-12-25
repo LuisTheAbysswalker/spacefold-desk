@@ -13,6 +13,7 @@ import {
   type LocalImGetChannelFeedInput,
   type LocalImGetMessagesInput,
   type LocalImGetSessionInput,
+  type LocalImMarkAllReadInput,
   type LocalImMarkReadInput,
   type LocalImPatchChatInput,
   type LocalImPatchTopicInput,
@@ -302,6 +303,9 @@ export function registerLocalImIpc(container: MainServiceContainer): void {
   );
   registerBridgeIpc(container, IPC_CHANNELS.IM_MARK_READ, (bridge, raw) =>
     bridge.markRead(raw as LocalImMarkReadInput),
+  );
+  registerBridgeIpc(container, IPC_CHANNELS.IM_MARK_ALL_READ, (bridge, raw) =>
+    bridge.markAllRead((raw === undefined ? {} : raw) as LocalImMarkAllReadInput),
   );
   registerBridgeIpc(container, IPC_CHANNELS.IM_SAVE_DRAFT, (bridge, raw) =>
     bridge.saveDraft(raw as LocalImSaveDraftInput),

@@ -19,6 +19,7 @@ import type {
   LocalImEffort,
   LocalImMessage,
   LocalImTopic,
+  LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton } from '../../components/ui';
@@ -46,6 +47,7 @@ export interface ImMessageStreamProps {
   readonly isActive?: boolean;
   readonly actionBusy: boolean;
   readonly stopBusy?: boolean;
+  readonly busyApprovalIds?: ReadonlySet<string>;
   readonly composerDisabled: boolean;
   readonly highlightedMessageId: string | null;
   readonly highlightNonce: number;
@@ -58,6 +60,10 @@ export interface ImMessageStreamProps {
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
   readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
+  readonly onUnifiedApprovalDecision: (
+    message: LocalImMessage,
+    decision: LocalImUnifiedApprovalDecision,
+  ) => void;
   readonly onPickerSelectModel: (
     message: LocalImMessage,
     backend: LocalImBackend,
@@ -90,6 +96,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   isActive = true,
   actionBusy,
   stopBusy = false,
+  busyApprovalIds,
   composerDisabled,
   highlightedMessageId,
   highlightNonce,
@@ -102,6 +109,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   onOpenFileChip,
   onOpenLightbox,
   onApprovalDecision,
+  onUnifiedApprovalDecision,
   onPickerSelectModel,
   onPickerSelectEffort,
   onRetryAction,
@@ -396,6 +404,7 @@ export const ImMessageStream = memo(function ImMessageStream({
         msg.status === 'streaming' ||
         Boolean(msg.card?.showStopButton) ||
         Boolean(msg.card?.approval) ||
+        Boolean(msg.card?.unifiedApproval) ||
         Boolean(msg.card?.picker) ||
         Boolean(msg.card?.retryKey);
       return { msg, idx, dayLabel, showDayDivider, groupedWithPrev, interactive };
@@ -532,6 +541,11 @@ export const ImMessageStream = memo(function ImMessageStream({
                 highlighted={highlightedMessageId === msg.id}
                 actionBusy={interactive ? actionBusy : false}
                 stopBusy={interactive ? stopBusy : false}
+                unifiedApprovalBusy={
+                  msg.card?.unifiedApproval && busyApprovalIds
+                    ? busyApprovalIds.has(msg.card.unifiedApproval.approvalId)
+                    : false
+                }
                 imageCacheRef={imageCacheRef}
                 onOpenContextMenu={handleOpenMessageContextMenu}
                 onJumpToMessage={onJumpToMessage}
@@ -540,6 +554,7 @@ export const ImMessageStream = memo(function ImMessageStream({
                 onOpenFileChip={onOpenFileChip}
                 onOpenLightbox={onOpenLightbox}
                 onApprovalDecision={onApprovalDecision}
+                onUnifiedApprovalDecision={onUnifiedApprovalDecision}
                 onPickerSelectModel={onPickerSelectModel}
                 onPickerSelectEffort={onPickerSelectEffort}
                 onRetryAction={onRetryAction}

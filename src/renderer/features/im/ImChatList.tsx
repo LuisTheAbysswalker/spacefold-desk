@@ -24,12 +24,16 @@ import {
   chatScopeKey,
   clampMenuPosition,
   formatImListTime,
+  getTopicBadgeMeta,
   isChatMuted,
   isChatProtected,
+  isForumDefaultExpanded,
   sortChatsTelegramStyle,
   sortTopicsTelegramStyle,
   type ImFolderCounts,
 } from './im-ui-utils';
+
+type ForumTopicFilter = 'open' | 'closed' | 'all';
 
 export interface ImChatListProps {
   readonly activeFolder: LocalImFolder;
@@ -39,9 +43,10 @@ export interface ImChatListProps {
   readonly topicsByChatId: Readonly<Record<string, readonly LocalImTopic[]>>;
   readonly selectedChatId: string | null;
   readonly selectedTopicId: string | null;
-  readonly drilledForumChatId: string | null;
+  readonly forumExpandOverrides: Readonly<Record<string, boolean>>;
   readonly loadingChats: boolean;
-  readonly loadingTopics: boolean;
+  readonly loadingTopicsChatIds: ReadonlySet<string>;
+  readonly markAllReadBusy?: boolean;
   readonly disconnected?: boolean;
   readonly localDraftTextByScope: Readonly<Record<string, string>>;
   readonly searchQuery: string;
@@ -51,13 +56,14 @@ export interface ImChatListProps {
   readonly ftsError: string | null;
   readonly searchInputRef: RefObject<HTMLInputElement | null>;
   readonly onSelectFolder: (folder: LocalImFolder) => void;
+  readonly onMarkAllRead: () => void | Promise<unknown>;
   readonly onOpenCreateModal: () => void;
   readonly onOpenSettings?: () => void;
   readonly onChangeSearchQuery: (query: string) => void;
   readonly onToggleFtsMode: (enabled: boolean) => void;
   readonly onSelectChat: (chatId: string) => void | Promise<void>;
   readonly onSelectTopic: (chatId: string, topicId: string) => void;
-  readonly onExitForumDrill: () => void;
+  readonly onToggleForumExpanded: (chatId: string) => void;
   readonly onSelectSearchResult: (item: LocalImSearchResultItem) => void | Promise<void>;
   readonly onOpenCreateTopic: (chat: LocalImChat) => void;
   readonly onTogglePinChat: (chat: LocalImChat) => void | Promise<void>;
@@ -65,6 +71,25 @@ export interface ImChatListProps {
   readonly onDeleteChat: (chat: LocalImChat) => void;
   readonly onTogglePinTopic: (topic: LocalImTopic) => void | Promise<void>;
   readonly onToggleCloseTopic: (topic: LocalImTopic) => void | Promise<void>;
+}
+
+function topicMatchesQuery(topic: LocalImTopic, queryLower: string): boolean {
+  if (!queryLower) return true;
+  return (
+    topic.title.toLowerCase().includes(queryLower) ||
+    (topic.lastMessagePreview ?? '').toLowerCase().includes(queryLower) ||
+    (topic.meta?.subtitle ?? '').toLowerCase().includes(queryLower) ||
+    (topic.meta?.repoName ?? '').toLowerCase().includes(queryLower) ||
+    (topic.meta?.branchName ?? '').toLowerCase().includes(queryLower)
+  );
+}
+
+function topicHasPendingApproval(topic: LocalImTopic): boolean {
+  return topic.hasPendingApproval || (topic.pendingApprovalCount ?? 0) > 0;
+}
+
+function chatHasPendingApproval(chat: LocalImChat): boolean {
+  return chat.hasPendingApproval || (chat.pendingApprovalCount ?? 0) > 0;
 }
 
 export const ImChatList = memo(function ImChatList({
@@ -75,9 +100,10 @@ export const ImChatList = memo(function ImChatList({
   topicsByChatId,
   selectedChatId,
   selectedTopicId,
-  drilledForumChatId,
+  forumExpandOverrides,
   loadingChats,
-  loadingTopics,
+  loadingTopicsChatIds,
+  markAllReadBusy = false,
   disconnected = false,
   localDraftTextByScope,
   searchQuery,
@@ -87,13 +113,14 @@ export const ImChatList = memo(function ImChatList({
   ftsError,
   searchInputRef,
   onSelectFolder,
+  onMarkAllRead,
   onOpenCreateModal,
   onOpenSettings,
   onChangeSearchQuery,
   onToggleFtsMode,
   onSelectChat,
   onSelectTopic,
-  onExitForumDrill,
+  onToggleForumExpanded,
   onSelectSearchResult,
   onOpenCreateTopic,
   onTogglePinChat,
@@ -102,26 +129,48 @@ export const ImChatList = memo(function ImChatList({
   onTogglePinTopic,
   onToggleCloseTopic,
 }: ImChatListProps): ReactElement {
-  const drilledForum = useMemo(
-    () => (drilledForumChatId ? chats.find((c) => c.id === drilledForumChatId) ?? null : null),
-    [chats, drilledForumChatId],
-  );
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [pendingApprovalOnly, setPendingApprovalOnly] = useState(false);
+  const [forumSubFilterByChatId, setForumSubFilterByChatId] = useState<
+    Record<string, ForumTopicFilter>
+  >({});
+
+  const localQuery = ftsMode ? '' : searchQuery.trim().toLowerCase();
+  const hasQuickInboxFilter = unreadOnly || pendingApprovalOnly;
 
   const filteredChats = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     const byFolder =
       activeFolder === 'all' ? chats : chats.filter((chat) => chat.folder === activeFolder);
-    const matching =
-      q.length === 0 || ftsMode
-        ? byFolder
-        : byFolder.filter(
-            (chat) =>
-              chat.title.toLowerCase().includes(q) ||
-              (chat.subtitle ?? '').toLowerCase().includes(q) ||
-              (chat.lastMessagePreview ?? '').toLowerCase().includes(q),
-          );
+
+    const matching = byFolder.filter((chat) => {
+      const childTopics = chat.kind === 'forum' ? (topicsByChatId[chat.id] ?? []) : [];
+
+      if (unreadOnly) {
+        const hasUnread =
+          chat.unreadCount > 0 || childTopics.some((topic) => topic.unreadCount > 0);
+        if (!hasUnread) return false;
+      }
+
+      if (pendingApprovalOnly) {
+        const hasPending =
+          chatHasPendingApproval(chat) || childTopics.some(topicHasPendingApproval);
+        if (!hasPending) return false;
+      }
+
+      if (localQuery.length > 0) {
+        const chatMatches =
+          chat.title.toLowerCase().includes(localQuery) ||
+          (chat.subtitle ?? '').toLowerCase().includes(localQuery) ||
+          (chat.lastMessagePreview ?? '').toLowerCase().includes(localQuery);
+        const childMatches = childTopics.some((t) => topicMatchesQuery(t, localQuery));
+        if (!chatMatches && !childMatches) return false;
+      }
+
+      return true;
+    });
+
     return sortChatsTelegramStyle(matching);
-  }, [activeFolder, chats, ftsMode, searchQuery]);
+  }, [activeFolder, chats, localQuery, pendingApprovalOnly, topicsByChatId, unreadOnly]);
 
   const pinnedChats = useMemo(
     () => filteredChats.filter((chat) => chat.pinnedRank > 0),
@@ -132,27 +181,21 @@ export const ImChatList = memo(function ImChatList({
     [filteredChats],
   );
 
-  const drilledTopics = useMemo(() => {
-    if (!drilledForum) {
-      return [];
-    }
-    const raw = topicsByChatId[drilledForum.id] ?? [];
-    const q = searchQuery.trim().toLowerCase();
-    const filtered =
-      q.length === 0 || ftsMode
-        ? raw
-        : raw.filter(
-            (topic) =>
-              topic.title.toLowerCase().includes(q) ||
-              (topic.lastMessagePreview ?? '').toLowerCase().includes(q),
-          );
-    return sortTopicsTelegramStyle(filtered);
-  }, [drilledForum, ftsMode, searchQuery, topicsByChatId]);
+  const handleClearFilters = useCallback((): void => {
+    onChangeSearchQuery('');
+    onToggleFtsMode(false);
+    setUnreadOnly(false);
+    setPendingApprovalOnly(false);
+  }, [onChangeSearchQuery, onToggleFtsMode]);
 
   const handleClearSearch = useCallback((): void => {
     onChangeSearchQuery('');
     onToggleFtsMode(false);
   }, [onChangeSearchQuery, onToggleFtsMode]);
+
+  const setForumSubFilter = useCallback((chatId: string, filter: ForumTopicFilter): void => {
+    setForumSubFilterByChatId((prev) => (prev[chatId] === filter ? prev : { ...prev, [chatId]: filter }));
+  }, []);
 
   const [rowMenu, setRowMenu] = useState<
     | { readonly kind: 'chat'; readonly chat: LocalImChat; readonly x: number; readonly y: number }
@@ -171,35 +214,392 @@ export const ImChatList = memo(function ImChatList({
     onDismiss: closeRowMenu,
   });
 
-  const openChatRowMenu = useCallback((chat: LocalImChat, event: ReactMouseEvent<HTMLElement>): void => {
-    event.preventDefault();
-    const pos = clampMenuPosition(event.clientX, event.clientY, 168, 132);
-    setRowMenu({
-      kind: 'chat',
-      chat,
-      x: pos.x,
-      y: pos.y,
-    });
-  }, []);
+  const openChatRowMenu = useCallback(
+    (chat: LocalImChat, event: ReactMouseEvent<HTMLElement>): void => {
+      event.preventDefault();
+      const pos = clampMenuPosition(event.clientX, event.clientY, 168, 132);
+      setRowMenu({ kind: 'chat', chat, x: pos.x, y: pos.y });
+    },
+    [],
+  );
 
-  const openTopicRowMenu = useCallback((topic: LocalImTopic, event: ReactMouseEvent<HTMLElement>): void => {
-    event.preventDefault();
-    const pos = clampMenuPosition(event.clientX, event.clientY, 168, 102);
-    setRowMenu({
-      kind: 'topic',
-      topic,
-      x: pos.x,
-      y: pos.y,
-    });
-  }, []);
+  const openTopicRowMenu = useCallback(
+    (topic: LocalImTopic, event: ReactMouseEvent<HTMLElement>): void => {
+      event.preventDefault();
+      const pos = clampMenuPosition(event.clientX, event.clientY, 168, 102);
+      setRowMenu({ kind: 'topic', topic, x: pos.x, y: pos.y });
+    },
+    [],
+  );
+
+  const renderTopicRow = (forum: LocalImChat, topic: LocalImTopic): ReactElement => {
+    const active = selectedChatId === forum.id && selectedTopicId === topic.id;
+    const scope = chatScopeKey(forum.id, topic.id);
+    const draftText = (localDraftTextByScope[scope] ?? topic.draftText ?? '').trim();
+    const preview =
+      topic.meta?.subtitle || formatImPlainPreview(topic.lastMessagePreview ?? '') || '暂无消息';
+    const timeText = formatImListTime(topic.lastMessageAt ?? topic.updatedAt);
+    const badgeMeta = getTopicBadgeMeta(topic.badgeState);
+    const pendingApproval = topicHasPendingApproval(topic);
+    const pendingCount = topic.pendingApprovalCount ?? (topic.hasPendingApproval ? 1 : 0);
+
+    const statusDotClass = topic.isRunning
+      ? 'bg-sf-emerald'
+      : pendingApproval
+        ? 'bg-sf-amber'
+        : badgeMeta
+          ? badgeMeta.dotClass
+          : topic.status === 'closed'
+            ? 'bg-sf-muted/60'
+            : 'bg-sf-text/45';
+
+    // Avoid duplicating "待审批" pill when badgeState is already awaiting_approval
+    const showBadgePill =
+      badgeMeta !== null &&
+      !(badgeMeta.label === '待审批' && pendingApproval);
+
+    return (
+      <button
+        key={topic.id}
+        type="button"
+        aria-current={active ? 'true' : undefined}
+        onClick={() => onSelectTopic(forum.id, topic.id)}
+        onContextMenu={(e) => openTopicRowMenu(topic, e)}
+        className={`group relative flex w-full cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
+          active
+            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+            : 'border-transparent hover:bg-sf-recessed text-sf-text'
+        } ${topic.status === 'closed' ? 'opacity-70' : ''}`}
+      >
+        {active ? (
+          <span
+            aria-hidden="true"
+            className="absolute left-0.5 top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-sf-accent"
+          />
+        ) : null}
+
+        {/* Status dot */}
+        <span className="relative mt-[5px] flex h-2 w-2 shrink-0 items-center justify-center">
+          {topic.isRunning ? (
+            <span className="absolute inline-flex h-2 w-2 animate-ping motion-reduce:animate-none rounded-full bg-sf-emerald opacity-60" />
+          ) : null}
+          <span className={`relative inline-flex h-1.5 w-1.5 rounded-full ${statusDotClass}`} />
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex min-w-0 items-center gap-1">
+              <span
+                className={`truncate text-[12px] tracking-tight ${
+                  active || topic.unreadCount > 0 ? 'font-semibold text-sf-text' : 'font-medium text-sf-text/90'
+                }`}
+              >
+                {topic.title}
+              </span>
+              {showBadgePill ? (
+                <span
+                  className={`shrink-0 rounded border px-1 py-[1px] text-[9px] font-medium leading-none ${badgeMeta.pillClass}`}
+                >
+                  {badgeMeta.label}
+                </span>
+              ) : topic.status === 'closed' && !badgeMeta ? (
+                <span className="shrink-0 rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1 py-[1px] text-[9px] font-medium leading-none text-sf-muted">
+                  已归档
+                </span>
+              ) : null}
+            </div>
+            <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">{timeText}</span>
+          </div>
+
+          <div className="mt-0.5 flex items-center justify-between gap-1.5">
+            {draftText.length > 0 ? (
+              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+                <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
+                {draftText}
+              </p>
+            ) : (
+              <p className="min-w-0 flex-1 truncate text-[11px] leading-snug text-sf-muted">
+                {preview}
+              </p>
+            )}
+
+            <div className="flex shrink-0 items-center gap-1">
+              {pendingApproval ? (
+                <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9px] font-semibold leading-none text-sf-amber sf-tabular">
+                  {pendingCount > 1 ? `待审批 ${pendingCount}` : '待审批'}
+                </span>
+              ) : null}
+              {topic.unreadCount > 0 ? (
+                <span className="flex h-4 min-w-[15px] items-center justify-center rounded-full bg-sf-accent px-1 text-[9.5px] font-semibold leading-none text-sf-on-accent sf-tabular">
+                  {topic.unreadCount > 99 ? '99+' : topic.unreadCount}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  const renderForumTree = (chat: LocalImChat): ReactElement => {
+    const rawTopics = topicsByChatId[chat.id];
+    const topicsLoaded = rawTopics !== undefined;
+    const allTopics = rawTopics ?? [];
+    const loadingThisForum = loadingTopicsChatIds.has(chat.id);
+    const muted = isChatMuted(chat);
+    const hasPending = chatHasPendingApproval(chat);
+    const pendingCount = chat.pendingApprovalCount ?? (chat.hasPendingApproval ? 1 : 0);
+
+    const openTopics = allTopics.filter((t) => t.status === 'open');
+    const closedTopics = allTopics.filter((t) => t.status === 'closed');
+    const openCount = topicsLoaded ? openTopics.length : (chat.openTopicCount ?? 0);
+    const closedCount = topicsLoaded
+      ? closedTopics.length
+      : Math.max(0, (chat.topicCount ?? openCount) - openCount);
+    const totalCount = topicsLoaded ? allTopics.length : (chat.topicCount ?? openCount);
+
+    const override = forumExpandOverrides[chat.id];
+    const autoExpanded = isForumDefaultExpanded(chat, rawTopics, selectedChatId);
+    const forceExpandForFilter =
+      (hasQuickInboxFilter || localQuery.length > 0) && allTopics.length > 0;
+    const isExpanded = override !== undefined ? override : autoExpanded || forceExpandForFilter;
+
+    // Determine effective sub-filter: when open===0 && closed>0 and user hasn't explicitly chosen,
+    // default smartly to 'closed' so archived threads are directly discoverable; when inbox filters
+    // or local search are active, show 'all' matching threads regardless of archive status.
+    const explicitSubFilter = forumSubFilterByChatId[chat.id];
+    const activeSubFilter: ForumTopicFilter =
+      hasQuickInboxFilter || localQuery.length > 0
+        ? 'all'
+        : explicitSubFilter ?? (openCount === 0 && closedCount > 0 ? 'closed' : 'open');
+
+    const visibleTopics = sortTopicsTelegramStyle(
+      allTopics.filter((topic) => {
+        if (activeSubFilter === 'open' && topic.status !== 'open') return false;
+        if (activeSubFilter === 'closed' && topic.status !== 'closed') return false;
+        if (unreadOnly && topic.unreadCount <= 0) return false;
+        if (pendingApprovalOnly && !topicHasPendingApproval(topic)) return false;
+        if (localQuery.length > 0 && !chat.title.toLowerCase().includes(localQuery)) {
+          if (!topicMatchesQuery(topic, localQuery)) return false;
+        }
+        return true;
+      }),
+    );
+
+    const forumHasActiveChild = selectedChatId === chat.id && selectedTopicId !== null;
+    const preview = formatImPlainPreview(chat.lastMessagePreview ?? '') || chat.subtitle || '';
+
+    return (
+      <div key={chat.id} className="space-y-0.5">
+        {/* Forum Parent Row (Flex wrapper avoids nested <button>) */}
+        <div
+          onContextMenu={(e) => openChatRowMenu(chat, e)}
+          className={`group relative flex w-full items-center gap-1 rounded-xl border pr-1.5 transition-all duration-150 ${
+            selectedChatId === chat.id && !selectedTopicId
+              ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+              : forumHasActiveChild
+                ? 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text'
+                : 'border-transparent hover:bg-sf-recessed text-sf-text'
+          }`}
+        >
+          <button
+            type="button"
+            aria-expanded={isExpanded}
+            onClick={() => onToggleForumExpanded(chat.id)}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 pl-2 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 rounded-xl"
+          >
+            {/* Chevron indicator */}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className={`shrink-0 text-sf-muted transition-transform duration-150 ${
+                isExpanded ? 'rotate-90 text-sf-text' : ''
+              }`}
+            >
+              <path d="M6 3.5 10.5 8 6 12.5" />
+            </svg>
+
+            <ImAvatar
+              chat={chat}
+              size="sm"
+              isRunning={chat.isRunning}
+              hasPendingApproval={hasPending}
+            />
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-[12.5px] font-semibold tracking-tight text-sf-text">
+                    {chat.title}
+                  </span>
+                  <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
+                    {openCount > 0 ? `${openCount} 进行中` : `${totalCount} 专题`}
+                  </span>
+                  {muted ? (
+                    <span title="已静音" className="shrink-0 text-sf-muted">
+                      <CosmicIcon glyph="snoozeClock" size={11} />
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {hasPending ? (
+                    <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-sf-amber sf-tabular">
+                      {pendingCount > 1 ? `待审批 ${pendingCount}` : '待审批'}
+                    </span>
+                  ) : null}
+                  {chat.unreadCount > 0 ? (
+                    <span
+                      className={`flex h-4 min-w-[16px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold leading-none sf-tabular ${
+                        muted
+                          ? 'bg-sf-recessed text-sf-muted border border-[var(--sf-border)]'
+                          : 'bg-sf-accent text-sf-on-accent'
+                      }`}
+                    >
+                      {chat.unreadCount > 99 ? '99+' : chat.unreadCount}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              {!isExpanded && preview ? (
+                <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">{preview}</p>
+              ) : null}
+            </div>
+          </button>
+
+          {/* Quick + create topic action */}
+          <button
+            type="button"
+            disabled={disconnected}
+            onClick={() => onOpenCreateTopic(chat)}
+            title={`在「${chat.title}」新建专题`}
+            aria-label={`在 ${chat.title} 新建专题`}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-sf-muted opacity-75 transition hover:bg-sf-elevated hover:text-sf-text hover:opacity-100 disabled:pointer-events-none disabled:opacity-35"
+          >
+            <CosmicIcon glyph="plus" size={12} />
+          </button>
+        </div>
+
+        {/* Inline Indented Child Threads Container */}
+        {isExpanded ? (
+          <div
+            aria-label={`${chat.title} 专题列表`}
+            className="ml-3.5 space-y-1 border-l border-[var(--sf-border-subtle)] pl-2.5 pt-1 pb-1.5"
+          >
+            {/* Compact Sub-bar: 进行中 / 已归档 / 全部 + Quick Create */}
+            {!hasQuickInboxFilter && localQuery.length === 0 ? (
+              <div className="flex items-center justify-between gap-1 px-0.5 pb-0.5">
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5">
+                  {(
+                    [
+                      { id: 'open', label: '进行中', count: openCount },
+                      { id: 'closed', label: '已归档', count: closedCount },
+                      { id: 'all', label: '全部', count: totalCount },
+                    ] as const
+                  ).map((tab) => {
+                    const selected = activeSubFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setForumSubFilter(chat.id, tab.id)}
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors sf-tabular ${
+                          selected
+                            ? 'bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
+                            : 'text-sf-muted hover:text-sf-text'
+                        }`}
+                      >
+                        {tab.label}
+                        {tab.count > 0 ? ` ${tab.count}` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  disabled={disconnected}
+                  onClick={() => onOpenCreateTopic(chat)}
+                  title={`在「${chat.title}」新建专题`}
+                  className="inline-flex h-5 items-center gap-0.5 rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 text-[10px] font-medium text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:text-sf-text disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <CosmicIcon glyph="plus" size={10} />
+                  <span>新建</span>
+                </button>
+              </div>
+            ) : null}
+
+            {/* Child Thread Rows / Loading / Smart Empty Hint */}
+            {loadingThisForum && allTopics.length === 0 ? (
+              <div className="space-y-1.5 py-0.5">
+                {[0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="h-10 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed"
+                  />
+                ))}
+              </div>
+            ) : visibleTopics.length === 0 ? (
+              activeSubFilter === 'open' && closedCount > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
+                  <span>暂无进行中专题</span>
+                  <button
+                    type="button"
+                    onClick={() => setForumSubFilter(chat.id, 'closed')}
+                    className="shrink-0 font-medium text-sf-text underline decoration-sf-muted/60 underline-offset-2 hover:decoration-sf-text"
+                  >
+                    查看已归档 ({closedCount})
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
+                  <span>
+                    {activeSubFilter === 'closed'
+                      ? '暂无已归档专题'
+                      : hasQuickInboxFilter
+                        ? '无符合筛选条件的专题'
+                        : '暂无专题'}
+                  </span>
+                  {!hasQuickInboxFilter && activeSubFilter !== 'closed' ? (
+                    <button
+                      type="button"
+                      disabled={disconnected}
+                      onClick={() => onOpenCreateTopic(chat)}
+                      className="shrink-0 font-medium text-sf-text hover:underline disabled:opacity-40"
+                    >
+                      + 新建专题
+                    </button>
+                  ) : null}
+                </div>
+              )
+            ) : (
+              visibleTopics.map((topic) => renderTopicRow(chat, topic))
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   const renderChatRow = (chat: LocalImChat): ReactElement => {
-    const selected = selectedChatId === chat.id && !drilledForum;
+    if (chat.kind === 'forum') {
+      return renderForumTree(chat);
+    }
+
+    const selected = selectedChatId === chat.id && selectedTopicId === null;
     const muted = isChatMuted(chat);
     const scope = chatScopeKey(chat.id, null);
     const draftText = (localDraftTextByScope[scope] ?? chat.draftText ?? '').trim();
     const preview = formatImPlainPreview(chat.lastMessagePreview ?? '') || chat.subtitle || '暂无消息';
     const timeText = formatImListTime(chat.lastMessageAt ?? chat.updatedAt);
+    const hasPending = chatHasPendingApproval(chat);
+    const pendingCount = chat.pendingApprovalCount ?? (chat.hasPendingApproval ? 1 : 0);
 
     return (
       <button
@@ -220,26 +620,20 @@ export const ImChatList = memo(function ImChatList({
             className="absolute left-0.5 top-1/2 h-5 w-[2.5px] -translate-y-1/2 rounded-full bg-sf-accent"
           />
         ) : null}
-        {/* Avatar + Live Running Dot */}
         <ImAvatar
           chat={chat}
           size="md"
           isRunning={chat.isRunning}
-          hasPendingApproval={chat.hasPendingApproval}
+          hasPendingApproval={hasPending}
         />
 
-        {/* Center text */}
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-1.5">
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-[12.5px] font-semibold tracking-tight text-sf-text">
                 {chat.title}
               </span>
-              {chat.kind === 'forum' ? (
-                <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted sf-tabular">
-                  {chat.topicCount ?? (topicsByChatId[chat.id]?.length ?? 0)} 专题
-                </span>
-              ) : chat.kind === 'channel' ? (
+              {chat.kind === 'channel' ? (
                 <span className="shrink-0 rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted">
                   频道
                 </span>
@@ -266,9 +660,9 @@ export const ImChatList = memo(function ImChatList({
             )}
 
             <div className="flex shrink-0 items-center gap-1">
-              {chat.hasPendingApproval ? (
-                <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-sf-amber">
-                  待审批
+              {hasPending ? (
+                <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-sf-amber sf-tabular">
+                  {pendingCount > 1 ? `待审批 ${pendingCount}` : '待审批'}
                 </span>
               ) : null}
               {chat.unreadCount > 0 ? (
@@ -294,72 +688,59 @@ export const ImChatList = memo(function ImChatList({
 
   return (
     <section
-      aria-label={drilledForum ? `${drilledForum.title} 专题列表` : '会话列表'}
-      className="flex w-[304px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-[var(--sf-hud-sheet)] overflow-hidden"
+      aria-label="会话列表"
+      className="flex w-[312px] shrink-0 flex-col border-r border-[var(--sf-border)] bg-[var(--sf-hud-sheet)] overflow-hidden"
     >
-      {/* Top Header + Search Bar + Horizontal Folder Tabs (Unified single sidebar, zero extra rail) */}
+      {/* Top Header + Search Bar + Horizontal Folder Tabs + Inbox Quick Filters */}
       <div className="shrink-0 space-y-2.5 border-b border-[var(--sf-border-subtle)] px-3 py-3">
-        {drilledForum ? (
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={onExitForumDrill}
-              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium text-sf-muted transition hover:bg-sf-recessed hover:text-sf-text"
-            >
-              <span>←</span>
-              <span className="truncate max-w-[140px] text-sf-text font-semibold">
-                {drilledForum.title}
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-sf-text">
+              Agent IM
+            </h2>
+            <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
+              {filteredChats.length}
+            </span>
+            {activeRunsCount > 0 ? (
+              <span className="rounded-full border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] font-medium text-sf-emerald sf-tabular">
+                {activeRunsCount} 运行中
               </span>
-            </button>
-            <SpacefoldButton
-              variant="secondary"
-              size="xs"
-              icon="plus"
-              disabled={disconnected}
-              onClick={() => onOpenCreateTopic(drilledForum)}
-            >
-              新建专题
-            </SpacefoldButton>
+            ) : null}
           </div>
-        ) : (
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-sf-text">
-                Agent IM
-              </h2>
-              <span className="rounded-full border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium text-sf-muted sf-tabular">
-                {filteredChats.length}
-              </span>
-              {activeRunsCount > 0 ? (
-                <span className="rounded-full border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-1.5 py-0.5 text-[10px] font-medium text-sf-emerald sf-tabular">
-                  {activeRunsCount} 运行中
-                </span>
-              ) : null}
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {onOpenSettings ? (
-                <SpacefoldButton
-                  variant="ghost"
-                  size="xs"
-                  icon="astrolabe"
-                  aria-label="配置 Agent IM 引擎连接"
-                  title="Agent IM 引擎设置"
-                  onClick={onOpenSettings}
-                />
-              ) : null}
+          <div className="flex shrink-0 items-center gap-1">
+            {folderCounts.all > 0 ? (
               <button
                 type="button"
-                onClick={onOpenCreateModal}
-                disabled={!connected}
-                title="新建助手对话或专题群组"
-                aria-label="新建助手对话或专题群组"
-                className="sf-btn-primary flex h-7 w-7 items-center justify-center rounded-lg transition-transform duration-150 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45"
+                disabled={markAllReadBusy || disconnected}
+                onClick={() => void onMarkAllRead()}
+                title="将所有未读会话与专题标记为已读"
+                className="inline-flex h-7 items-center rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-2 text-[11px] font-medium text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft hover:text-sf-text disabled:pointer-events-none disabled:opacity-45"
               >
-                <CosmicIcon glyph="plus" size={14} />
+                {markAllReadBusy ? '处理中…' : '全部已读'}
               </button>
-            </div>
+            ) : null}
+            {onOpenSettings ? (
+              <SpacefoldButton
+                variant="ghost"
+                size="xs"
+                icon="astrolabe"
+                aria-label="配置 Agent IM 引擎连接"
+                title="Agent IM 引擎设置"
+                onClick={onOpenSettings}
+              />
+            ) : null}
+            <button
+              type="button"
+              onClick={onOpenCreateModal}
+              disabled={!connected}
+              title="新建助手对话或专题群组"
+              aria-label="新建助手对话或专题群组"
+              className="sf-btn-primary flex h-7 w-7 items-center justify-center rounded-lg transition-transform duration-150 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45"
+            >
+              <CosmicIcon glyph="plus" size={14} />
+            </button>
           </div>
-        )}
+        </div>
 
         {/* Search input with local / FTS5 mode switch */}
         <div className="relative flex items-center">
@@ -373,7 +754,7 @@ export const ImChatList = memo(function ImChatList({
             type="search"
             value={searchQuery}
             onChange={(e) => onChangeSearchQuery(e.target.value)}
-            placeholder={ftsMode ? '全文检索消息 (FTS5)…' : '搜索会话 (⌘F)'}
+            placeholder={ftsMode ? '全文检索消息 (FTS5)…' : '搜索会话或专题 (⌘F)'}
             aria-label="搜索会话或消息"
             className="sf-input h-8 w-full rounded-xl pl-8 pr-16 text-xs"
           />
@@ -405,52 +786,111 @@ export const ImChatList = memo(function ImChatList({
         </div>
 
         {/* Horizontal Telegram-style Folder Tabs */}
-        {!drilledForum ? (
-          <div
-            role="tablist"
-            aria-label="Agent IM 会话分组"
-            className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5 select-none"
-          >
-            {IM_FOLDERS.map((folder) => {
-              const active = activeFolder === folder.id;
-              const unread = folderCounts[folder.id];
-              const hasApproval = folderCounts.approvalByFolder[folder.id];
-              return (
-                <button
-                  key={folder.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  title={folder.description}
-                  onClick={() => onSelectFolder(folder.id)}
-                  className={`relative flex h-7 items-center justify-center gap-1 rounded-[9px] border px-1 text-[11.5px] font-medium transition-all duration-150 ${
-                    active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-                      : 'border-transparent text-sf-muted hover:text-sf-text'
+        <div
+          role="tablist"
+          aria-label="Agent IM 会话分组"
+          className="grid grid-cols-4 gap-0.5 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-0.5 select-none"
+        >
+          {IM_FOLDERS.map((folder) => {
+            const active = activeFolder === folder.id;
+            const unread = folderCounts[folder.id];
+            const hasApproval = folderCounts.approvalByFolder[folder.id];
+            return (
+              <button
+                key={folder.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                title={folder.description}
+                onClick={() => onSelectFolder(folder.id)}
+                className={`relative flex h-7 items-center justify-center gap-1 rounded-[9px] border px-1 text-[11.5px] font-medium transition-all duration-150 ${
+                  active
+                    ? 'border-[var(--sf-border-strong)] bg-sf-elevated text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                    : 'border-transparent text-sf-muted hover:text-sf-text'
+                }`}
+              >
+                <span>{folder.label}</span>
+                {unread > 0 || hasApproval ? (
+                  <span
+                    className={`inline-flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
+                      hasApproval
+                        ? 'bg-sf-amber text-sf-on-accent'
+                        : active
+                          ? 'bg-sf-accent text-sf-on-accent'
+                          : 'bg-sf-elevated text-sf-muted border border-[var(--sf-border)]'
+                    }`}
+                  >
+                    {unread > 99 ? '99+' : unread > 0 ? unread : '!'}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Quick Inbox Filter Toggles: 未读 / 待审批 */}
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly((prev) => !prev)}
+              className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                unreadOnly
+                  ? 'border-[var(--sf-border-strong)] bg-sf-accent text-sf-on-accent'
+                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+              }`}
+            >
+              <span>未读</span>
+              {folderCounts.all > 0 ? (
+                <span
+                  className={`text-[9.5px] font-semibold leading-none sf-tabular ${
+                    unreadOnly ? 'text-sf-on-accent opacity-85' : 'text-sf-text'
                   }`}
                 >
-                  <span>{folder.label}</span>
-                  {unread > 0 || hasApproval ? (
-                    <span
-                      className={`inline-flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none sf-tabular ${
-                        hasApproval
-                          ? 'bg-sf-amber text-sf-on-accent'
-                          : active
-                            ? 'bg-sf-accent text-sf-on-accent'
-                            : 'bg-sf-elevated text-sf-muted border border-[var(--sf-border)]'
-                      }`}
-                    >
-                      {unread > 99 ? '99+' : unread > 0 ? unread : '!'}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
+                  {folderCounts.all > 99 ? '99+' : folderCounts.all}
+                </span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={pendingApprovalOnly}
+              onClick={() => setPendingApprovalOnly((prev) => !prev)}
+              className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                pendingApprovalOnly
+                  ? 'border-sf-amber/50 bg-[var(--sf-amber-soft)] text-sf-amber'
+                  : 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted hover:border-[var(--sf-border-strong)] hover:text-sf-text'
+              }`}
+            >
+              {folderCounts.pendingApprovalTotal > 0 ? (
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-sf-amber" />
+              ) : null}
+              <span>待审批</span>
+              {folderCounts.pendingApprovalTotal > 0 ? (
+                <span className="text-[9.5px] font-semibold leading-none text-sf-amber sf-tabular">
+                  {folderCounts.pendingApprovalTotal > 99 ? '99+' : folderCounts.pendingApprovalTotal}
+                </span>
+              ) : null}
+            </button>
           </div>
-        ) : null}
+
+          {hasQuickInboxFilter ? (
+            <button
+              type="button"
+              onClick={() => {
+                setUnreadOnly(false);
+                setPendingApprovalOnly(false);
+              }}
+              className="text-[10.5px] text-sf-muted transition hover:text-sf-text"
+            >
+              重置
+            </button>
+          ) : null}
+        </div>
       </div>
 
-      {/* Main Scrollable Body: FTS5 Results OR Topic Drill-down OR Chat List */}
+      {/* Main Scrollable Body: FTS5 Results OR Inline 2-Level Collapsible Tree */}
       <div onScroll={closeRowMenu} className="flex-1 overflow-y-auto p-2 space-y-1">
         {ftsMode && searchQuery.trim().length > 0 ? (
           <div className="space-y-1.5">
@@ -498,99 +938,6 @@ export const ImChatList = memo(function ImChatList({
               ))
             )}
           </div>
-        ) : drilledForum ? (
-          loadingTopics && drilledTopics.length === 0 ? (
-            <div className="space-y-2 p-1">
-              {[0, 1, 2].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-14 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed"
-                />
-              ))}
-            </div>
-          ) : drilledTopics.length === 0 ? (
-            <EmptyErrorState
-              kind="empty"
-              variant="bare"
-              size="sm"
-              title="暂无专题"
-              description="在该 Forum 群组内新建专题，按任务隔离上下文。"
-              actions={
-                <SpacefoldButton
-                  variant="primary"
-                  size="xs"
-                  icon="plus"
-                  disabled={disconnected}
-                  onClick={() => onOpenCreateTopic(drilledForum)}
-                >
-                  新建专题
-                </SpacefoldButton>
-              }
-            />
-          ) : (
-            drilledTopics.map((topic) => {
-              const active = selectedChatId === drilledForum.id && selectedTopicId === topic.id;
-              const scope = chatScopeKey(drilledForum.id, topic.id);
-              const draftText = (localDraftTextByScope[scope] ?? topic.draftText ?? '').trim();
-              const preview = formatImPlainPreview(topic.lastMessagePreview ?? '') || '暂无消息';
-              return (
-                <button
-                  key={topic.id}
-                  type="button"
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => onSelectTopic(drilledForum.id, topic.id)}
-                  onContextMenu={(e) => openTopicRowMenu(topic, e)}
-                  className={`group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-2.5 py-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
-                    active
-                      ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-                      : 'border-transparent hover:bg-sf-recessed text-sf-text'
-                  } ${topic.status === 'closed' ? 'opacity-65' : ''}`}
-                >
-                  {active ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-0.5 top-1/2 h-5 w-[2.5px] -translate-y-1/2 rounded-full bg-sf-accent"
-                    />
-                  ) : null}
-                  <ImAvatar
-                    chat={drilledForum}
-                    topic={topic}
-                    size="sm"
-                    isRunning={topic.isRunning}
-                    hasPendingApproval={topic.hasPendingApproval}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-xs font-semibold text-sf-text">
-                        {topic.title}
-                      </span>
-                      <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">
-                        {formatImListTime(topic.lastMessageAt ?? topic.updatedAt)}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-2">
-                      {draftText ? (
-                        <p className="min-w-0 flex-1 truncate text-[11px] text-sf-muted">
-                          <span className="mr-1 font-medium text-sf-amber">[草稿]</span>
-                          {draftText}
-                        </p>
-                      ) : (
-                        <p className="min-w-0 flex-1 truncate text-[11px] text-sf-muted">
-                          {topic.status === 'closed' ? '[已关闭] ' : ''}
-                          {preview}
-                        </p>
-                      )}
-                      {topic.unreadCount > 0 ? (
-                        <span className="flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-full bg-sf-accent px-1.5 text-[10px] font-semibold leading-none text-sf-on-accent sf-tabular">
-                          {topic.unreadCount > 99 ? '99+' : topic.unreadCount}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                </button>
-              );
-            })
-          )
         ) : loadingChats && chats.length === 0 ? (
           <div className="space-y-2 p-1" aria-label="正在加载会话列表">
             {[0, 1, 2, 3, 4].map((idx) => (
@@ -612,22 +959,28 @@ export const ImChatList = memo(function ImChatList({
             variant="bare"
             size="sm"
             title={
-              disconnected && !searchQuery.trim()
+              disconnected && !searchQuery.trim() && !hasQuickInboxFilter
                 ? '等待连接引擎'
-                : searchQuery.trim()
-                  ? '无匹配会话'
-                  : '当前分组暂无会话'
+                : pendingApprovalOnly
+                  ? '暂无待审批项'
+                  : unreadOnly
+                    ? '暂无未读会话'
+                    : searchQuery.trim()
+                      ? '无匹配会话'
+                      : '当前分组暂无会话'
             }
             description={
-              disconnected && !searchQuery.trim()
+              disconnected && !searchQuery.trim() && !hasQuickInboxFilter
                 ? '连接本地 local-im-agent 后自动同步全部对话、专题与主动推送频道。'
-                : searchQuery.trim()
-                  ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
-                  : '点击上方「+」按钮新建独立助手对话或专题群组。'
+                : hasQuickInboxFilter
+                  ? '所有会话已处理完毕，可清除筛选查看全部对话与专题。'
+                  : searchQuery.trim()
+                    ? '可点击搜索框右侧「全文」启用 FTS5 历史消息检索。'
+                    : '点击上方「+」按钮新建独立助手对话或专题群组。'
             }
             actions={
-              searchQuery.trim() ? (
-                <SpacefoldButton variant="secondary" size="xs" onClick={handleClearSearch}>
+              searchQuery.trim() || hasQuickInboxFilter ? (
+                <SpacefoldButton variant="secondary" size="xs" onClick={handleClearFilters}>
                   清除筛选
                 </SpacefoldButton>
               ) : undefined
@@ -731,7 +1084,7 @@ export const ImChatList = memo(function ImChatList({
                 }}
                 className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft"
               >
-                <span>{rowMenu.topic.status === 'closed' ? '重新打开专题' : '关闭专题'}</span>
+                <span>{rowMenu.topic.status === 'closed' ? '重新打开专题' : '归档专题'}</span>
               </button>
             </>
           )}

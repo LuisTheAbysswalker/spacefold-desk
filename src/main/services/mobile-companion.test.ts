@@ -3219,6 +3219,8 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
 
     const imToken = 'agent-loopback-secret-42';
     let rejectUpstreamAuth = false;
+    let lastUpstreamReadAllBody: Record<string, unknown> | null = null;
+    let lastUpstreamActionBody: Record<string, unknown> | null = null;
     const upstreamServer = createServer((req, res) => {
       if (rejectUpstreamAuth || req.headers.authorization !== `Bearer ${imToken}`) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -3236,6 +3238,17 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
             activeRunsCount: 0,
           }),
         );
+        return;
+      }
+      if (reqUrl === '/api/im/v1/read-all' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          lastUpstreamReadAllBody = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, markedCount: 2, unreadTotal: 0, pts: 9 }));
+        });
         return;
       }
       if (reqUrl === '/api/im/v1/chats?folder=all' && req.method === 'GET') {
@@ -3265,9 +3278,19 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         return;
       }
       if (reqUrl === '/api/im/v1/chats/assistant%3Amain/actions' && req.method === 'POST') {
-        req.resume();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, pts: 8 }));
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          lastUpstreamActionBody = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+          if (lastUpstreamActionBody.approvalId === 'apr_locked') {
+            res.writeHead(423, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'KILL_SWITCH', error: '全局 Kill Switch 已启用' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, pts: 8 }));
+        });
         return;
       }
       if (reqUrl === '/api/im/v1/attachments' && req.method === 'POST') {
@@ -3370,7 +3393,7 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       expect(chatsRes.status).toBe(200);
       expect(((chatsRes.body as Record<string, unknown>).chats as unknown[]).length).toBe(1);
 
-      // 2. Validated action route with encoded chatId (`assistant:main`)
+      // 2. Validated action route with encoded chatId (`assistant:main`) including unified_approval & 423 propagation
       const actionRes = await sendHttpRequest({
         port: status.port,
         method: 'POST',
@@ -3379,6 +3402,74 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
         body: { type: 'approval', approved: true },
       });
       expect(actionRes.status).toBe(200);
+
+      const unifiedActionRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/chats/assistant%3Amain/actions',
+        token,
+        body: {
+          type: 'unified_approval',
+          approvalId: 'apr_mobile_1',
+          decision: 'save_draft',
+          messageId: 'msg-1',
+        },
+      });
+      expect(unifiedActionRes.status).toBe(200);
+      expect(lastUpstreamActionBody).toEqual({
+        type: 'unified_approval',
+        approvalId: 'apr_mobile_1',
+        decision: 'save_draft',
+        messageId: 'msg-1',
+      });
+
+      const killSwitchRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/chats/assistant%3Amain/actions',
+        token,
+        body: {
+          type: 'unified_approval',
+          approvalId: 'apr_locked',
+          decision: 'approve',
+        },
+      });
+      expect(killSwitchRes.status).toBe(423);
+      expect(killSwitchRes.body).toMatchObject({
+        ok: false,
+        error: 'im_bridge_error',
+        code: 'KILL_SWITCH',
+      });
+
+      // 2b. Allowlisted POST /api/v1/im/read-all forwards cleanly & rejects invalid folder
+      const readAllRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/read-all',
+        token,
+        body: { folder: 'topics' },
+      });
+      expect(readAllRes.status).toBe(200);
+      expect(readAllRes.body).toMatchObject({ ok: true, markedCount: 2, unreadTotal: 0, pts: 9 });
+      expect(lastUpstreamReadAllBody).toEqual({ folder: 'topics' });
+
+      const readAllEmptyRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/read-all',
+        token,
+      });
+      expect(readAllEmptyRes.status).toBe(200);
+      expect(lastUpstreamReadAllBody).toEqual({});
+
+      const readAllBadRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/im/read-all',
+        token,
+        body: { folder: 'invalid_folder' },
+      });
+      expect(readAllBadRes.status).toBe(400);
 
       // 3. Binary attachment upload + download with X-Content-Type-Options: nosniff
       const uploadRes = await sendHttpRequest({

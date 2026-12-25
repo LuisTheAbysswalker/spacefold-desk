@@ -68,7 +68,7 @@ export interface UseImScopeLoaderOptions {
   readonly setTopicsByChatId: Dispatch<SetStateAction<Record<string, LocalImTopic[]>>>;
   readonly setSelectedChatId: Dispatch<SetStateAction<string | null>>;
   readonly setSelectedTopicId: Dispatch<SetStateAction<string | null>>;
-  readonly setDrilledForumChatId: Dispatch<SetStateAction<string | null>>;
+  readonly ensureForumExpanded: (chatId: string) => void;
   readonly setMessagesByScope: Dispatch<SetStateAction<Record<string, readonly ImDisplayMessage[]>>>;
   readonly setHasMoreByScope: Dispatch<SetStateAction<Record<string, boolean>>>;
   readonly setSessionByScope: Dispatch<SetStateAction<Record<string, LocalImSessionRuntime>>>;
@@ -104,7 +104,7 @@ export function useImScopeLoader({
   setTopicsByChatId,
   setSelectedChatId,
   setSelectedTopicId,
-  setDrilledForumChatId,
+  ensureForumExpanded,
   setMessagesByScope,
   setHasMoreByScope,
   setSessionByScope,
@@ -112,11 +112,14 @@ export function useImScopeLoader({
   touchScopeAccess,
 }: UseImScopeLoaderOptions) {
   const [loadingChats, setLoadingChats] = useState(false);
-  const [loadingTopics, setLoadingTopics] = useState(false);
+  const [loadingTopicsChatIds, setLoadingTopicsChatIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [loadingMessages, setLoadingMessages] = useState(false);
 
   const loadTopicsSeqRef = useRef<number>(0);
   const loadTopicsSeqByChatRef = useRef<Map<string, number>>(new Map());
+  const loadingTopicsChatIdsRef = useRef<Set<string>>(new Set());
   const loadScopeSeqRef = useRef<number>(0);
 
   const applyReadCursorUpdate = useCallback(
@@ -203,10 +206,14 @@ export function useImScopeLoader({
   }, [chatsRef, isActive, markScopeRead, messagesByScopeRef, selectedChatIdRef, selectedTopicIdRef, topicsByChatIdRef]);
 
   const loadTopicsForForum = useCallback(
-    async (chatId: string): Promise<LocalImTopic[]> => {
+    async (
+      chatId: string,
+      options?: { readonly silentError?: boolean },
+    ): Promise<LocalImTopic[]> => {
       const reqSeq = ++loadTopicsSeqRef.current;
       loadTopicsSeqByChatRef.current.set(chatId, reqSeq);
-      setLoadingTopics(true);
+      loadingTopicsChatIdsRef.current.add(chatId);
+      setLoadingTopicsChatIds(new Set(loadingTopicsChatIdsRef.current));
       try {
         const res = await api.im.listTopics(chatId);
         if (!mountedRef.current || loadTopicsSeqByChatRef.current.get(chatId) !== reqSeq) {
@@ -225,16 +232,25 @@ export function useImScopeLoader({
           }
           return sorted;
         }
-        setErrorBanner(res.message);
+        if (!options?.silentError) {
+          setErrorBanner(res.message);
+        }
         return [];
       } catch (error: unknown) {
-        if (mountedRef.current && loadTopicsSeqByChatRef.current.get(chatId) === reqSeq) {
+        if (
+          mountedRef.current &&
+          loadTopicsSeqByChatRef.current.get(chatId) === reqSeq &&
+          !options?.silentError
+        ) {
           setErrorBanner(getErrorMessage(error, '加载专题列表失败'));
         }
         return [];
       } finally {
-        if (mountedRef.current && loadTopicsSeqRef.current === reqSeq) {
-          setLoadingTopics(false);
+        if (loadTopicsSeqByChatRef.current.get(chatId) === reqSeq) {
+          loadingTopicsChatIdsRef.current.delete(chatId);
+          if (mountedRef.current) {
+            setLoadingTopicsChatIds(new Set(loadingTopicsChatIdsRef.current));
+          }
         }
       }
     },
@@ -360,10 +376,29 @@ export function useImScopeLoader({
             if (drainBufferedPts(bufferedPtsEventsRef.current, latestPtsRef, applyPtsEventRef.current)) {
               void syncIncrementalRef.current();
             }
-            if (selectionTokenRef.current !== bootToken) return;
 
+            // Preload topics for visible Forum chats so the inline collapsible 2-level tree
+            // renders child threads immediately without manual drill-down.
             const currentSelected = preferredSelectChatId ?? selectedChatIdRef.current;
             const stillExists = currentSelected && sorted.some((c) => c.id === currentSelected);
+            let autoLoadedForumId: string | null = null;
+            if (!stillExists && sorted.length > 0 && selectionTokenRef.current === bootToken) {
+              const mainOrFirst =
+                sorted.find((c) => c.id === 'assistant:main') ??
+                sorted.find((c) => c.kind !== 'forum') ??
+                sorted[0]!;
+              if (mainOrFirst.kind === 'forum') {
+                autoLoadedForumId = mainOrFirst.id;
+              }
+            }
+            for (const forum of sorted) {
+              if (forum.kind === 'forum' && forum.id !== autoLoadedForumId) {
+                void loadTopicsForForum(forum.id, { silentError: true });
+              }
+            }
+
+            if (selectionTokenRef.current !== bootToken) return;
+
             if (!stillExists && sorted.length > 0) {
               const mainOrFirst =
                 sorted.find((c) => c.id === 'assistant:main') ??
@@ -373,7 +408,7 @@ export function useImScopeLoader({
               selectedChatIdRef.current = mainOrFirst.id;
               setSelectedChatId(mainOrFirst.id);
               if (mainOrFirst.kind === 'forum') {
-                setDrilledForumChatId(mainOrFirst.id);
+                ensureForumExpanded(mainOrFirst.id);
                 selectedTopicIdRef.current = null;
                 setSelectedTopicId(null);
                 const topics = await loadTopicsForForum(mainOrFirst.id);
@@ -384,7 +419,6 @@ export function useImScopeLoader({
                   void loadMessagesForScope(mainOrFirst.id, topics[0]!.id);
                 }
               } else {
-                setDrilledForumChatId(null);
                 selectedTopicIdRef.current = null;
                 setSelectedTopicId(null);
                 void loadMessagesForScope(mainOrFirst.id, null);
@@ -425,7 +459,7 @@ export function useImScopeLoader({
       selectedTopicIdRef,
       selectionTokenRef,
       setChats,
-      setDrilledForumChatId,
+      ensureForumExpanded,
       setErrorBanner,
       setHasHydratedChats,
       setSelectedChatId,
@@ -437,12 +471,13 @@ export function useImScopeLoader({
 
   return {
     loadingChats,
-    loadingTopics,
-    loadingMessages,
+    loadingTopics: loadingTopicsChatIds.size > 0,
+    loadingTopicsChatIds,
     applyReadCursorUpdate,
     markScopeRead,
     loadTopicsForForum,
     loadMessagesForScope,
     hydrateChats,
+    loadingMessages,
   };
 }

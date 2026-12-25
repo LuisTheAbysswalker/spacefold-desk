@@ -135,6 +135,106 @@ export type LocalImBackend = z.infer<typeof LocalImBackendSchema>;
 export const LocalImEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export type LocalImEffort = z.infer<typeof LocalImEffortSchema>;
 
+export const LocalImTopicSourceKindSchema = z.enum([
+  'manual',
+  'engineering_pr',
+  'post_deploy',
+  'flow',
+  'goal',
+  'digest',
+  'system',
+]);
+export type LocalImTopicSourceKind = z.infer<typeof LocalImTopicSourceKindSchema>;
+
+export const LocalImTopicBadgeStateSchema = z.enum([
+  'active',
+  'running',
+  'awaiting_approval',
+  'watching',
+  'warning',
+  'merged',
+  'completed',
+  'failed',
+  'paused',
+]);
+export type LocalImTopicBadgeState = z.infer<typeof LocalImTopicBadgeStateSchema>;
+
+export const LocalImTopicLinkSchema = z.object({
+  label: z.string(),
+  url: z.string(),
+});
+export type LocalImTopicLink = z.infer<typeof LocalImTopicLinkSchema>;
+
+export const LocalImTopicMetaSchema = z.object({
+  subtitle: z.string().optional(),
+  repoId: z.string().optional(),
+  repoName: z.string().optional(),
+  githubRepo: z.string().optional(),
+  prNumber: z.number().int().optional(),
+  prUrl: z.string().optional(),
+  branchName: z.string().optional(),
+  runId: z.string().optional(),
+  watchId: z.string().optional(),
+  flowId: z.string().optional(),
+  flowName: z.string().optional(),
+  goalId: z.string().optional(),
+  workspacePath: z.string().optional(),
+  links: z.array(LocalImTopicLinkSchema).optional(),
+});
+export type LocalImTopicMeta = z.infer<typeof LocalImTopicMetaSchema>;
+
+export const LocalImUnifiedApprovalStatusSchema = z.enum([
+  'pending',
+  'approved',
+  'executing',
+  'executed',
+  'saved_draft',
+  'denied',
+  'expired',
+  'superseded_manual',
+  'failed',
+]);
+export type LocalImUnifiedApprovalStatus = z.infer<typeof LocalImUnifiedApprovalStatusSchema>;
+
+export const LocalImUnifiedApprovalCardSchema = z.object({
+  approvalId: z.string().min(1),
+  shortId: z.string(),
+  sourceKind: z.string(),
+  sourceLabel: z.string(),
+  title: z.string(),
+  status: LocalImUnifiedApprovalStatusSchema,
+  originPlatform: z.string(),
+  originChatLabel: z.string(),
+  originUrl: z.string().optional(),
+  originSenderLabel: z.string().optional(),
+  triggerPreview: z.string().optional(),
+  proposedText: z.string(),
+  readOnlySummary: z.string().optional(),
+  needsAttention: z.boolean().optional(),
+  attentionReason: z.string().optional(),
+  allowSaveDraft: z.boolean().optional(),
+  approveLabel: z.string().optional(),
+  saveDraftLabel: z.string().optional(),
+  denyLabel: z.string().optional(),
+  expiresAt: z.string().optional(),
+  resolutionNote: z.string().optional(),
+  decidedAt: z.string().optional(),
+  decidedBy: z.string().optional(),
+});
+export type LocalImUnifiedApprovalCard = z.infer<typeof LocalImUnifiedApprovalCardSchema>;
+
+export const LocalImAutomationCardSchema = z.object({
+  sourceKind: LocalImTopicSourceKindSchema,
+  sourceLabel: z.string(),
+  headline: z.string(),
+  badgeText: z.string().optional(),
+  tone: z.enum(['neutral', 'info', 'success', 'warn', 'error']).optional(),
+  details: z.array(z.object({ label: z.string(), value: z.string() })).optional(),
+  links: z.array(LocalImTopicLinkSchema).optional(),
+  collapsible: z.boolean().optional(),
+});
+export type LocalImAutomationCard = z.infer<typeof LocalImAutomationCardSchema>;
+
 // ---------------------------------------------------------------------------
 // Core Entities (Matches /api/im/v1/* wire protocol)
 // ---------------------------------------------------------------------------
@@ -164,6 +264,8 @@ export const LocalImChatSchema = z.object({
   isRunning: z.boolean(),
   hasPendingApproval: z.boolean(),
   topicCount: z.number().int().nonnegative().optional(),
+  openTopicCount: z.number().int().nonnegative().optional(),
+  pendingApprovalCount: z.number().int().nonnegative().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -177,6 +279,10 @@ export const LocalImTopicSchema = z.object({
   status: z.enum(['open', 'closed']),
   pinnedRank: z.number().int(),
   sessionKey: z.string().min(1),
+  externalKey: z.string().nullish(),
+  sourceKind: LocalImTopicSourceKindSchema.optional(),
+  badgeState: LocalImTopicBadgeStateSchema.nullish(),
+  meta: LocalImTopicMetaSchema.nullish(),
   unreadCount: z.number().int().nonnegative(),
   readSeq: z.number().int().nonnegative(),
   lastSeq: z.number().int().nonnegative(),
@@ -186,6 +292,7 @@ export const LocalImTopicSchema = z.object({
   draftReplyToId: z.string().nullish(),
   isRunning: z.boolean(),
   hasPendingApproval: z.boolean(),
+  pendingApprovalCount: z.number().int().nonnegative().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -253,6 +360,8 @@ export const LocalImCardDataSchema = z.object({
   footerText: z.string().nullish(),
   retryKey: z.string().nullish(),
   approval: LocalImApprovalCardSchema.nullish(),
+  unifiedApproval: LocalImUnifiedApprovalCardSchema.nullish(),
+  automationEvent: LocalImAutomationCardSchema.nullish(),
   picker: LocalImPickerCardSchema.nullish(),
   showStopButton: z.boolean().optional(),
 });

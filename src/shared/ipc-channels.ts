@@ -106,6 +106,7 @@ export const IPC_CHANNELS = {
   IM_SEND_MESSAGE: 'spacefold:im:send-message',
   IM_SEND_ACTION: 'spacefold:im:send-action',
   IM_MARK_READ: 'spacefold:im:mark-read',
+  IM_MARK_ALL_READ: 'spacefold:im:mark-all-read',
   IM_SAVE_DRAFT: 'spacefold:im:save-draft',
   IM_UPLOAD_ATTACHMENT: 'spacefold:im:upload-attachment',
   IM_PICK_AND_UPLOAD_ATTACHMENTS: 'spacefold:im:pick-and-upload-attachments',

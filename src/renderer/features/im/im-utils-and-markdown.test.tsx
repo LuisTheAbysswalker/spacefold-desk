@@ -5,7 +5,10 @@ import type { LocalImMessage, LocalImReactionState, SpacefoldDeskImApi } from '.
 import { ImMarkdownContent, formatImPlainPreview } from './im-markdown';
 import {
   bufferPendingReaction,
+  computeFolderCounts,
   hydratePendingReaction,
+  reduceMarkAllReadInChats,
+  reduceMarkAllReadInTopics,
 } from './im-pts-reducer';
 import { stabilizeStreamingMarkdown } from './useSmoothStreamText';
 import {
@@ -22,7 +25,10 @@ import {
   flushAllPendingImDrafts,
   flushPendingImDraft,
   getDraftEntry,
+  getTopicBadgeMeta,
+  getUnifiedApprovalStatusMeta,
   insertOptimisticUserMessage,
+  isChatProtected,
   reconcileCanonicalMessage,
   schedulePersistImDraft,
   type ImDisplayMessage,
@@ -666,5 +672,104 @@ describe('ImMarkdownContent', () => {
     );
     expect(container.querySelector('pre code')?.textContent).toBe('const ready = true;');
     expect(container.textContent).toContain('完成收尾段落');
+  });
+
+  it('protects built-in forums, maps topic/unified-approval badges, and reduces markAllRead cleanly', () => {
+    expect(isChatProtected('assistant:main')).toBe(true);
+    expect(isChatProtected('forum:engineering')).toBe(true);
+    expect(isChatProtected('forum:automation')).toBe(true);
+    expect(isChatProtected('channel:alerts')).toBe(true);
+    expect(isChatProtected('forum:custom')).toBe(false);
+    expect(isChatProtected('assistant:custom')).toBe(false);
+
+    expect(getTopicBadgeMeta('running')?.label).toBe('执行中');
+    expect(getTopicBadgeMeta('awaiting_approval')?.tone).toBe('amber');
+    expect(getTopicBadgeMeta('watching')?.label).toBe('监控中');
+    expect(getTopicBadgeMeta('warning')?.label).toBe('需关注');
+    expect(getTopicBadgeMeta('merged')?.label).toBe('已合并');
+    expect(getTopicBadgeMeta('completed')?.label).toBe('已完成');
+    expect(getTopicBadgeMeta('failed')?.tone).toBe('crimson');
+    expect(getTopicBadgeMeta('paused')?.label).toBe('已暂停');
+    expect(getTopicBadgeMeta(null)).toBeNull();
+
+    expect(getUnifiedApprovalStatusMeta('pending')).toMatchObject({
+      label: '待审批',
+      tone: 'amber',
+      resolved: false,
+    });
+    expect(getUnifiedApprovalStatusMeta('executed')).toMatchObject({
+      label: '已执行',
+      tone: 'emerald',
+      resolved: true,
+    });
+    expect(getUnifiedApprovalStatusMeta('superseded_manual')).toMatchObject({
+      label: '已自动取消',
+      resolved: true,
+    });
+
+    const chats = [
+      {
+        id: 'assistant:main',
+        kind: 'dm' as const,
+        title: '主助手',
+        folder: 'chats' as const,
+        pinnedRank: 100,
+        mutedUntil: null,
+        unreadCount: 2,
+        readSeq: 1,
+        lastSeq: 3,
+        isRunning: false,
+        hasPendingApproval: false,
+        createdAt: '2026-12-08T00:00:00Z',
+        updatedAt: '2026-12-08T00:00:00Z',
+      },
+      {
+        id: 'forum:engineering',
+        kind: 'forum' as const,
+        title: '工程交付',
+        folder: 'topics' as const,
+        pinnedRank: 90,
+        mutedUntil: null,
+        unreadCount: 3,
+        readSeq: 0,
+        lastSeq: 5,
+        isRunning: false,
+        hasPendingApproval: true,
+        pendingApprovalCount: 2,
+        createdAt: '2026-12-08T00:00:00Z',
+        updatedAt: '2026-12-08T00:00:00Z',
+      },
+    ];
+    const counts = computeFolderCounts(chats);
+    expect(counts.all).toBe(5);
+    expect(counts.pendingApprovalTotal).toBe(2);
+    expect(counts.approvalByFolder.topics).toBe(true);
+
+    const clearedChats = reduceMarkAllReadInChats(chats, { folder: 'topics' });
+    expect(clearedChats[0]?.unreadCount).toBe(2);
+    expect(clearedChats[1]?.unreadCount).toBe(0);
+
+    const topicsMap = {
+      'forum:engineering': [
+        {
+          id: 't1',
+          chatId: 'forum:engineering',
+          title: 'PR #1',
+          status: 'open' as const,
+          pinnedRank: 0,
+          sessionKey: 's1',
+          unreadCount: 3,
+          readSeq: 2,
+          lastSeq: 5,
+          isRunning: false,
+          hasPendingApproval: true,
+          createdAt: '2026-12-08T00:00:00Z',
+          updatedAt: '2026-12-08T00:00:00Z',
+        },
+      ],
+    };
+    const clearedTopics = reduceMarkAllReadInTopics(topicsMap, chats, { folder: 'topics' });
+    expect(clearedTopics['forum:engineering']?.[0]?.unreadCount).toBe(0);
+    expect(clearedTopics['forum:engineering']?.[0]?.readSeq).toBe(5);
   });
 });

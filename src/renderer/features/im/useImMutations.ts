@@ -13,6 +13,7 @@ import type {
   LocalImChat,
   LocalImCreateChatInput,
   LocalImCreateTopicInput,
+  LocalImMarkAllReadInput,
   LocalImPatchTopicInput,
   LocalImReactionState,
   LocalImSessionRuntime,
@@ -23,10 +24,16 @@ import type { StatusTone } from '../../components/ui';
 import { createClientId, getErrorMessage } from '../../lib/bridge';
 import {
   EMPTY_MESSAGES,
+  doesChatMatchMarkAllRead,
   hasRunningScopeForChat,
   hydratePendingReaction,
+  patchChatInList,
   patchScopeEntity,
   recordSeenMessageId,
+  reduceChatsForMessage,
+  reduceMarkAllReadInChats,
+  reduceMarkAllReadInTopics,
+  reduceTopicsForMessage,
   removeChatFromTopicsMap,
   upsertChatInList,
   upsertTopicInMap,
@@ -47,10 +54,15 @@ import {
 export interface UseImMutationsOptions {
   readonly api: SpacefoldDeskApi;
   readonly mountedRef: RefObject<boolean>;
+  readonly chatsRef: RefObject<LocalImChat[]>;
+  readonly topicsByChatIdRef: RefObject<Record<string, LocalImTopic[]>>;
   readonly composerCacheRef: RefObject<ImComposerCache>;
   readonly seenMessageIdsRef: MutableRefObject<Set<string>>;
   readonly pendingReactionsByMsgIdRef: MutableRefObject<Map<string, LocalImReactionState>>;
   readonly streamingScopesRef: MutableRefObject<Set<string>>;
+  readonly appliedTopicReadRef: MutableRefObject<
+    Map<string, { readonly readSeq: number; readonly unreadCount: number }>
+  >;
   readonly selectionTokenRef: MutableRefObject<number>;
   readonly selectedChatIdRef: MutableRefObject<string | null>;
   readonly selectedTopicIdRef: MutableRefObject<string | null>;
@@ -59,13 +71,17 @@ export interface UseImMutationsOptions {
   readonly setTopicsByChatId: Dispatch<SetStateAction<Record<string, LocalImTopic[]>>>;
   readonly setSelectedChatId: Dispatch<SetStateAction<string | null>>;
   readonly setSelectedTopicId: Dispatch<SetStateAction<string | null>>;
-  readonly setDrilledForumChatId: Dispatch<SetStateAction<string | null>>;
+  readonly ensureForumExpanded: (chatId: string) => void;
+  readonly clearForumExpandOverride: (chatId: string) => void;
   readonly setMessagesByScope: Dispatch<SetStateAction<Record<string, readonly ImDisplayMessage[]>>>;
   readonly setHasMoreByScope: Dispatch<SetStateAction<Record<string, boolean>>>;
   readonly setSessionByScope: Dispatch<SetStateAction<Record<string, LocalImSessionRuntime>>>;
   readonly flushDraftPreviews: () => void;
   readonly purgeChatLocalState: (chatId: string) => void;
-  readonly loadTopicsForForum: (chatId: string) => Promise<LocalImTopic[]>;
+  readonly loadTopicsForForum: (
+    chatId: string,
+    options?: { readonly silentError?: boolean },
+  ) => Promise<LocalImTopic[]>;
   readonly loadMessagesForScope: (chatId: string, topicId: string | null) => Promise<boolean>;
   readonly onNotify: (message: string, tone: StatusTone) => void;
 }
@@ -73,10 +89,13 @@ export interface UseImMutationsOptions {
 export function useImMutations({
   api,
   mountedRef,
+  chatsRef,
+  topicsByChatIdRef,
   composerCacheRef,
   seenMessageIdsRef,
   pendingReactionsByMsgIdRef,
   streamingScopesRef,
+  appliedTopicReadRef,
   selectionTokenRef,
   selectedChatIdRef,
   selectedTopicIdRef,
@@ -85,7 +104,8 @@ export function useImMutations({
   setTopicsByChatId,
   setSelectedChatId,
   setSelectedTopicId,
-  setDrilledForumChatId,
+  ensureForumExpanded,
+  clearForumExpandOverride,
   setMessagesByScope,
   setHasMoreByScope,
   setSessionByScope,
@@ -101,9 +121,13 @@ export function useImMutations({
   const [inFlightActionKeys, setInFlightActionKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [busyApprovalIds, setBusyApprovalIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [markAllReadBusy, setMarkAllReadBusy] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
 
   const actionInFlightKeysRef = useRef<Set<string>>(new Set());
+  const busyApprovalIdsRef = useRef<Set<string>>(new Set());
+  const markAllReadInFlightRef = useRef<boolean>(false);
   const loadingEarlierScopesRef = useRef<Set<string>>(new Set());
 
   const purgeLoadingEarlierForChat = useCallback((chatId: string): void => {
@@ -292,18 +316,27 @@ export function useImMutations({
     ],
   );
 
-  // Actions: approval / model_select / effort_select / stop / retry / workspace_set
-  // Tracked per `${scopeKey}:${actionType}` so non-stop actions NEVER block `stop`!
+  // Actions: approval / unified_approval / model_select / effort_select / stop / retry / workspace_set
+  // Tracked per `${scopeKey}:${actionType}` (and per approvalId for unified_approval) so non-stop
+  // actions NEVER block `stop` and independent approval cards do not lock each other!
   const handleSendAction = useCallback(
     async (chatId: string, action: LocalImActionPayload, successToast?: string): Promise<void> => {
       const topicId = action.topicId ?? null;
       const scope = chatScopeKey(chatId, topicId);
-      const actionKey = `${scope}:${action.type}`;
+      const isUnifiedApproval = action.type === 'unified_approval';
+      const actionKey = isUnifiedApproval
+        ? `${scope}:unified_approval:${action.approvalId}`
+        : `${scope}:${action.type}`;
+
       if (actionInFlightKeysRef.current.has(actionKey)) return;
-      if (action.type !== 'stop') {
+      if (action.type !== 'stop' && !isUnifiedApproval) {
         const scopePrefix = `${scope}:`;
         for (const key of actionInFlightKeysRef.current) {
-          if (key.startsWith(scopePrefix) && key !== `${scope}:stop`) {
+          if (
+            key.startsWith(scopePrefix) &&
+            key !== `${scope}:stop` &&
+            !key.startsWith(`${scope}:unified_approval:`)
+          ) {
             return;
           }
         }
@@ -311,6 +344,10 @@ export function useImMutations({
 
       actionInFlightKeysRef.current.add(actionKey);
       setInFlightActionKeys(new Set(actionInFlightKeysRef.current));
+      if (isUnifiedApproval) {
+        busyApprovalIdsRef.current.add(action.approvalId);
+        setBusyApprovalIds(new Set(busyApprovalIdsRef.current));
+      }
       try {
         const res = await api.im.sendAction({ chatId, action });
         if (!mountedRef.current) return;
@@ -341,6 +378,11 @@ export function useImMutations({
             }
           }
           if (res.updatedMessage) {
+            const existingMsg = messagesByScopeRef.current[scope]?.find(
+              (m) => m.id === res.updatedMessage!.id,
+            );
+            const wasPendingUnifiedApproval =
+              existingMsg?.card?.unifiedApproval?.status === 'pending';
             recordSeenMessageId(seenMessageIdsRef.current, res.updatedMessage.id);
             const hydratedMsg = hydratePendingReaction(
               res.updatedMessage,
@@ -350,26 +392,58 @@ export function useImMutations({
               ...prev,
               [scope]: reconcileCanonicalMessage(prev[scope] ?? EMPTY_MESSAGES, hydratedMsg),
             }));
+            if (
+              wasPendingUnifiedApproval &&
+              hydratedMsg.card?.unifiedApproval &&
+              hydratedMsg.card.unifiedApproval.status !== 'pending'
+            ) {
+              const opts = { isCreated: false, wasPendingUnifiedApproval: true };
+              setChats((prev) => reduceChatsForMessage(prev, hydratedMsg, false, undefined, opts));
+              if (hydratedMsg.topicId) {
+                setTopicsByChatId((prev) =>
+                  reduceTopicsForMessage(prev, hydratedMsg, false, false, opts),
+                );
+              }
+            }
           }
-          if (successToast || res.message) {
-            onNotify(successToast || res.message || '操作已完成', 'emerald');
+          const toastText = isUnifiedApproval
+            ? res.message || successToast || '审批已处理'
+            : successToast || res.message;
+          if (toastText) {
+            onNotify(toastText, 'emerald');
           }
+        } else if (isUnifiedApproval && res.statusCode === 423) {
+          onNotify(res.message || '全局 Kill Switch 已启用，已阻止外部执行', 'crimson');
+        } else if (isUnifiedApproval && res.statusCode === 409) {
+          onNotify(res.message || '该审批已由其他端处理或已过期', 'amber');
+          void loadMessagesForScope(chatId, topicId);
         } else {
           onNotify(res.message, 'crimson');
         }
       } catch (error: unknown) {
         if (mountedRef.current) {
-          onNotify(getErrorMessage(error, '执行操作失败'), 'crimson');
+          onNotify(
+            getErrorMessage(error, isUnifiedApproval ? '提交审批决策失败' : '执行操作失败'),
+            'crimson',
+          );
         }
       } finally {
         actionInFlightKeysRef.current.delete(actionKey);
+        if (isUnifiedApproval) {
+          busyApprovalIdsRef.current.delete(action.approvalId);
+        }
         if (mountedRef.current) {
           setInFlightActionKeys(new Set(actionInFlightKeysRef.current));
+          if (isUnifiedApproval) {
+            setBusyApprovalIds(new Set(busyApprovalIdsRef.current));
+          }
         }
       }
     },
     [
       api.im,
+      loadMessagesForScope,
+      messagesByScopeRef,
       mountedRef,
       onNotify,
       pendingReactionsByMsgIdRef,
@@ -379,6 +453,64 @@ export function useImMutations({
       setSessionByScope,
       setTopicsByChatId,
       streamingScopesRef,
+    ],
+  );
+
+  const handleMarkAllRead = useCallback(
+    async (options?: LocalImMarkAllReadInput): Promise<boolean> => {
+      if (markAllReadInFlightRef.current) return false;
+      markAllReadInFlightRef.current = true;
+      setMarkAllReadBusy(true);
+      try {
+        const res = await api.im.markAllRead(options ?? {});
+        if (!mountedRef.current) return false;
+        if (res.ok) {
+          const currentChats = chatsRef.current;
+          const currentTopics = topicsByChatIdRef.current;
+          for (const [cid, topicList] of Object.entries(currentTopics)) {
+            const parentChat = currentChats.find((c) => c.id === cid);
+            const matches =
+              options?.chatId === cid ||
+              (parentChat ? doesChatMatchMarkAllRead(parentChat, options) : !options?.chatId);
+            if (!matches) continue;
+            for (const t of topicList) {
+              appliedTopicReadRef.current.set(chatScopeKey(cid, t.id), {
+                readSeq: Math.max(t.readSeq, t.lastSeq),
+                unreadCount: 0,
+              });
+            }
+          }
+          setChats((prev) => reduceMarkAllReadInChats(prev, options));
+          setTopicsByChatId((prev) => reduceMarkAllReadInTopics(prev, currentChats, options));
+          onNotify(
+            res.markedCount > 0 ? `已将 ${res.markedCount} 项会话标记为已读` : '当前已全部已读',
+            res.markedCount > 0 ? 'emerald' : 'neutral',
+          );
+          return true;
+        }
+        onNotify(res.message, 'crimson');
+        return false;
+      } catch (error: unknown) {
+        if (mountedRef.current) {
+          onNotify(getErrorMessage(error, '全部已读操作失败'), 'crimson');
+        }
+        return false;
+      } finally {
+        markAllReadInFlightRef.current = false;
+        if (mountedRef.current) {
+          setMarkAllReadBusy(false);
+        }
+      }
+    },
+    [
+      api.im,
+      appliedTopicReadRef,
+      chatsRef,
+      mountedRef,
+      onNotify,
+      setChats,
+      setTopicsByChatId,
+      topicsByChatIdRef,
     ],
   );
 
@@ -395,12 +527,11 @@ export function useImMutations({
           selectedChatIdRef.current = res.chat.id;
           setSelectedChatId(res.chat.id);
           if (res.chat.kind === 'forum') {
-            setDrilledForumChatId(res.chat.id);
+            ensureForumExpanded(res.chat.id);
             selectedTopicIdRef.current = null;
             setSelectedTopicId(null);
             void loadTopicsForForum(res.chat.id);
           } else {
-            setDrilledForumChatId(null);
             selectedTopicIdRef.current = null;
             setSelectedTopicId(null);
             void loadMessagesForScope(res.chat.id, null);
@@ -423,6 +554,7 @@ export function useImMutations({
     },
     [
       api.im,
+      ensureForumExpanded,
       flushDraftPreviews,
       loadMessagesForScope,
       loadTopicsForForum,
@@ -432,7 +564,6 @@ export function useImMutations({
       selectedTopicIdRef,
       selectionTokenRef,
       setChats,
-      setDrilledForumChatId,
       setSelectedChatId,
       setSelectedTopicId,
     ],
@@ -447,7 +578,19 @@ export function useImMutations({
         if (res.ok) {
           flushDraftPreviews();
           selectionTokenRef.current += 1;
+          ensureForumExpanded(input.chatId);
           setTopicsByChatId((prev) => upsertTopicInMap(prev, res.topic));
+          setChats((prev) =>
+            patchChatInList(prev, input.chatId, (c) => ({
+              ...c,
+              topicCount: (c.topicCount ?? (topicsByChatIdRef.current[input.chatId]?.length ?? 0)) + 1,
+              openTopicCount:
+                (c.openTopicCount ??
+                  (topicsByChatIdRef.current[input.chatId]?.filter((t) => t.status === 'open')
+                    .length ??
+                    0)) + (res.topic.status === 'open' ? 1 : 0),
+            })),
+          );
           selectedChatIdRef.current = input.chatId;
           selectedTopicIdRef.current = res.topic.id;
           setSelectedChatId(input.chatId);
@@ -471,6 +614,7 @@ export function useImMutations({
     },
     [
       api.im,
+      ensureForumExpanded,
       flushDraftPreviews,
       loadMessagesForScope,
       mountedRef,
@@ -478,9 +622,11 @@ export function useImMutations({
       selectedChatIdRef,
       selectedTopicIdRef,
       selectionTokenRef,
+      setChats,
       setSelectedChatId,
       setSelectedTopicId,
       setTopicsByChatId,
+      topicsByChatIdRef,
     ],
   );
 
@@ -542,13 +688,13 @@ export function useImMutations({
           setChats((prev) => prev.filter((c) => c.id !== chat.id));
           setTopicsByChatId((prev) => removeChatFromTopicsMap(prev, chat.id));
           purgeChatLocalState(chat.id);
+          clearForumExpandOverride(chat.id);
           if (selectedChatIdRef.current === chat.id) {
             selectionTokenRef.current += 1;
             selectedChatIdRef.current = null;
             selectedTopicIdRef.current = null;
             setSelectedChatId(null);
             setSelectedTopicId(null);
-            setDrilledForumChatId(null);
           }
           onNotify(`已删除会话「${chat.title}」`, 'neutral');
           return true;
@@ -564,6 +710,7 @@ export function useImMutations({
     },
     [
       api.im,
+      clearForumExpandOverride,
       mountedRef,
       onNotify,
       purgeChatLocalState,
@@ -571,7 +718,6 @@ export function useImMutations({
       selectedTopicIdRef,
       selectionTokenRef,
       setChats,
-      setDrilledForumChatId,
       setSelectedChatId,
       setSelectedTopicId,
       setTopicsByChatId,
@@ -584,12 +730,26 @@ export function useImMutations({
         const res = await api.im.patchTopic(input);
         if (!mountedRef.current) return false;
         if (res.ok) {
+          const prevTopics = topicsByChatIdRef.current[input.chatId] ?? [];
+          const nextTopics = sortTopicsTelegramStyle(
+            prevTopics.map((t) => (t.id === res.topic.id ? res.topic : t)),
+          );
           setTopicsByChatId((prev) => ({
             ...prev,
             [input.chatId]: sortTopicsTelegramStyle(
               (prev[input.chatId] ?? []).map((t) => (t.id === res.topic.id ? res.topic : t)),
             ),
           }));
+          if (prevTopics.length > 0) {
+            const nextOpenCount = nextTopics.filter((t) => t.status === 'open').length;
+            setChats((prev) =>
+              patchChatInList(prev, input.chatId, (c) =>
+                c.openTopicCount === nextOpenCount && c.topicCount === nextTopics.length
+                  ? null
+                  : { ...c, openTopicCount: nextOpenCount, topicCount: nextTopics.length },
+              ),
+            );
+          }
           return true;
         }
         onNotify(res.message, 'crimson');
@@ -601,7 +761,7 @@ export function useImMutations({
         return false;
       }
     },
-    [api.im, mountedRef, onNotify, setTopicsByChatId],
+    [api.im, mountedRef, onNotify, setChats, setTopicsByChatId, topicsByChatIdRef],
   );
 
   const handleTogglePinTopic = useCallback(
@@ -631,11 +791,14 @@ export function useImMutations({
   return {
     loadingEarlierScopes,
     inFlightActionKeys,
+    busyApprovalIds,
+    markAllReadBusy,
     createBusy,
     purgeLoadingEarlierForChat,
     handleLoadEarlier,
     handleSendMessage,
     handleSendAction,
+    handleMarkAllRead,
     handleCreateChat,
     handleCreateTopic,
     handleTogglePinChat,

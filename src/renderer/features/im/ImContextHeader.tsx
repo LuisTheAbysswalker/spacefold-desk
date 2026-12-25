@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -15,12 +16,13 @@ import type {
   LocalImEffort,
   LocalImSessionRuntime,
   LocalImTopic,
+  LocalImTopicLink,
 } from '../../../shared/local-im-types';
 import { CosmicIcon, SpacefoldButton, StatusPill } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { ImAvatar } from './ImAvatar';
 import { ImChatHeaderActions } from './ImChatHeaderActions';
-import { IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
+import { getTopicBadgeMeta, IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
 
 export interface ImContextHeaderProps {
   readonly chat: LocalImChat;
@@ -35,7 +37,8 @@ export interface ImContextHeaderProps {
   readonly onTogglePin: () => void;
   readonly onToggleMute: () => void;
   readonly onOpenSearch: () => void;
-  readonly onReopenTopic?: () => void;
+  readonly onOpenUrl?: (url: string) => void;
+  readonly onToggleArchiveTopic?: () => void;
 }
 
 function compactWorkspacePath(path: string): string {
@@ -102,7 +105,8 @@ export const ImContextHeader = memo(function ImContextHeader({
   onTogglePin,
   onToggleMute,
   onOpenSearch,
-  onReopenTopic,
+  onOpenUrl,
+  onToggleArchiveTopic,
 }: ImContextHeaderProps): ReactElement {
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
@@ -204,6 +208,29 @@ export const ImContextHeader = memo(function ImContextHeader({
     (session?.availableModels[activeBackend] ?? []).find((m) => m.slug === activeModel)?.label ??
     activeModel;
 
+  const topicBadgeMeta = topic ? getTopicBadgeMeta(topic.badgeState) : null;
+  const topicLinks = useMemo<readonly LocalImTopicLink[]>(() => {
+    if (!topic?.meta) return [];
+    const list: LocalImTopicLink[] = [];
+    const seen = new Set<string>();
+    if (topic.meta.links) {
+      for (const link of topic.meta.links) {
+        if (link.url && !seen.has(link.url)) {
+          seen.add(link.url);
+          list.push(link);
+        }
+      }
+    }
+    if (topic.meta.prUrl && !seen.has(topic.meta.prUrl)) {
+      seen.add(topic.meta.prUrl);
+      list.unshift({
+        label: topic.meta.prNumber ? `PR #${topic.meta.prNumber}` : '打开 PR',
+        url: topic.meta.prUrl,
+      });
+    }
+    return list;
+  }, [topic?.meta]);
+
   const handleWorkspaceSubmit = useCallback(
     (e: FormEvent<HTMLFormElement>): void => {
       e.preventDefault();
@@ -250,12 +277,14 @@ export const ImContextHeader = memo(function ImContextHeader({
               </span>
             ) : null}
           </div>
-          {chat.subtitle && !topic ? (
+          {topic?.meta?.subtitle ? (
+            <p className="truncate text-[11px] text-sf-muted">{topic.meta.subtitle}</p>
+          ) : chat.subtitle && !topic ? (
             <p className="truncate text-[11px] text-sf-muted">{chat.subtitle}</p>
           ) : null}
         </div>
 
-        {/* Live running / approval / closed-topic status pill + action */}
+        {/* Live running / approval / topic badgeState / archive controls */}
         {awaitingApproval ? (
           <StatusPill tone="amber" indicator="pulse" size="sm">
             等待写入审批
@@ -276,23 +305,57 @@ export const ImContextHeader = memo(function ImContextHeader({
               <span>停止</span>
             </SpacefoldButton>
           </div>
+        ) : topicBadgeMeta ? (
+          <StatusPill tone={topicBadgeMeta.tone} indicator={topicBadgeMeta.indicator} size="sm">
+            {topicBadgeMeta.label}
+          </StatusPill>
         ) : topic?.status === 'closed' ? (
-          <div className="flex items-center gap-1.5">
-            <StatusPill tone="neutral" indicator="dot" size="sm">
-              已关闭
-            </StatusPill>
-            {onReopenTopic ? (
-              <SpacefoldButton
-                variant="secondary"
-                size="xs"
-                disabled={actionBusy}
-                onClick={onReopenTopic}
-                title="重新打开专题以继续对话"
+          <StatusPill tone="neutral" indicator="dot" size="sm">
+            已归档
+          </StatusPill>
+        ) : null}
+
+        {/* Topic External Links (e.g. 打开 PR) & Quick Archive / Reopen */}
+        {topic && topicLinks.length > 0 && onOpenUrl ? (
+          <div className="flex flex-wrap items-center gap-1">
+            {topicLinks.slice(0, 2).map((link, idx) => (
+              <button
+                key={`${link.url}-${idx}`}
+                type="button"
+                onClick={() => onOpenUrl(link.url)}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-[var(--sf-border)] bg-sf-recessed px-2 text-[10.5px] font-medium text-sf-text transition hover:border-[var(--sf-border-strong)] hover:bg-sf-accent-soft"
               >
-                重新打开
-              </SpacefoldButton>
-            ) : null}
+                <span className="truncate max-w-[120px]">{link.label}</span>
+                <span aria-hidden="true" className="text-sf-muted">
+                  ↗
+                </span>
+              </button>
+            ))}
           </div>
+        ) : null}
+
+        {topic && onToggleArchiveTopic ? (
+          topic.status === 'closed' ? (
+            <SpacefoldButton
+              variant="secondary"
+              size="xs"
+              disabled={actionBusy}
+              onClick={onToggleArchiveTopic}
+              title="重新打开专题以继续对话"
+            >
+              重新打开
+            </SpacefoldButton>
+          ) : (
+            <SpacefoldButton
+              variant="ghost"
+              size="xs"
+              disabled={actionBusy}
+              onClick={onToggleArchiveTopic}
+              title="归档当前专题"
+            >
+              归档
+            </SpacefoldButton>
+          )
         ) : null}
       </div>
 

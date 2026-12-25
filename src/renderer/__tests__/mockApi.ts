@@ -922,6 +922,12 @@ export function createMockDeskApi(
       sendMessage: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       sendAction: vi.fn(async () => ({ ok: true as const })),
       markRead: vi.fn(async () => ({ ok: true as const, unreadCount: 0, pts: 1 })),
+      markAllRead: vi.fn(async () => ({
+        ok: true as const,
+        markedCount: 0,
+        unreadTotal: 0,
+        pts: 1,
+      })),
       saveDraft: vi.fn(async () => ({ ok: true as const, pts: 1 })),
       uploadAttachment: vi.fn(async () => ({ ok: false as const, message: 'not mocked' })),
       pickAndUploadAttachments: vi.fn(async () => ({ canceled: true as const })),

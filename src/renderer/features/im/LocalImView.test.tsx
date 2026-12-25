@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   LocalImChat,
@@ -435,6 +435,12 @@ function createImTestHarness(options?: { readonly connected?: boolean }) {
           : undefined,
     })),
     markRead: vi.fn(async () => ({ ok: true as const, unreadCount: 0, pts: 18 })),
+    markAllRead: vi.fn(async () => ({
+      ok: true as const,
+      markedCount: 2,
+      unreadTotal: 0,
+      pts: 19,
+    })),
     saveDraft: vi.fn(async () => ({ ok: true as const, pts: 19 })),
     uploadAttachment: vi.fn(async (input) => ({
       ok: true as const,
@@ -819,7 +825,7 @@ describe('LocalImView', () => {
     expect(screen.getByText('执行 run_tests…')).toBeInTheDocument();
   });
 
-  it('supports Forum topic drill-down and creating a new Assistant DM', async () => {
+  it('supports inline collapsible Forum tree and creating a new Assistant DM', async () => {
     const harness = createImTestHarness({ connected: true });
     render(
       <LocalImView
@@ -830,19 +836,21 @@ describe('LocalImView', () => {
       />,
     );
 
-    await waitFor(() => {
-      expect(screen.getByText('研发专题组')).toBeInTheDocument();
-    });
-
-    // Click Forum group -> drills into topics list and selects first topic
-    fireEvent.click(screen.getByText('研发专题组'));
+    // Preloads topics for visible Forum and auto-expands inline while keeping 主助手 visible
     await waitFor(() => {
       expect(harness.imApi.listTopics).toHaveBeenCalledWith('forum:proj');
+      expect(screen.getByText('研发专题组')).toBeInTheDocument();
+      expect(screen.getByText('网关性能优化')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('主助手').length).toBeGreaterThan(0);
+
+    // Clicking the child topic directly opens it in the right pane without full-sidebar takeover
+    fireEvent.click(screen.getByText('网关性能优化'));
+    await waitFor(() => {
       expect(screen.getByRole('heading', { name: '网关性能优化' })).toBeInTheDocument();
     });
 
-    // Exit Forum drill-down -> click + 新建 button -> create Assistant DM
-    fireEvent.click(screen.getByRole('button', { name: /研发专题组/ }));
+    // Sidebar still shows create button right away -> create Assistant DM
     fireEvent.click(screen.getByRole('button', { name: '新建助手对话或专题群组' }));
     fireEvent.change(screen.getByLabelText(/^标题/), { target: { value: 'Rust 专家' } });
     fireEvent.click(screen.getByRole('button', { name: '创建助手对话' }));
@@ -999,12 +1007,39 @@ describe('LocalImView', () => {
     });
     expect(screen.getByText('实时新增助手')).toBeInTheDocument();
 
-    // U4: Fast switch — click Forum (topics pending), exit drill-down & immediately click channel:alerts before topics resolve
-    fireEvent.click(screen.getByText('研发专题组'));
-    fireEvent.click(screen.getByRole('button', { name: /←/ }));
-    fireEvent.click(screen.getByText('系统告警'));
+    // U4: Fast switch — click Forum child topic (messages pending) & immediately switch to channel:alerts before messages resolve
     await act(async () => {
       resolveDelayedTopics?.({ ok: true, topics: [...SAMPLE_TOPICS] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('网关性能优化')).toBeInTheDocument();
+    });
+    let resolveDelayedTopicMessages:
+      | ((val: {
+          ok: true;
+          messages: LocalImMessage[];
+          hasMore: boolean;
+          latestPts: number;
+          session: LocalImSessionRuntime;
+        }) => void)
+      | null = null;
+    vi.mocked(harness.imApi.getMessages).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedTopicMessages = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByText('网关性能优化'));
+    fireEvent.click(screen.getByText('系统告警'));
+    await act(async () => {
+      resolveDelayedTopicMessages?.({
+        ok: true,
+        messages: [...SAMPLE_MESSAGES],
+        hasMore: false,
+        latestPts: 25,
+        session: SAMPLE_SESSION,
+      });
       await Promise.resolve();
     });
     // Header MUST stay on 系统告警, never hijacked by 研发专题组's topic
@@ -1510,8 +1545,11 @@ describe('LocalImView', () => {
       });
     });
 
-    // 3. Drill into Forum with closed topic -> composer disabled with contextual reason + header has 重新打开
-    fireEvent.click(screen.getByText('研发专题组'));
+    // 3. Select closed topic from inline expanded Forum -> composer disabled with contextual reason + header has 重新打开
+    await waitFor(() => {
+      expect(screen.getByText('已归档专题')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('已归档专题'));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '已归档专题' })).toBeInTheDocument();
     });
@@ -1533,14 +1571,14 @@ describe('LocalImView', () => {
       expect(screen.getByLabelText('发送消息输入框')).not.toBeDisabled();
     });
 
-    // 4. Exit forum drill-down (parent forum unreadCount decremented from 1 -> 0 after reading topic-closed!)
-    fireEvent.click(screen.getByRole('button', { name: /←/ }));
-    const forumRow = screen
+    // 4. Collapse forum inline (parent forum unreadCount decremented from 1 -> 0 after reading topic-closed!)
+    const forumButton = screen
       .getAllByText('研发专题组')
       .map((el) => el.closest('button'))
       .find((btn): btn is HTMLButtonElement => btn !== null);
-    expect(forumRow).toBeDefined();
-    expect(forumRow!.textContent).toMatch(/专题更新$/);
+    expect(forumButton).toBeDefined();
+    fireEvent.click(forumButton!);
+    expect(forumButton!.textContent).toMatch(/专题更新$/);
 
     // 5. Switch to channel:alerts -> cached feed refresh error surfaces dismissible inline banner
     fireEvent.click(screen.getByText('系统告警'));
@@ -2340,5 +2378,464 @@ describe('LocalImView', () => {
     expect(screen.queryByText('#5')).toBeNull();
     expect(screen.getByText('热度 367.5万')).toBeInTheDocument();
     expect(screen.getByText('热度 98.2万')).toBeInTheDocument();
+  });
+
+  it('renders collapsible 2-level built-in forums, inbox unread/pending-approval filters, mark-all-read, unified approval cards (approve/save_draft/deny & 423/409 handling), automation events, and enriched topic header', async () => {
+    const onNotify = vi.fn();
+    const onOpenExternalUrl = vi.fn();
+
+    const engForum: LocalImChat = {
+      id: 'forum:engineering',
+      kind: 'forum',
+      title: '工程交付',
+      subtitle: 'PR 与上线监控',
+      avatarGlyph: 'git-branch',
+      folder: 'topics',
+      pinnedRank: 90,
+      mutedUntil: null,
+      unreadCount: 2,
+      readSeq: 0,
+      lastSeq: 6,
+      lastMessagePreview: '等待合并审批',
+      lastMessageAt: '2026-12-08T10:05:00Z',
+      isRunning: false,
+      hasPendingApproval: true,
+      topicCount: 2,
+      openTopicCount: 1,
+      pendingApprovalCount: 2,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T10:05:00Z',
+    };
+    const autoForum: LocalImChat = {
+      id: 'forum:automation',
+      kind: 'forum',
+      title: '自动化中心',
+      subtitle: '工作流与目标',
+      avatarGlyph: 'bot',
+      folder: 'topics',
+      pinnedRank: 80,
+      mutedUntil: null,
+      unreadCount: 0,
+      readSeq: 0,
+      lastSeq: 2,
+      lastMessagePreview: '已完成日报',
+      lastMessageAt: '2026-12-08T09:00:00Z',
+      isRunning: false,
+      hasPendingApproval: false,
+      topicCount: 1,
+      openTopicCount: 0,
+      pendingApprovalCount: 0,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T09:00:00Z',
+    };
+
+    const prTopic: LocalImTopic = {
+      id: 'topic-pr-88',
+      chatId: 'forum:engineering',
+      title: 'PR #88 · Auth hardening',
+      status: 'open',
+      pinnedRank: 0,
+      sessionKey: 'localim:forum:engineering:topic-pr-88',
+      externalKey: 'pr:org/repo#88',
+      sourceKind: 'engineering_pr',
+      badgeState: 'watching',
+      meta: {
+        subtitle: 'org/repo · feat/auth',
+        repoName: 'sample-repo',
+        prNumber: 88,
+        prUrl: 'https://github.com/example-org/sample-repo/pull/88',
+        links: [
+          { label: '打开 PR', url: 'https://github.com/example-org/sample-repo/pull/88' },
+        ],
+      },
+      unreadCount: 2,
+      readSeq: 1,
+      lastSeq: 4,
+      lastMessagePreview: 'PR #88 等待确认',
+      lastMessageAt: '2026-12-08T10:05:00Z',
+      isRunning: false,
+      hasPendingApproval: true,
+      pendingApprovalCount: 2,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T10:05:00Z',
+    };
+    const mergedTopic: LocalImTopic = {
+      id: 'topic-pr-77',
+      chatId: 'forum:engineering',
+      title: 'PR #77 · Cache cleanup',
+      status: 'closed',
+      pinnedRank: 0,
+      sessionKey: 'localim:forum:engineering:topic-pr-77',
+      sourceKind: 'engineering_pr',
+      badgeState: 'merged',
+      unreadCount: 0,
+      readSeq: 4,
+      lastSeq: 4,
+      lastMessagePreview: '已合并到 main',
+      lastMessageAt: '2026-12-08T08:00:00Z',
+      isRunning: false,
+      hasPendingApproval: false,
+      pendingApprovalCount: 0,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T08:00:00Z',
+    };
+    const archivedFlowTopic: LocalImTopic = {
+      id: 'topic-flow-1',
+      chatId: 'forum:automation',
+      title: '每日巡检任务',
+      status: 'closed',
+      pinnedRank: 0,
+      sessionKey: 'localim:forum:automation:topic-flow-1',
+      sourceKind: 'flow',
+      badgeState: 'completed',
+      unreadCount: 0,
+      readSeq: 2,
+      lastSeq: 2,
+      lastMessagePreview: '巡检全部通过',
+      lastMessageAt: '2026-12-08T09:00:00Z',
+      isRunning: false,
+      hasPendingApproval: false,
+      pendingApprovalCount: 0,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T09:00:00Z',
+    };
+
+    const automationMsg: LocalImMessage = {
+      id: 'msg-auto-88',
+      seq: 2,
+      chatId: 'forum:engineering',
+      topicId: 'topic-pr-88',
+      senderRole: 'assistant',
+      senderName: 'PR Watch',
+      msgKind: 'text',
+      textMd: '这里是折叠后的详细构建与评审日志内容。',
+      card: {
+        automationEvent: {
+          sourceKind: 'engineering_pr',
+          sourceLabel: 'PR Watch',
+          headline: 'CI 全部通过，等待 Reviewer 最终确认',
+          badgeText: '监控中',
+          tone: 'success',
+          details: [
+            { label: '仓库', value: 'sample-repo' },
+            { label: 'PR', value: '#88' },
+          ],
+          links: [
+            { label: '查看 Diff', url: 'https://github.com/example-org/sample-repo/pull/88/files' },
+          ],
+          collapsible: true,
+        },
+      },
+      attachments: [],
+      reactionState: null,
+      status: 'final',
+      createdAt: '2026-12-08T10:02:00Z',
+    };
+
+    const unifiedApprovalMsg: LocalImMessage = {
+      id: 'msg-apr-88',
+      seq: 3,
+      chatId: 'forum:engineering',
+      topicId: 'topic-pr-88',
+      senderRole: 'assistant',
+      senderName: '审批中心',
+      msgKind: 'approval',
+      textMd: '**回复 #eng-review 确认合入** (`8801`)\n\n向 #eng-review 线程发送 1 条回复消息',
+      card: {
+        unifiedApproval: {
+          approvalId: 'apr_8801',
+          shortId: '8801',
+          sourceKind: 'slack_reply',
+          sourceLabel: 'Slack 评审回复',
+          title: '回复 #eng-review 确认合入',
+          status: 'pending',
+          originPlatform: 'slack',
+          originChatLabel: '#eng-review',
+          originUrl: 'https://slack.example.com/archives/C1/p123',
+          originSenderLabel: 'Reviewer',
+          triggerPreview: 'Can we merge PR #88 now?',
+          proposedText: 'CI 已绿，已按反馈补齐测试，可以合入。',
+          readOnlySummary: '向 #eng-review 线程发送 1 条回复消息',
+          needsAttention: true,
+          attentionReason: '目标频道为团队公开评审频道',
+          allowSaveDraft: true,
+        },
+      },
+      attachments: [],
+      reactionState: null,
+      status: 'final',
+      createdAt: '2026-12-08T10:05:00Z',
+    };
+
+    const secondApprovalMsg: LocalImMessage = {
+      id: 'msg-apr-89',
+      seq: 4,
+      chatId: 'forum:engineering',
+      topicId: 'topic-pr-88',
+      senderRole: 'assistant',
+      senderName: '审批中心',
+      msgKind: 'approval',
+      textMd: '**自动触发 Squash Merge** (`8802`)\n\nSquash merge PR #88 into main',
+      card: {
+        unifiedApproval: {
+          approvalId: 'apr_8802',
+          shortId: '8802',
+          sourceKind: 'github_merge',
+          sourceLabel: 'GitHub 自动合并',
+          title: '自动触发 Squash Merge',
+          status: 'pending',
+          originPlatform: 'github',
+          originChatLabel: 'example-org/sample-repo#88',
+          proposedText: 'Squash merge PR #88 into main',
+          allowSaveDraft: false,
+        },
+      },
+      attachments: [],
+      reactionState: null,
+      status: 'final',
+      createdAt: '2026-12-08T10:06:00Z',
+    };
+
+    const harness = createImTestHarness({ connected: true });
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 20,
+      chats: [
+        { ...SAMPLE_CHATS[0]!, unreadCount: 0, hasPendingApproval: false },
+        engForum,
+        autoForum,
+      ],
+    });
+
+    vi.mocked(harness.imApi.listTopics).mockImplementation(async (chatId: string) => {
+      if (chatId === 'forum:engineering') {
+        return { ok: true, topics: [prTopic, mergedTopic] };
+      }
+      if (chatId === 'forum:automation') {
+        return { ok: true, topics: [archivedFlowTopic] };
+      }
+      return { ok: true, topics: [] };
+    });
+
+    vi.mocked(harness.imApi.getMessages).mockImplementation(async (input) => {
+      if (input.chatId === 'forum:engineering' && input.topicId === 'topic-pr-88') {
+        return {
+          ok: true,
+          messages: [automationMsg, unifiedApprovalMsg, secondApprovalMsg],
+          hasMore: false,
+          latestPts: 20,
+          session: { ...SAMPLE_SESSION, approvalState: 'none', status: 'idle' },
+        };
+      }
+      return {
+        ok: true,
+        messages: [...SAMPLE_MESSAGES],
+        hasMore: false,
+        latestPts: 20,
+        session: SAMPLE_SESSION,
+      };
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onNotify={onNotify}
+      />,
+    );
+
+    // 1. Preloads & auto-expands 工程交付 inline (open thread visible alongside 主助手); 自动化中心 collapsed (0 open)
+    await waitFor(() => {
+      expect(screen.getByText('PR #88 · Auth hardening')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('主助手').length).toBeGreaterThan(0);
+    expect(screen.getByText('自动化中心')).toBeInTheDocument();
+    expect(screen.queryByText('每日巡检任务')).not.toBeInTheDocument();
+
+    // Protected built-in forum context menu MUST NOT offer 删除会话
+    fireEvent.contextMenu(screen.getByText('工程交付'));
+    expect(screen.getByRole('menuitem', { name: '取消置顶' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: '删除会话' })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Expanding 自动化中心 (0 open, 1 closed) smartly displays the archived topic and allows switching to 进行中 with hint
+    fireEvent.click(screen.getByText('自动化中心'));
+    expect(screen.getByText('每日巡检任务')).toBeInTheDocument();
+    const autoTree = screen.getByLabelText('自动化中心 专题列表');
+    fireEvent.click(within(autoTree).getByRole('button', { name: /^进行中/ }));
+    expect(within(autoTree).getByText('暂无进行中专题')).toBeInTheDocument();
+    fireEvent.click(within(autoTree).getByRole('button', { name: /查看已归档 \(1\)/ }));
+    expect(screen.getByText('每日巡检任务')).toBeInTheDocument();
+
+    // Collapsing 自动化中心 remembers toggle
+    fireEvent.click(screen.getByText('自动化中心'));
+    expect(screen.queryByText('每日巡检任务')).not.toBeInTheDocument();
+
+    // 2. Quick inbox filters: 未读 & 待审批
+    fireEvent.click(screen.getByRole('button', { name: /^待审批/ }));
+    expect(screen.getByText('工程交付')).toBeInTheDocument();
+    expect(screen.queryByText('自动化中心')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^待审批/ }));
+    expect(screen.getByText('自动化中心')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^未读/ }));
+    expect(screen.getByText('工程交付')).toBeInTheDocument();
+    expect(screen.queryByText('自动化中心')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^未读/ }));
+
+    // 3. Mark-all-read button calls api.im.markAllRead and clears unread badges & hides button
+    const markAllBtn = screen.getByRole('button', { name: '全部已读' });
+    fireEvent.click(markAllBtn);
+    await waitFor(() => {
+      expect(harness.imApi.markAllRead).toHaveBeenCalledWith({ folder: 'all' });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '全部已读' })).not.toBeInTheDocument();
+    });
+
+    // 4. Open PR #88 Thread -> inspect enriched header, automation event card & unified approval cards
+    fireEvent.click(screen.getByText('PR #88 · Auth hardening'));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'PR #88 · Auth hardening' })).toBeInTheDocument();
+    });
+
+    // Enriched header: clickable 打开 PR link & quick 归档 button
+    fireEvent.click(screen.getByRole('button', { name: /打开 PR/ }));
+    expect(onOpenExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/example-org/sample-repo/pull/88',
+    );
+    expect(screen.getByRole('button', { name: '归档' })).toBeInTheDocument();
+
+    // Automation event card: headline, metadata chips, clickable Diff link, collapsible body toggle
+    expect(screen.getByText('CI 全部通过，等待 Reviewer 最终确认')).toBeInTheDocument();
+    expect(screen.getByText('sample-repo')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /查看 Diff/ }));
+    expect(onOpenExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/example-org/sample-repo/pull/88/files',
+    );
+    expect(screen.queryByText('这里是折叠后的详细构建与评审日志内容。')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '展开全文' }));
+    expect(screen.getByText('这里是折叠后的详细构建与评审日志内容。')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '收起' }));
+    expect(screen.queryByText('这里是折叠后的详细构建与评审日志内容。')).not.toBeInTheDocument();
+
+    // Unified Approval Card #8801 (fallback summary textMd is NOT duplicated above the native card)
+    expect(screen.getAllByText('回复 #eng-review 确认合入')).toHaveLength(1);
+    const firstCard = screen.getByText('回复 #eng-review 确认合入').closest('[data-approval-id]') as HTMLElement;
+    expect(firstCard).toBeInTheDocument();
+    expect(within(firstCard).getByText('#8801')).toBeInTheDocument();
+    expect(within(firstCard).getByText('目标频道为团队公开评审频道')).toBeInTheDocument();
+    expect(within(firstCard).getByText('向 #eng-review 线程发送 1 条回复消息')).toBeInTheDocument();
+    expect(within(firstCard).getByText('CI 已绿，已按反馈补齐测试，可以合入。')).toBeInTheDocument();
+    fireEvent.click(within(firstCard).getByRole('button', { name: /打开来源/ }));
+    expect(onOpenExternalUrl).toHaveBeenCalledWith('https://slack.example.com/archives/C1/p123');
+
+    // 4a. 423 Kill Switch surfaces crimson toast and keeps card pending
+    vi.mocked(harness.imApi.sendAction).mockResolvedValueOnce({
+      ok: false,
+      statusCode: 423,
+      errorCode: 'KILL_SWITCH',
+      message: '全局 Kill Switch 已启用，拒绝外发',
+    });
+    fireEvent.click(within(firstCard).getByRole('button', { name: '批准' }));
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith('全局 Kill Switch 已启用，拒绝外发', 'crimson');
+    });
+    expect(within(firstCard).getByRole('button', { name: '批准' })).toBeInTheDocument();
+
+    // 4b. 409 Already Decided surfaces amber toast
+    vi.mocked(harness.imApi.sendAction).mockResolvedValueOnce({
+      ok: false,
+      statusCode: 409,
+      errorCode: 'ALREADY_DECIDED',
+      message: '该审批已由 Slack 端处理',
+    });
+    fireEvent.click(within(firstCard).getByRole('button', { name: '存草稿' }));
+    await waitFor(() => {
+      expect(harness.imApi.sendAction).toHaveBeenLastCalledWith({
+        chatId: 'forum:engineering',
+        action: {
+          type: 'unified_approval',
+          approvalId: 'apr_8801',
+          decision: 'save_draft',
+          messageId: 'msg-apr-88',
+          topicId: 'topic-pr-88',
+        },
+      });
+      expect(onNotify).toHaveBeenCalledWith('该审批已由 Slack 端处理', 'amber');
+    });
+
+    // 4c. Approve succeeds and locks card #8801 into 已执行 state with resolutionNote
+    vi.mocked(harness.imApi.sendAction).mockResolvedValueOnce({
+      ok: true,
+      message: '已发送到 #eng-review',
+      updatedMessage: {
+        ...unifiedApprovalMsg,
+        card: {
+          unifiedApproval: {
+            ...unifiedApprovalMsg.card!.unifiedApproval!,
+            status: 'executed',
+            resolutionNote: '已通过 Spacefold Desk 发送到 #eng-review',
+            decidedAt: '2026-12-08T10:06:00Z',
+            decidedBy: 'Local IM',
+          },
+        },
+      },
+    });
+    fireEvent.click(within(firstCard).getByRole('button', { name: '批准' }));
+    await waitFor(() => {
+      expect(within(firstCard).getByText('已执行')).toBeInTheDocument();
+      expect(within(firstCard).getByText('已通过 Spacefold Desk 发送到 #eng-review')).toBeInTheDocument();
+    });
+    expect(within(firstCard).queryByRole('button', { name: '批准' })).not.toBeInTheDocument();
+    expect(within(firstCard).queryByRole('button', { name: '存草稿' })).not.toBeInTheDocument();
+    expect(within(firstCard).queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
+
+    // 4d. Deny card #8802 (allowSaveDraft=false has no 存草稿 button) -> locks into 已拒绝 state
+    const secondCard = screen.getByText('自动触发 Squash Merge').closest('[data-approval-id]') as HTMLElement;
+    expect(within(secondCard).queryByRole('button', { name: '存草稿' })).not.toBeInTheDocument();
+    vi.mocked(harness.imApi.sendAction).mockResolvedValueOnce({
+      ok: true,
+      message: '已拒绝合并请求',
+      updatedMessage: {
+        ...secondApprovalMsg,
+        card: {
+          unifiedApproval: {
+            ...secondApprovalMsg.card!.unifiedApproval!,
+            status: 'denied',
+            resolutionNote: '人工取消自动合并',
+            decidedAt: '2026-12-08T10:07:00Z',
+          },
+        },
+      },
+    });
+    fireEvent.click(within(secondCard).getByRole('button', { name: '拒绝' }));
+    await waitFor(() => {
+      expect(harness.imApi.sendAction).toHaveBeenLastCalledWith({
+        chatId: 'forum:engineering',
+        action: {
+          type: 'unified_approval',
+          approvalId: 'apr_8802',
+          decision: 'deny',
+          messageId: 'msg-apr-89',
+          topicId: 'topic-pr-88',
+        },
+      });
+      expect(within(secondCard).getByText('已拒绝')).toBeInTheDocument();
+      expect(within(secondCard).getByText('人工取消自动合并')).toBeInTheDocument();
+    });
+    expect(within(secondCard).queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
+
+    // 5. Quick archive button in enriched header calls patchTopic(status: 'closed')
+    fireEvent.click(screen.getByRole('button', { name: '归档' }));
+    await waitFor(() => {
+      expect(harness.imApi.patchTopic).toHaveBeenCalledWith({
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-88',
+        status: 'closed',
+      });
+    });
   });
 });

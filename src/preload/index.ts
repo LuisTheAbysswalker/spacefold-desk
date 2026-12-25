@@ -31,6 +31,8 @@ import {
   type LocalImGetSessionInput,
   type LocalImListChatsData,
   type LocalImListTopicsData,
+  type LocalImMarkAllReadData,
+  type LocalImMarkAllReadInput,
   type LocalImMarkReadData,
   type LocalImMarkReadInput,
   type LocalImPatchChatData,
@@ -616,6 +618,10 @@ const api: SpacefoldDeskApi = {
       ipcRenderer.invoke(IPC_CHANNELS.IM_SEND_ACTION, input),
     markRead: (input: LocalImMarkReadInput): Promise<LocalImResult<LocalImMarkReadData>> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_MARK_READ, input),
+    markAllRead: (
+      input?: LocalImMarkAllReadInput,
+    ): Promise<LocalImResult<LocalImMarkAllReadData>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.IM_MARK_ALL_READ, input ?? {}),
     saveDraft: (input: LocalImSaveDraftInput): Promise<LocalImResult<LocalImSaveDraftData>> =>
       ipcRenderer.invoke(IPC_CHANNELS.IM_SAVE_DRAFT, input),
     uploadAttachment: (

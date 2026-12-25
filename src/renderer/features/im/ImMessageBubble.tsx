@@ -13,13 +13,19 @@ import type {
   LocalImMessage,
   LocalImReactionState,
   LocalImTraceStep,
+  LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import agentMascotUrl from '../../assets/agent-mascot.jpg';
 import { SpacefoldButton, SpacefoldOrb } from '../../components/ui';
 import { ImAttachmentGallery, type ImAttachmentImage } from './ImAttachmentGallery';
 import { ImAvatar } from './ImAvatar';
-import { ImApprovalCardView, ImPickerCardView } from './ImInteractiveCards';
+import {
+  ImApprovalCardView,
+  ImAutomationEventHeader,
+  ImPickerCardView,
+  ImUnifiedApprovalCardView,
+} from './ImInteractiveCards';
 import { ImTraceAccordion } from './ImTraceAccordion';
 import { ImMarkdownContent } from './im-markdown';
 import { formatImClock, type ImDisplayMessage } from './im-ui-utils';
@@ -145,6 +151,7 @@ export interface ImMessageBubbleProps {
   readonly highlighted: boolean;
   readonly actionBusy: boolean;
   readonly stopBusy?: boolean;
+  readonly unifiedApprovalBusy?: boolean;
   readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onOpenContextMenu?: (
     message: LocalImMessage,
@@ -156,6 +163,10 @@ export interface ImMessageBubbleProps {
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
   readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
+  readonly onUnifiedApprovalDecision: (
+    message: LocalImMessage,
+    decision: LocalImUnifiedApprovalDecision,
+  ) => void;
   readonly onPickerSelectModel: (
     message: LocalImMessage,
     backend: LocalImBackend,
@@ -178,6 +189,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   highlighted,
   actionBusy,
   stopBusy = false,
+  unifiedApprovalBusy = false,
   imageCacheRef,
   onOpenContextMenu,
   onJumpToMessage,
@@ -186,15 +198,21 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   onOpenFileChip,
   onOpenLightbox,
   onApprovalDecision,
+  onUnifiedApprovalDecision,
   onPickerSelectModel,
   onPickerSelectEffort,
   onRetryAction,
   onStopRun,
 }: ImMessageBubbleProps): ReactElement {
   const [traceExpanded, setTraceExpanded] = useState(false);
+  const [automationCollapsed, setAutomationCollapsed] = useState(true);
 
   const handleToggleTrace = useCallback((): void => {
     setTraceExpanded((prev) => !prev);
+  }, []);
+
+  const handleToggleAutomationCollapse = useCallback((): void => {
+    setAutomationCollapsed((prev) => !prev);
   }, []);
 
   const isUser = message.senderRole === 'user';
@@ -205,6 +223,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const reactionBadge = isUser ? resolveReactionBadge(message.reactionState) : null;
   const traceSteps = message.card?.traceSteps ?? EMPTY_TRACE_STEPS;
   const approval = message.card?.approval ?? null;
+  const unifiedApproval = message.card?.unifiedApproval ?? null;
+  const automationEvent = message.card?.automationEvent ?? null;
   const picker = message.card?.picker ?? null;
   const retryKey = message.card?.retryKey ?? null;
   const footerText = message.card?.footerText ?? null;
@@ -251,7 +271,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     [message.attachments],
   );
 
-  if (isSystem && !approval && !picker && !isAlert) {
+  if (isSystem && !approval && !unifiedApproval && !automationEvent && !picker && !isAlert) {
     return (
       <div data-im-msg-id={message.id} className="flex justify-center py-1">
         <div
@@ -272,6 +292,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       !isUser &&
       !isAlert &&
       !approval &&
+      !unifiedApproval &&
+      !automationEvent &&
       !picker &&
       imageAttachments.length === 0 &&
       fileAttachments.length === 0 &&
@@ -419,8 +441,21 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             />
           ) : null}
 
-          {/* Main Markdown Text */}
-          {displayBodyMd.trim().length > 0 ? (
+          {/* Structured Automation Event Header */}
+          {automationEvent ? (
+            <ImAutomationEventHeader
+              event={automationEvent}
+              collapsed={automationCollapsed}
+              hasBody={displayBodyMd.trim().length > 0}
+              onToggleCollapse={handleToggleAutomationCollapse}
+              onOpenUrl={onOpenUrl}
+            />
+          ) : null}
+
+          {/* Main Markdown Text (suppressed when collapsible automation card is folded, or when unifiedApproval natively renders the entire card) */}
+          {displayBodyMd.trim().length > 0 &&
+          !(automationEvent?.collapsible && automationCollapsed) &&
+          !(unifiedApproval && !automationEvent) ? (
             <ImMarkdownContent
               text={displayBodyMd}
               onOpenUrl={onOpenUrl}
@@ -439,6 +474,17 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               fileAttachments={fileAttachments}
               imageCacheRef={imageCacheRef}
               onOpenLightbox={onOpenLightbox}
+            />
+          ) : null}
+
+          {/* Native Unified Approval Card */}
+          {unifiedApproval ? (
+            <ImUnifiedApprovalCardView
+              message={message}
+              unifiedApproval={unifiedApproval}
+              busy={unifiedApprovalBusy}
+              onDecision={onUnifiedApprovalDecision}
+              onOpenUrl={onOpenUrl}
             />
           ) : null}
 

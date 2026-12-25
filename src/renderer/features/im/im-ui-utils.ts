@@ -1,5 +1,6 @@
 import type {
   LocalImAttachment,
+  LocalImAutomationCard,
   LocalImBackend,
   LocalImChat,
   LocalImEffort,
@@ -9,11 +10,13 @@ import type {
   LocalImReactionState,
   LocalImStreamFrame,
   LocalImTopic,
+  LocalImTopicBadgeState,
   LocalImTraceStep,
   LocalImTraceStepOp,
+  LocalImUnifiedApprovalStatus,
   SpacefoldDeskImApi,
 } from '../../../shared/local-im-types';
-import type { CosmicGlyph } from '../../components/ui';
+import type { CosmicGlyph, StatusTone } from '../../components/ui';
 import { formatRelativeTime } from '../../lib/bridge';
 
 export interface ImFolderSpec {
@@ -28,6 +31,7 @@ export interface ImFolderCounts {
   readonly chats: number;
   readonly topics: number;
   readonly channels: number;
+  readonly pendingApprovalTotal: number;
   readonly approvalByFolder: Readonly<Record<LocalImFolder, boolean>>;
 }
 
@@ -57,7 +61,165 @@ export function chatScopeKey(chatId: string, topicId?: string | null): string {
 }
 
 export function isChatProtected(chatId: string): boolean {
-  return chatId === 'assistant:main' || chatId.startsWith('channel:');
+  return (
+    chatId === 'assistant:main' ||
+    chatId === 'forum:engineering' ||
+    chatId === 'forum:automation' ||
+    chatId.startsWith('channel:')
+  );
+}
+
+export interface ImTopicBadgeMeta {
+  readonly label: string;
+  readonly tone: StatusTone;
+  readonly indicator: 'dot' | 'pulse' | 'orb';
+  readonly dotClass: string;
+  readonly pillClass: string;
+}
+
+export const IM_TOPIC_BADGE_META: Readonly<Record<LocalImTopicBadgeState, ImTopicBadgeMeta>> = {
+  active: {
+    label: '进行中',
+    tone: 'neutral',
+    indicator: 'dot',
+    dotClass: 'bg-sf-text/60',
+    pillClass: 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted',
+  },
+  running: {
+    label: '执行中',
+    tone: 'emerald',
+    indicator: 'orb',
+    dotClass: 'bg-sf-emerald',
+    pillClass: 'border-sf-emerald/30 bg-[var(--sf-emerald-soft)] text-sf-emerald',
+  },
+  awaiting_approval: {
+    label: '待审批',
+    tone: 'amber',
+    indicator: 'pulse',
+    dotClass: 'bg-sf-amber',
+    pillClass: 'border-sf-amber/35 bg-[var(--sf-amber-soft)] text-sf-amber',
+  },
+  watching: {
+    label: '监控中',
+    tone: 'emerald',
+    indicator: 'dot',
+    dotClass: 'bg-sf-emerald',
+    pillClass: 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald',
+  },
+  warning: {
+    label: '需关注',
+    tone: 'amber',
+    indicator: 'dot',
+    dotClass: 'bg-sf-amber',
+    pillClass: 'border-sf-amber/35 bg-[var(--sf-amber-soft)] text-sf-amber',
+  },
+  merged: {
+    label: '已合并',
+    tone: 'emerald',
+    indicator: 'dot',
+    dotClass: 'bg-sf-emerald',
+    pillClass: 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)] text-sf-emerald',
+  },
+  completed: {
+    label: '已完成',
+    tone: 'neutral',
+    indicator: 'dot',
+    dotClass: 'bg-sf-muted',
+    pillClass: 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted',
+  },
+  failed: {
+    label: '失败',
+    tone: 'crimson',
+    indicator: 'dot',
+    dotClass: 'bg-sf-crimson',
+    pillClass: 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)] text-sf-crimson',
+  },
+  paused: {
+    label: '已暂停',
+    tone: 'neutral',
+    indicator: 'dot',
+    dotClass: 'bg-sf-muted',
+    pillClass: 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted',
+  },
+};
+
+export function getTopicBadgeMeta(
+  badgeState?: LocalImTopicBadgeState | null,
+): ImTopicBadgeMeta | null {
+  if (!badgeState) return null;
+  return IM_TOPIC_BADGE_META[badgeState] ?? null;
+}
+
+export interface ImUnifiedApprovalStatusMeta {
+  readonly label: string;
+  readonly tone: StatusTone;
+  readonly indicator: 'dot' | 'pulse' | 'orb';
+  readonly resolved: boolean;
+}
+
+export const IM_UNIFIED_APPROVAL_STATUS_META: Readonly<
+  Record<LocalImUnifiedApprovalStatus, ImUnifiedApprovalStatusMeta>
+> = {
+  pending: { label: '待审批', tone: 'amber', indicator: 'pulse', resolved: false },
+  approved: { label: '已批准', tone: 'emerald', indicator: 'dot', resolved: true },
+  executing: { label: '执行中', tone: 'emerald', indicator: 'orb', resolved: true },
+  executed: { label: '已执行', tone: 'emerald', indicator: 'dot', resolved: true },
+  saved_draft: { label: '已存草稿', tone: 'neutral', indicator: 'dot', resolved: true },
+  denied: { label: '已拒绝', tone: 'crimson', indicator: 'dot', resolved: true },
+  expired: { label: '已过期', tone: 'neutral', indicator: 'dot', resolved: true },
+  superseded_manual: { label: '已自动取消', tone: 'neutral', indicator: 'dot', resolved: true },
+  failed: { label: '执行失败', tone: 'crimson', indicator: 'dot', resolved: true },
+};
+
+export function getUnifiedApprovalStatusMeta(
+  status: LocalImUnifiedApprovalStatus,
+): ImUnifiedApprovalStatusMeta {
+  return IM_UNIFIED_APPROVAL_STATUS_META[status];
+}
+
+export function getAutomationEventToneClasses(
+  tone?: LocalImAutomationCard['tone'],
+): { readonly pill: string; readonly border: string } {
+  switch (tone) {
+    case 'success':
+      return {
+        pill: 'border-sf-emerald/30 bg-[var(--sf-emerald-soft)] text-sf-emerald',
+        border: 'border-sf-emerald/25',
+      };
+    case 'warn':
+      return {
+        pill: 'border-sf-amber/35 bg-[var(--sf-amber-soft)] text-sf-amber',
+        border: 'border-sf-amber/35',
+      };
+    case 'error':
+      return {
+        pill: 'border-sf-crimson/35 bg-[var(--sf-crimson-soft)] text-sf-crimson',
+        border: 'border-sf-crimson/35',
+      };
+    case 'info':
+      return {
+        pill: 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text',
+        border: 'border-[var(--sf-border-strong)]',
+      };
+    default:
+      return {
+        pill: 'border-[var(--sf-border)] bg-sf-recessed text-sf-muted',
+        border: 'border-[var(--sf-border)]',
+      };
+  }
+}
+
+export function isForumDefaultExpanded(
+  chat: LocalImChat,
+  topics: readonly LocalImTopic[] | undefined,
+  selectedChatId: string | null,
+): boolean {
+  if (selectedChatId === chat.id) return true;
+  if (chat.hasPendingApproval || (chat.pendingApprovalCount ?? 0) > 0) return true;
+  if ((chat.openTopicCount ?? 0) > 0) return true;
+  if (chat.unreadCount > 0) return true;
+  if (topics && topics.some((t) => t.status === 'open' || t.hasPendingApproval)) return true;
+  return false;
 }
 
 export function isChatMuted(chat: Pick<LocalImChat, 'mutedUntil'>, nowMs: number = Date.now()): boolean {

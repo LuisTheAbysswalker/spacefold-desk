@@ -10,6 +10,7 @@ import {
   LocalImBackendSchema,
   LocalImChatSchema,
   LocalImEffortSchema,
+  LocalImFolderSchema,
   LocalImIdSchema,
   LocalImMessageSchema,
   LocalImPtsEventSchema,
@@ -17,6 +18,7 @@ import {
   LocalImSessionRuntimeSchema,
   LocalImStatusSchema,
   LocalImStreamFrameSchema,
+  LocalImTopicBadgeStateSchema,
   LocalImTopicSchema,
   LocalImUrlSchema,
   type LocalImAttachment,
@@ -151,6 +153,7 @@ export const LocalImPatchTopicBodySchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   status: z.enum(['open', 'closed']).optional(),
   pinnedRank: z.number().int().min(0).max(10000).optional(),
+  badgeState: LocalImTopicBadgeStateSchema.nullable().optional(),
 });
 export type LocalImPatchTopicBody = z.infer<typeof LocalImPatchTopicBodySchema>;
 
@@ -188,10 +191,22 @@ export const LocalImSendMessageInputSchema = LocalImSendMessageBodySchema.extend
 });
 export type LocalImSendMessageInput = z.infer<typeof LocalImSendMessageInputSchema>;
 
+export const LocalImUnifiedApprovalDecisionSchema = z.enum(['approve', 'save_draft', 'deny']);
+export type LocalImUnifiedApprovalDecision = z.infer<
+  typeof LocalImUnifiedApprovalDecisionSchema
+>;
+
 export const LocalImActionPayloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('approval'),
     approved: z.boolean(),
+    messageId: LocalImIdSchema.nullable().optional(),
+    topicId: LocalImIdSchema.nullable().optional(),
+  }),
+  z.object({
+    type: z.literal('unified_approval'),
+    approvalId: z.string().trim().min(1).max(128),
+    decision: LocalImUnifiedApprovalDecisionSchema,
     messageId: LocalImIdSchema.nullable().optional(),
     topicId: LocalImIdSchema.nullable().optional(),
   }),
@@ -244,6 +259,12 @@ export const LocalImMarkReadInputSchema = LocalImMarkReadBodySchema.extend({
   chatId: LocalImIdSchema,
 });
 export type LocalImMarkReadInput = z.infer<typeof LocalImMarkReadInputSchema>;
+
+export const LocalImMarkAllReadInputSchema = z.object({
+  folder: LocalImFolderSchema.optional(),
+  chatId: LocalImIdSchema.optional(),
+});
+export type LocalImMarkAllReadInput = z.infer<typeof LocalImMarkAllReadInputSchema>;
 
 export const LocalImSaveDraftBodySchema = z.object({
   topicId: LocalImIdSchema.nullable().optional(),
@@ -364,6 +385,13 @@ export const LocalImMarkReadDataSchema = z.object({
 });
 export type LocalImMarkReadData = z.infer<typeof LocalImMarkReadDataSchema>;
 
+export const LocalImMarkAllReadDataSchema = z.object({
+  markedCount: z.number().int().nonnegative(),
+  unreadTotal: z.number().int().nonnegative(),
+  pts: z.number().int().nonnegative(),
+});
+export type LocalImMarkAllReadData = z.infer<typeof LocalImMarkAllReadDataSchema>;
+
 export const LocalImSaveDraftDataSchema = z.object({
   pts: z.number().int().nonnegative(),
 });
@@ -466,6 +494,9 @@ export interface SpacefoldDeskImApi {
   sendMessage: (input: LocalImSendMessageInput) => Promise<LocalImResult<LocalImSendMessageData>>;
   sendAction: (input: LocalImActionInput) => Promise<LocalImResult<LocalImActionResponseData>>;
   markRead: (input: LocalImMarkReadInput) => Promise<LocalImResult<LocalImMarkReadData>>;
+  markAllRead: (
+    input?: LocalImMarkAllReadInput,
+  ) => Promise<LocalImResult<LocalImMarkAllReadData>>;
   saveDraft: (input: LocalImSaveDraftInput) => Promise<LocalImResult<LocalImSaveDraftData>>;
   uploadAttachment: (
     input: LocalImUploadAttachmentInput,

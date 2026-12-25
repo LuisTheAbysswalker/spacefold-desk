@@ -90,6 +90,7 @@ export interface UseImRealtimeSyncOptions {
   readonly mountedRef: RefObject<boolean>;
   readonly isActiveRef: RefObject<boolean>;
   readonly chatsRef: RefObject<LocalImChat[]>;
+  readonly topicsByChatIdRef: RefObject<Record<string, LocalImTopic[]>>;
   readonly messagesByScopeRef: RefObject<Record<string, readonly ImDisplayMessage[]>>;
   readonly selectedChatIdRef: MutableRefObject<string | null>;
   readonly selectedTopicIdRef: MutableRefObject<string | null>;
@@ -111,7 +112,7 @@ export interface UseImRealtimeSyncOptions {
   readonly setTopicsByChatId: Dispatch<SetStateAction<Record<string, LocalImTopic[]>>>;
   readonly setSelectedChatId: Dispatch<SetStateAction<string | null>>;
   readonly setSelectedTopicId: Dispatch<SetStateAction<string | null>>;
-  readonly setDrilledForumChatId: Dispatch<SetStateAction<string | null>>;
+  readonly clearForumExpandOverride: (chatId: string) => void;
   readonly setMessagesByScope: Dispatch<SetStateAction<Record<string, readonly ImDisplayMessage[]>>>;
   readonly setHasMoreByScope: Dispatch<SetStateAction<Record<string, boolean>>>;
   readonly setSessionByScope: Dispatch<SetStateAction<Record<string, LocalImSessionRuntime>>>;
@@ -127,6 +128,10 @@ export interface UseImRealtimeSyncOptions {
     readSeq?: number,
   ) => void;
   readonly markScopeRead: (chatId: string, topicId: string | null, readSeq: number) => void;
+  readonly loadTopicsForForum: (
+    chatId: string,
+    options?: { readonly silentError?: boolean },
+  ) => Promise<LocalImTopic[]>;
   readonly loadMessagesForScope: (chatId: string, topicId: string | null) => Promise<boolean>;
   readonly hydrateChats: (preferredSelectChatId?: string | null) => Promise<void>;
 }
@@ -136,6 +141,7 @@ export function useImRealtimeSync({
   mountedRef,
   isActiveRef,
   chatsRef,
+  topicsByChatIdRef,
   messagesByScopeRef,
   selectedChatIdRef,
   selectedTopicIdRef,
@@ -155,7 +161,7 @@ export function useImRealtimeSync({
   setTopicsByChatId,
   setSelectedChatId,
   setSelectedTopicId,
-  setDrilledForumChatId,
+  clearForumExpandOverride,
   setMessagesByScope,
   setHasMoreByScope,
   setSessionByScope,
@@ -166,6 +172,7 @@ export function useImRealtimeSync({
   purgeChatLocalState,
   applyReadCursorUpdate,
   markScopeRead,
+  loadTopicsForForum,
   loadMessagesForScope,
   hydrateChats,
 }: UseImRealtimeSyncOptions) {
@@ -191,20 +198,25 @@ export function useImRealtimeSync({
       switch (eventType) {
         case 'chat_upserted': {
           const chat = parseChatPayload(payload);
-          if (chat) setChats((prev) => upsertChatInList(prev, chat));
+          if (chat) {
+            setChats((prev) => upsertChatInList(prev, chat));
+            if (chat.kind === 'forum' && !(chat.id in topicsByChatIdRef.current)) {
+              void loadTopicsForForum(chat.id, { silentError: true });
+            }
+          }
           break;
         }
         case 'chat_deleted': {
           setChats((prev) => prev.filter((c) => c.id !== chatId));
           setTopicsByChatId((prev) => removeChatFromTopicsMap(prev, chatId));
           purgeChatLocalState(chatId);
+          clearForumExpandOverride(chatId);
           if (selectedChatIdRef.current === chatId) {
             selectionTokenRef.current += 1;
             selectedChatIdRef.current = null;
             selectedTopicIdRef.current = null;
             setSelectedChatId(null);
             setSelectedTopicId(null);
-            setDrilledForumChatId(null);
           }
           break;
         }
@@ -218,9 +230,12 @@ export function useImRealtimeSync({
           const msg = parseMessagePayload(payload);
           if (!msg) break;
           const msgScope = chatScopeKey(msg.chatId, msg.topicId ?? null);
+          const existingScopeMessages = messagesByScopeRef.current[msgScope];
+          const prevMsg = existingScopeMessages?.find((m) => m.id === msg.id);
+          const wasPendingUnifiedApproval = prevMsg?.card?.unifiedApproval?.status === 'pending';
           const alreadySeen =
             seenMessageIdsRef.current.has(msg.id) ||
-            (messagesByScopeRef.current[msgScope]?.some(
+            (existingScopeMessages?.some(
               (m) => m.id === msg.id && !m._isStreamPlaceholder && !m._optimistic,
             ) ??
               false);
@@ -286,7 +301,11 @@ export function useImRealtimeSync({
             !isViewingThisScope &&
             msg.senderRole !== 'user';
 
-          const msgOptions = { isCreated: eventType === 'message_created' };
+          const msgOptions = {
+            isCreated: eventType === 'message_created',
+            alreadySeen,
+            wasPendingUnifiedApproval,
+          };
           setChats((prev) =>
             reduceChatsForMessage(prev, msg, shouldIncrementUnread, nextChatRunning, msgOptions),
           );
@@ -357,13 +376,15 @@ export function useImRealtimeSync({
       selectedTopicIdRef,
       selectionTokenRef,
       setChats,
-      setDrilledForumChatId,
+      clearForumExpandOverride,
+      loadTopicsForForum,
       setMessagesByScope,
       setSelectedChatId,
       setSelectedTopicId,
       setSessionByScope,
       setTopicsByChatId,
       streamingScopesRef,
+      topicsByChatIdRef,
       touchScopeAccess,
     ],
   );

@@ -1,13 +1,16 @@
 import {
   LocalImChatSchema,
   LocalImMessageSchema,
+  LocalImTopicSchema,
   type LocalImChat,
   type LocalImMessage,
   type LocalImPtsEvent,
+  type LocalImTopic,
 } from '../../../shared/local-im-types';
 
 const MAX_NOTIFIED_IDS = 200;
 const MAX_CHAT_META_CACHE = 500;
+const MAX_TOPIC_META_CACHE = 500;
 
 export interface LocalImNotificationPayload {
   readonly title: string;
@@ -42,6 +45,7 @@ function compactPreview(text: string, maxLen = 140): string {
 export class LocalImNotificationFilter {
   private readonly now: () => number;
   private readonly chatMetaCache = new Map<string, ChatMetaEntry>();
+  private readonly topicTitleCache = new Map<string, string>();
   private readonly notifiedMessageIds = new Set<string>();
 
   constructor(now: () => number = () => Date.now()) {
@@ -54,10 +58,12 @@ export class LocalImNotificationFilter {
 
   clearChatMeta(): void {
     this.chatMetaCache.clear();
+    this.topicTitleCache.clear();
   }
 
   clearAll(): void {
     this.chatMetaCache.clear();
+    this.topicTitleCache.clear();
     this.notifiedMessageIds.clear();
   }
 
@@ -83,6 +89,25 @@ export class LocalImNotificationFilter {
     }
   }
 
+  ingestTopicList(topics: readonly LocalImTopic[]): void {
+    for (const topic of topics) {
+      this.ingestTopic(topic);
+    }
+  }
+
+  ingestTopic(topic: LocalImTopic): void {
+    const key = `${topic.chatId}::${topic.id}`;
+    this.topicTitleCache.delete(key);
+    this.topicTitleCache.set(key, topic.title);
+    while (this.topicTitleCache.size > MAX_TOPIC_META_CACHE) {
+      const oldestKey = this.topicTitleCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.topicTitleCache.delete(oldestKey);
+    }
+  }
+
   private getChatMetaLru(chatId: string): ChatMetaEntry | undefined {
     const entry = this.chatMetaCache.get(chatId);
     if (entry !== undefined) {
@@ -92,19 +117,46 @@ export class LocalImNotificationFilter {
     return entry;
   }
 
+  private getTopicTitleLru(chatId: string, topicId: string | null | undefined): string | undefined {
+    if (!topicId) {
+      return undefined;
+    }
+    const key = `${chatId}::${topicId}`;
+    const title = this.topicTitleCache.get(key);
+    if (title !== undefined) {
+      this.topicTitleCache.delete(key);
+      this.topicTitleCache.set(key, title);
+    }
+    return title;
+  }
+
   deleteChat(chatId: string): void {
     this.chatMetaCache.delete(chatId);
+    const prefix = `${chatId}::`;
+    for (const key of Array.from(this.topicTitleCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.topicTitleCache.delete(key);
+      }
+    }
   }
 
   updateFromPtsEvent(event: LocalImPtsEvent): void {
     if (event.eventType === 'chat_deleted') {
-      this.chatMetaCache.delete(event.chatId);
+      this.deleteChat(event.chatId);
       return;
     }
     if (typeof event.payload !== 'object' || event.payload === null) {
       return;
     }
     const rec = event.payload as Record<string, unknown>;
+    if (event.eventType === 'topic_upserted') {
+      const topicCandidate = rec.topic ?? rec;
+      const parsedTopic = LocalImTopicSchema.safeParse(topicCandidate);
+      if (parsedTopic.success) {
+        this.ingestTopic(parsedTopic.data);
+      }
+      return;
+    }
     const chatCandidate = rec.chat ?? (event.eventType === 'chat_upserted' ? rec : null);
     if (chatCandidate) {
       const parsedChat = LocalImChatSchema.safeParse(chatCandidate);
@@ -154,8 +206,13 @@ export class LocalImNotificationFilter {
     }
     const message: LocalImMessage = parsedMsg.data;
 
+    const unifiedApproval = message.card?.unifiedApproval ?? null;
+    const automationEvent = message.card?.automationEvent ?? null;
+    const isPendingUnifiedApproval = unifiedApproval?.status === 'pending';
     const isApprovalEvent =
-      message.msgKind === 'approval' || message.card?.approval?.status === 'pending';
+      message.msgKind === 'approval' ||
+      message.card?.approval?.status === 'pending' ||
+      isPendingUnifiedApproval;
     const isAlertEvent =
       message.msgKind === 'alert' ||
       (event.chatId === 'channel:alerts' && message.senderRole !== 'user');
@@ -170,12 +227,15 @@ export class LocalImNotificationFilter {
     ) {
       return null;
     }
-    // Don't re-notify an already resolved approval
+    // Don't re-notify an already resolved approval (legacy session approval or unified approval)
     if (
       message.msgKind === 'approval' &&
       message.card?.approval &&
       message.card.approval.status !== 'pending'
     ) {
+      return null;
+    }
+    if (unifiedApproval && unifiedApproval.status !== 'pending') {
       return null;
     }
     if (this.notifiedMessageIds.has(message.id)) {
@@ -184,6 +244,8 @@ export class LocalImNotificationFilter {
     this.rememberNotifiedId(message.id);
 
     const cachedMeta = this.getChatMetaLru(event.chatId);
+    const resolvedTopicId = event.topicId ?? message.topicId ?? null;
+    const topicTitle = this.getTopicTitleLru(event.chatId, resolvedTopicId);
     const payloadChatTitle =
       payloadRec &&
       typeof payloadRec.chat === 'object' &&
@@ -192,6 +254,7 @@ export class LocalImNotificationFilter {
         ? ((payloadRec.chat as Record<string, unknown>).title as string)
         : undefined;
     const chatTitle = payloadChatTitle || cachedMeta?.title || message.senderName || 'Agent IM';
+    const scopedTitle = topicTitle ? `${chatTitle} · ${topicTitle}` : chatTitle;
 
     let title: string;
     let body: string;
@@ -199,14 +262,38 @@ export class LocalImNotificationFilter {
       (message.textMd ? compactPreview(message.textMd) : '') ||
       (typeof payloadRec?.preview === 'string' ? compactPreview(payloadRec.preview) : '');
 
-    if (isApprovalEvent) {
-      title = `需要审批 · ${chatTitle}`;
+    if (isPendingUnifiedApproval && unifiedApproval) {
+      const label = unifiedApproval.title || unifiedApproval.sourceLabel || scopedTitle;
+      title = unifiedApproval.needsAttention ? `需重点审批 · ${label}` : `需要审批 · ${label}`;
+      const originPrefix = unifiedApproval.originChatLabel
+        ? `[${unifiedApproval.originChatLabel}] `
+        : '';
+      const snippet = compactPreview(
+        unifiedApproval.proposedText || unifiedApproval.readOnlySummary || message.textMd,
+      );
+      body = `${originPrefix}${snippet || '收到待审批操作，点击查看并处理'}`;
+    } else if (isApprovalEvent) {
+      title = `需要审批 · ${scopedTitle}`;
       body = rawPreview || 'Agent 请求执行需要审批的操作，点击查看并处理';
     } else if (isAlertEvent) {
-      title = `系统告警 · ${chatTitle}`;
+      title = `系统告警 · ${scopedTitle}`;
       body = rawPreview || '收到新的系统告警消息';
+    } else if (automationEvent) {
+      const badgePrefix =
+        automationEvent.badgeText &&
+        (automationEvent.tone === 'error' || automationEvent.tone === 'warn')
+          ? `[${automationEvent.badgeText}] `
+          : '';
+      title = `${badgePrefix}${scopedTitle}`;
+      const headline = compactPreview(automationEvent.headline);
+      body =
+        headline ||
+        rawPreview ||
+        (automationEvent.badgeText
+          ? `${automationEvent.sourceLabel} · ${automationEvent.badgeText}`
+          : '收到新的自动化更新');
     } else {
-      title = chatTitle;
+      title = scopedTitle;
       body = rawPreview || '收到新的助手回复';
     }
 
@@ -214,7 +301,7 @@ export class LocalImNotificationFilter {
       title,
       body,
       chatId: event.chatId,
-      topicId: event.topicId ?? message.topicId ?? null,
+      topicId: resolvedTopicId,
       messageId: message.id ?? null,
     };
   }

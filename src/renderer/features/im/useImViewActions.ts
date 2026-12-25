@@ -9,6 +9,7 @@ import type {
   LocalImMessage,
   LocalImPatchTopicInput,
   LocalImTopic,
+  LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import type { StatusTone } from '../../components/ui';
@@ -205,6 +206,31 @@ export function useImViewActions({
     [handleSendAction],
   );
 
+  const handleUnifiedApprovalDecision = useCallback(
+    (message: LocalImMessage, decision: LocalImUnifiedApprovalDecision): void => {
+      const approvalId = message.card?.unifiedApproval?.approvalId;
+      if (!approvalId) return;
+      const fallbackToast =
+        decision === 'approve'
+          ? '已批准并提交执行'
+          : decision === 'save_draft'
+            ? '已保存为草稿'
+            : '已拒绝该审批请求';
+      void handleSendAction(
+        message.chatId,
+        {
+          type: 'unified_approval',
+          approvalId,
+          decision,
+          messageId: message.id,
+          topicId: message.topicId ?? undefined,
+        },
+        fallbackToast,
+      );
+    },
+    [handleSendAction],
+  );
+
   const handlePickerSelectModel = useCallback(
     (message: LocalImMessage, backend: LocalImBackend, model: string): void => {
       void handleSendAction(
@@ -278,16 +304,22 @@ export function useImViewActions({
     if (chat) void handleToggleMuteChat(chat);
   }, [handleToggleMuteChat]);
 
-  const handleReopenSelectedTopic = useCallback((): void => {
+  const handleToggleArchiveSelectedTopic = useCallback((): void => {
     const topic = selectedTopicRef.current;
-    if (!topic || topic.status !== 'closed') return;
+    if (!topic) return;
+    const nextStatus = topic.status === 'closed' ? 'open' : 'closed';
     void handlePatchTopic({
       chatId: topic.chatId,
       topicId: topic.id,
-      status: 'open',
+      status: nextStatus,
     }).then((ok) => {
       if (ok) {
-        onNotify(`已重新打开专题「${topic.title}」`, 'emerald');
+        onNotify(
+          nextStatus === 'open'
+            ? `已重新打开专题「${topic.title}」`
+            : `已归档专题「${topic.title}」`,
+          nextStatus === 'open' ? 'emerald' : 'neutral',
+        );
       }
     });
   }, [handlePatchTopic, onNotify]);
@@ -323,13 +355,14 @@ export function useImViewActions({
     handleSetWorkspace,
     handleStopRun,
     handleApprovalDecision,
+    handleUnifiedApprovalDecision,
     handlePickerSelectModel,
     handlePickerSelectEffort,
     handleRetryAction,
     handleQuickPrompt,
     handleHeaderTogglePin,
     handleHeaderToggleMute,
-    handleReopenSelectedTopic,
+    handleToggleArchiveSelectedTopic,
     handleAskAssistant,
   };
 }

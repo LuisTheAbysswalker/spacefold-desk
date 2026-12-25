@@ -20,9 +20,12 @@ export interface UseImSearchOptions {
   readonly selectedTopicIdRef: MutableRefObject<string | null>;
   readonly setSelectedChatId: Dispatch<SetStateAction<string | null>>;
   readonly setSelectedTopicId: Dispatch<SetStateAction<string | null>>;
-  readonly setDrilledForumChatId: Dispatch<SetStateAction<string | null>>;
+  readonly ensureForumExpanded: (chatId: string) => void;
   readonly flushDraftPreviews: () => void;
-  readonly loadTopicsForForum: (chatId: string) => Promise<LocalImTopic[]>;
+  readonly loadTopicsForForum: (
+    chatId: string,
+    options?: { readonly silentError?: boolean },
+  ) => Promise<LocalImTopic[]>;
   readonly loadMessagesForScope: (chatId: string, topicId: string | null) => Promise<boolean>;
 }
 
@@ -34,7 +37,7 @@ export function useImSearch({
   selectedTopicIdRef,
   setSelectedChatId,
   setSelectedTopicId,
-  setDrilledForumChatId,
+  ensureForumExpanded,
   flushDraftPreviews,
   loadTopicsForForum,
   loadMessagesForScope,
@@ -122,11 +125,9 @@ export function useImSearch({
       setSelectedChatId(item.chatId);
       setSelectedTopicId(item.topicId ?? null);
       if (item.topicId) {
-        setDrilledForumChatId(item.chatId);
+        ensureForumExpanded(item.chatId);
         await loadTopicsForForum(item.chatId);
         if (!mountedRef.current || selectionTokenRef.current !== selToken) return;
-      } else {
-        setDrilledForumChatId(null);
       }
       const loaded = await loadMessagesForScope(item.chatId, item.topicId ?? null);
       if (loaded && mountedRef.current && selectionTokenRef.current === selToken) {
@@ -142,7 +143,7 @@ export function useImSearch({
       selectedChatIdRef,
       selectedTopicIdRef,
       selectionTokenRef,
-      setDrilledForumChatId,
+      ensureForumExpanded,
       setSelectedChatId,
       setSelectedTopicId,
     ],

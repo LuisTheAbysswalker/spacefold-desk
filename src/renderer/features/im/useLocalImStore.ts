@@ -23,6 +23,7 @@ import {
   createImComposerCache,
   flushAllPendingImDrafts,
   getDraftEntry,
+  isForumDefaultExpanded,
   notifyImComposerCache,
   type ImComposerCache,
   type ImDisplayMessage,
@@ -66,7 +67,7 @@ export function useLocalImStore({
   const [topicsByChatId, setTopicsByChatId] = useState<Record<string, LocalImTopic[]>>({});
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
-  const [drilledForumChatId, setDrilledForumChatId] = useState<string | null>(null);
+  const [forumExpandOverrides, setForumExpandOverrides] = useState<Record<string, boolean>>({});
   const [messagesByScope, setMessagesByScope] = useState<
     Record<string, readonly ImDisplayMessage[]>
   >({});
@@ -105,8 +106,23 @@ export function useLocalImStore({
   chatsRef.current = chats;
   const topicsByChatIdRef = useRef<Record<string, LocalImTopic[]>>(topicsByChatId);
   topicsByChatIdRef.current = topicsByChatId;
+  const forumExpandOverridesRef = useRef<Record<string, boolean>>(forumExpandOverrides);
+  forumExpandOverridesRef.current = forumExpandOverrides;
   const messagesByScopeRef = useRef<Record<string, readonly ImDisplayMessage[]>>(messagesByScope);
   messagesByScopeRef.current = messagesByScope;
+
+  const ensureForumExpanded = useCallback((chatId: string): void => {
+    setForumExpandOverrides((prev) => (prev[chatId] === true ? prev : { ...prev, [chatId]: true }));
+  }, []);
+
+  const clearForumExpandOverride = useCallback((chatId: string): void => {
+    setForumExpandOverrides((prev) => {
+      if (!(chatId in prev)) return prev;
+      const next = { ...prev };
+      delete next[chatId];
+      return next;
+    });
+  }, []);
   const scopeAccessOrderRef = useRef<string[]>([]);
   const localDraftTextByScopeRef = useRef<Record<string, string>>(localDraftTextByScope);
   localDraftTextByScopeRef.current = localDraftTextByScope;
@@ -245,7 +261,7 @@ export function useLocalImStore({
     setTopicsByChatId,
     setSelectedChatId,
     setSelectedTopicId,
-    setDrilledForumChatId,
+    ensureForumExpanded,
     setMessagesByScope,
     setHasMoreByScope,
     setSessionByScope,
@@ -266,6 +282,7 @@ export function useLocalImStore({
     mountedRef,
     isActiveRef,
     chatsRef,
+    topicsByChatIdRef,
     messagesByScopeRef,
     selectedChatIdRef,
     selectedTopicIdRef,
@@ -285,7 +302,7 @@ export function useLocalImStore({
     setTopicsByChatId,
     setSelectedChatId,
     setSelectedTopicId,
-    setDrilledForumChatId,
+    clearForumExpandOverride,
     setMessagesByScope,
     setHasMoreByScope,
     setSessionByScope,
@@ -296,6 +313,7 @@ export function useLocalImStore({
     purgeChatLocalState,
     applyReadCursorUpdate: loader.applyReadCursorUpdate,
     markScopeRead: loader.markScopeRead,
+    loadTopicsForForum: loader.loadTopicsForForum,
     loadMessagesForScope: loader.loadMessagesForScope,
     hydrateChats: loader.hydrateChats,
   });
@@ -310,7 +328,7 @@ export function useLocalImStore({
     selectedTopicIdRef,
     setSelectedChatId,
     setSelectedTopicId,
-    setDrilledForumChatId,
+    ensureForumExpanded,
     flushDraftPreviews,
     loadTopicsForForum: loader.loadTopicsForForum,
     loadMessagesForScope: loader.loadMessagesForScope,
@@ -319,10 +337,13 @@ export function useLocalImStore({
   const mutations = useImMutations({
     api,
     mountedRef,
+    chatsRef,
+    topicsByChatIdRef,
     composerCacheRef,
     seenMessageIdsRef,
     pendingReactionsByMsgIdRef,
     streamingScopesRef,
+    appliedTopicReadRef,
     selectionTokenRef,
     selectedChatIdRef,
     selectedTopicIdRef,
@@ -331,7 +352,8 @@ export function useLocalImStore({
     setTopicsByChatId,
     setSelectedChatId,
     setSelectedTopicId,
-    setDrilledForumChatId,
+    ensureForumExpanded,
+    clearForumExpandOverride,
     setMessagesByScope,
     setHasMoreByScope,
     setSessionByScope,
@@ -355,10 +377,8 @@ export function useLocalImStore({
     setSelectedChatId(focusTarget.chatId);
     setSelectedTopicId(focusTarget.topicId ?? null);
     if (focusTarget.topicId) {
-      setDrilledForumChatId(focusTarget.chatId);
+      ensureForumExpanded(focusTarget.chatId);
       void loadTopicsForForum(focusTarget.chatId);
-    } else {
-      setDrilledForumChatId(null);
     }
     const targetMessageId = focusTarget.messageId ?? null;
     void loadMessagesForScope(focusTarget.chatId, focusTarget.topicId ?? null).then((loaded) => {
@@ -368,6 +388,7 @@ export function useLocalImStore({
     });
     onClearFocusTarget();
   }, [
+    ensureForumExpanded,
     flushDraftPreviews,
     focusTarget,
     highlightMessage,
@@ -384,51 +405,59 @@ export function useLocalImStore({
     }
   }, [folderCounts.all, hasHydratedChats, onUnreadTotalChange]);
 
-  const handleSelectChat = useCallback(
-    async (chatId: string): Promise<void> => {
-      flushDraftPreviews();
-      const selToken = ++selectionTokenRef.current;
+  const handleToggleForumExpanded = useCallback(
+    (chatId: string): void => {
       const target = chatsRef.current.find((c) => c.id === chatId);
-      selectedChatIdRef.current = chatId;
-      setSelectedChatId(chatId);
-      if (target?.kind === 'forum') {
-        setDrilledForumChatId(chatId);
-        selectedTopicIdRef.current = null;
-        setSelectedTopicId(null);
-        const topics = await loadTopicsForForum(chatId);
-        if (!mountedRef.current || selectionTokenRef.current !== selToken) return;
-        if (topics.length > 0) {
-          const firstTopic = topics[0]!;
-          selectedTopicIdRef.current = firstTopic.id;
-          setSelectedTopicId(firstTopic.id);
-          void loadMessagesForScope(chatId, firstTopic.id);
-        }
-      } else {
-        setDrilledForumChatId(null);
-        selectedTopicIdRef.current = null;
-        setSelectedTopicId(null);
-        void loadMessagesForScope(chatId, null);
+      if (!target || target.kind !== 'forum') return;
+      const currentOverride = forumExpandOverridesRef.current[chatId];
+      const currentlyExpanded =
+        currentOverride !== undefined
+          ? currentOverride
+          : isForumDefaultExpanded(
+              target,
+              topicsByChatIdRef.current[chatId],
+              selectedChatIdRef.current,
+            );
+      const nextExpanded = !currentlyExpanded;
+      setForumExpandOverrides((prev) => ({ ...prev, [chatId]: nextExpanded }));
+      if (nextExpanded && !(chatId in topicsByChatIdRef.current)) {
+        void loadTopicsForForum(chatId);
       }
     },
-    [flushDraftPreviews, loadMessagesForScope, loadTopicsForForum],
+    [loadTopicsForForum],
+  );
+
+  const handleSelectChat = useCallback(
+    async (chatId: string): Promise<void> => {
+      const target = chatsRef.current.find((c) => c.id === chatId);
+      if (target?.kind === 'forum') {
+        handleToggleForumExpanded(chatId);
+        return;
+      }
+      flushDraftPreviews();
+      selectionTokenRef.current += 1;
+      selectedChatIdRef.current = chatId;
+      selectedTopicIdRef.current = null;
+      setSelectedChatId(chatId);
+      setSelectedTopicId(null);
+      void loadMessagesForScope(chatId, null);
+    },
+    [flushDraftPreviews, handleToggleForumExpanded, loadMessagesForScope],
   );
 
   const handleSelectTopic = useCallback(
     (chatId: string, topicId: string): void => {
       flushDraftPreviews();
       selectionTokenRef.current += 1;
+      ensureForumExpanded(chatId);
       selectedChatIdRef.current = chatId;
       selectedTopicIdRef.current = topicId;
       setSelectedChatId(chatId);
       setSelectedTopicId(topicId);
       void loadMessagesForScope(chatId, topicId);
     },
-    [flushDraftPreviews, loadMessagesForScope],
+    [ensureForumExpanded, flushDraftPreviews, loadMessagesForScope],
   );
-
-  const handleExitForumDrill = useCallback((): void => {
-    setDrilledForumChatId(null);
-  }, []);
 
   const handleRetryHydrate = useCallback((): void => {
     void hydrateChats();
@@ -472,8 +501,9 @@ export function useLocalImStore({
     if (!activeScope) return false;
     const prefix = `${activeScope}:`;
     const stopKey = `${activeScope}:stop`;
+    const unifiedPrefix = `${activeScope}:unified_approval:`;
     for (const key of mutations.inFlightActionKeys) {
-      if (key.startsWith(prefix) && key !== stopKey) {
+      if (key.startsWith(prefix) && key !== stopKey && !key.startsWith(unifiedPrefix)) {
         return true;
       }
     }
@@ -497,9 +527,10 @@ export function useLocalImStore({
     selectedTopic,
     selectedChatId,
     selectedTopicId,
-    drilledForumChatId,
+    forumExpandOverrides,
     loadingChats: loader.loadingChats,
     loadingTopics: loader.loadingTopics,
+    loadingTopicsChatIds: loader.loadingTopicsChatIds,
     activeMessages,
     activeHasMore,
     activeSession,
@@ -507,6 +538,8 @@ export function useLocalImStore({
     loadingEarlier,
     actionBusy,
     stopBusy,
+    busyApprovalIds: mutations.busyApprovalIds,
+    markAllReadBusy: mutations.markAllReadBusy,
     createBusy: mutations.createBusy,
     searchQuery: search.searchQuery,
     setSearchQuery: search.setSearchQuery,
@@ -523,11 +556,12 @@ export function useLocalImStore({
     localDraftTextByScope,
     handleSelectChat,
     handleSelectTopic,
-    handleExitForumDrill,
+    handleToggleForumExpanded,
     handleSelectSearchResult: search.handleSelectSearchResult,
     handleLoadEarlier: mutations.handleLoadEarlier,
     handleSendMessage: mutations.handleSendMessage,
     handleSendAction: mutations.handleSendAction,
+    handleMarkAllRead: mutations.handleMarkAllRead,
     handleCreateChat: mutations.handleCreateChat,
     handleCreateTopic: mutations.handleCreateTopic,
     handleTogglePinChat: mutations.handleTogglePinChat,

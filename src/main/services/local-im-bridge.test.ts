@@ -1075,4 +1075,322 @@ describe('LocalImBridgeService', () => {
       s.destroy();
     }
   });
+
+  it('supports markAllRead, unified_approval actions (with 423/409 errors), topic badgeState patches, and rich notifications for unified approvals & automation threads', async () => {
+    let lastReadAllBody: Record<string, unknown> | null = null;
+    let lastActionBody: Record<string, unknown> | null = null;
+    let lastTopicPatchBody: Record<string, unknown> | null = null;
+    let actionMode: 'ok' | 'kill_switch' | 'conflict' = 'ok';
+    const activeSse: ServerResponse[] = [];
+
+    const { url } = await startMockAgentServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        const jsonBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+
+        if (reqUrl === '/api/im/v1/status') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ latestPts: 20, unreadTotal: 4, activeRunsCount: 0 }));
+          return;
+        }
+        if (reqUrl.startsWith('/api/im/v1/chats?')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              latestPts: 20,
+              chats: [
+                createSampleChat({
+                  id: 'forum:engineering',
+                  kind: 'forum',
+                  title: '工程交付',
+                  avatarGlyph: 'git-branch',
+                  folder: 'topics',
+                  openTopicCount: 2,
+                  pendingApprovalCount: 1,
+                  hasPendingApproval: true,
+                  unreadCount: 3,
+                }),
+              ],
+            }),
+          );
+          return;
+        }
+        if (reqUrl === '/api/im/v1/read-all' && req.method === 'POST') {
+          lastReadAllBody = jsonBody;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, markedCount: 3, unreadTotal: 0, pts: 21 }));
+          return;
+        }
+        if (
+          reqUrl === '/api/im/v1/chats/forum%3Aengineering/topics/topic-pr-42' &&
+          req.method === 'PATCH'
+        ) {
+          lastTopicPatchBody = jsonBody;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              pts: 22,
+              topic: {
+                id: 'topic-pr-42',
+                chatId: 'forum:engineering',
+                title: 'PR #42 · Fix auth race',
+                status: 'open',
+                pinnedRank: 0,
+                sessionKey: 'localim:forum:engineering:topic-pr-42',
+                externalKey: 'pr:org/repo#42',
+                sourceKind: 'engineering_pr',
+                badgeState: jsonBody.badgeState ?? null,
+                meta: {
+                  subtitle: 'org/repo · main',
+                  prNumber: 42,
+                  prUrl: 'https://github.com/example-org/sample-repo/pull/42',
+                  links: [{ label: '打开 PR', url: 'https://github.com/example-org/sample-repo/pull/42' }],
+                },
+                unreadCount: 0,
+                readSeq: 5,
+                lastSeq: 5,
+                isRunning: false,
+                hasPendingApproval: false,
+                pendingApprovalCount: 0,
+                createdAt: '2026-12-08T00:00:00Z',
+                updatedAt: '2026-12-08T00:01:00Z',
+              },
+            }),
+          );
+          return;
+        }
+        if (reqUrl === '/api/im/v1/chats/forum%3Aengineering/actions' && req.method === 'POST') {
+          lastActionBody = jsonBody;
+          if (actionMode === 'kill_switch') {
+            res.writeHead(423, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'KILL_SWITCH', error: '全局 Kill Switch 已启用' }));
+            return;
+          }
+          if (actionMode === 'conflict') {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'ALREADY_DECIDED', error: '审批已由 Slack 处理' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              message: '已执行审批操作',
+              pts: 23,
+            }),
+          );
+          return;
+        }
+        if (reqUrl === '/api/im/v1/events') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          activeSse.push(res);
+          res.write(`event: im_ready\ndata: ${JSON.stringify({ latestPts: 20 })}\n\n`);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const notifications: LocalImNotificationPayload[] = [];
+    const bridge = new LocalImBridgeService({
+      enabled: true,
+      url,
+      loadToken: async () => null,
+      onNotification: (n) => notifications.push(n),
+    });
+    bridges.push(bridge);
+
+    await bridge.start();
+    await waitForCondition(() => activeSse.length === 1);
+    const chatsRes = await bridge.listChats('all');
+    expect(chatsRes.ok).toBe(true);
+    if (chatsRes.ok) {
+      expect(chatsRes.chats[0]?.openTopicCount).toBe(2);
+      expect(chatsRes.chats[0]?.pendingApprovalCount).toBe(1);
+    }
+
+    // 1. markAllRead updates unreadTotal without advancing latestPts via HTTP
+    const readAllRes = await bridge.markAllRead({ folder: 'all' });
+    expect(readAllRes).toEqual({ ok: true, markedCount: 3, unreadTotal: 0, pts: 21 });
+    expect(lastReadAllBody).toEqual({ folder: 'all' });
+    expect(bridge.getStatus().unreadTotal).toBe(0);
+    expect(bridge.getStatus().latestPts).toBe(20);
+
+    // 2. patchTopic supports badgeState
+    const patchRes = await bridge.patchTopic({
+      chatId: 'forum:engineering',
+      topicId: 'topic-pr-42',
+      badgeState: 'watching',
+    });
+    expect(patchRes.ok).toBe(true);
+    expect(lastTopicPatchBody).toEqual({ badgeState: 'watching' });
+    if (patchRes.ok) {
+      expect(patchRes.topic.badgeState).toBe('watching');
+      expect(patchRes.topic.sourceKind).toBe('engineering_pr');
+    }
+
+    // 3. sendAction unified_approval (success, 423 Kill Switch, 409 Already Decided)
+    const okAction = await bridge.sendAction({
+      chatId: 'forum:engineering',
+      action: {
+        type: 'unified_approval',
+        approvalId: 'apr_1234',
+        decision: 'approve',
+        messageId: 'msg-u-1',
+        topicId: 'topic-pr-42',
+      },
+    });
+    expect(okAction.ok).toBe(true);
+    expect(lastActionBody).toEqual({
+      type: 'unified_approval',
+      approvalId: 'apr_1234',
+      decision: 'approve',
+      messageId: 'msg-u-1',
+      topicId: 'topic-pr-42',
+    });
+
+    actionMode = 'kill_switch';
+    const lockedAction = await bridge.sendAction({
+      chatId: 'forum:engineering',
+      action: {
+        type: 'unified_approval',
+        approvalId: 'apr_1234',
+        decision: 'approve',
+      },
+    });
+    expect(lockedAction).toEqual({
+      ok: false,
+      statusCode: 423,
+      errorCode: 'KILL_SWITCH',
+      message: '全局 Kill Switch 已启用',
+    });
+
+    actionMode = 'conflict';
+    const conflictAction = await bridge.sendAction({
+      chatId: 'forum:engineering',
+      action: {
+        type: 'unified_approval',
+        approvalId: 'apr_1234',
+        decision: 'deny',
+      },
+    });
+    expect(conflictAction).toEqual({
+      ok: false,
+      statusCode: 409,
+      errorCode: 'ALREADY_DECIDED',
+      message: '审批已由 Slack 处理',
+    });
+
+    // 4. Desktop notifications for unifiedApproval & automationEvent (with cached topic title)
+    const sse = activeSse[0]!;
+    sse.write(
+      `event: im_pts\ndata: ${JSON.stringify({
+        pts: 24,
+        eventType: 'message_created',
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-42',
+        payload: {
+          message: createSampleMessage({
+            id: 'm-unified-1',
+            chatId: 'forum:engineering',
+            topicId: 'topic-pr-42',
+            msgKind: 'approval',
+            textMd: 'fallback text',
+            card: {
+              unifiedApproval: {
+                approvalId: 'apr_999',
+                shortId: '999',
+                sourceKind: 'slack_reply',
+                sourceLabel: 'Slack 代回',
+                title: '回复 PR #42 评审意见',
+                status: 'pending',
+                originPlatform: 'slack',
+                originChatLabel: '#eng-pr',
+                proposedText: 'LGTM，已修复竞态并补充单测。',
+                needsAttention: true,
+              },
+            },
+          }),
+        },
+      })}\n\n`,
+    );
+
+    // Already-resolved unifiedApproval update must NOT produce a duplicate notification
+    sse.write(
+      `event: im_pts\ndata: ${JSON.stringify({
+        pts: 25,
+        eventType: 'message_updated',
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-42',
+        payload: {
+          message: createSampleMessage({
+            id: 'm-unified-resolved',
+            chatId: 'forum:engineering',
+            topicId: 'topic-pr-42',
+            msgKind: 'approval',
+            textMd: 'resolved',
+            card: {
+              unifiedApproval: {
+                approvalId: 'apr_old',
+                shortId: 'old',
+                sourceKind: 'slack_reply',
+                sourceLabel: 'Slack 代回',
+                title: '已处理审批',
+                status: 'executed',
+                originPlatform: 'slack',
+                originChatLabel: '#eng-pr',
+                proposedText: 'done',
+              },
+            },
+          }),
+        },
+      })}\n\n`,
+    );
+
+    sse.write(
+      `event: im_pts\ndata: ${JSON.stringify({
+        pts: 26,
+        eventType: 'message_created',
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-42',
+        payload: {
+          message: createSampleMessage({
+            id: 'm-auto-1',
+            chatId: 'forum:engineering',
+            topicId: 'topic-pr-42',
+            msgKind: 'text',
+            textMd: '详细日志...',
+            card: {
+              automationEvent: {
+                sourceKind: 'engineering_pr',
+                sourceLabel: 'PR Watch',
+                headline: 'CI 检查失败：unit-test 超时',
+                badgeText: '失败',
+                tone: 'error',
+              },
+            },
+          }),
+        },
+      })}\n\n`,
+    );
+
+    await waitForCondition(() => notifications.length === 2);
+    expect(notifications[0]?.title).toBe('需重点审批 · 回复 PR #42 评审意见');
+    expect(notifications[0]?.body).toContain('[#eng-pr]');
+    expect(notifications[0]?.body).toContain('LGTM');
+    expect(notifications[1]?.title).toBe('[失败] 工程交付 · PR #42 · Fix auth race');
+    expect(notifications[1]?.body).toContain('CI 检查失败');
+
+    for (const s of activeSse) {
+      s.destroy();
+    }
+  });
 });
