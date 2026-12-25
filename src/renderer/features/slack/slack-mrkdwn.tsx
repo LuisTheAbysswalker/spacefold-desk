@@ -4,6 +4,7 @@ import {
   formatEnrichedSlackTagsInCode,
   formatSlackLinkLabel,
   formatSlackPlainPreview,
+  normalizeSlackControlSeparators,
   replaceSlackEmojiShortcodes,
 } from '../../../shared/slack-plain-preview';
 
@@ -18,18 +19,57 @@ function isSafeHttpUrl(raw: string): boolean {
   }
 }
 
+interface SlackListItemNode {
+  readonly bullet: string;
+  readonly text: string;
+  readonly indent: number;
+}
+
 type BlockNode =
   | { readonly kind: 'code'; readonly lang: string; readonly code: string }
   | { readonly kind: 'quote'; readonly lines: readonly string[] }
-  | { readonly kind: 'list'; readonly items: readonly { readonly bullet: string; readonly text: string }[] }
+  | { readonly kind: 'list'; readonly items: readonly SlackListItemNode[] }
   | { readonly kind: 'paragraph'; readonly lines: readonly string[] };
 
+const LIST_ITEM_RE = /^([ \t]*)([-*•◦▪]|\d+\.)\s+(.+)$/;
+const QUOTE_MULTI_START_RE = /^(?:>>>|&gt;&gt;&gt;)\s?/;
+const QUOTE_SINGLE_START_RE = /^(?:>|&gt;)(?:\s|$)/;
+const QUOTE_SINGLE_STRIP_RE = /^(?:>|&gt;)\s?/;
+
+function parseListItem(line: string): SlackListItemNode | null {
+  const m = LIST_ITEM_RE.exec(line);
+  if (!m || !m[2] || !m[3]) {
+    return null;
+  }
+  const lead = m[1] ?? '';
+  const rawBullet = m[2];
+  const text = m[3];
+  const spaces = lead.replace(/\t/g, '  ').length;
+  let indent = Math.min(3, Math.floor(spaces / 2));
+  if (rawBullet === '◦' && indent === 0) {
+    indent = 1;
+  } else if (rawBullet === '▪' && indent < 2) {
+    indent = 2;
+  }
+  const bullet =
+    rawBullet === '-' || rawBullet === '*'
+      ? indent >= 2
+        ? '▪'
+        : indent === 1
+          ? '◦'
+          : '•'
+      : rawBullet;
+  return { bullet, text, indent };
+}
+
 function parseSlackBlocks(raw: string): readonly BlockNode[] {
-  const normalized = raw.replace(/\r\n?/g, '\n');
+  const normalized = normalizeSlackControlSeparators(raw.replace(/\r\n?/g, '\n'), '\n\n');
   const blocks: BlockNode[] = [];
 
-  // 1. Split out fenced code blocks first so content inside ```...``` is never mutated
-  const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g;
+  // 1. Split out fenced code blocks first so content inside ```...``` is never mutated.
+  //    Only capture a language identifier when explicitly followed by a newline so single-line
+  //    fences like ```hello world``` never lose their first word.
+  const fenceRe = /```(?:([a-zA-Z0-9_+-]+)[ \t]*\n)?([\s\S]*?)```/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -44,8 +84,8 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
       }
 
       // Multi-line quote `>>>`
-      if (/^(?:>>>|&gt;&gt;&gt;)\s?/.test(line)) {
-        const quoteLines: string[] = [line.replace(/^(?:>>>|&gt;&gt;&gt;)\s?/, '')];
+      if (QUOTE_MULTI_START_RE.test(line)) {
+        const quoteLines: string[] = [line.replace(QUOTE_MULTI_START_RE, '')];
         i += 1;
         while (i < lines.length) {
           quoteLines.push(lines[i] ?? '');
@@ -56,27 +96,25 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
       }
 
       // Single-line quote `> ` or `&gt; `
-      if (/^(?:>|&gt;)(?:\s|$)/.test(line)) {
+      if (QUOTE_SINGLE_START_RE.test(line)) {
         const quoteLines: string[] = [];
-        while (i < lines.length && /^(?:>|&gt;)(?:\s|$)/.test(lines[i] ?? '')) {
-          quoteLines.push((lines[i] ?? '').replace(/^(?:>|&gt;)\s?/, ''));
+        while (i < lines.length && QUOTE_SINGLE_START_RE.test(lines[i] ?? '')) {
+          quoteLines.push((lines[i] ?? '').replace(QUOTE_SINGLE_STRIP_RE, ''));
           i += 1;
         }
         blocks.push({ kind: 'quote', lines: quoteLines });
         continue;
       }
 
-      // Bullet or numbered list
-      const listMatch = line.match(/^\s*([-*•]|\d+\.)\s+(.+)$/);
-      if (listMatch) {
-        const items: { readonly bullet: string; readonly text: string }[] = [];
+      // Bullet or numbered list (supports nested `  ◦`, `  ▪`, `  •`, `-`, `*`, `1.`)
+      const firstListItem = parseListItem(line);
+      if (firstListItem) {
+        const items: SlackListItemNode[] = [firstListItem];
+        i += 1;
         while (i < lines.length) {
-          const lm = (lines[i] ?? '').match(/^\s*([-*•]|\d+\.)\s+(.+)$/);
-          if (!lm || !lm[1] || !lm[2]) break;
-          items.push({
-            bullet: lm[1] === '-' || lm[1] === '*' ? '•' : lm[1],
-            text: lm[2],
-          });
+          const nextItem = parseListItem(lines[i] ?? '');
+          if (!nextItem) break;
+          items.push(nextItem);
           i += 1;
         }
         blocks.push({ kind: 'list', items });
@@ -89,8 +127,9 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
         const cur = lines[i] ?? '';
         if (
           cur.trim().length === 0 ||
-          /^(?:>>>|&gt;&gt;&gt;|>|&gt;)(?:\s|$)/.test(cur) ||
-          /^\s*([-*•]|\d+\.)\s+(.+)$/.test(cur)
+          QUOTE_MULTI_START_RE.test(cur) ||
+          QUOTE_SINGLE_START_RE.test(cur) ||
+          LIST_ITEM_RE.test(cur)
         ) {
           break;
         }
@@ -126,40 +165,121 @@ interface InlineRenderOptions {
   readonly onOpenUrl?: (url: string) => void;
 }
 
-function renderEmphasisAndMentions(
+const MAX_SLACK_INLINE_DEPTH = 4;
+const WHITESPACE_CHAR_RE = /\s/;
+const ALNUM_OR_STAR_RE = /[A-Za-z0-9*]/;
+const ALNUM_OR_UNDER_RE = /[A-Za-z0-9_]/;
+const ALNUM_OR_TILDE_RE = /[A-Za-z0-9~]/;
+const PLAIN_URL_AND_MENTION_RE =
+  /(https?:\/\/[^\s<>()（）【】《》「」『』，。！？；：、]+)|(^|[\s(（【,，.。:：])(@[A-Za-z0-9\u4e00-\u9fff._-]{1,36})(?=$|[\s.,!?;:)\]}，。！？；：）])/g;
+const TRAILING_URL_PUNCT_RE = /[.,!?;:)\]}，。！？；：）】》」』]+$/;
+
+function findInlineCodeEnd(text: string, openIdx: number): number {
+  let cursor = openIdx + 1;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === '\n') return -1;
+    if (ch === '`') {
+      return cursor > openIdx + 1 ? cursor : -1;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+function findAngleTokenEnd(text: string, openIdx: number): number {
+  let cursor = openIdx + 1;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === '\n' || ch === '<') return -1;
+    if (ch === '>') {
+      return cursor > openIdx + 1 ? cursor : -1;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+function boundaryReForDelim(delim: '*' | '_' | '~'): RegExp {
+  if (delim === '*') return ALNUM_OR_STAR_RE;
+  if (delim === '_') return ALNUM_OR_UNDER_RE;
+  return ALNUM_OR_TILDE_RE;
+}
+
+/**
+ * Finds the matching closing Slack emphasis delimiter (`*`, `_`, or `~`) on the same line
+ * while skipping nested inline `` `code` `` spans and Slack `<...>` tokens (mentions/links)
+ * so delimiters inside code or URLs (e.g. `thread_ts=...`, `` `has_more` ``) never break outer styling.
+ */
+function findClosingSlackDelim(
+  text: string,
+  startIdx: number,
+  delim: '*' | '_' | '~',
+): number {
+  const boundaryRe = boundaryReForDelim(delim);
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\n') {
+      return -1;
+    }
+
+    if (ch === '`') {
+      const codeEnd = findInlineCodeEnd(text, i);
+      if (codeEnd !== -1) {
+        i = codeEnd + 1;
+        continue;
+      }
+    }
+
+    if (ch === '<') {
+      const angleEnd = findAngleTokenEnd(text, i);
+      if (angleEnd !== -1) {
+        i = angleEnd + 1;
+        continue;
+      }
+    }
+
+    if (
+      ch === delim &&
+      i > startIdx &&
+      !WHITESPACE_CHAR_RE.test(text[i - 1]!) &&
+      text[i - 1] !== delim &&
+      (i + 1 >= text.length || !boundaryRe.test(text[i + 1]!))
+    ) {
+      return i;
+    }
+
+    i += 1;
+  }
+  return -1;
+}
+
+function renderPlainUrlsAndMentions(
   segment: string,
   keyPrefix: string,
   opts: InlineRenderOptions,
 ): ReactNode[] {
   const decoded = replaceSlackEmojiShortcodes(decodeSlackEntities(segment));
+  if (!decoded) return [];
+
   const nodes: ReactNode[] = [];
-
-  // Single-pass tokenizer for bare URLs, *bold*, _italic_, ~strike~, and @mentions.
-  // Supports CJK text immediately adjacent to *bold* / _italic_ / ~strike~ while protecting snake_case & math.
-  const tokenRe =
-    /(https?:\/\/[^\s<>()]+)|(^|[^A-Za-z0-9*])(\*[^\s*](?:[^\n*]*?[^\s*])?\*)(?=$|[^A-Za-z0-9*])|(^|[^A-Za-z0-9_])(_[^\s_](?:[^\n_]*?[^\s_])?_)(?=$|[^A-Za-z0-9_])|(^|[^A-Za-z0-9~])(~[^\s~](?:[^\n~]*?[^\s~])?~)(?=$|[^A-Za-z0-9~])|(^|[\s(（【,，.。:：])(@[A-Za-z0-9\u4e00-\u9fff._-]{1,36})(?=$|[\s.,!?;:)\]}，。！？；：）])/g;
-
+  PLAIN_URL_AND_MENTION_RE.lastIndex = 0;
   let cursor = 0;
   let idx = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = tokenRe.exec(decoded)) !== null) {
+  while ((match = PLAIN_URL_AND_MENTION_RE.exec(decoded)) !== null) {
     if (match.index > cursor) {
       nodes.push(decoded.slice(cursor, match.index));
     }
 
     const bareUrl = match[1];
-    const boldLead = match[2];
-    const boldToken = match[3];
-    const italicLead = match[4];
-    const italicToken = match[5];
-    const strikeLead = match[6];
-    const strikeToken = match[7];
-    const mentionLead = match[8];
-    const mentionToken = match[9];
+    const mentionLead = match[2];
+    const mentionToken = match[3];
 
     if (bareUrl) {
-      const cleanedUrl = bareUrl.replace(/[.,!?;:)\]}]+$/, '');
+      const cleanedUrl = bareUrl.replace(TRAILING_URL_PUNCT_RE, '');
       const trailing = bareUrl.slice(cleanedUrl.length);
       if (isSafeHttpUrl(cleanedUrl)) {
         nodes.push(
@@ -179,33 +299,6 @@ function renderEmphasisAndMentions(
       } else {
         nodes.push(bareUrl);
       }
-    } else if (boldToken) {
-      if (boldLead) {
-        nodes.push(boldLead);
-      }
-      nodes.push(
-        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-sf-text">
-          {boldToken.slice(1, -1)}
-        </strong>,
-      );
-    } else if (italicToken) {
-      if (italicLead) {
-        nodes.push(italicLead);
-      }
-      nodes.push(
-        <em key={`${keyPrefix}-i-${idx}`} className="italic">
-          {italicToken.slice(1, -1)}
-        </em>,
-      );
-    } else if (strikeToken) {
-      if (strikeLead) {
-        nodes.push(strikeLead);
-      }
-      nodes.push(
-        <del key={`${keyPrefix}-s-${idx}`} className="line-through text-sf-muted">
-          {strikeToken.slice(1, -1)}
-        </del>,
-      );
     } else if (mentionToken) {
       if (mentionLead) {
         nodes.push(mentionLead);
@@ -231,135 +324,228 @@ function renderEmphasisAndMentions(
   return nodes;
 }
 
+function renderAngleToken(
+  rawMatch: string,
+  angleInner: string,
+  key: string,
+  opts: InlineRenderOptions,
+): ReactNode {
+  const pipeIdx = angleInner.indexOf('|');
+  const target = pipeIdx >= 0 ? angleInner.slice(0, pipeIdx) : angleInner;
+  const label = pipeIdx >= 0 ? angleInner.slice(pipeIdx + 1) : undefined;
+  const trimmedLabel = label?.trim();
+
+  if (target.startsWith('@')) {
+    const name = trimmedLabel ? `@${trimmedLabel.replace(/^@/, '')}` : `@${target.slice(1)}`;
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[11.5px] font-medium text-sf-text leading-tight"
+      >
+        {decodeSlackEntities(name)}
+      </span>
+    );
+  }
+  if (target.startsWith('#')) {
+    const ch = trimmedLabel ? `#${trimmedLabel.replace(/^#/, '')}` : `#${target.slice(1)}`;
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[11.5px] font-medium text-sf-text leading-tight"
+      >
+        {decodeSlackEntities(ch)}
+      </span>
+    );
+  }
+  if (target.startsWith('!')) {
+    const isBroadcast =
+      target === '!here' || target === '!channel' || target === '!everyone';
+    const subteamId = target.startsWith('!subteam^') ? target.slice('!subteam^'.length) : null;
+    const subteamUnresolved = subteamId !== null && (!trimmedLabel || trimmedLabel.length === 0);
+    if (target.startsWith('!date^')) {
+      return trimmedLabel ? decodeSlackEntities(trimmedLabel) : null;
+    }
+    const display =
+      target === '!here'
+        ? '@here'
+        : target === '!channel'
+          ? '@channel'
+          : target === '!everyone'
+            ? '@everyone'
+            : subteamId !== null
+              ? trimmedLabel && trimmedLabel.length > 0
+                ? trimmedLabel.startsWith('@')
+                  ? trimmedLabel
+                  : `@${trimmedLabel}`
+                : subteamId
+                  ? `@${subteamId}`
+                  : '@team'
+              : trimmedLabel ?? target.slice(1);
+    return (
+      <span
+        key={key}
+        title={
+          subteamUnresolved && subteamId
+            ? `Slack 用户组 ${subteamId}（在 Slack App 添加 usergroups:read 权限并同步即可显示组名）`
+            : undefined
+        }
+        className={`inline-block rounded-md px-1.5 py-0.5 text-[11.5px] font-medium leading-tight ${
+          isBroadcast
+            ? 'bg-[var(--sf-amber-soft)] text-sf-amber'
+            : 'bg-sf-accent-soft text-sf-text'
+        }`}
+      >
+        {decodeSlackEntities(display)}
+      </span>
+    );
+  }
+  if (target.startsWith('mailto:')) {
+    const addr = trimmedLabel || target.slice('mailto:'.length);
+    return (
+      <span
+        key={key}
+        className="font-mono text-[11.5px] text-sf-text underline decoration-sf-muted/45 underline-offset-2"
+      >
+        {decodeSlackEntities(addr)}
+      </span>
+    );
+  }
+  if (target.startsWith('tel:')) {
+    const phone = trimmedLabel || target.slice('tel:'.length);
+    return (
+      <span
+        key={key}
+        className="font-mono text-[11.5px] text-sf-text underline decoration-sf-muted/45 underline-offset-2"
+      >
+        {decodeSlackEntities(phone)}
+      </span>
+    );
+  }
+  if (isSafeHttpUrl(target)) {
+    return (
+      <button
+        key={key}
+        type="button"
+        title={target}
+        onClick={() => opts.onOpenUrl?.(target)}
+        className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
+      >
+        {formatSlackLinkLabel(target, label)}
+      </button>
+    );
+  }
+  return decodeSlackEntities(rawMatch);
+}
+
 function renderInlineMrkdwn(
   line: string,
   keyPrefix: string,
   opts: InlineRenderOptions,
+  depth: number = 0,
 ): ReactNode[] {
+  if (!line) return [];
+
   const nodes: ReactNode[] = [];
-  // First tokenize inline `code` and Slack <...> tokens cleanly
-  const primaryRe = /`([^`\n]+)`|<([^<>]+)>/g;
-  let cursor = 0;
+  let plainStart = 0;
+  let i = 0;
   let idx = 0;
-  let match: RegExpExecArray | null;
 
-  while ((match = primaryRe.exec(line)) !== null) {
-    if (match.index > cursor) {
-      nodes.push(...renderEmphasisAndMentions(line.slice(cursor, match.index), `${keyPrefix}-t-${idx}`, opts));
-    }
-
-    const inlineCode = match[1];
-    const angleInner = match[2];
-
-    if (inlineCode !== undefined) {
+  const flushPlain = (end: number): void => {
+    if (end > plainStart) {
       nodes.push(
-        <code
-          key={`${keyPrefix}-c-${idx}`}
-          className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
-        >
-          {decodeSlackEntities(formatEnrichedSlackTagsInCode(inlineCode))}
-        </code>,
+        ...renderPlainUrlsAndMentions(line.slice(plainStart, end), `${keyPrefix}-t-${idx}`, opts),
       );
-    } else if (angleInner !== undefined) {
-      const pipeIdx = angleInner.indexOf('|');
-      const target = pipeIdx >= 0 ? angleInner.slice(0, pipeIdx) : angleInner;
-      const label = pipeIdx >= 0 ? angleInner.slice(pipeIdx + 1) : undefined;
-      const trimmedLabel = label?.trim();
+      idx += 1;
+    }
+  };
 
-      if (target.startsWith('@')) {
-        const name = trimmedLabel ? `@${trimmedLabel.replace(/^@/, '')}` : `@${target.slice(1)}`;
+  while (i < line.length) {
+    const ch = line[i]!;
+
+    // 1. Inline code (`code`) — contents are literal
+    if (ch === '`') {
+      const codeEnd = findInlineCodeEnd(line, i);
+      if (codeEnd !== -1) {
+        flushPlain(i);
+        const inlineCode = line.slice(i + 1, codeEnd);
         nodes.push(
-          <span
-            key={`${keyPrefix}-at-${idx}`}
-            className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[11.5px] font-medium text-sf-text leading-tight"
+          <code
+            key={`${keyPrefix}-c-${idx}`}
+            className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
           >
-            {decodeSlackEntities(name)}
-          </span>,
+            {decodeSlackEntities(formatEnrichedSlackTagsInCode(inlineCode))}
+          </code>,
         );
-      } else if (target.startsWith('#')) {
-        const ch = trimmedLabel ? `#${trimmedLabel.replace(/^#/, '')}` : `#${target.slice(1)}`;
-        nodes.push(
-          <span
-            key={`${keyPrefix}-ch-${idx}`}
-            className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[11.5px] font-medium text-sf-text leading-tight"
-          >
-            {decodeSlackEntities(ch)}
-          </span>,
-        );
-      } else if (target.startsWith('!')) {
-        const isBroadcast =
-          target === '!here' || target === '!channel' || target === '!everyone';
-        const subteamId = target.startsWith('!subteam^') ? target.slice('!subteam^'.length) : null;
-        const cleanLabel = label?.trim();
-        const subteamUnresolved = subteamId !== null && (!cleanLabel || cleanLabel.length === 0);
-        const display =
-          target === '!here'
-            ? '@here'
-            : target === '!channel'
-              ? '@channel'
-              : target === '!everyone'
-                ? '@everyone'
-                : subteamId !== null
-                  ? cleanLabel && cleanLabel.length > 0
-                    ? cleanLabel.startsWith('@')
-                      ? cleanLabel
-                      : `@${cleanLabel}`
-                    : subteamId
-                      ? `@${subteamId}`
-                      : '@team'
-                  : cleanLabel ?? target.slice(1);
-        nodes.push(
-          <span
-            key={`${keyPrefix}-sp-${idx}`}
-            title={
-              subteamUnresolved && subteamId
-                ? `Slack 用户组 ${subteamId}（在 Slack App 添加 usergroups:read 权限并同步即可显示组名）`
-                : undefined
-            }
-            className={`inline-block rounded-md px-1.5 py-0.5 text-[11.5px] font-medium leading-tight ${
-              isBroadcast
-                ? 'bg-[var(--sf-amber-soft)] text-sf-amber'
-                : 'bg-sf-accent-soft text-sf-text'
-            }`}
-          >
-            {decodeSlackEntities(display)}
-          </span>,
-        );
-      } else if (target.startsWith('mailto:')) {
-        const addr = label ?? target.slice('mailto:'.length);
-        nodes.push(
-          <span
-            key={`${keyPrefix}-mail-${idx}`}
-            className="font-mono text-[11.5px] text-sf-text underline decoration-sf-muted/45 underline-offset-2"
-          >
-            {decodeSlackEntities(addr)}
-          </span>,
-        );
-      } else if (isSafeHttpUrl(target)) {
-        nodes.push(
-          <button
-            key={`${keyPrefix}-a-${idx}`}
-            type="button"
-            title={target}
-            onClick={() => opts.onOpenUrl?.(target)}
-            className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
-          >
-            {formatSlackLinkLabel(target, label)}
-          </button>,
-        );
-      } else {
-        nodes.push(decodeSlackEntities(match[0]));
+        idx += 1;
+        i = codeEnd + 1;
+        plainStart = i;
+        continue;
       }
     }
 
-    cursor = match.index + match[0].length;
-    idx += 1;
+    // 2. Slack angle-bracket token (<@U|name>, <#C|ch>, <!here>, <url|label>, <mailto:...>, <tel:...>)
+    if (ch === '<') {
+      const angleEnd = findAngleTokenEnd(line, i);
+      if (angleEnd !== -1) {
+        flushPlain(i);
+        const rawMatch = line.slice(i, angleEnd + 1);
+        const angleInner = line.slice(i + 1, angleEnd);
+        const rendered = renderAngleToken(rawMatch, angleInner, `${keyPrefix}-a-${idx}`, opts);
+        if (rendered !== null) {
+          nodes.push(rendered);
+        }
+        idx += 1;
+        i = angleEnd + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 3. Nested Slack *bold*, _italic_, ~strike~ (supports wrapping `code`, <@user>, <url|label>, etc.)
+    if (
+      (ch === '*' || ch === '_' || ch === '~') &&
+      depth < MAX_SLACK_INLINE_DEPTH &&
+      i + 1 < line.length &&
+      line[i + 1] !== ch &&
+      !WHITESPACE_CHAR_RE.test(line[i + 1]!) &&
+      (i === 0 || !boundaryReForDelim(ch).test(line[i - 1]!))
+    ) {
+      const closeIdx = findClosingSlackDelim(line, i + 1, ch);
+      if (closeIdx !== -1) {
+        flushPlain(i);
+        const inner = line.slice(i + 1, closeIdx);
+        const childPrefix = `${keyPrefix}-${ch === '*' ? 'b' : ch === '_' ? 'i' : 's'}-${idx}`;
+        const children = renderInlineMrkdwn(inner, childPrefix, opts, depth + 1);
+        if (ch === '*') {
+          nodes.push(
+            <strong key={childPrefix} className="font-semibold text-sf-text">
+              {children}
+            </strong>,
+          );
+        } else if (ch === '_') {
+          nodes.push(
+            <em key={childPrefix} className="italic">
+              {children}
+            </em>,
+          );
+        } else {
+          nodes.push(
+            <del key={childPrefix} className="line-through text-sf-muted">
+              {children}
+            </del>,
+          );
+        }
+        idx += 1;
+        i = closeIdx + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    i += 1;
   }
 
-  if (cursor < line.length) {
-    nodes.push(...renderEmphasisAndMentions(line.slice(cursor), `${keyPrefix}-tail`, opts));
-  }
-
+  flushPlain(line.length);
   return nodes;
 }
 
@@ -371,8 +557,8 @@ export interface SlackMessageContentProps {
 
 /**
  * Renders Slack `mrkdwn` safely into styled monochrome React nodes (zero `dangerouslySetInnerHTML`):
- * code blocks, inline code, blockquotes, bullet/ordered lists, clickable links,
- * `@mentions`, `#channels`, `<!here>`/`<!channel>`, `*bold*`, `_italic_`, `~strike~`, and common `:emoji:`.
+ * code blocks, inline code, blockquotes, nested bullet/ordered lists, clickable links, `<tel:>`/`<mailto:>`,
+ * `@mentions`, `#channels`, `<!here>`/`<!channel>`, nested `*bold*`/`_italic_`/`~strike~`, and `:emoji:`.
  */
 export const SlackMessageContent = memo(function SlackMessageContent({
   text,
@@ -418,7 +604,11 @@ export const SlackMessageContent = memo(function SlackMessageContent({
             return (
               <ul key={`b-${bIdx}`} className="space-y-1 pl-1">
                 {block.items.map((item, lIdx) => (
-                  <li key={`li-${bIdx}-${lIdx}`} className="flex items-start gap-2">
+                  <li
+                    key={`li-${bIdx}-${lIdx}`}
+                    className="flex items-start gap-2"
+                    style={item.indent > 0 ? { paddingLeft: `${item.indent * 16}px` } : undefined}
+                  >
                     <span className="shrink-0 select-none text-sf-muted sf-tabular">
                       {item.bullet}
                     </span>

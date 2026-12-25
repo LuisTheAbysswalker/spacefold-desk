@@ -70,18 +70,36 @@ export function formatEnrichedSlackTagsInCode(code: string): string {
 }
 
 /**
+ * Normalizes invisible Private Use Area control separators that Slack `search.messages`
+ * injects when flattening Block Kit sections (notably `\uE005` -> paragraph break / divider)
+ * and strips any stray `U+E000..U+E007` highlight markers so tofu boxes never leak into UI.
+ */
+export function normalizeSlackControlSeparators(
+  text: string,
+  sectionSeparator: string = '\n\n',
+): string {
+  if (!/[\uE000-\uE007]/.test(text)) {
+    return text;
+  }
+  return text
+    .replace(/[ \t]*\uE005[ \t]*/g, sectionSeparator)
+    .replace(/[\uE000-\uE007]/g, '');
+}
+
+/**
  * Produces a clean single-paragraph plain-text preview for todo cards and desktop notifications,
  * stripping raw Slack `<url|label>`, `<@U...|name>`, `<#C...|name>`, `<!subteam^...|@team>`,
- * entities, and emphasis markers.
+ * `<tel:...|num>`, `\uE005` section dividers, entities, and emphasis markers.
  */
 export function formatSlackPlainPreview(rawText: string): string {
   if (!rawText) {
     return '';
   }
 
-  let out = rawText
-    // Fenced code blocks -> compact inline marker (clean enriched Slack tags BEFORE slicing)
-    .replace(/```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)```/g, (_m, code: string) => {
+  let out = normalizeSlackControlSeparators(rawText, ' · ')
+    // Fenced code blocks -> compact inline marker (only consume lang when followed by newline;
+    // clean enriched Slack tags BEFORE slicing)
+    .replace(/```(?:[a-zA-Z0-9_+-]+[ \t]*\n)?([\s\S]*?)```/g, (_m, code: string) => {
       const readable = formatEnrichedSlackTagsInCode(code);
       const compact = readable.trim().replace(/\s+/g, ' ');
       return compact.length > 0 ? `[代码: ${compact.slice(0, 48)}]` : '[代码片段]';
@@ -118,6 +136,9 @@ export function formatSlackPlainPreview(rawText: string): string {
       if (target.startsWith('mailto:')) {
         return cleanLabel ?? target.slice('mailto:'.length);
       }
+      if (target.startsWith('tel:')) {
+        return cleanLabel ?? target.slice('tel:'.length);
+      }
       if (isSafeHttpUrl(target)) {
         return formatSlackLinkLabel(target, label);
       }
@@ -127,12 +148,13 @@ export function formatSlackPlainPreview(rawText: string): string {
   out = decodeSlackEntities(out);
   out = replaceSlackEmojiShortcodes(out);
 
-  // Strip block quotes and emphasis markers gently for compact list preview
+  // Strip inline code BEFORE emphasis so `*`JOBS_CHAT_STARTED`:*` cleanly strips outer `*...*` too
   out = out
     .replace(/^>{1,3}\s?/gm, '')
-    .replace(/(^|[\s(（【])\*([^*\n]+)\*(?=$|[\s.,!?;:)\]}，。！？；：）])/g, '$1$2')
-    .replace(/(^|[\s(（【])~([^~\n]+)~(?=$|[\s.,!?;:)\]}，。！？；：）])/g, '$1$2')
     .replace(/`([^`\n]+)`/g, (_m, code: string) => formatEnrichedSlackTagsInCode(code))
+    .replace(/(^|[^A-Za-z0-9*])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?=$|[^A-Za-z0-9*])/g, '$1$2')
+    .replace(/(^|[^A-Za-z0-9_])_([^\s_](?:[^\n_]*?[^\s_])?)_(?=$|[^A-Za-z0-9_])/g, '$1$2')
+    .replace(/(^|[^A-Za-z0-9~])~([^\s~](?:[^\n~]*?[^\s~])?)~(?=$|[^A-Za-z0-9~])/g, '$1$2')
     .replace(/\s+/g, ' ')
     .trim();
 

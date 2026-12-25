@@ -672,6 +672,19 @@ describe('ImMarkdownContent', () => {
     );
     expect(container.querySelector('pre code')?.textContent).toBe('const ready = true;');
     expect(container.textContent).toContain('完成收尾段落');
+
+    // Bare URL inside Chinese parentheses must stop before `）`, and single-line fence keeps first word
+    const onOpenUrl = vi.fn();
+    const { container: c2 } = render(
+      <ImMarkdownContent
+        text={'- 已回复：`@troy-agent merge`（https://at-chief.slack.com/archives/C1/p99）\n```hello world```'}
+        onOpenUrl={onOpenUrl}
+      />,
+    );
+    const linkBtn = screen.getByRole('button', { name: 'at-chief.slack.com/archives/C1/p99' });
+    fireEvent.click(linkBtn);
+    expect(onOpenUrl).toHaveBeenCalledWith('https://at-chief.slack.com/archives/C1/p99');
+    expect(c2.querySelector('pre code')?.textContent).toBe('hello world');
   });
 
   it('protects built-in forums, maps topic/unified-approval badges, and reduces markAllRead cleanly', () => {

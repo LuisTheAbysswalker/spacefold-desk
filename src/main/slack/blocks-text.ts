@@ -1,4 +1,5 @@
 import { sliceSafeUtf16 } from '../../shared/constants';
+import { normalizeSlackControlSeparators } from '../../shared/slack-plain-preview';
 
 export const MAX_BLOCK_DEPTH = 6;
 export const MAX_EXTRACTED_TEXT_LENGTH = 16_000;
@@ -660,7 +661,7 @@ export function extractSlackMessageText(raw: SlackMessageTextInput | null | unde
     return '';
   }
   if (typeof raw.text === 'string' && raw.text.trim().length > 0) {
-    return raw.text;
+    return normalizeSlackControlSeparators(raw.text, '\n\n');
   }
 
   const parts: string[] = [];
@@ -672,5 +673,8 @@ export function extractSlackMessageText(raw: SlackMessageTextInput | null | unde
   if (attachmentText.length > 0) {
     parts.push(attachmentText);
   }
-  return sliceSafeUtf16(parts.join('\n\n'), MAX_EXTRACTED_TEXT_LENGTH);
+  return sliceSafeUtf16(
+    normalizeSlackControlSeparators(parts.join('\n\n'), '\n\n'),
+    MAX_EXTRACTED_TEXT_LENGTH,
+  );
 }

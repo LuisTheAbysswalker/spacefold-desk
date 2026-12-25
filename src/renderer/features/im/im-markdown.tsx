@@ -41,7 +41,7 @@ type MarkdownBlock =
 
 // Module-scope hoisted regexes (zero per-frame regex compilation)
 const CRLF_RE = /\r\n?/g;
-const CLOSED_FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g;
+const CLOSED_FENCE_RE = /```(?:([a-zA-Z0-9_+-]+)[ \t]*\n)?([\s\S]*?)```/g;
 const OPEN_FENCE_RE = /```([a-zA-Z0-9_+-]*)[ \t]*(?:\n([\s\S]*))?$/;
 const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
@@ -56,12 +56,12 @@ const LEADING_PIPE_RE = /^\|/;
 const TRAILING_PIPE_RE = /\|$/;
 const EDGE_NEWLINES_RE = /^\n+|\n+$/g;
 const LEADING_NEWLINES_RE = /^\n+/;
-const TRAILING_URL_PUNCT_RE = /[.,!?;:)\]}]+$/;
+const TRAILING_URL_PUNCT_RE = /[.,!?;:)\]}，。！？；：）】》」』]+$/;
 const ALNUM_OR_STAR_RE = /[A-Za-z0-9*]/;
 const WHITESPACE_CHAR_RE = /\s/;
-const BARE_URL_STOP_RE = /[\s<>()]/;
+const BARE_URL_STOP_RE = /[\s<>()（）【】《》「」『』，。！？；：、]/;
 
-const PLAIN_FENCE_RE = /```(?:[a-zA-Z0-9_+-]+)?\s*\n?([\s\S]*?)```/g;
+const PLAIN_FENCE_RE = /```(?:[a-zA-Z0-9_+-]+[ \t]*\n)?([\s\S]*?)```/g;
 const PLAIN_LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g;
 const PLAIN_HEADING_RE = /^#{1,6}\s+/gm;
 const PLAIN_QUOTE_RE = /^>\s?/gm;

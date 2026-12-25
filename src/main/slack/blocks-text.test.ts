@@ -249,4 +249,12 @@ describe('Slack Block Kit and attachment text extraction', () => {
     expect(extractSlackMessageText({ text: '', blocks: null, attachments: undefined })).toBe('');
     expect(extractSlackMessageText(null)).toBe('');
   });
+
+  it('normalizes Slack search PUA section separators (\\uE005) into clean paragraph breaks', () => {
+    expect(
+      extractSlackMessageText({
+        text: ':clipboard: Header \uE005 Section body \uE005 Footer',
+      }),
+    ).toBe(':clipboard: Header\n\nSection body\n\nFooter');
+  });
 });
