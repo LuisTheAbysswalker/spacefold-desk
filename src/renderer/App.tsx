@@ -100,9 +100,8 @@ interface SlackDoctorSnapshot {
 
 const PRIMARY_NAV_ITEMS: readonly NavItemSpec[] = [
   { id: 'devices', label: '设备星图', glyph: 'deviceCluster', shortcut: '⌘1' },
-  { id: 'terminal', label: 'SSH 终端', glyph: 'cosmicTerminal', shortcut: '⌘2' },
-  { id: 'messages', label: '消息中心', glyph: 'agentIm', shortcut: '⌘3' },
-  { id: 'vault', label: '密码库', glyph: 'keyVault', shortcut: '⌘4' },
+  { id: 'messages', label: '消息中心', glyph: 'agentIm', shortcut: '⌘2' },
+  { id: 'vault', label: '密码库', glyph: 'keyVault', shortcut: '⌘3' },
 ];
 
 const SETTINGS_NAV_ITEM: NavItemSpec = {
@@ -181,12 +180,10 @@ function areMobileCompanionStatusesEqual(
   });
 }
 
-function navTabTitle(tab: NavTab): string {
+function navTabTitle(tab: NavTab, devicesSubView: 'peers' | 'terminal' = 'peers'): string {
   switch (tab) {
     case 'devices':
-      return 'Tailnet 设备星图';
-    case 'terminal':
-      return '内嵌 SSH 终端';
+      return devicesSubView === 'terminal' ? '设备星图 · SSH 终端' : 'Tailnet 设备星图';
     case 'messages':
       return '消息中心';
     case 'vault':
@@ -243,6 +240,7 @@ interface SpacefoldShellProps {
 
 function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [activeTab, setActiveTab] = useState<NavTab>('devices');
+  const [devicesSubView, setDevicesSubView] = useState<'peers' | 'terminal'>('peers');
   const [hasVisitedTerminal, setHasVisitedTerminal] = useState<boolean>(false);
   const [hasVisitedMessages, setHasVisitedMessages] = useState<boolean>(false);
   const [hasVisitedVault, setHasVisitedVault] = useState<boolean>(false);
@@ -251,6 +249,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const activeTabRef = useRef<NavTab>('devices');
   activeTabRef.current = activeTab;
+  const devicesSubViewRef = useRef<'peers' | 'terminal'>('peers');
+  devicesSubViewRef.current = devicesSubView;
 
   const portalRef = useRef<SpacefoldPortalHandle | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
@@ -395,17 +395,26 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   }, []);
 
   const navigateToTab = useCallback(
-    (nextTab: NavTab, explicitOrigin?: PortalOrigin): void => {
-      if (nextTab === 'terminal') {
-        setHasVisitedTerminal(true);
-      }
+    (
+      nextTab: NavTab,
+      explicitOrigin?: PortalOrigin,
+      options?: { readonly targetDevicesSubView?: 'peers' | 'terminal' },
+    ): void => {
       if (nextTab === 'messages') {
         setHasVisitedMessages(true);
       }
       if (nextTab === 'vault') {
         setHasVisitedVault(true);
       }
+      const nextSubView =
+        nextTab === 'devices' ? (options?.targetDevicesSubView ?? 'peers') : undefined;
+      if (nextSubView === 'terminal') {
+        setHasVisitedTerminal(true);
+      }
       if (nextTab === activeTabRef.current) {
+        if (nextSubView && nextSubView !== devicesSubViewRef.current) {
+          setDevicesSubView(nextSubView);
+        }
         return;
       }
       const origin = explicitOrigin ?? resolvePortalOrigin(nextTab);
@@ -413,13 +422,17 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
         durationMs: 380,
         clipTarget: workspaceRef.current,
       });
+      if (nextSubView) {
+        setDevicesSubView(nextSubView);
+      }
       setActiveTab(nextTab);
     },
     [resolvePortalOrigin],
   );
 
   const openTerminalTab = useCallback((): void => {
-    navigateToTab('terminal');
+    setHasVisitedTerminal(true);
+    navigateToTab('devices', undefined, { targetDevicesSubView: 'terminal' });
   }, [navigateToTab]);
 
   const ssh = useSshSessions({
@@ -428,7 +441,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     onOpenTerminalTab: openTerminalTab,
   });
 
-  // Global Cmd+1..4, Cmd+, navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
+  // Global Cmd+1..3, Cmd+, navigation & Cmd+\ (or Cmd+B outside text fields) sidebar collapse shortcuts
   const navigateToTabRef = useRef(navigateToTab);
   navigateToTabRef.current = navigateToTab;
   const toggleSidebarRef = useRef(toggleSidebar);
@@ -446,14 +459,11 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       }
       if (event.key === '1') {
         event.preventDefault();
-        navigateToTabRef.current('devices');
+        navigateToTabRef.current('devices', undefined, { targetDevicesSubView: 'peers' });
       } else if (event.key === '2') {
         event.preventDefault();
-        navigateToTabRef.current('terminal');
-      } else if (event.key === '3') {
-        event.preventDefault();
         navigateToTabRef.current('messages');
-      } else if (event.key === '4') {
+      } else if (event.key === '3') {
         event.preventDefault();
         navigateToTabRef.current('vault');
       } else if (event.key === ',') {
@@ -1253,7 +1263,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   }, []);
 
   const goToDevicesTab = useCallback((): void => {
-    navigateToTab('devices');
+    navigateToTab('devices', undefined, { targetDevicesSubView: 'peers' });
   }, [navigateToTab]);
 
   const { handleSetTailscaleConnected } = engines;
@@ -1289,14 +1299,16 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     readonly detail?: string;
   } | null => {
     switch (tab) {
-      case 'devices':
-        return engines.onlinePeers.length > 0
-          ? { value: engines.onlinePeers.length, emphasize: false }
-          : null;
-      case 'terminal':
-        return ssh.sshSessions.length > 0
-          ? { value: ssh.sshSessions.length, emphasize: false }
-          : null;
+      case 'devices': {
+        const online = engines.onlinePeers.length;
+        const sshCount = ssh.sshSessions.length;
+        if (online <= 0 && sshCount <= 0) {
+          return null;
+        }
+        const detail =
+          sshCount > 0 ? `在线 ${online} 台 · SSH 会话 ${sshCount}` : undefined;
+        return { value: online > 0 ? online : sshCount, emphasize: false, detail };
+      }
       case 'messages': {
         const total = imUnreadTotal + slackCounts.pending;
         if (total <= 0) {
@@ -1402,10 +1414,12 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     );
   };
 
+  const isTerminalVisible = activeTab === 'devices' && devicesSubView === 'terminal';
+
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-sf-bg text-sf-text">
       {/* Full-screen GPU 3D Gargantua wormhole / sumi-e singularity canvas (frozen when opaque terminal covers viewport) */}
-      <SpacefoldAmbientCanvas paused={activeTab === 'terminal' && ssh.sshSessions.length > 0} />
+      <SpacefoldAmbientCanvas paused={isTerminalVisible && ssh.sshSessions.length > 0} />
 
       <div className="relative z-10 flex h-full w-full flex-col overflow-hidden">
         {/* macOS hiddenInset immersive frosted drag bar (left 80px reserved for traffic lights) */}
@@ -1421,7 +1435,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               onClick={toggleSidebar}
             />
             <span className="text-xs font-semibold tracking-tight text-sf-text truncate">
-              {navTabTitle(activeTab)}
+              {navTabTitle(activeTab, devicesSubView)}
             </span>
           </div>
           <div className="sf-no-drag flex items-center gap-2">
@@ -1503,7 +1517,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               className="absolute inset-x-0 top-0 z-20 rounded-none"
             />
 
-            {activeTab === 'devices' ? (
+            {activeTab === 'devices' && devicesSubView === 'peers' ? (
               <SpacefoldErrorBoundary title="设备星图视图渲染异常">
                 <DevicesView
                   tailscaleState={engines.tailscaleState}
@@ -1515,6 +1529,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                   refreshing={engines.refreshingDevices}
                   pingingAll={engines.pingingAll}
                   busyDaemonAction={engines.busyDaemonAction}
+                  sshSessionCount={ssh.sshSessions.length}
+                  onOpenTerminal={openTerminalTab}
                   onRefresh={engines.refreshSystemStatus}
                   onPingPeer={engines.handlePingPeer}
                   onPingAll={engines.handlePingAll}
@@ -1536,12 +1552,12 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               </SpacefoldErrorBoundary>
             ) : null}
 
-            {/* Lazy-load TerminalWorkspace on first visit/session and keep mounted so active xterm PTY buffers survive tab switches */}
-            {hasVisitedTerminal || activeTab === 'terminal' || ssh.sshSessions.length > 0 ? (
+            {/* Lazy-load TerminalWorkspace inside Devices on first visit/session and keep mounted so active xterm PTY buffers survive tab switches */}
+            {hasVisitedTerminal || isTerminalVisible || ssh.sshSessions.length > 0 ? (
               <div
                 data-testid="terminal-keepalive-container"
-                className={activeTab === 'terminal' ? 'h-full w-full' : 'hidden'}
-                aria-hidden={activeTab !== 'terminal' || undefined}
+                className={isTerminalVisible ? 'h-full w-full' : 'hidden'}
+                aria-hidden={!isTerminalVisible || undefined}
               >
                 <SpacefoldErrorBoundary title="SSH 终端工作区渲染异常">
                   <Suspense
@@ -1562,7 +1578,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                       activeSessionId={ssh.activeSshId}
                       onlinePeers={engines.onlinePeers}
                       preferences={preferences}
-                      isViewVisible={activeTab === 'terminal'}
+                      isViewVisible={isTerminalVisible}
                       onSelectSession={ssh.selectSshSession}
                       onOpenPeerSsh={ssh.handleOpenPeerSsh}
                       onReconnectSession={ssh.handleReconnectSsh}

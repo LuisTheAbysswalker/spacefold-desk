@@ -22,7 +22,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     expect(screen.getByText(/window\.spacefoldDesk/)).toBeInTheDocument();
   });
 
-  it('supports Cmd+1..4 navigation, theme switching, SSH terminal lifecycle, and Settings Doctor', async () => {
+  it('supports Cmd+1..3 navigation, theme switching, SSH terminal lifecycle, and Settings Doctor', async () => {
     const harness = createMockDeskApi();
     window.spacefoldDesk = harness.api;
 
@@ -217,8 +217,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     expect(screen.queryByTestId('messages-keepalive-container')).not.toBeInTheDocument();
     expect(harness.api.getSlackFrequentReactions).not.toHaveBeenCalled();
 
-    // Visit Unified Message Center via Cmd+3 -> mounts UnifiedMessagesView and shows Slack tab/todos
-    fireEvent.keyDown(window, { key: '3', metaKey: true });
+    // Visit Unified Message Center via Cmd+2 -> mounts UnifiedMessagesView and shows Slack tab/todos
+    fireEvent.keyDown(window, { key: '2', metaKey: true });
     await waitFor(() => {
       expect(screen.getByTestId('messages-keepalive-container')).not.toHaveClass('hidden');
       expect(screen.getByTestId('unified-slack-tree-group')).toBeInTheDocument();
@@ -253,8 +253,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     });
     expect(screen.getByTestId('messages-keepalive-container')).toHaveClass('hidden');
 
-    // Switch back to Messages (Cmd+3) -> exact unsent draft survives intact
-    fireEvent.keyDown(window, { key: '3', metaKey: true });
+    // Switch back to Messages (Cmd+2) -> exact unsent draft survives intact
+    fireEvent.keyDown(window, { key: '2', metaKey: true });
     await waitFor(() => {
       expect(screen.getByTestId('messages-keepalive-container')).not.toHaveClass('hidden');
     });
@@ -431,8 +431,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
       nowSpy.mockRestore();
     }
 
-    // Visiting Terminal tab via Cmd+2 lazily mounts TerminalWorkspace
-    fireEvent.keyDown(window, { key: '2', metaKey: true });
+    // Opening SSH workspace from Devices header button lazily mounts TerminalWorkspace
+    fireEvent.click(screen.getByTestId('devices-open-terminal-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('terminal-keepalive-container')).toBeInTheDocument();
       expect(screen.getByText('尚无活跃 SSH 终端会话')).toBeInTheDocument();
@@ -589,8 +589,8 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
       expect(screen.getByText('dev-box')).toBeInTheDocument();
     });
 
-    // Open SSH Terminal tab -> shows unified top bar + left node rail + borderless empty pane
-    fireEvent.keyDown(window, { key: '2', metaKey: true });
+    // Open SSH Terminal workspace from Devices -> shows unified top bar + left node rail + borderless empty pane
+    fireEvent.click(screen.getByTestId('devices-open-terminal-btn'));
     await waitFor(() => {
       expect(screen.getByRole('complementary', { name: 'SSH 会话与在线节点' })).toBeInTheDocument();
     });
@@ -652,7 +652,7 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
     }
   });
 
-  it('maps Cmd+1..4 and Cmd+, shortcuts (with unified 消息中心 badge & Vault at Cmd+4) and suppresses them while an aria-modal dialog is open', async () => {
+  it('maps Cmd+1..3 and Cmd+, shortcuts (with 3-pillar nav: 设备星图 / 消息中心 / 密码库) and suppresses them while an aria-modal dialog is open', async () => {
     const harness = createMockDeskApi();
     window.spacefoldDesk = harness.api;
 
@@ -663,10 +663,11 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
 
     const nav = screen.getByRole('navigation', { name: '主导航' });
     expect(within(nav).queryByText('维护看板')).not.toBeInTheDocument();
+    expect(within(nav).queryByText('SSH 终端')).not.toBeInTheDocument();
     expect(within(nav).queryByText('Slack 收件箱')).not.toBeInTheDocument();
     expect(within(nav).queryByText('Agent IM')).not.toBeInTheDocument();
     expect(within(nav).getByRole('button', { name: /消息中心/ })).toBeInTheDocument();
-    expect(within(nav).getByRole('button', { name: /密码库/ })).toHaveTextContent('⌘4');
+    expect(within(nav).getByRole('button', { name: /密码库/ })).toHaveTextContent('⌘3');
     expect(within(nav).getByRole('button', { name: /系统设置/ })).toHaveTextContent('⌘,');
 
     // Unified badge sums imUnreadTotal (3) + slackCounts.pending (2) = 5 with breakdown tooltip
@@ -690,12 +691,12 @@ describe('App Shell, TerminalWorkspace & SettingsView', () => {
       expect(messagesNavBtn).toHaveTextContent('5');
       expect(messagesNavBtn).toHaveAttribute(
         'title',
-        '消息中心 · Agent IM 3 · Slack 2 (⌘3)',
+        '消息中心 · Agent IM 3 · Slack 2 (⌘2)',
       );
     });
 
-    // Cmd+4 switches to Vault
-    fireEvent.keyDown(window, { key: '4', metaKey: true });
+    // Cmd+3 switches to Vault
+    fireEvent.keyDown(window, { key: '3', metaKey: true });
     await waitFor(() => {
       expect(screen.getByText('Spacefold 密码库')).toBeInTheDocument();
     });

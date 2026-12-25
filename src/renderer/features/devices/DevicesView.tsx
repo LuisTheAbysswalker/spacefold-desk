@@ -47,6 +47,8 @@ export interface DevicesViewProps {
   readonly refreshing: boolean;
   readonly pingingAll: boolean;
   readonly busyDaemonAction: boolean;
+  readonly sshSessionCount?: number;
+  readonly onOpenTerminal?: () => void;
   readonly onRefresh: () => Promise<void>;
   readonly onPingPeer: (ip: string) => Promise<void>;
   readonly onPingAll: (peers: readonly TailscalePeer[]) => Promise<void>;
@@ -145,6 +147,8 @@ export const DevicesView = memo(function DevicesView({
   refreshing,
   pingingAll,
   busyDaemonAction,
+  sshSessionCount = 0,
+  onOpenTerminal,
   onRefresh,
   onPingPeer,
   onPingAll,
@@ -620,6 +624,27 @@ export const DevicesView = memo(function DevicesView({
           </div>
 
           <div className="flex items-center gap-2">
+            {onOpenTerminal ? (
+              <SpacefoldButton
+                variant={sshSessionCount > 0 ? 'primary' : 'secondary'}
+                size="sm"
+                icon="cosmicTerminal"
+                data-testid="devices-open-terminal-btn"
+                aria-label={
+                  sshSessionCount > 0
+                    ? `打开 SSH 终端（${sshSessionCount} 个活跃会话）`
+                    : '打开 SSH 终端'
+                }
+                title={
+                  sshSessionCount > 0
+                    ? `返回正在运行的 ${sshSessionCount} 个 SSH 终端会话`
+                    : '打开内嵌 SSH 终端工作区'
+                }
+                onClick={onOpenTerminal}
+              >
+                {sshSessionCount > 0 ? `终端 · ${sshSessionCount}` : '打开终端'}
+              </SpacefoldButton>
+            ) : null}
             {tailscaleState.status === 'ready' && readyPeers.length > 0 ? (
               <SpacefoldButton
                 variant="secondary"

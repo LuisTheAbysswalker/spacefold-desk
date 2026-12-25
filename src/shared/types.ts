@@ -34,7 +34,6 @@ export function formatFirstZodIssue(error: z.ZodError, fallback = 'invalid'): st
 
 export const NavTabSchema = z.enum([
   'devices',
-  'terminal',
   'messages',
   'vault',
   'settings',
