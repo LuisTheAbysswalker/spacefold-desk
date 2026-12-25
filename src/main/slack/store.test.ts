@@ -920,4 +920,185 @@ describe('SlackInboxStore (SQLite WAL)', () => {
     expect(woke.wokeCount).toBe(1);
     expect(store.getNextSnoozeDueAtMs()).toBeNull();
   });
+
+  it('lists empty-text todos and heals them via backfillEmptyTodoText without mutating status or overwriting non-empty text', () => {
+    const store = createTempStore();
+    const baseNow = 1_700_050_000_000;
+
+    const emptyPending = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000TEST01',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: '1700050001.000100',
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: baseNow + 1000,
+      nowMs: baseNow,
+    });
+    const emptyDone = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000TEST01',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: '1700050002.000100',
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '   ',
+      displayText: '   ',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: baseNow + 2000,
+      nowMs: baseNow,
+    });
+    const emptyWithFile = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000TEST01',
+      channelName: 'DM · Alice',
+      channelType: 'im',
+      messageTs: '1700050003.000100',
+      threadTs: null,
+      senderId: 'U0000TEST01',
+      senderName: 'Alice',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: true,
+      messageCreatedAt: baseNow + 3000,
+      nowMs: baseNow,
+    });
+    const emptyDeleted = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000TEST01',
+      channelName: 'DM · Alice',
+      channelType: 'im',
+      messageTs: '1700050004.000100',
+      threadTs: null,
+      senderId: 'U0000TEST01',
+      senderName: 'Alice',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: baseNow + 4000,
+      nowMs: baseNow,
+    });
+    const nonEmpty = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000TEST01',
+      channelName: 'DM · Alice',
+      channelType: 'im',
+      messageTs: '1700050005.000100',
+      threadTs: null,
+      senderId: 'U0000TEST01',
+      senderName: 'Alice',
+      text: 'Existing text',
+      displayText: 'Existing text',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: baseNow + 5000,
+      nowMs: baseNow,
+    });
+    expect(
+      emptyPending.inserted &&
+        emptyDone.inserted &&
+        emptyWithFile.inserted &&
+        emptyDeleted.inserted &&
+        nonEmpty.inserted,
+    ).toBe(true);
+
+    // Mark second empty item as `done` and fourth as deleted
+    store.markDone(emptyDone.id, 'already handled', baseNow + 10);
+    store.markTodoDeletedByTs('D0000TEST01', '1700050004.000100', baseNow + 20);
+
+    // listEmptyTextTodos returns only non-deleted, has_files=0, empty-text rows in DESC order
+    const emptyList = store.listEmptyTextTodos(20);
+    expect(emptyList.map((t) => t.id)).toEqual([emptyDone.id, emptyPending.id]);
+
+    // getEmptyTextDedupKeys returns only stored non-deleted empty-text keys
+    const emptyKeys = store.getEmptyTextDedupKeys([
+      'D0000TEST01:1700050001.000100',
+      'D0000TEST01:1700050002.000100',
+      'D0000TEST01:1700050004.000100',
+      'D0000TEST01:1700050005.000100',
+    ]);
+    expect(Array.from(emptyKeys).sort()).toEqual([
+      'D0000TEST01:1700050001.000100',
+      'D0000TEST01:1700050002.000100',
+    ]);
+
+    // Backfill the `done` row -> updates text & displayText while NEVER mutating `status` or `note`
+    const healedDone = store.backfillEmptyTodoText('D0000TEST01', '1700050002.000100', {
+      text: '*Morning Brief*\n\nAll tasks ready',
+      displayText: '*Morning Brief*\n\nAll tasks ready',
+      nowMs: baseNow + 5000,
+    });
+    expect(healedDone).toBe(true);
+    const afterDone = store.getTodoById(emptyDone.id);
+    expect(afterDone?.displayText).toBe('*Morning Brief*\n\nAll tasks ready');
+    expect(afterDone?.status).toBe('done');
+    expect(afterDone?.note).toBe('already handled');
+    expect(afterDone?.updatedAt).toBe(baseNow + 5000);
+
+    // Second backfill on the now-populated row MUST be a no-op (returns false)
+    const repeatHeal = store.backfillEmptyTodoText('D0000TEST01', '1700050002.000100', {
+      text: 'Should not overwrite',
+      displayText: 'Should not overwrite',
+      nowMs: baseNow + 6000,
+    });
+    expect(repeatHeal).toBe(false);
+    expect(store.getTodoById(emptyDone.id)?.displayText).toBe('*Morning Brief*\n\nAll tasks ready');
+
+    // Backfill on an already non-empty row or deleted row MUST return false
+    expect(
+      store.backfillEmptyTodoText('D0000TEST01', '1700050005.000100', {
+        text: 'Overwrite attempt',
+        displayText: 'Overwrite attempt',
+      }),
+    ).toBe(false);
+    expect(
+      store.backfillEmptyTodoText('D0000TEST01', '1700050004.000100', {
+        text: 'Deleted overwrite attempt',
+        displayText: 'Deleted overwrite attempt',
+      }),
+    ).toBe(false);
+
+    // Backfilling the remaining pending empty row clears listEmptyTextTodos completely
+    expect(
+      store.backfillEmptyTodoText('D0000TEST01', '1700050001.000100', {
+        text: 'Ping <@U0000TEST99>',
+        displayText: 'Ping <@U0000TEST99>',
+        files: [
+          {
+            id: 'F0000IMG1',
+            name: 'brief.png',
+            mimetype: 'image/png',
+            size: 1024,
+            isImage: true,
+            urlPrivate: 'https://files.slack.com/files-pri/T1-F0000IMG1/brief.png',
+          },
+        ],
+        hasFiles: true,
+        nowMs: baseNow + 7000,
+      }),
+    ).toBe(true);
+    const afterPending = store.getTodoById(emptyPending.id);
+    expect(afterPending?.status).toBe('pending');
+    expect(afterPending?.displayText).toBe('Ping <@U0000TEST99>');
+    expect(afterPending?.hasFiles).toBe(true);
+    expect(afterPending?.files).toEqual([
+      { id: 'F0000IMG1', name: 'brief.png', mimetype: 'image/png', size: 1024, isImage: true },
+    ]);
+    // Unresolved bare mention tag inside healed text sets needs_display_backfill = 1
+    expect(store.listTodosForDisplayBackfill(10).map((r) => r.id)).toContain(emptyPending.id);
+    expect(store.listEmptyTextTodos(20)).toEqual([]);
+  });
 });

@@ -299,6 +299,8 @@ export const SearchMatchSchema = z.object({
   username: z.string().optional(),
   permalink: z.string().optional(),
   files: z.array(z.unknown()).optional(),
+  blocks: z.array(z.unknown()).optional(),
+  attachments: z.array(z.unknown()).optional(),
   reactions: z.array(ReactionItemEntrySchema).optional(),
   channel: z
     .object({
@@ -359,6 +361,8 @@ export const HistoryMessageSchema = z.object({
   username: z.string().optional(),
   text: z.string().optional(),
   files: z.array(z.unknown()).optional(),
+  blocks: z.array(z.unknown()).optional(),
+  attachments: z.array(z.unknown()).optional(),
   reactions: z.array(ReactionItemEntrySchema).optional(),
 });
 export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;

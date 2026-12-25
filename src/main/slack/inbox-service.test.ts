@@ -1185,4 +1185,68 @@ describe('SlackInboxService', () => {
     expect(resTriggerDm.resolvedIds).toEqual([dmTriggerTodo.id]);
     expect(store.getTodoById(dmTriggerTodo.id)?.status).toBe('replied');
   });
+
+  it('heals empty-text todos on getTodoContext via onTargetText without mutating status and broadcasts updated counts', async () => {
+    const store = createMemoryStore();
+    const inserted = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000CTX01',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: '1700040000.000100',
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700040000000,
+    });
+    expect(inserted.inserted).toBe(true);
+    store.markDone(inserted.id, 'already checked');
+
+    const broadcasts: boolean[] = [];
+    const api = createStubApi({
+      getTodoContext: vi.fn(async (_todo, options) => {
+        options?.onTargetText?.({
+          text: '*Morning Brief*\n\nSummary body',
+          displayText: '*Morning Brief*\n\nSummary body',
+          files: [],
+          hasFiles: false,
+        });
+        return {
+          ok: true as const,
+          mode: 'channel' as const,
+          messages: [
+            {
+              ts: '1700040000.000100',
+              time: '12-25 08:30',
+              senderName: 'BriefBot',
+              senderAvatarUrl: null,
+              text: '*Morning Brief*\n\nSummary body',
+              isTarget: true,
+            },
+          ],
+        };
+      }),
+    });
+
+    const service = new SlackInboxService({
+      store,
+      listener: createStubListener(api),
+      onCountsChanged: (_counts, opts) => {
+        broadcasts.push(opts.broadcast);
+      },
+    });
+
+    const res = await service.getTodoContext(inserted.id);
+    expect(res.ok).toBe(true);
+    const healed = store.getTodoById(inserted.id);
+    expect(healed?.displayText).toBe('*Morning Brief*\n\nSummary body');
+    expect(healed?.status).toBe('done');
+    expect(healed?.note).toBe('already checked');
+    expect(broadcasts).toEqual([true]);
+  });
 });

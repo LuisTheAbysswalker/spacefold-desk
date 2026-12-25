@@ -421,4 +421,70 @@ describe('evaluateSlackMessage filter', () => {
       }),
     ).toEqual(['thread:C200:1733300500.000200']);
   });
+
+  it('extracts Block Kit & attachment text when event.text is empty and matches direct mentions inside blocks', () => {
+    // Channel message with empty `text` but direct user mention inside a `rich_text` block
+    const blockMention = evaluateSlackMessage(
+      {
+        type: 'message',
+        channel: 'C0000TEST01',
+        channel_type: 'channel',
+        user: 'U0000BOT01',
+        bot_id: 'B0000BRIEF1',
+        text: '',
+        ts: '1700000500.000100',
+        blocks: [
+          {
+            type: 'container',
+            title: { type: 'plain_text', text: 'Daily Brief' },
+            child_blocks: [
+              {
+                type: 'rich_text',
+                elements: [
+                  {
+                    type: 'rich_text_section',
+                    elements: [
+                      { type: 'user', user_id: MY_UID },
+                      { type: 'text', text: ' 2 items need attention' },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      MY_UID,
+      { allowedBotIds: new Set(['B0000BRIEF1']) },
+    );
+    expect(blockMention.matched).toBe(true);
+    if (blockMention.matched) {
+      expect(blockMention.source).toBe('mention');
+      expect(blockMention.text).toBe(`*Daily Brief*\n\n<@${MY_UID}> 2 items need attention`);
+    }
+
+    // DM message with empty `text` and legacy attachment content
+    const attDm = evaluateSlackMessage(
+      {
+        type: 'message',
+        channel: 'D0000TEST01',
+        channel_type: 'im',
+        user: 'U0000USER02',
+        text: '',
+        ts: '1700000501.000100',
+        attachments: [
+          {
+            title: 'Incident Summary',
+            text: 'All checks green',
+          },
+        ],
+      },
+      MY_UID,
+    );
+    expect(attDm.matched).toBe(true);
+    if (attDm.matched) {
+      expect(attDm.source).toBe('dm');
+      expect(attDm.text).toBe('*Incident Summary*\nAll checks green');
+    }
+  });
 });

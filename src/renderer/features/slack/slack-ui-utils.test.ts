@@ -1,0 +1,270 @@
+import { describe, expect, it } from 'vitest';
+import type { SlackTodoItem } from '../../../shared/types';
+import {
+  aggregateTodosByConversation,
+  groupClustersByChannel,
+  groupTodosByChannel,
+  isCompletedAggregateFilter,
+  resolveConversationAggregateKey,
+} from './slack-ui-utils';
+
+function makeTodo(overrides: Partial<SlackTodoItem> & { readonly id: number }): SlackTodoItem {
+  const createdAt = overrides.messageCreatedAt ?? 1_733_300_000_000 + overrides.id * 1_000;
+  return {
+    source: 'mention',
+    channelId: 'C_ENG',
+    channelName: 'engineering',
+    channelType: 'channel',
+    messageTs: `${Math.floor(createdAt / 1000)}.000100`,
+    threadTs: null,
+    senderId: 'U_ALICE',
+    senderName: 'Alice',
+    displayText: `Message #${overrides.id}`,
+    permalink: null,
+    hasFiles: false,
+    status: 'done',
+    snoozedUntil: null,
+    replyTs: null,
+    replyText: null,
+    note: null,
+    messageCreatedAt: createdAt,
+    updatedAt: createdAt,
+    ...overrides,
+  };
+}
+
+describe('slack-ui-utils conversation aggregation', () => {
+  it('identifies completed aggregate filters accurately', () => {
+    expect(isCompletedAggregateFilter('done')).toBe(true);
+    expect(isCompletedAggregateFilter('replied')).toBe(true);
+    expect(isCompletedAggregateFilter('ignored')).toBe(true);
+    expect(isCompletedAggregateFilter('pending')).toBe(false);
+    expect(isCompletedAggregateFilter('snoozed')).toBe(false);
+  });
+
+  it('resolves DM keys by channelId and channel keys by threadTs || messageTs', () => {
+    const dm = makeTodo({
+      id: 1,
+      source: 'dm',
+      channelId: 'D_BOB',
+      channelName: 'Bob',
+      channelType: 'im',
+      messageTs: '1733300100.000100',
+      threadTs: '1733300050.000100',
+    });
+    const threadReply = makeTodo({
+      id: 2,
+      channelId: 'C_OPS',
+      messageTs: '1733300200.000200',
+      threadTs: '1733300000.000100',
+    });
+    const blankThreadTs = makeTodo({
+      id: 3,
+      channelId: 'C_OPS',
+      messageTs: '1733300300.000300',
+      threadTs: '   ',
+    });
+    const rootMessage = makeTodo({
+      id: 4,
+      channelId: 'C_OPS',
+      messageTs: '1733300000.000100',
+      threadTs: null,
+    });
+
+    expect(resolveConversationAggregateKey(dm)).toBe('dm:D_BOB');
+    expect(resolveConversationAggregateKey(threadReply)).toBe('thread:C_OPS:1733300000.000100');
+    expect(resolveConversationAggregateKey(rootMessage)).toBe('thread:C_OPS:1733300000.000100');
+    expect(resolveConversationAggregateKey(blankThreadTs)).toBe('thread:C_OPS:1733300300.000300');
+  });
+
+  it('aggregates DMs by channelId even across bot renames and keeps items oldest -> newest', () => {
+    const oldest = makeTodo({
+      id: 10,
+      source: 'dm',
+      channelId: 'D_DEPLOY_BOT',
+      channelName: 'Deploy Bot Legacy',
+      channelType: 'im',
+      senderId: 'B_DEPLOY',
+      senderName: 'Deploy Bot v1',
+      messageTs: '1733300100.000100',
+      messageCreatedAt: 1_000,
+    });
+    const newest = makeTodo({
+      id: 12,
+      source: 'dm',
+      channelId: 'D_DEPLOY_BOT',
+      channelName: 'Deploy Bot',
+      channelType: 'im',
+      senderId: 'B_DEPLOY',
+      senderName: 'Deploy Bot v2',
+      messageTs: '1733300300.000300',
+      messageCreatedAt: 3_000,
+    });
+    const middle = makeTodo({
+      id: 11,
+      source: 'dm',
+      channelId: 'D_DEPLOY_BOT',
+      channelName: 'Deploy Bot',
+      channelType: 'im',
+      senderId: 'B_DEPLOY',
+      senderName: 'Deploy Bot v2',
+      messageTs: '1733300200.000200',
+      messageCreatedAt: 2_000,
+    });
+
+    const clusters = aggregateTodosByConversation([middle, oldest, newest]);
+    expect(clusters).toHaveLength(1);
+    const cluster = clusters[0]!;
+    expect(cluster.key).toBe('dm:D_DEPLOY_BOT');
+    expect(cluster.isDm).toBe(true);
+    expect(cluster.representative.id).toBe(12);
+    expect(cluster.latestCreatedAt).toBe(3_000);
+    expect(cluster.items.map((item) => item.id)).toEqual([10, 11, 12]);
+    expect(cluster.participantNames).toEqual(['Deploy Bot v2', 'Deploy Bot v1']);
+  });
+
+  it('aggregates channel messages by threadTs || messageTs, deduplicates participants newest-first, and sorts clusters newest-first', () => {
+    const threadRoot = makeTodo({
+      id: 21,
+      channelId: 'C_ENG',
+      channelName: 'engineering',
+      senderName: 'Alice',
+      messageTs: '1733300000.000100',
+      threadTs: null,
+      messageCreatedAt: 1_000,
+    });
+    const threadReply1 = makeTodo({
+      id: 22,
+      channelId: 'C_ENG',
+      channelName: 'engineering',
+      senderName: 'Bob',
+      messageTs: '1733300100.000200',
+      threadTs: '1733300000.000100',
+      messageCreatedAt: 2_000,
+    });
+    const threadReply2 = makeTodo({
+      id: 23,
+      channelId: 'C_ENG',
+      channelName: 'engineering',
+      senderName: 'Alice',
+      messageTs: '1733300200.000300',
+      threadTs: '1733300000.000100',
+      messageCreatedAt: 4_000,
+    });
+    const otherThreadSameTimeHigherId = makeTodo({
+      id: 30,
+      channelId: 'C_ENG',
+      channelName: 'engineering',
+      senderName: 'Carol',
+      messageTs: '1733300200.000900',
+      threadTs: '1733300200.000900',
+      messageCreatedAt: 4_000,
+    });
+    const olderThread = makeTodo({
+      id: 25,
+      channelId: 'C_OPS',
+      channelName: 'ops',
+      senderName: 'Dave',
+      messageTs: '1733300050.000100',
+      threadTs: null,
+      messageCreatedAt: 1_500,
+    });
+
+    const clusters = aggregateTodosByConversation([
+      threadReply1,
+      olderThread,
+      threadRoot,
+      threadReply2,
+      otherThreadSameTimeHigherId,
+    ]);
+
+    expect(clusters.map((c) => c.key)).toEqual([
+      'thread:C_ENG:1733300200.000900',
+      'thread:C_ENG:1733300000.000100',
+      'thread:C_OPS:1733300050.000100',
+    ]);
+
+    const mainThread = clusters[1]!;
+    expect(mainThread.isDm).toBe(false);
+    expect(mainThread.representative.id).toBe(23);
+    expect(mainThread.items.map((item) => item.id)).toEqual([21, 22, 23]);
+    expect(mainThread.participantNames).toEqual(['Alice', 'Bob']);
+  });
+
+  it('groups conversation clusters by channel with DM bucket and totalMessageCount while preserving groupTodosByChannel', () => {
+    const items: readonly SlackTodoItem[] = [
+      makeTodo({
+        id: 1,
+        source: 'dm',
+        channelId: 'D_ALICE',
+        channelName: 'Alice',
+        channelType: 'im',
+        senderName: 'Alice',
+        messageCreatedAt: 1_000,
+      }),
+      makeTodo({
+        id: 2,
+        source: 'dm',
+        channelId: 'D_ALICE',
+        channelName: 'Alice',
+        channelType: 'im',
+        senderName: 'Alice',
+        messageCreatedAt: 5_000,
+      }),
+      makeTodo({
+        id: 3,
+        source: 'dm',
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        channelType: 'im',
+        senderName: 'Bob',
+        messageCreatedAt: 3_000,
+      }),
+      makeTodo({
+        id: 4,
+        channelId: 'C_ENG',
+        channelName: 'eng-old',
+        senderName: 'Carol',
+        messageTs: '1733300000.000100',
+        threadTs: '1733300000.000100',
+        messageCreatedAt: 2_000,
+      }),
+      makeTodo({
+        id: 5,
+        channelId: 'C_ENG',
+        channelName: 'eng-renamed',
+        senderName: 'Dave',
+        messageTs: '1733300100.000200',
+        threadTs: '1733300000.000100',
+        messageCreatedAt: 4_000,
+      }),
+    ];
+
+    const clusters = aggregateTodosByConversation(items);
+    const clusterGroups = groupClustersByChannel(clusters);
+
+    expect(clusterGroups).toHaveLength(2);
+    expect(clusterGroups[0]).toMatchObject({
+      key: '__dm__',
+      label: '私信 DM',
+      isDmGroup: true,
+      latestCreatedAt: 5_000,
+      totalMessageCount: 3,
+    });
+    expect(clusterGroups[0]!.clusters.map((c) => c.key)).toEqual(['dm:D_ALICE', 'dm:D_BOB']);
+
+    expect(clusterGroups[1]).toMatchObject({
+      key: 'C_ENG',
+      label: '#eng-renamed',
+      isDmGroup: false,
+      latestCreatedAt: 4_000,
+      totalMessageCount: 2,
+    });
+    expect(clusterGroups[1]!.clusters).toHaveLength(1);
+
+    // Existing groupTodosByChannel remains intact and un-collapsed
+    const flatGroups = groupTodosByChannel(items);
+    expect(flatGroups[0]!.items).toHaveLength(3);
+    expect(flatGroups[1]!.items).toHaveLength(2);
+  });
+});

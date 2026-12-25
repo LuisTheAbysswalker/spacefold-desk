@@ -11,11 +11,13 @@ import {
   buildSlackPermalink,
   extractSlackFilesFromRaw,
   SlackApiClient,
+  SlackRateLimitError,
   type FetchLike,
   type SlackAuthIdentity,
   type SlackDirectoryAdapter,
   type SlackPersistentCache,
 } from './api';
+import { extractSlackMessageText } from './blocks-text';
 import { formatDisplayHomePath, loadSlackEnv, redactSlackTokens, type SlackEnvConfig } from './env';
 import {
   evaluateSlackMessage,
@@ -45,6 +47,8 @@ const SocketNestedMessageSchema = z.object({
   user: z.string().optional(),
   bot_id: z.string().optional(),
   files: z.array(z.unknown()).optional(),
+  blocks: z.array(z.unknown()).optional(),
+  attachments: z.array(z.unknown()).optional(),
   edited: z
     .object({
       user: z.string().optional(),
@@ -74,6 +78,8 @@ const SocketFrameSchema = z.object({
           thread_ts: z.string().optional(),
           deleted_ts: z.string().optional(),
           files: z.array(z.unknown()).optional(),
+          blocks: z.array(z.unknown()).optional(),
+          attachments: z.array(z.unknown()).optional(),
           message: SocketNestedMessageSchema.optional(),
           previous_message: SocketNestedMessageSchema.optional(),
         })
@@ -634,6 +640,7 @@ export class SlackSocketListener {
         mutedChannelIds: filterOptions.mutedChannelIds,
         mutedBotIds: filterOptions.mutedBotIds,
         getExistingDedupKeys: (keys) => this.store.getExistingDedupKeys(keys),
+        getEmptyTextDedupKeys: (keys) => this.store.getEmptyTextDedupKeys(keys),
         getPersistedWatermarks: (scopeKeys) => this.store.getReplyWatermarkMap(scopeKeys),
       });
 
@@ -644,6 +651,7 @@ export class SlackSocketListener {
 
       const insertedTodos: SlackTodoItem[] = [];
       let skippedByWatermarkCount = 0;
+      let healedEmptyCount = 0;
       for (const candidate of result.items) {
         const inserted = this.store.insertTodoIfNew({
           ...candidate,
@@ -654,6 +662,41 @@ export class SlackSocketListener {
           this.store.advanceLastEventTs(candidate.messageTs);
         } else if (inserted.skippedByWatermark) {
           skippedByWatermarkCount += 1;
+        } else if (
+          candidate.text.trim().length > 0 ||
+          candidate.displayText.trim().length > 0 ||
+          candidate.hasFiles
+        ) {
+          const healed = this.store.backfillEmptyTodoText(
+            candidate.channelId,
+            candidate.messageTs,
+            {
+              text: candidate.text,
+              displayText: candidate.displayText,
+              files: candidate.files,
+              hasFiles: candidate.hasFiles,
+              nowMs: this.now(),
+            },
+          );
+          if (healed) {
+            healedEmptyCount += 1;
+          }
+        }
+      }
+
+      if (!result.rateLimited) {
+        healedEmptyCount += await this.repairEmptyTextTodos(api);
+      }
+
+      if (healedEmptyCount > 0 && insertedTodos.length > 0) {
+        for (let i = 0; i < insertedTodos.length; i += 1) {
+          const current = insertedTodos[i];
+          if (current && current.displayText.trim().length === 0) {
+            const refreshed = this.store.getTodoById(current.id, this.now());
+            if (refreshed) {
+              insertedTodos[i] = refreshed;
+            }
+          }
         }
       }
 
@@ -662,7 +705,12 @@ export class SlackSocketListener {
       this.store.setMeta('last_sync_at', String(this.now()));
       const counts = this.store.getCounts(this.now());
 
-      if (insertedTodos.length > 0 || reconcile.resolvedIds.length > 0 || backfilledCount > 0) {
+      if (
+        insertedTodos.length > 0 ||
+        reconcile.resolvedIds.length > 0 ||
+        healedEmptyCount > 0 ||
+        backfilledCount > 0
+      ) {
         this.onTodosUpdated?.(counts);
       }
       if (insertedTodos.length > 0) {
@@ -1112,7 +1160,7 @@ export class SlackSocketListener {
           this.recordActivityAndMaybeBroadcastState(this.now());
           return;
         }
-        const rawText = editedMsg.text ?? '';
+        const rawText = extractSlackMessageText(editedMsg);
         const displayText = await api.enrichDisplayText(rawText);
         if (this.stopped) return;
         const files =
@@ -1237,6 +1285,24 @@ export class SlackSocketListener {
       const counts = this.store.getCounts(this.now());
       this.onTodosUpdated?.(counts);
       this.emitNotifiableNewTodos([insertRes.todo], 'realtime');
+    } else if (
+      !insertRes.skippedByWatermark &&
+      (evaluated.text.trim().length > 0 || evaluated.hasFiles)
+    ) {
+      const healed = this.store.backfillEmptyTodoText(
+        evaluated.channelId,
+        evaluated.messageTs,
+        {
+          text: evaluated.text,
+          displayText,
+          files: evaluated.files,
+          hasFiles: evaluated.hasFiles,
+          nowMs: this.now(),
+        },
+      );
+      if (healed) {
+        this.onTodosUpdated?.(this.store.getCounts(this.now()));
+      }
     }
   }
 
@@ -1307,6 +1373,55 @@ export class SlackSocketListener {
     if (tasks.length > 0) {
       await Promise.all(tasks);
     }
+  }
+
+  private async repairEmptyTextTodos(api: SlackApiClient): Promise<number> {
+    let healedCount = 0;
+    const startGen = this.generation;
+    try {
+      const emptyTodos = this.store.listEmptyTextTodos(15);
+      for (const todo of emptyTodos) {
+        if (this.generation !== startGen) {
+          break;
+        }
+        try {
+          const fetched = await api.fetchSingleMessageText(
+            todo.channelId,
+            todo.messageTs,
+            todo.threadTs,
+          );
+          if (!fetched) {
+            continue;
+          }
+          const hasText = fetched.text.trim().length > 0;
+          if (!hasText && !fetched.hasFiles) {
+            continue;
+          }
+          const displayText = hasText ? await api.enrichDisplayText(fetched.text) : '';
+          if (this.generation !== startGen) {
+            break;
+          }
+          const healed = this.store.backfillEmptyTodoText(todo.channelId, todo.messageTs, {
+            text: fetched.text,
+            displayText,
+            files: fetched.files,
+            hasFiles: fetched.hasFiles,
+            nowMs: this.now(),
+          });
+          if (healed) {
+            healedCount += 1;
+          }
+        } catch (err: unknown) {
+          if (err instanceof SlackRateLimitError) {
+            break;
+          }
+          // Non-fatal per-item error: continue healing remaining empty-text todos
+        }
+      }
+    } catch {
+      // Non-fatal background repair pass
+    }
+    return healedCount;
   }
 
   private async backfillExistingTodoDisplays(api: SlackApiClient): Promise<number> {

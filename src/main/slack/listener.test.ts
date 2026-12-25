@@ -1232,4 +1232,279 @@ describe('SlackSocketListener protocol resilience', () => {
 
     await listener.stopAndDrain(500);
   });
+
+  it('ingests Block Kit Socket Mode messages, updates via Block Kit message_changed, and heals empty-text stored todos during syncNow without mutating status', async () => {
+    const store = new SlackInboxStore(':memory:');
+    stores.push(store);
+
+    // Seed two pre-existing empty-text todos:
+    // 1. A streaming placeholder in the sync window (marked `snoozed` to ensure status is preserved!)
+    const nowSec = Math.floor(Date.now() / 1000);
+    const streamingTs = `${nowSec - 60}.000100`;
+    const historicalTs = '1700000050.000100';
+    const brokenTs = '1700000040.000100';
+
+    const streamingPlaceholder = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000BRIEF1',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: streamingTs,
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: (nowSec - 60) * 1000,
+    });
+    const historicalEmpty = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000HIST01',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: historicalTs,
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700000050000,
+    });
+    const failingEmpty = store.insertTodoIfNew({
+      source: 'dm',
+      channelId: 'D0000FAIL01',
+      channelName: 'DM · BriefBot',
+      channelType: 'im',
+      messageTs: brokenTs,
+      threadTs: null,
+      senderId: 'U0000BOT01',
+      senderName: 'BriefBot',
+      botId: 'B0000BRIEF1',
+      text: '',
+      displayText: '',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1700000040000,
+    });
+    expect(streamingPlaceholder.inserted && historicalEmpty.inserted && failingEmpty.inserted).toBe(
+      true,
+    );
+    store.updateStatus(streamingPlaceholder.id, 'snoozed', { until: '2h' });
+    store.markDone(historicalEmpty.id, 'reviewed earlier');
+
+    let socket: FakeWebSocket | null = null;
+    let todosUpdatedCount = 0;
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes('auth.test')) {
+        return jsonResp({
+          ok: true,
+          user_id: 'U0000ME0001',
+          user: 'dev',
+          team: 'DemoTeam',
+          url: 'https://demo.slack.com/',
+        });
+      }
+      if (url.includes('apps.connections.open')) {
+        return jsonResp({ ok: true, url: 'wss://slack.example/ws-blockkit' });
+      }
+      if (url.includes('users.info')) {
+        const uid = new URL(url).searchParams.get('user') ?? '';
+        return jsonResp({
+          ok: true,
+          user: {
+            id: uid,
+            profile: { display_name: uid === 'U0000BOT01' ? 'BriefBot' : 'Teammate' },
+          },
+        });
+      }
+      if (url.includes('conversations.info')) {
+        return jsonResp({
+          ok: true,
+          channel: { id: 'D0000LIVE01', is_im: true, user: 'U0000BOT01' },
+        });
+      }
+      if (url.includes('search.messages')) {
+        const q = new URL(url).searchParams.get('query') ?? '';
+        if (q === 'is:dm') {
+          return jsonResp({
+            ok: true,
+            messages: {
+              matches: [
+                {
+                  ts: streamingTs,
+                  user: 'U0000BOT01',
+                  bot_id: 'B0000BRIEF1',
+                  text: '',
+                  blocks: [
+                    {
+                      type: 'container',
+                      title: { type: 'plain_text', text: 'Streamed Brief' },
+                      child_blocks: [
+                        {
+                          type: 'section',
+                          text: { type: 'mrkdwn', text: 'Ready for <@U0000ME0001>' },
+                        },
+                      ],
+                    },
+                  ],
+                  channel: { id: 'D0000BRIEF1', is_im: true },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResp({ ok: true, messages: { matches: [] } });
+      }
+      if (url.includes('conversations.history')) {
+        const ch = new URL(url).searchParams.get('channel') ?? '';
+        if (ch === 'D0000FAIL01') {
+          throw new Error('transient network failure');
+        }
+        if (ch === 'D0000HIST01') {
+          return jsonResp({
+            ok: true,
+            messages: [
+              {
+                ts: historicalTs,
+                user: 'U0000BOT01',
+                text: '',
+                blocks: [
+                  {
+                    type: 'container',
+                    title: { type: 'plain_text', text: 'Historical Morning Brief' },
+                    subtitle: { type: 'plain_text', text: '3 key highlights' },
+                    child_blocks: [
+                      {
+                        type: 'section',
+                        text: { type: 'mrkdwn', text: 'Check <@U0000ME0001> notes' },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return jsonResp({ ok: true, messages: [] });
+      }
+      return jsonResp({ ok: true });
+    };
+
+    const listener = new SlackSocketListener({
+      store,
+      loadEnv: () => ({
+        ...VALID_ENV,
+        allowedBotIds: new Set(['B0000BRIEF1']),
+      }),
+      detectExternalListener: async () => false,
+      fetchImpl,
+      createWebSocket: () => {
+        socket = new FakeWebSocket();
+        return socket;
+      },
+      onTodosUpdated: () => {
+        todosUpdatedCount += 1;
+      },
+    });
+    listeners.push(listener);
+
+    await listener.start();
+    const ws = socket as FakeWebSocket | null;
+    if (!ws) throw new Error('Expected FakeWebSocket');
+
+    // 1. Hello triggers catch-up syncNow -> heals BOTH streaming placeholder (via candidate backfill)
+    //    AND historical empty todo (via bounded listEmptyTextTodos + fetchSingleMessageText),
+    //    surviving D0000FAIL01 error without mutating statuses!
+    ws.emit('message', { data: JSON.stringify({ type: 'hello' }) });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const healedStream = store.getTodoById(streamingPlaceholder.id);
+    expect(healedStream?.status).toBe('snoozed');
+    expect(healedStream?.displayText).toBe('*Streamed Brief*\n\nReady for <@U0000ME0001|Teammate>');
+
+    const healedHist = store.getTodoById(historicalEmpty.id);
+    expect(healedHist?.status).toBe('done');
+    expect(healedHist?.note).toBe('reviewed earlier');
+    expect(healedHist?.displayText).toBe(
+      '*Historical Morning Brief*\n3 key highlights\n\nCheck <@U0000ME0001|Teammate> notes',
+    );
+    expect(todosUpdatedCount).toBeGreaterThanOrEqual(1);
+
+    // 2. Real-time Socket Mode event with empty `text` and Block Kit `blocks`
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'events_api',
+        envelope_id: 'env-bk-1',
+        payload: {
+          event: {
+            type: 'message',
+            channel: 'D0000LIVE01',
+            channel_type: 'im',
+            user: 'U0000BOT01',
+            bot_id: 'B0000BRIEF1',
+            text: '',
+            ts: '1700099001.000100',
+            blocks: [
+              {
+                type: 'header',
+                text: { type: 'plain_text', text: 'Initial Brief' },
+              },
+            ],
+          },
+        },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const liveItems = store.listTodos('pending').items;
+    const liveTodo = liveItems.find((t) => t.messageTs === '1700099001.000100');
+    expect(liveTodo?.displayText).toBe('*Initial Brief*');
+
+    // 3. Real-time `message_changed` with empty `text` and updated Block Kit `container`
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'events_api',
+        envelope_id: 'env-bk-edit-1',
+        payload: {
+          event: {
+            type: 'message',
+            subtype: 'message_changed',
+            channel: 'D0000LIVE01',
+            message: {
+              ts: '1700099001.000100',
+              user: 'U0000BOT01',
+              text: '',
+              blocks: [
+                {
+                  type: 'container',
+                  title: { type: 'plain_text', text: 'Final Morning Brief' },
+                  child_blocks: [
+                    {
+                      type: 'section',
+                      text: { type: 'mrkdwn', text: 'Updated items ready' },
+                    },
+                  ],
+                },
+              ],
+              edited: { user: 'U0000BOT01', ts: '1700099010.000100' },
+            },
+          },
+        },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const updatedLive = liveTodo ? store.getTodoById(liveTodo.id) : null;
+    expect(updatedLive?.displayText).toBe('*Final Morning Brief*\n\nUpdated items ready');
+    expect(updatedLive?.editedAt).toBe(1700099010000);
+
+    await listener.stopAndDrain(500);
+  });
 });

@@ -1352,6 +1352,8 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                   <SlackMessageThread
                     api={api}
                     todo={slackData.selectedTodo}
+                    aggregatedTodos={slackData.selectedAggregatedTodos}
+                    autoExpandContext={slackData.autoExpandContext}
                     contextExpanded={slackData.contextExpanded}
                     contextState={slackData.contextState}
                     cachedContext={slackData.selectedCachedContext}
@@ -1367,6 +1369,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                     handoffBusy={handoffBusy}
                     imConnected={!isImDisconnected}
                     onOpenUrl={slackActions.handleOpenPermalink}
+                    onSelectTodo={handleSelectSlackTodoInFolder}
                     onToggleContext={slackData.handleToggleContext}
                     onCollapseContext={handleCollapseContext}
                     onRefreshContext={handleRefreshContext}

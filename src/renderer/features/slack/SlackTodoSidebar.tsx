@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, type ReactElement, type RefObject } from 'react';
+import { memo, useEffect, useMemo, useRef, type ReactElement, type RefObject } from 'react';
 import type {
   LocalImManagedSlackChannel,
   SlackListenerState,
@@ -18,11 +18,16 @@ import { SlackAvatar } from './SlackAvatar';
 import { formatSlackPlainPreview } from './slack-mrkdwn';
 import {
   SOURCE_FILTER_OPTIONS,
+  aggregateTodosByConversation,
   formatChannelDisplayName,
+  groupClustersByChannel,
+  isCompletedAggregateFilter,
   isDirectMessage,
   type ListSliceState,
   type SlackSourceFilter,
+  type TodoChannelClusterGroup,
   type TodoChannelGroup,
+  type TodoConversationCluster,
 } from './slack-ui-utils';
 
 export interface SlackTodoSidebarProps {
@@ -184,14 +189,29 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   onRunDoctor,
 }: SlackTodoSidebarProps): ReactElement {
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const isAggregatedView = isCompletedAggregateFilter(activeFilter);
+
+  const clusters = useMemo<readonly TodoConversationCluster[]>(
+    () => (isAggregatedView ? aggregateTodosByConversation(filteredItems) : []),
+    [filteredItems, isAggregatedView],
+  );
+
+  const clusterGroups = useMemo<readonly TodoChannelClusterGroup[]>(
+    () => (isAggregatedView && groupByChannel ? groupClustersByChannel(clusters) : []),
+    [clusters, groupByChannel, isAggregatedView],
+  );
 
   useEffect(() => {
     if (effectiveSelectedId === null) {
       return;
     }
-    const el = listContainerRef.current?.querySelector<HTMLElement>(
-      `[data-slack-todo-id="${effectiveSelectedId}"]`,
-    );
+    const el =
+      listContainerRef.current?.querySelector<HTMLElement>(
+        `[data-slack-todo-id="${effectiveSelectedId}"]`,
+      ) ??
+      listContainerRef.current?.querySelector<HTMLElement>(
+        '[role="option"][aria-selected="true"]',
+      );
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ block: 'nearest' });
     }
@@ -270,6 +290,107 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
             {formatSnoozeUntil(item.snoozedUntil)}
           </p>
         ) : null}
+      </button>
+    );
+  };
+
+  const renderClusterRow = (
+    cluster: TodoConversationCluster,
+    showChannelSubline: boolean,
+  ): ReactElement => {
+    const rep = cluster.representative;
+    const selected =
+      effectiveSelectedId !== null &&
+      cluster.items.some((item) => item.id === effectiveSelectedId);
+    const managed = managedChannelMap?.get(rep.channelId);
+    const title = cluster.isDm
+      ? rep.senderName
+      : cluster.participantNames.length > 1
+        ? `${cluster.participantNames[0]} 等 ${cluster.participantNames.length} 人`
+        : rep.senderName;
+    const plainPreview = formatSlackPlainPreview(rep.displayText).trim();
+    const previewText = plainPreview.length > 0 ? plainPreview : rep.hasFiles ? '(含附件)' : '';
+    const countLabel = cluster.isDm
+      ? `${cluster.items.length} 条`
+      : `${cluster.items.length} 条线程`;
+
+    return (
+      <button
+        key={cluster.key}
+        type="button"
+        role="option"
+        aria-selected={selected}
+        data-slack-todo-id={rep.id}
+        data-slack-cluster-key={cluster.key}
+        onClick={() => onSelectTodo(rep.id)}
+        className={`w-full rounded-xl border p-3 text-left transition-all duration-150 ${
+          selected
+            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+            : 'border-transparent bg-sf-recessed hover:border-[var(--sf-border)] hover:bg-sf-accent-soft'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <SlackAvatar
+              name={rep.senderName}
+              avatarUrl={rep.senderAvatarUrl}
+              sizeClass="h-6 w-6 text-[10px]"
+              radiusClass="rounded-md"
+            />
+            <span className="truncate text-xs font-semibold text-sf-text">{title}</span>
+            {cluster.items.length > 1 ? (
+              <span
+                data-testid="slack-cluster-count-badge"
+                title={
+                  cluster.isDm
+                    ? `已按联系人聚合 ${cluster.items.length} 条私信`
+                    : `已按线程聚合 ${cluster.items.length} 条消息`
+                }
+                className="shrink-0 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] font-medium leading-none text-sf-text/85 sf-tabular"
+              >
+                {countLabel}
+              </span>
+            ) : null}
+            <StatusPill tone={cluster.isDm ? 'emerald' : 'amber'} indicator="none">
+              {cluster.isDm ? '私信' : '@你'}
+            </StatusPill>
+            {managed ? (
+              <span
+                title={`自动化托管 · ${managed.sourceName || managed.reason}`}
+                className="shrink-0 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-sf-muted"
+              >
+                托管
+              </span>
+            ) : null}
+          </div>
+          <span className="shrink-0 text-[11px] text-sf-muted sf-tabular">
+            {formatRelativeTime(rep.messageCreatedAt)}
+          </span>
+        </div>
+
+        {showChannelSubline || rep.hasFiles || rep.isDeleted ? (
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-sf-muted">
+            {showChannelSubline ? (
+              <span className="truncate">
+                {cluster.isDm ? 'Direct Message' : formatChannelDisplayName(rep.channelName)}
+              </span>
+            ) : null}
+            {rep.hasFiles ? (
+              <span className="shrink-0 rounded bg-sf-recessed px-1.5 py-0.5 text-[10px]">
+                含附件
+              </span>
+            ) : null}
+            {rep.isDeleted ? (
+              <span className="shrink-0 rounded bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[10px] text-sf-amber">
+                已撤回
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-sf-text/90">
+          {previewText}
+        </p>
       </button>
     );
   };
@@ -391,6 +512,111 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
               >
                 清空筛选
               </button>
+            </div>
+          );
+        }
+
+        if (isAggregatedView) {
+          if (!groupByChannel) {
+            return (
+              <div role="listbox" aria-label="Slack 待办列表" className="space-y-1.5 p-2.5">
+                {clusters.map((cluster) => renderClusterRow(cluster, true))}
+              </div>
+            );
+          }
+
+          return (
+            <div className="space-y-3 p-2.5">
+              {clusterGroups.map((group) => {
+                const isCollapsed = collapsedGroupKeys.has(group.key);
+                const groupItems = group.clusters.flatMap((cluster) => cluster.items);
+                const canBatchDone =
+                  Boolean(onRequestBatchGroupAction) &&
+                  groupItems.some((item) => item.status !== 'done');
+                const canBatchIgnore =
+                  Boolean(onRequestBatchGroupAction) &&
+                  groupItems.some((item) => item.status !== 'ignored');
+                const asChannelGroup: TodoChannelGroup = {
+                  key: group.key,
+                  label: group.label,
+                  isDmGroup: group.isDmGroup,
+                  latestCreatedAt: group.latestCreatedAt,
+                  items: groupItems,
+                };
+                return (
+                  <section
+                    key={group.key}
+                    aria-label={`频道分组 ${group.label}`}
+                    className="space-y-1.5"
+                  >
+                    <div className="group flex items-center justify-between gap-1 rounded-lg px-1.5 py-1 transition hover:bg-sf-recessed">
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
+                        onClick={() => onToggleChannelGroup(group.key)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="w-3 shrink-0 text-center text-[12px] leading-none text-sf-muted select-none"
+                        >
+                          {isCollapsed ? '▸' : '▾'}
+                        </span>
+                        <span
+                          className={`truncate text-[11px] font-semibold tracking-tight ${
+                            group.isDmGroup ? 'text-sf-emerald' : 'text-sf-text/85'
+                          }`}
+                        >
+                          {group.label}
+                        </span>
+                        <span
+                          title={`${group.clusters.length} 个会话 · ${group.totalMessageCount} 条消息`}
+                          className="shrink-0 rounded-full bg-sf-recessed px-1.5 py-0.5 text-[10px] font-medium leading-none text-sf-muted sf-tabular"
+                        >
+                          {group.clusters.length} 个会话
+                        </span>
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {canBatchDone ? (
+                          <button
+                            type="button"
+                            disabled={batchUpdating}
+                            title={`将 ${group.label} 中的 ${group.totalMessageCount} 条待办整组标为完成`}
+                            onClick={() => onRequestBatchGroupAction?.(asChannelGroup, 'done')}
+                            className="rounded-md px-1.5 py-0.5 text-[10px] font-medium text-sf-muted opacity-75 transition hover:bg-sf-elevated hover:text-sf-emerald group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40"
+                          >
+                            整组完成
+                          </button>
+                        ) : null}
+                        {canBatchIgnore ? (
+                          <button
+                            type="button"
+                            disabled={batchUpdating}
+                            title={`将 ${group.label} 中的 ${group.totalMessageCount} 条待办整组忽略`}
+                            onClick={() => onRequestBatchGroupAction?.(asChannelGroup, 'ignored')}
+                            className="rounded-md px-1.5 py-0.5 text-[10px] font-medium text-sf-muted opacity-75 transition hover:bg-sf-elevated hover:text-sf-text group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40"
+                          >
+                            整组忽略
+                          </button>
+                        ) : null}
+                        <span className="text-[10px] text-sf-muted sf-tabular">
+                          {formatRelativeTime(group.latestCreatedAt)}
+                        </span>
+                      </div>
+                    </div>
+                    {!isCollapsed ? (
+                      <div
+                        role="listbox"
+                        aria-label={`${group.label} 待办列表`}
+                        className="space-y-1.5"
+                      >
+                        {group.clusters.map((cluster) => renderClusterRow(cluster, false))}
+                      </div>
+                    ) : null}
+                  </section>
+                );
+              })}
             </div>
           );
         }
@@ -619,10 +845,14 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
                 {listState.status === 'loading'
                   ? '加载列表中…'
                   : hasActiveSearchFilter
-                    ? `命中 ${filteredItems.length} / ${rawItems.length} 条`
-                    : groupByChannel
-                      ? `${channelGroups.length} 个会话 · ${filteredItems.length} 条`
-                      : `按时间倒序 · ${filteredItems.length} 条`}
+                    ? isAggregatedView
+                      ? `命中 ${clusters.length} 个会话 · ${filteredItems.length} / ${rawItems.length} 条`
+                      : `命中 ${filteredItems.length} / ${rawItems.length} 条`
+                    : isAggregatedView
+                      ? `${clusters.length} 个会话 · ${filteredItems.length} 条`
+                      : groupByChannel
+                        ? `${channelGroups.length} 个会话 · ${filteredItems.length} 条`
+                        : `按时间倒序 · ${filteredItems.length} 条`}
               </span>
               {hasActiveSearchFilter ? (
                 <button

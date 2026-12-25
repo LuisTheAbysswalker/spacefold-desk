@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SlackActionResult, SlackListenerState } from '../../shared/types';
 import { SlackInboxView } from '../features/slack/SlackInboxView';
@@ -2307,5 +2307,315 @@ describe('SlackInboxView', () => {
     expect(assistSlackReply).not.toHaveBeenCalled();
     const replyBox = screen.getByRole('region', { name: 'Slack 回复输入框' }).querySelector('textarea');
     expect(replyBox).toHaveValue('');
+  });
+
+  it('aggregates completed views by DM person / channel thread, auto-expands full conversation with highlighted archived records, and keeps pending un-collapsed', async () => {
+    const now = Date.now();
+    const pendingItems = [
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 201,
+        channelId: 'D_BOB',
+        senderName: 'Bob',
+        messageTs: '1733300100.000100',
+        displayText: '待处理私信 #1',
+        status: 'pending' as const,
+        messageCreatedAt: now - 120_000,
+        updatedAt: now - 120_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 202,
+        channelId: 'D_BOB',
+        senderName: 'Bob',
+        messageTs: '1733300200.000200',
+        displayText: '待处理私信 #2',
+        status: 'pending' as const,
+        messageCreatedAt: now - 60_000,
+        updatedAt: now - 60_000,
+      },
+    ];
+
+    const doneItems = [
+      // 3 DMs with Bob (one older than Slack context window, two inside context window)
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 301,
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        senderId: 'U_BOB',
+        senderName: 'Bob',
+        messageTs: '1733300010.000100',
+        threadTs: null,
+        displayText: '最早的历史私信（超出 30 条窗口）',
+        hasFiles: false,
+        status: 'done' as const,
+        messageCreatedAt: now - 300_000,
+        updatedAt: now - 300_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 302,
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        senderId: 'U_BOB',
+        senderName: 'Bob',
+        messageTs: '1733300020.000200',
+        threadTs: null,
+        displayText: '中间的私信记录',
+        hasFiles: false,
+        status: 'done' as const,
+        messageCreatedAt: now - 200_000,
+        updatedAt: now - 200_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 303,
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        senderId: 'U_BOB',
+        senderName: 'Bob',
+        messageTs: '1733300030.000300',
+        threadTs: null,
+        displayText: '',
+        hasFiles: true,
+        status: 'done' as const,
+        messageCreatedAt: now - 10_000,
+        updatedAt: now - 10_000,
+      },
+      // 2 channel mentions in the same thread from Alice & Carol
+      {
+        ...SAMPLE_SLACK_TODOS[0]!,
+        id: 401,
+        channelId: 'C_ENG',
+        channelName: 'engineering',
+        senderId: 'U_ALICE',
+        senderName: 'Alice',
+        messageTs: '1733300100.000100',
+        threadTs: '1733300100.000100',
+        displayText: '线程问题首条消息',
+        status: 'done' as const,
+        messageCreatedAt: now - 90_000,
+        updatedAt: now - 90_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[0]!,
+        id: 402,
+        channelId: 'C_ENG',
+        channelName: 'engineering',
+        senderId: 'U_CAROL',
+        senderName: 'Carol',
+        messageTs: '1733300150.000200',
+        threadTs: '1733300100.000100',
+        displayText: '线程问题补充回复',
+        status: 'done' as const,
+        messageCreatedAt: now - 30_000,
+        updatedAt: now - 30_000,
+      },
+    ];
+
+    const listSlackTodos = vi.fn(async (filter) => ({
+      ok: true as const,
+      status: filter,
+      counts: { pending: 2, snoozed: 0, replied: 0, done: 5, ignored: 0, total: 7 },
+      items: filter === 'done' ? doneItems : pendingItems,
+    }));
+
+    const getSlackTodoContext = vi.fn(async (todoId: number) => {
+      if (todoId === 303 || todoId === 301) {
+        return {
+          ok: true as const,
+          mode: 'channel' as const,
+          messages: [
+            {
+              ts: '1733300015.000150',
+              time: '15:58',
+              senderName: 'Me',
+              text: '普通中间插话（未归档）',
+              isTarget: false,
+            },
+            {
+              ts: '1733300020.000200',
+              time: '15:59',
+              senderName: 'Bob',
+              text: '中间的私信记录',
+              isTarget: false,
+            },
+            {
+              ts: '1733300030.000300',
+              time: '16:00',
+              senderName: 'Bob',
+              text: '最新私信上下文正文',
+              isTarget: todoId === 303,
+            },
+          ],
+        };
+      }
+      return {
+        ok: true as const,
+        mode: 'thread' as const,
+        messages: [
+          {
+            ts: '1733300100.000100',
+            time: '16:01',
+            senderName: 'Alice',
+            text: '线程问题首条消息',
+            isTarget: false,
+          },
+          {
+            ts: '1733300150.000200',
+            time: '16:02',
+            senderName: 'Carol',
+            text: '线程问题补充回复',
+            isTarget: true,
+          },
+        ],
+      };
+    });
+
+    const harness = createMockDeskApi({ listSlackTodos, getSlackTodoContext });
+
+    render(
+      <SlackInboxView
+        api={harness.api}
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    // 1. Pending stays 1-per-message (not collapsed) and does NOT auto-fetch context
+    await waitFor(() => {
+      expect(screen.getAllByRole('option')).toHaveLength(2);
+    });
+    expect(screen.queryByTestId('slack-cluster-count-badge')).not.toBeInTheDocument();
+    expect(getSlackTodoContext).not.toHaveBeenCalled();
+
+    // 2. Switch to 已完成 -> 3 Bob DMs collapse into 1 card (`3 条`), 2 thread mentions collapse into 1 card (`2 条线程`)
+    fireEvent.click(screen.getByRole('tab', { name: /已完成/ }));
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('option')).toHaveLength(2);
+    });
+
+    const badges = screen.getAllByTestId('slack-cluster-count-badge');
+    expect(badges.map((el) => el.textContent)).toEqual(['3 条', '2 条线程']);
+
+    // DM card shows `(含附件)` preview fallback when text is empty & hasFiles is true
+    const bobCard = screen.getByRole('option', { name: /Bob/ });
+    expect(within(bobCard).getByText('(含附件)')).toBeInTheDocument();
+
+    // Thread card shows multi-participant title `Carol 等 2 人`
+    const threadCard = screen.getByRole('option', { name: /Carol 等 2 人/ });
+    expect(threadCard).toBeInTheDocument();
+
+    // Group headers show `1 个会话` with tooltip detailing session + message count
+    const sidebar = screen.getByRole('complementary', { name: 'Slack 待办列表栏' });
+    const sessionBadges = within(sidebar).getAllByText('1 个会话');
+    expect(sessionBadges).toHaveLength(2);
+    expect(sessionBadges[0]).toHaveAttribute('title', '1 个会话 · 3 条消息');
+    expect(sessionBadges[1]).toHaveAttribute('title', '1 个会话 · 2 条消息');
+
+    // 3. Auto-expanded full conversation is fetched immediately for newest representative (id 303)
+    await waitFor(() => {
+      expect(getSlackTodoContext).toHaveBeenCalledWith(303);
+      expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+        '已按联系人聚合 3 条已完成消息 · 自动展开完整会话',
+      );
+    });
+
+    // Both archived messages present in Slack context are highlighted with data-slack-archived-message="true"
+    const main = screen.getByRole('main');
+    const highlightedRows = main.querySelectorAll('[data-slack-archived-message="true"]');
+    expect(highlightedRows).toHaveLength(2);
+    expect(screen.getByText('普通中间插话（未归档）')).toBeInTheDocument();
+
+    // Older archived record outside Slack context window renders in 本地已归档历史记录 (1 条)
+    const localHistory = screen.getByTestId('slack-local-archived-history');
+    expect(within(localHistory).getByText('本地已归档历史记录 (1 条)')).toBeInTheDocument();
+    expect(within(localHistory).getByText('最早的历史私信（超出 30 条窗口）')).toBeInTheDocument();
+
+    // Clicking that older archived record selects id 301 while keeping Bob's cluster selected in sidebar
+    fireEvent.click(within(localHistory).getByRole('button', { name: 'Bob' }));
+    await waitFor(() => {
+      expect(getSlackTodoContext).toHaveBeenCalledWith(301);
+      expect(bobCard).toHaveAttribute('aria-selected', 'true');
+    });
+
+    // 4. Clicking the channel thread cluster auto-expands thread context and highlights both archived items
+    fireEvent.click(threadCard);
+    await waitFor(() => {
+      expect(getSlackTodoContext).toHaveBeenCalledWith(402);
+      expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+        '已按线程聚合 2 条已完成消息 · 自动展开完整会话',
+      );
+    });
+    expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
+    expect(screen.queryByTestId('slack-local-archived-history')).not.toBeInTheDocument();
+  });
+
+  it('falls back to full local archived history when auto-expanded context fetch fails in completed view', async () => {
+    const now = Date.now();
+    const doneItems = [
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 501,
+        channelId: 'D_OFFLINE',
+        senderName: 'Grace',
+        messageTs: '1733300501.000100',
+        displayText: '离线记录一',
+        status: 'done' as const,
+        messageCreatedAt: now - 60_000,
+        updatedAt: now - 60_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 502,
+        channelId: 'D_OFFLINE',
+        senderName: 'Grace',
+        messageTs: '1733300502.000200',
+        displayText: '离线记录二',
+        status: 'done' as const,
+        messageCreatedAt: now - 10_000,
+        updatedAt: now - 10_000,
+      },
+    ];
+    const harness = createMockDeskApi({
+      listSlackTodos: vi.fn(async (filter) => ({
+        ok: true as const,
+        status: filter,
+        counts: { pending: 0, snoozed: 0, replied: 0, done: 2, ignored: 0, total: 2 },
+        items: filter === 'done' ? doneItems : [],
+      })),
+      getSlackTodoContext: vi.fn(async () => ({
+        ok: false as const,
+        message: '网络连接不可用',
+      })),
+    });
+
+    render(
+      <SlackInboxView
+        api={harness.api}
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /已完成/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText('网络连接不可用')).toBeInTheDocument();
+      const localHistory = screen.getByTestId('slack-local-archived-history');
+      expect(within(localHistory).getByText('本地已归档历史记录 (2 条)')).toBeInTheDocument();
+      expect(within(localHistory).getByText('离线记录一')).toBeInTheDocument();
+      expect(within(localHistory).getByText('离线记录二')).toBeInTheDocument();
+    });
   });
 });

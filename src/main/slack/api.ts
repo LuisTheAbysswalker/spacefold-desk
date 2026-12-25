@@ -36,6 +36,7 @@ import {
   resolveReplyThreadTs,
   SEARCH_PAGE_SIZE,
   SLACK_API_BASE,
+  SlackRateLimitError,
   toPublicSlackFileAttachment,
   type FetchLike,
   type FetchLikeResponse,
@@ -51,6 +52,7 @@ import {
 import {
   SlackSyncEngine,
   type GetTodoContextOptions,
+  type SingleMessageTextResult,
   type SyncMissedMessagesParams,
 } from './api/sync-engine';
 
@@ -85,10 +87,12 @@ export {
   runSlackDoctor,
   SEARCH_PAGE_SIZE,
   SLACK_API_BASE,
+  SlackRateLimitError,
   toPublicSlackFileAttachment,
   type FetchLike,
   type FetchLikeResponse,
   type GetTodoContextOptions,
+  type SingleMessageTextResult,
   type SlackAddReactionInput,
   type SlackApiClientOptions,
   type SlackAuthIdentity,
@@ -174,6 +178,14 @@ export class SlackApiClient {
 
   syncMissedMessages(params: SyncMissedMessagesParams): Promise<SyncMissedResult> {
     return this.syncEngine.syncMissedMessages(params);
+  }
+
+  fetchSingleMessageText(
+    channelId: string,
+    messageTs: string,
+    threadTs: string | null,
+  ): Promise<SingleMessageTextResult | null> {
+    return this.syncEngine.fetchSingleMessageText(channelId, messageTs, threadTs);
   }
 
   getTodoContext(

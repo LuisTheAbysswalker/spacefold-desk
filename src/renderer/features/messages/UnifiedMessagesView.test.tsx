@@ -313,4 +313,168 @@ describe('UnifiedMessagesView', () => {
     // 转交 IM is cleanly disabled while IM engine is disconnected
     expect(screen.getByRole('button', { name: '转交 IM' })).toBeDisabled();
   });
+
+  it('aggregates completed Slack views by DM/thread in UnifiedMessagesView and auto-expands context with archived highlights', async () => {
+    const now = Date.now();
+    const doneTodos = [
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 601,
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        senderName: 'Bob',
+        messageTs: '1733300601.000100',
+        displayText: '已完成私信 A',
+        status: 'done' as const,
+        messageCreatedAt: now - 120_000,
+        updatedAt: now - 120_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[1]!,
+        id: 602,
+        channelId: 'D_BOB',
+        channelName: 'Bob',
+        senderName: 'Bob',
+        messageTs: '1733300602.000200',
+        displayText: '已完成私信 B',
+        status: 'done' as const,
+        messageCreatedAt: now - 20_000,
+        updatedAt: now - 20_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[0]!,
+        id: 603,
+        channelId: 'C_ENG',
+        channelName: 'engineering',
+        senderName: 'Alice',
+        messageTs: '1733300700.000100',
+        threadTs: '1733300700.000100',
+        displayText: '线程消息 1',
+        status: 'done' as const,
+        messageCreatedAt: now - 80_000,
+        updatedAt: now - 80_000,
+      },
+      {
+        ...SAMPLE_SLACK_TODOS[0]!,
+        id: 604,
+        channelId: 'C_ENG',
+        channelName: 'engineering',
+        senderName: 'Dave',
+        messageTs: '1733300710.000200',
+        threadTs: '1733300700.000100',
+        displayText: '线程消息 2',
+        status: 'done' as const,
+        messageCreatedAt: now - 40_000,
+        updatedAt: now - 40_000,
+      },
+    ];
+
+    const getSlackTodoContext = vi.fn(async (todoId: number) => {
+      if (todoId === 602) {
+        return {
+          ok: true as const,
+          mode: 'channel' as const,
+          messages: [
+            {
+              ts: '1733300601.000100',
+              time: '16:10',
+              senderName: 'Bob',
+              text: '已完成私信 A',
+              isTarget: false,
+            },
+            {
+              ts: '1733300602.000200',
+              time: '16:12',
+              senderName: 'Bob',
+              text: '已完成私信 B',
+              isTarget: true,
+            },
+          ],
+        };
+      }
+      return {
+        ok: true as const,
+        mode: 'thread' as const,
+        messages: [
+          {
+            ts: '1733300700.000100',
+            time: '16:15',
+            senderName: 'Alice',
+            text: '线程消息 1',
+            isTarget: false,
+          },
+          {
+            ts: '1733300710.000200',
+            time: '16:16',
+            senderName: 'Dave',
+            text: '线程消息 2',
+            isTarget: true,
+          },
+        ],
+      };
+    });
+
+    const harness = createMockDeskApi({
+      listSlackTodos: vi.fn(async (filter) => ({
+        ok: true as const,
+        status: filter,
+        counts: { pending: 2, snoozed: 0, replied: 0, done: 4, ignored: 0, total: 6 },
+        items: filter === 'done' ? doneTodos : [...SAMPLE_SLACK_TODOS],
+      })),
+      getSlackTodoContext,
+    });
+
+    render(
+      <UnifiedMessagesView
+        api={harness.api}
+        isActive
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        imFocusTarget={null}
+        onClearImFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const folderTabs = screen.getByRole('tablist', { name: '消息中心分组' });
+    fireEvent.click(within(folderTabs).getByRole('tab', { name: /Slack/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('tablist', { name: 'Slack 待办分组' })).toBeInTheDocument();
+      expect(screen.getAllByRole('option')).toHaveLength(2);
+    });
+    expect(getSlackTodoContext).not.toHaveBeenCalled();
+
+    // Switch Slack sub-tab to 已完成
+    const slackTabs = screen.getByRole('tablist', { name: 'Slack 待办分组' });
+    fireEvent.click(within(slackTabs).getByRole('tab', { name: /已完成/ }));
+
+    await waitFor(() => {
+      const badges = screen.getAllByTestId('slack-cluster-count-badge');
+      expect(badges.map((el) => el.textContent)).toEqual(['2 条', '2 条线程']);
+    });
+
+    // Auto-expanded context for DM cluster (id 602) with highlighted archived messages
+    await waitFor(() => {
+      expect(getSlackTodoContext).toHaveBeenCalledWith(602);
+      expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+        '已按联系人聚合 2 条已完成消息 · 自动展开完整会话',
+      );
+    });
+    const main = screen.getByRole('main');
+    expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
+
+    // Click thread cluster card -> auto-expands thread conversation & highlights both archived items
+    fireEvent.click(screen.getByRole('option', { name: /Dave 等 2 人/ }));
+    await waitFor(() => {
+      expect(getSlackTodoContext).toHaveBeenCalledWith(604);
+      expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+        '已按线程聚合 2 条已完成消息 · 自动展开完整会话',
+      );
+    });
+    expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
+  });
 });

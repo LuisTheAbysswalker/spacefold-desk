@@ -1289,4 +1289,235 @@ describe('SlackApiClient safety redlines', () => {
     expect(ctxFiles[0]?.urlPrivate).toBe('https://files.slack.com/files-pri/T1-F_CTX1/ui.png');
     expect(targetReactions).toEqual([{ emoji: '+1', count: 1, reactedByMe: true }]);
   });
+
+  it('extracts Block Kit & attachment text in syncMissedMessages, getTodoContext, and fetchSingleMessageText with exact ts matching', async () => {
+    const usersDb = new Map([
+      [
+        'U0000TEST01',
+        {
+          userId: 'U0000TEST01',
+          displayName: 'Alex Rivera',
+          realName: 'Alex Rivera',
+          username: 'alex',
+          avatarUrl: null,
+          isBot: false,
+          updatedAt: Date.now(),
+        },
+      ],
+    ]);
+    const directory = {
+      getUser: (id: string) => usersDb.get(id) ?? null,
+      upsertUser: () => undefined,
+      upsertUsersBatch: () => 0,
+      getUserGroup: () => null,
+      upsertUserGroup: () => undefined,
+      upsertUserGroupsBatch: () => 0,
+    };
+
+    const fetchMock = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('search.messages')) {
+        const q = new URL(url).searchParams.get('query') ?? '';
+        if (q === 'is:dm') {
+          return makeResponse({
+            ok: true,
+            messages: {
+              matches: [
+                {
+                  ts: '1700001000.000100',
+                  user: 'U0000BOT01',
+                  bot_id: 'B0000BRIEF1',
+                  text: '',
+                  blocks: [
+                    {
+                      type: 'container',
+                      title: { type: 'plain_text', text: 'Morning Brief' },
+                      child_blocks: [
+                        {
+                          type: 'section',
+                          text: { type: 'mrkdwn', text: 'Check with <@U0000TEST01>' },
+                        },
+                      ],
+                    },
+                  ],
+                  channel: { id: 'D0000TEST01', is_im: true },
+                },
+              ],
+            },
+          });
+        }
+        return makeResponse({ ok: true, messages: { matches: [] } });
+      }
+      if (url.includes('conversations.history')) {
+        const parsed = new URL(url);
+        const channel = parsed.searchParams.get('channel') ?? '';
+        const latest = parsed.searchParams.get('latest') ?? '';
+        if (channel === 'D_MISMATCH') {
+          return makeResponse({
+            ok: true,
+            messages: [
+              { ts: '1700009999.000999', user: 'U0000BOT01', text: 'Wrong neighbor message' },
+            ],
+          });
+        }
+        if (channel === 'D_RATE') {
+          return makeResponse(
+            { ok: false, error: 'ratelimited' },
+            { status: 429, headers: { 'retry-after': '15' } },
+          );
+        }
+        if (latest === '1700001000.000100') {
+          expect(parsed.searchParams.get('inclusive')).toBe('true');
+          expect(parsed.searchParams.get('limit')).toBe('1');
+          return makeResponse({
+            ok: true,
+            messages: [
+              {
+                ts: '1700001000.000100',
+                user: 'U0000BOT01',
+                text: '',
+                blocks: [
+                  {
+                    type: 'container',
+                    title: { type: 'plain_text', text: 'Morning Brief' },
+                    subtitle: { type: 'plain_text', text: 'Daily Summary' },
+                    child_blocks: [
+                      {
+                        type: 'section',
+                        text: { type: 'mrkdwn', text: 'Follow up with <@U0000TEST01>' },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return makeResponse({
+          ok: true,
+          messages: [
+            {
+              ts: '1700001000.000100',
+              user: 'U0000BOT01',
+              text: '',
+              blocks: [
+                {
+                  type: 'header',
+                  text: { type: 'plain_text', text: 'Morning Brief' },
+                },
+                {
+                  type: 'section',
+                  text: { type: 'mrkdwn', text: 'Ping <@U0000TEST01>' },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes('conversations.replies')) {
+        return makeResponse({
+          ok: true,
+          messages: [
+            { ts: '1700002000.000100', user: 'U0000TEST01', text: 'Root post' },
+            {
+              ts: '1700002005.000100',
+              user: 'U0000BOT01',
+              thread_ts: '1700002000.000100',
+              text: '',
+              attachments: [{ title: 'Thread Card', text: 'Nested reply details' }],
+            },
+          ],
+        });
+      }
+      if (url.includes('users.info')) {
+        const uid = new URL(url).searchParams.get('user') ?? '';
+        return makeResponse({ ok: true, user: { id: uid, profile: { display_name: 'BriefBot' } } });
+      }
+      return makeResponse({ ok: true });
+    });
+
+    const client = new SlackApiClient({
+      userToken: 'xoxp-test-secret-token',
+      fetchImpl: fetchMock,
+      directory,
+    });
+
+    // 1. syncMissedMessages preserves blocks on SearchMatch and extracts + enriches text
+    const syncRes = await client.syncMissedMessages({
+      myUserId: 'U0000ME0001',
+      workspaceUrl: 'https://demo.slack.com',
+      oldestTs: 1700000000,
+      allowedBotIds: new Set(['B0000BRIEF1']),
+    });
+    expect(syncRes.ok).toBe(true);
+    expect(syncRes.items).toHaveLength(1);
+    expect(syncRes.items[0]?.text).toBe('*Morning Brief*\n\nCheck with <@U0000TEST01>');
+    expect(syncRes.items[0]?.displayText).toBe(
+      '*Morning Brief*\n\nCheck with <@U0000TEST01|Alex Rivera>',
+    );
+
+    // 2. getTodoContext renders Block Kit text (NOT "(空消息)") and invokes onTargetText
+    const capturedTarget: Array<{ text: string; displayText: string }> = [];
+    const ctxRes = await client.getTodoContext(
+      {
+        id: 1,
+        source: 'dm',
+        channelId: 'D0000TEST01',
+        channelName: 'DM · BriefBot',
+        channelType: 'im',
+        messageTs: '1700001000.000100',
+        threadTs: null,
+        senderId: 'U0000BOT01',
+        senderName: 'BriefBot',
+        displayText: '',
+        permalink: null,
+        hasFiles: false,
+        status: 'pending',
+        snoozedUntil: null,
+        replyTs: null,
+        replyText: null,
+        note: null,
+        messageCreatedAt: 1700001000000,
+        updatedAt: 1700001000000,
+      },
+      {
+        onTargetText: ({ text, displayText }) => capturedTarget.push({ text, displayText }),
+      },
+    );
+    expect(ctxRes.ok).toBe(true);
+    if (ctxRes.ok) {
+      expect(ctxRes.messages[0]?.text).toBe('*Morning Brief*\n\nPing <@U0000TEST01|Alex Rivera>');
+    }
+    expect(capturedTarget).toEqual([
+      {
+        text: '*Morning Brief*\n\nPing <@U0000TEST01>',
+        displayText: '*Morning Brief*\n\nPing <@U0000TEST01|Alex Rivera>',
+      },
+    ]);
+
+    // 3. fetchSingleMessageText handles top-level history, threaded replies, ts mismatch, and 429
+    const topMsg = await client.fetchSingleMessageText('D0000TEST01', '1700001000.000100', null);
+    expect(topMsg).toEqual({
+      text: '*Morning Brief*\nDaily Summary\n\nFollow up with <@U0000TEST01>',
+      files: [],
+      hasFiles: false,
+    });
+
+    const replyMsg = await client.fetchSingleMessageText(
+      'C0000TEST01',
+      '1700002005.000100',
+      '1700002000.000100',
+    );
+    expect(replyMsg).toEqual({
+      text: '*Thread Card*\nNested reply details',
+      files: [],
+      hasFiles: false,
+    });
+
+    const mismatch = await client.fetchSingleMessageText('D_MISMATCH', '1700001000.000100', null);
+    expect(mismatch).toBeNull();
+
+    await expect(
+      client.fetchSingleMessageText('D_RATE', '1700001000.000100', null),
+    ).rejects.toThrow('429');
+  });
 });

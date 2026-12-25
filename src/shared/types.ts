@@ -556,6 +556,7 @@ export const SlackTodoItemSchema = z.object({
   channelType: z.string(),
   messageTs: z.string(),
   threadTs: z.string().nullable(),
+  conversationKey: z.string().min(1).optional(),
   senderId: z.string(),
   senderName: z.string(),
   senderAvatarUrl: z.string().nullable().optional(),

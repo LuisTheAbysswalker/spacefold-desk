@@ -19,6 +19,7 @@ import {
   type StoredSlackFileAttachment,
 } from './files';
 import {
+  buildSlackConversationKey,
   parseSlackTsToMicros,
   resolveCandidateReplyScopeKeys,
   type MyReplyWatermarkInput,
@@ -35,6 +36,16 @@ const MessageChangedLookupRowSchema = z.object({
   sender_name: z.string(),
   has_files: z.number(),
   files_json: z.string().nullable(),
+});
+
+const EmptyTodoBackfillLookupRowSchema = z.object({
+  id: z.number(),
+  sender_name: z.string(),
+  text: z.string(),
+  display_text: z.string(),
+  has_files: z.number(),
+  files_json: z.string().nullable(),
+  is_deleted: z.number(),
 });
 
 const TodoDraftRowSchema = z.object({
@@ -106,6 +117,7 @@ const TableInfoColumnSchema = z.object({
 });
 
 const TODO_SELECT_SQL = `SELECT t.id, t.source, t.channel_id, t.channel_name, t.channel_type, t.message_ts, t.thread_ts,
+       t.conversation_key,
        t.sender_id, t.sender_name, u.avatar_url AS sender_avatar_url, t.bot_id,
        t.display_text, t.permalink, t.has_files, t.files_json, t.reactions_json,
        t.is_deleted, t.edited_at, t.status,
@@ -387,14 +399,30 @@ function mapRawTodoRow(raw: unknown): SlackTodoItem | null {
       ? (row.status as SlackTodoStatus)
       : 'pending';
 
+  const threadTs = asNullableString(row.thread_ts);
+  const source = typeof row.source === 'string' ? row.source : 'mention';
+  const channelType = typeof row.channel_type === 'string' ? row.channel_type : '';
+  const storedConversationKey = asNullableString(row.conversation_key)?.trim();
+  const conversationKey =
+    storedConversationKey && storedConversationKey.length > 0
+      ? storedConversationKey
+      : buildSlackConversationKey({
+          channelId: row.channel_id,
+          channelType,
+          source,
+          messageTs: row.message_ts,
+          threadTs,
+        });
+
   return {
     id: row.id,
-    source: typeof row.source === 'string' ? row.source : 'mention',
+    source,
     channelId: row.channel_id,
     channelName: typeof row.channel_name === 'string' ? row.channel_name : '',
-    channelType: typeof row.channel_type === 'string' ? row.channel_type : '',
+    channelType,
     messageTs: row.message_ts,
-    threadTs: asNullableString(row.thread_ts),
+    threadTs,
+    conversationKey,
     senderId: typeof row.sender_id === 'string' ? row.sender_id : '',
     senderName: typeof row.sender_name === 'string' ? row.sender_name : '',
     senderAvatarUrl: asNullableString(row.sender_avatar_url),
@@ -611,12 +639,27 @@ export class SlackInboxStore {
       ['reactions_json', 'TEXT'],
       ['is_deleted', 'INTEGER NOT NULL DEFAULT 0'],
       ['edited_at', 'INTEGER'],
+      ['conversation_key', 'TEXT'],
     ];
     for (const [colName, colDef] of additiveTodoColumns) {
       if (!existingTodoColumns.has(colName)) {
         this.db.exec(`ALTER TABLE todos ADD COLUMN ${colName} ${colDef}`);
       }
     }
+
+    // Backfill canonical conversation_key (`dm:<channelId>` / `thread:<channelId>:<rootTs>`)
+    // and ensure composite index for conversation-grouped queries.
+    this.db.exec(`
+      UPDATE todos
+      SET conversation_key = CASE
+        WHEN channel_type = 'im' OR lower(source) = 'dm' OR channel_id LIKE 'D%' THEN 'dm:' || channel_id
+        ELSE 'thread:' || channel_id || ':' || COALESCE(NULLIF(trim(thread_ts), ''), message_ts)
+      END
+      WHERE conversation_key IS NULL OR trim(conversation_key) = '';
+
+      CREATE INDEX IF NOT EXISTS idx_todos_status_conv
+        ON todos (status, conversation_key, message_created_at DESC);
+    `);
 
     const hasNeedsBackfillColumn = existingTodoColumns.has('needs_display_backfill');
     if (!hasNeedsBackfillColumn) {
@@ -866,15 +909,23 @@ export class SlackInboxStore {
         input.reactions && input.reactions.length > 0 ? JSON.stringify(input.reactions) : null;
       const hasFilesFlag = input.hasFiles || (input.files !== undefined && input.files.length > 0);
 
+      const conversationKey = buildSlackConversationKey({
+        channelId: input.channelId,
+        channelType: input.channelType,
+        source: input.source,
+        messageTs: input.messageTs,
+        threadTs: input.threadTs,
+      });
+
       const info = this.getStmt(
         'insert_todo',
         `INSERT INTO todos (
           dedup_key, event_id, source, channel_id, channel_name, channel_type,
-          message_ts, thread_ts, sender_id, sender_name, bot_id, text, display_text,
+          message_ts, thread_ts, conversation_key, sender_id, sender_name, bot_id, text, display_text,
           permalink, has_files, files_json, reactions_json, is_deleted, edited_at,
           status, snoozed_until, reply_ts, reply_text, note,
           message_created_at, received_at, updated_at, needs_display_backfill
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
       ).run(
         dedupKey,
         input.eventId ?? null,
@@ -884,6 +935,7 @@ export class SlackInboxStore {
         input.channelType,
         input.messageTs,
         input.threadTs,
+        conversationKey,
         input.senderId,
         input.senderName,
         input.botId ?? null,
@@ -1389,6 +1441,150 @@ export class SlackInboxStore {
       `DELETE FROM todo_drafts WHERE todo_id = ?`,
     ).run(todoId);
     return Number(info.changes) > 0;
+  }
+
+  /**
+   * Lists non-deleted todos that still have empty `text` and `display_text` and no files
+   * (e.g. historical Block Kit messages or streaming placeholders) for bounded repair.
+   */
+  listEmptyTextTodos(limit: number = 20): SlackTodoItem[] {
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.getStmt(
+      'list_empty_text_todos',
+      `${TODO_SELECT_SQL}
+       WHERE t.is_deleted = 0
+         AND trim(COALESCE(t.text, '')) = ''
+         AND trim(COALESCE(t.display_text, '')) = ''
+         AND t.has_files = 0
+       ORDER BY t.message_created_at DESC
+       LIMIT ?`,
+    ).all(bounded);
+    const items: SlackTodoItem[] = [];
+    for (const raw of rows) {
+      const mapped = mapRawTodoRow(raw);
+      if (mapped) {
+        items.push(mapped);
+      }
+    }
+    return items;
+  }
+
+  /**
+   * Batch checks which already-stored `channelId:messageTs` dedup keys currently have empty
+   * `text` and `display_text` so sync can pass through non-empty updates for backfill.
+   */
+  getEmptyTextDedupKeys(keys: readonly string[]): Set<string> {
+    const emptyKeys = new Set<string>();
+    if (keys.length === 0) {
+      return emptyKeys;
+    }
+    const unique = Array.from(new Set(keys));
+    for (let i = 0; i < unique.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT dedup_key FROM todos
+           WHERE dedup_key IN (${placeholders})
+             AND is_deleted = 0
+             AND trim(COALESCE(text, '')) = ''
+             AND trim(COALESCE(display_text, '')) = ''`,
+        )
+        .all(...chunk);
+      for (const raw of rows) {
+        const parsed = DedupKeyRowSchema.safeParse(raw);
+        if (parsed.success) {
+          emptyKeys.add(parsed.data.dedup_key);
+        }
+      }
+    }
+    return emptyKeys;
+  }
+
+  /**
+   * Heals an existing empty-text todo in place (`text`, `display_text`, `files_json`, `has_files`,
+   * `updated_at`, `needs_display_backfill`) ONLY when the stored row still has empty `text` and
+   * `display_text` and is not deleted. NEVER mutates `status`.
+   */
+  backfillEmptyTodoText(
+    channelId: string,
+    messageTs: string,
+    patch: {
+      text: string;
+      displayText: string;
+      files?: StoredSlackFileAttachment[];
+      hasFiles?: boolean;
+      nowMs?: number;
+    },
+  ): boolean {
+    const hasIncomingText =
+      patch.text.trim().length > 0 || patch.displayText.trim().length > 0;
+    const hasIncomingFiles =
+      Boolean(patch.hasFiles) || (patch.files !== undefined && patch.files.length > 0);
+    if (!hasIncomingText && !hasIncomingFiles) {
+      return false;
+    }
+
+    const dedupKey = `${channelId}:${messageTs}`;
+    const nowMs = patch.nowMs ?? Date.now();
+
+    return this.withImmediateTx(() => {
+      const existingRaw = this.getStmt(
+        'select_todo_for_empty_backfill',
+        `SELECT id, sender_name, text, display_text, has_files, files_json, is_deleted
+         FROM todos
+         WHERE dedup_key = ?`,
+      ).get(dedupKey);
+      if (existingRaw === undefined) {
+        return false;
+      }
+      const existing = EmptyTodoBackfillLookupRowSchema.parse(existingRaw);
+      if (
+        existing.is_deleted !== 0 ||
+        existing.text.trim().length > 0 ||
+        existing.display_text.trim().length > 0
+      ) {
+        return false;
+      }
+
+      const nextFilesJson =
+        patch.files !== undefined && patch.files.length > 0
+          ? JSON.stringify(patch.files)
+          : existing.files_json;
+      const nextHasFiles = existing.has_files !== 0 || hasIncomingFiles ? 1 : 0;
+      const changedFiles =
+        nextHasFiles !== existing.has_files || nextFilesJson !== existing.files_json;
+      if (!hasIncomingText && !changedFiles) {
+        return false;
+      }
+      const needsBackfill = needsTodoDisplayBackfill(existing.sender_name, patch.displayText)
+        ? 1
+        : 0;
+
+      const info = this.getStmt(
+        'backfill_empty_todo_text',
+        `UPDATE todos
+         SET text = ?,
+             display_text = ?,
+             files_json = ?,
+             has_files = ?,
+             updated_at = ?,
+             needs_display_backfill = ?
+         WHERE id = ?
+           AND is_deleted = 0
+           AND trim(COALESCE(text, '')) = ''
+           AND trim(COALESCE(display_text, '')) = ''`,
+      ).run(
+        patch.text,
+        patch.displayText,
+        nextFilesJson,
+        nextHasFiles,
+        nowMs,
+        needsBackfill,
+        existing.id,
+      );
+      return Number(info.changes) > 0;
+    });
   }
 
   /**

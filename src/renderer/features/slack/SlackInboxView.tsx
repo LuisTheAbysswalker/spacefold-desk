@@ -675,6 +675,8 @@ export const SlackInboxView = memo(function SlackInboxView({
               <SlackMessageThread
                 api={api}
                 todo={data.selectedTodo}
+                aggregatedTodos={data.selectedAggregatedTodos}
+                autoExpandContext={data.autoExpandContext}
                 contextExpanded={data.contextExpanded}
                 contextState={data.contextState}
                 cachedContext={data.selectedCachedContext}
@@ -687,6 +689,7 @@ export const SlackInboxView = memo(function SlackInboxView({
                 summaryState={selectedSummaryState}
                 agyBusy={isAnyAgyBusy}
                 onOpenUrl={actions.handleOpenPermalink}
+                onSelectTodo={data.selectTodo}
                 onToggleContext={data.handleToggleContext}
                 onCollapseContext={handleCollapseContext}
                 onRefreshContext={handleRefreshContext}

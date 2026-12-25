@@ -4,6 +4,7 @@ import type {
   SlackMessageReaction,
   SlackTodoItem,
 } from '../../../shared/types';
+import { extractSlackMessageText } from '../blocks-text';
 import { redactSlackTokens } from '../env';
 import {
   evaluateSlackMessage,
@@ -47,6 +48,7 @@ export interface SyncMissedMessagesParams {
   mutedChannelIds?: ReadonlySet<string>;
   mutedBotIds?: ReadonlySet<string>;
   getExistingDedupKeys?: (keys: readonly string[]) => ReadonlySet<string>;
+  getEmptyTextDedupKeys?: (keys: readonly string[]) => ReadonlySet<string>;
   getPersistedWatermarks?: (scopeKeys: readonly string[]) => ReadonlyMap<string, number>;
 }
 
@@ -54,7 +56,19 @@ export interface GetTodoContextOptions {
   onContextFiles?: (files: readonly StoredSlackFileAttachment[]) => void;
   onTargetReactions?: (reactions: readonly SlackMessageReaction[]) => void;
   onTargetFiles?: (files: readonly StoredSlackFileAttachment[]) => void;
+  onTargetText?: (payload: {
+    text: string;
+    displayText: string;
+    files: readonly StoredSlackFileAttachment[];
+    hasFiles: boolean;
+  }) => void;
   myUserId?: string | null;
+}
+
+export interface SingleMessageTextResult {
+  text: string;
+  files: StoredSlackFileAttachment[];
+  hasFiles: boolean;
 }
 
 interface RawCandidate {
@@ -287,7 +301,7 @@ export class SlackSyncEngine {
             channel: channelId,
             channel_type: channelType,
             user: m.user,
-            text: m.text ?? '',
+            text: extractSlackMessageText(m),
             ts: messageTs,
             thread_ts: threadTs ?? undefined,
           },
@@ -321,7 +335,7 @@ export class SlackSyncEngine {
               channel: channelId,
               channel_type: channelType,
               user: m.user,
-              text: m.text ?? '',
+              text: extractSlackMessageText(m),
               ts: messageTs,
               thread_ts: threadTs ?? undefined,
             },
@@ -342,7 +356,7 @@ export class SlackSyncEngine {
           channel_type: channelType,
           user: m.user,
           bot_id: m.bot_id,
-          text: m.text ?? '',
+          text: extractSlackMessageText(m),
           ts: messageTs,
           thread_ts: threadTs ?? undefined,
           files: m.files,
@@ -506,7 +520,7 @@ export class SlackSyncEngine {
               channel_type: 'im',
               user: msg.user,
               bot_id: msg.bot_id,
-              text: msg.text,
+              text: extractSlackMessageText(msg),
               ts: msg.ts,
               thread_ts: msg.thread_ts,
               files: msg.files,
@@ -527,7 +541,7 @@ export class SlackSyncEngine {
             channel_type: 'im',
             user: msg.user,
             bot_id: msg.bot_id,
-            text: msg.text,
+            text: extractSlackMessageText(msg),
             ts: msg.ts,
             thread_ts: msg.thread_ts,
             files: msg.files,
@@ -578,6 +592,7 @@ export class SlackSyncEngine {
     discoveredWatermarks: ReadonlyMap<string, MyReplyWatermarkInput>,
   ): {
     survivors: RawCandidate[];
+    backfillCandidates: RawCandidate[];
     watermarkMicrosMap: Map<string, number>;
     skippedRepliedCount: number;
   } {
@@ -585,11 +600,21 @@ export class SlackSyncEngine {
     const existingDedupKeys = params.getExistingDedupKeys
       ? params.getExistingDedupKeys(allDedupKeys)
       : new Set<string>();
+    const emptyTextDedupKeys =
+      existingDedupKeys.size > 0 && params.getEmptyTextDedupKeys
+        ? params.getEmptyTextDedupKeys(Array.from(existingDedupKeys))
+        : new Set<string>();
 
     const brandNewCandidates: RawCandidate[] = [];
+    const backfillCandidates: RawCandidate[] = [];
     for (const candidate of rawCandidates.values()) {
       if (!existingDedupKeys.has(candidate.dedupKey)) {
         brandNewCandidates.push(candidate);
+      } else if (
+        emptyTextDedupKeys.has(candidate.dedupKey) &&
+        (candidate.text.trim().length > 0 || candidate.hasFiles)
+      ) {
+        backfillCandidates.push(candidate);
       }
     }
 
@@ -624,7 +649,7 @@ export class SlackSyncEngine {
       }
     }
 
-    return { survivors, watermarkMicrosMap, skippedRepliedCount };
+    return { survivors, backfillCandidates, watermarkMicrosMap, skippedRepliedCount };
   }
 
   private async verifyExactRepliesPhase(
@@ -705,7 +730,7 @@ export class SlackSyncEngine {
             channel_type: scope.kind === 'dm' ? 'im' : undefined,
             user: msg.user,
             bot_id: msg.bot_id,
-            text: msg.text,
+            text: extractSlackMessageText(msg),
             ts: msg.ts,
             thread_ts: msg.thread_ts,
             files: msg.files,
@@ -832,7 +857,10 @@ export class SlackSyncEngine {
         skippedRepliedCount += verified.extraSkippedCount;
       }
 
-      const enrichedItems = await this.enrichSurvivorsPhase(survivors, params.workspaceUrl);
+      const enrichedItems = await this.enrichSurvivorsPhase(
+        [...survivors, ...filtered.backfillCandidates],
+        params.workspaceUrl,
+      );
       return {
         ok: true,
         items: enrichedItems,
@@ -859,6 +887,77 @@ export class SlackSyncEngine {
         rateLimited: false,
         message: redactSlackTokens(err instanceof Error ? err.message : String(err)),
       };
+    }
+  }
+
+  /**
+   * Fetches a single Slack message by `(channelId, messageTs, threadTs)` via `conversations.history`
+   * or `conversations.replies` and extracts its Block Kit / attachment / plain text, strictly
+   * verifying `msg.ts === messageTs` so neighbor messages are never mistaken for the target.
+   */
+  async fetchSingleMessageText(
+    channelId: string,
+    messageTs: string,
+    threadTs: string | null,
+  ): Promise<SingleMessageTextResult | null> {
+    const cleanChannelId = channelId.trim();
+    const cleanMessageTs = messageTs.trim();
+    if (!cleanChannelId || !cleanMessageTs) {
+      return null;
+    }
+    const cleanThreadTs = threadTs?.trim() ?? '';
+    const effectiveThreadTs =
+      cleanThreadTs.length > 0 && cleanThreadTs !== cleanMessageTs ? cleanThreadTs : null;
+
+    try {
+      const { data } =
+        effectiveThreadTs !== null
+          ? await this.http.requestJson({
+              method: 'conversations.replies',
+              httpMethod: 'GET',
+              query: {
+                channel: cleanChannelId,
+                ts: effectiveThreadTs,
+                oldest: cleanMessageTs,
+                latest: cleanMessageTs,
+                inclusive: 'true',
+                limit: '10',
+              },
+              schema: ConversationsHistoryResponseSchema,
+            })
+          : await this.http.requestJson({
+              method: 'conversations.history',
+              httpMethod: 'GET',
+              query: {
+                channel: cleanChannelId,
+                latest: cleanMessageTs,
+                inclusive: 'true',
+                limit: '1',
+              },
+              schema: ConversationsHistoryResponseSchema,
+            });
+
+      if (!data.ok || !Array.isArray(data.messages)) {
+        return null;
+      }
+
+      const matched = data.messages.find((msg) => msg.ts === cleanMessageTs);
+      if (!matched) {
+        return null;
+      }
+
+      const text = extractSlackMessageText(matched);
+      const files = extractSlackFilesFromRaw(matched.files);
+      const hasFiles =
+        matched.subtype === 'file_share' ||
+        files.length > 0 ||
+        (Array.isArray(matched.files) && matched.files.length > 0);
+      return { text, files, hasFiles };
+    } catch (err: unknown) {
+      if (err instanceof SlackRateLimitError) {
+        throw err;
+      }
+      return null;
     }
   }
 
@@ -942,8 +1041,13 @@ export class SlackSyncEngine {
           ? await this.directory.resolveUserName(msg.user)
           : msg.username ?? 'Slack';
         const senderAvatarUrl = msg.user ? this.directory.getUserAvatarUrl(msg.user) : null;
-        const displayText = await this.directory.enrichDisplayText(msg.text ?? '');
+        const extractedText = extractSlackMessageText(msg);
+        const displayText = await this.directory.enrichDisplayText(extractedText);
         const storedFiles = extractSlackFilesFromRaw(msg.files);
+        const hasFiles =
+          msg.subtype === 'file_share' ||
+          storedFiles.length > 0 ||
+          (Array.isArray(msg.files) && msg.files.length > 0);
         if (storedFiles.length > 0) {
           collectedStoredFiles.push(...storedFiles);
         }
@@ -954,6 +1058,14 @@ export class SlackSyncEngine {
           options?.onTargetReactions?.(reactions);
           if (storedFiles.length > 0) {
             options?.onTargetFiles?.(storedFiles);
+          }
+          if (extractedText.trim().length > 0 || hasFiles) {
+            options?.onTargetText?.({
+              text: extractedText,
+              displayText,
+              files: storedFiles,
+              hasFiles,
+            });
           }
         }
         const filesSuffix =

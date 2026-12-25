@@ -20,16 +20,22 @@ import { formatSlackPlainPreview } from '../slack-mrkdwn';
 import {
   DEFAULT_REACTION_OPTIONS,
   EMPTY_CONTEXT_MESSAGES,
+  aggregateTodosByConversation,
   areTodoCountsEqual,
+  groupClustersByChannel,
   groupTodosByChannel,
+  isCompletedAggregateFilter,
   isDirectMessage,
+  resolveConversationAggregateKey,
   resolveGroupKey,
   type CachedSlackTodoContext,
   type ContextSliceState,
   type EnsureSlackContextResult,
   type ListSliceState,
   type SlackSourceFilter,
+  type TodoChannelClusterGroup,
   type TodoChannelGroup,
+  type TodoConversationCluster,
 } from '../slack-ui-utils';
 
 const SLACK_GROUP_BY_CHANNEL_STORAGE_KEY = 'spacefold.slackGroupByChannel';
@@ -67,6 +73,10 @@ export interface UseSlackInboxDataResult {
   readonly filteredItems: readonly SlackTodoItem[];
   readonly channelGroups: readonly TodoChannelGroup[];
   readonly flatSortedItems: readonly SlackTodoItem[];
+  readonly conversationClusters: readonly TodoConversationCluster[];
+  readonly channelClusterGroups: readonly TodoChannelClusterGroup[];
+  readonly selectedAggregatedTodos: readonly SlackTodoItem[] | undefined;
+  readonly autoExpandContext: boolean;
   readonly groupByChannel: boolean;
   readonly setGroupByChannel: SetLocalStorageFlag;
   readonly collapsedGroupKeys: ReadonlySet<string>;
@@ -158,6 +168,20 @@ export function useSlackInboxData({
 
   const loadSeqRef = useRef<number>(0);
   const contextSeqRef = useRef<number>(0);
+  const envEpochRef = useRef<number>(0);
+  const inFlightContextByTodoIdRef = useRef<
+    Map<
+      number,
+      Promise<
+        | {
+            readonly ok: true;
+            readonly mode: 'thread' | 'channel';
+            readonly messages: readonly SlackContextMessage[];
+          }
+        | { readonly ok: false; readonly message: string }
+      >
+    >
+  >(new Map());
   const reactionsSeqRef = useRef<number>(0);
   const mentionTargetsSeqRef = useRef<number>(0);
   const activeFilterRef = useRef<SlackTodoStatus>(activeFilter);
@@ -477,6 +501,8 @@ export function useSlackInboxData({
     });
   }, [hasActiveSearchFilter, normalizedQuery, rawItems, sourceFilter]);
 
+  const autoExpandContext = isCompletedAggregateFilter(activeFilter);
+
   const channelGroups = useMemo<readonly TodoChannelGroup[]>(
     () => groupTodosByChannel(filteredItems),
     [filteredItems],
@@ -485,6 +511,16 @@ export function useSlackInboxData({
   const flatSortedItems = useMemo<readonly SlackTodoItem[]>(
     () => [...filteredItems].sort((a, b) => b.messageCreatedAt - a.messageCreatedAt || b.id - a.id),
     [filteredItems],
+  );
+
+  const conversationClusters = useMemo<readonly TodoConversationCluster[]>(
+    () => (autoExpandContext ? aggregateTodosByConversation(filteredItems) : []),
+    [autoExpandContext, filteredItems],
+  );
+
+  const channelClusterGroups = useMemo<readonly TodoChannelClusterGroup[]>(
+    () => (autoExpandContext ? groupClustersByChannel(conversationClusters) : []),
+    [autoExpandContext, conversationClusters],
   );
 
   const orderedItems = useMemo<readonly SlackTodoItem[]>(
@@ -502,12 +538,31 @@ export function useSlackInboxData({
     [channelGroups, collapsedGroupKeys, flatSortedItems, groupByChannel],
   );
 
+  const visibleClusters = useMemo<readonly TodoConversationCluster[]>(
+    () =>
+      groupByChannel
+        ? channelClusterGroups
+            .filter((group) => !collapsedGroupKeys.has(group.key))
+            .flatMap((group) => group.clusters)
+        : conversationClusters,
+    [channelClusterGroups, collapsedGroupKeys, conversationClusters, groupByChannel],
+  );
+
   const selectedTodo = useMemo<SlackTodoItem | null>(
     () => orderedItems.find((it) => it.id === selectedTodoId) ?? orderedItems[0] ?? null,
     [orderedItems, selectedTodoId],
   );
 
   const effectiveSelectedId = selectedTodo?.id ?? null;
+
+  const selectedAggregatedTodos = useMemo<readonly SlackTodoItem[] | undefined>(() => {
+    if (!autoExpandContext || !selectedTodo) {
+      return undefined;
+    }
+    const targetKey = resolveConversationAggregateKey(selectedTodo);
+    const cluster = conversationClusters.find((item) => item.key === targetKey);
+    return cluster ? cluster.items : [selectedTodo];
+  }, [autoExpandContext, conversationClusters, selectedTodo]);
 
   const toggleChannelGroup = useCallback((groupKey: string): void => {
     setCollapsedGroupKeys((prev) => {
@@ -527,6 +582,38 @@ export function useSlackInboxData({
 
   const selectAdjacentTodo = useCallback(
     (direction: 'next' | 'prev'): boolean => {
+      if (autoExpandContext) {
+        if (visibleClusters.length === 0) {
+          return false;
+        }
+        const currentIdx =
+          effectiveSelectedId !== null
+            ? visibleClusters.findIndex((cluster) =>
+                cluster.items.some((item) => item.id === effectiveSelectedId),
+              )
+            : -1;
+        if (currentIdx === -1) {
+          const target =
+            direction === 'next'
+              ? visibleClusters[0]
+              : visibleClusters[visibleClusters.length - 1];
+          if (target) {
+            setSelectedTodoId(target.representative.id);
+            return true;
+          }
+          return false;
+        }
+        const nextIdx =
+          direction === 'next'
+            ? Math.min(visibleClusters.length - 1, currentIdx + 1)
+            : Math.max(0, currentIdx - 1);
+        const target = visibleClusters[nextIdx];
+        if (target && target.representative.id !== effectiveSelectedId) {
+          setSelectedTodoId(target.representative.id);
+        }
+        return true;
+      }
+
       if (visibleOrderedItems.length === 0) {
         return false;
       }
@@ -555,7 +642,7 @@ export function useSlackInboxData({
       }
       return true;
     },
-    [effectiveSelectedId, visibleOrderedItems],
+    [autoExpandContext, effectiveSelectedId, visibleClusters, visibleOrderedItems],
   );
 
   const fetchContextResult = useCallback(
@@ -574,37 +661,54 @@ export function useSlackInboxData({
       }
 
       const seq = ++contextSeqRef.current;
+      const epoch = envEpochRef.current;
       setContextState({ status: 'loading' });
-      try {
-        const res = await api.getSlackTodoContext(todoId);
-        if (!res.ok) {
-          if (seq === contextSeqRef.current) {
-            setContextState({ status: 'error', message: res.message });
-          }
-          return { ok: false, messages: [], errorMessage: res.message };
-        }
-        setContextCacheByTodoId((prev) => ({
-          ...prev,
-          [todoId]: { mode: res.mode, messages: res.messages },
-        }));
-        if (seq === contextSeqRef.current) {
-          setContextState({
-            status: 'ready',
-            mode: res.mode,
-            messages: res.messages,
+
+      let requestPromise = !options.force
+        ? inFlightContextByTodoIdRef.current.get(todoId)
+        : undefined;
+      if (!requestPromise) {
+        requestPromise = api
+          .getSlackTodoContext(todoId)
+          .then((res) => {
+            if (!res.ok) {
+              return { ok: false as const, message: res.message };
+            }
+            if (epoch === envEpochRef.current) {
+              setContextCacheByTodoId((prev) => ({
+                ...prev,
+                [todoId]: { mode: res.mode, messages: res.messages },
+              }));
+            }
+            return { ok: true as const, mode: res.mode, messages: res.messages };
+          })
+          .catch((error: unknown) => ({
+            ok: false as const,
+            message: getErrorMessage(error, '拉取对话上下文失败'),
+          }))
+          .finally(() => {
+            if (inFlightContextByTodoIdRef.current.get(todoId) === requestPromise) {
+              inFlightContextByTodoIdRef.current.delete(todoId);
+            }
           });
-        }
-        return { ok: true, messages: res.messages };
-      } catch (error: unknown) {
-        const message = getErrorMessage(error, '拉取对话上下文失败');
-        if (seq === contextSeqRef.current) {
-          setContextState({
-            status: 'error',
-            message,
-          });
-        }
-        return { ok: false, messages: [], errorMessage: message };
+        inFlightContextByTodoIdRef.current.set(todoId, requestPromise);
       }
+
+      const outcome = await requestPromise;
+      if (!outcome.ok) {
+        if (seq === contextSeqRef.current) {
+          setContextState({ status: 'error', message: outcome.message });
+        }
+        return { ok: false, messages: [], errorMessage: outcome.message };
+      }
+      if (seq === contextSeqRef.current) {
+        setContextState({
+          status: 'ready',
+          mode: outcome.mode,
+          messages: outcome.messages,
+        });
+      }
+      return { ok: true, messages: outcome.messages };
     },
     [api],
   );
@@ -632,6 +736,7 @@ export function useSlackInboxData({
   );
 
   const invalidateTodoContext = useCallback((todoId: number): void => {
+    inFlightContextByTodoIdRef.current.delete(todoId);
     setContextCacheByTodoId((prev) => {
       if (!(todoId in prev)) {
         return prev;
@@ -642,20 +747,46 @@ export function useSlackInboxData({
     });
   }, []);
 
+  const updateContextExpanded = useCallback((expanded: boolean): void => {
+    contextExpandedRef.current = expanded;
+    setContextExpanded(expanded);
+  }, []);
+
   useEffect(() => {
+    envEpochRef.current += 1;
+    inFlightContextByTodoIdRef.current.clear();
+    contextCacheRef.current = {};
     setContextCacheByTodoId({});
+    contextExpandedRef.current = false;
     setContextExpanded(false);
     setContextState({ status: 'idle' });
   }, [activeEnvDisplayPath]);
 
   useEffect(() => {
     contextSeqRef.current += 1;
-    setContextExpanded(false);
     if (effectiveSelectedId === null) {
+      contextExpandedRef.current = false;
+      setContextExpanded(false);
       setContextState({ status: 'idle' });
       return;
     }
     const cached = contextCacheRef.current[effectiveSelectedId];
+    if (autoExpandContext) {
+      contextExpandedRef.current = true;
+      setContextExpanded(true);
+      if (cached) {
+        setContextState({
+          status: 'ready',
+          mode: cached.mode,
+          messages: cached.messages,
+        });
+      } else {
+        void loadContext(effectiveSelectedId, { force: false });
+      }
+      return;
+    }
+    contextExpandedRef.current = false;
+    setContextExpanded(false);
     if (cached) {
       setContextState({
         status: 'ready',
@@ -665,7 +796,7 @@ export function useSlackInboxData({
     } else {
       setContextState({ status: 'idle' });
     }
-  }, [effectiveSelectedId]);
+  }, [activeEnvDisplayPath, autoExpandContext, effectiveSelectedId, loadContext]);
 
   const handleToggleContext = useCallback(
     (todo: SlackTodoItem): void => {
@@ -705,6 +836,10 @@ export function useSlackInboxData({
     filteredItems,
     channelGroups,
     flatSortedItems,
+    conversationClusters,
+    channelClusterGroups,
+    selectedAggregatedTodos,
+    autoExpandContext,
     groupByChannel,
     setGroupByChannel,
     collapsedGroupKeys,
@@ -718,7 +853,7 @@ export function useSlackInboxData({
     beginLocalMutation,
     endLocalMutation,
     contextExpanded,
-    setContextExpanded,
+    setContextExpanded: updateContextExpanded,
     contextState,
     selectedCachedContext,
     selectedTodoContextMessages,

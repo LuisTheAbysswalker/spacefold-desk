@@ -1,3 +1,4 @@
+import { extractSlackMessageText } from './blocks-text';
 import { extractSlackFilesFromRaw, type StoredSlackFileAttachment } from './files';
 
 export interface RawSlackMessageEvent {
@@ -12,6 +13,8 @@ export interface RawSlackMessageEvent {
   ts?: string;
   thread_ts?: string;
   files?: unknown[];
+  blocks?: unknown[];
+  attachments?: unknown[];
 }
 
 export interface SlackFilterOptions {
@@ -146,6 +149,28 @@ export function buildThreadScopeKey(channelId: string, rootTs: string): string {
 }
 
 /**
+ * Canonical conversation identifier for Slack Inbox aggregation & indexed queries:
+ * - 1v1 DM (`channelType === 'im'` or `source === 'dm'`): `dm:<channelId>` (per person)
+ * - Channel / group / MPIM: `thread:<channelId>:<threadTs || messageTs>` (per thread)
+ */
+export function buildSlackConversationKey(params: {
+  channelId: string;
+  channelType?: string;
+  source?: string;
+  messageTs: string;
+  threadTs?: string | null;
+}): string {
+  const normalizedType = inferChannelType(params.channelType, params.channelId);
+  if (normalizedType === 'im' || params.source?.toLowerCase() === 'dm') {
+    return buildDmScopeKey(params.channelId);
+  }
+  const trimmedThreadTs = params.threadTs?.trim();
+  const rootTs =
+    trimmedThreadTs && trimmedThreadTs.length > 0 ? trimmedThreadTs : params.messageTs;
+  return buildThreadScopeKey(params.channelId, rootTs);
+}
+
+/**
  * Returns the exact reply-watermark scope keys that prove the current user has replied
  * to a given incoming message:
  * - 1v1 DM top-level message: either a later DM message OR a thread reply attached to it
@@ -204,7 +229,7 @@ export function extractMyReplyWatermark(
   const channelType = inferChannelType(event.channel_type, channelId);
   const rawThreadTs = event.thread_ts?.trim() ?? '';
   const threadTs = rawThreadTs.length > 0 && rawThreadTs !== replyTs ? rawThreadTs : null;
-  const replyText = event.text ?? '';
+  const replyText = extractSlackMessageText(event);
 
   if (threadTs !== null) {
     return {
@@ -285,7 +310,7 @@ export function evaluateSlackMessage(
   }
 
   const channelType = inferChannelType(event.channel_type, channelId);
-  const text = event.text ?? '';
+  const text = extractSlackMessageText(event);
 
   let source: 'dm' | 'mention';
   if (channelType === 'im') {

@@ -30,6 +30,7 @@ import {
   formatChannelDisplayName,
   formatFileSize,
   isDirectMessage,
+  resolveConversationAggregateKey,
   todoStatusLabel,
   type CachedSlackTodoContext,
   type ContextSliceState,
@@ -46,6 +47,8 @@ export interface SlackThreadSummaryState {
 export interface SlackMessageThreadProps {
   readonly api: SpacefoldDeskApi;
   readonly todo: SlackTodoItem;
+  readonly aggregatedTodos?: readonly SlackTodoItem[];
+  readonly autoExpandContext?: boolean;
   readonly contextExpanded: boolean;
   readonly contextState: ContextSliceState;
   readonly cachedContext: CachedSlackTodoContext | undefined;
@@ -61,6 +64,7 @@ export interface SlackMessageThreadProps {
   readonly handoffBusy?: boolean;
   readonly imConnected?: boolean;
   readonly onOpenUrl: (url: string) => void;
+  readonly onSelectTodo?: (todoId: number) => void;
   readonly onToggleContext: (todo: SlackTodoItem) => void;
   readonly onCollapseContext: () => void;
   readonly onRefreshContext: (todoId: number) => void;
@@ -148,6 +152,8 @@ function mergeTargetReactions(
 export const SlackMessageThread = memo(function SlackMessageThread({
   api,
   todo,
+  aggregatedTodos,
+  autoExpandContext = false,
   contextExpanded,
   contextState,
   cachedContext,
@@ -163,6 +169,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   handoffBusy = false,
   imConnected = true,
   onOpenUrl,
+  onSelectTodo,
   onToggleContext,
   onCollapseContext,
   onRefreshContext,
@@ -179,6 +186,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   const previewCacheRef = useRef<Map<string, CachedFilePreview>>(new Map());
   const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
   const [handoffMenuOpen, setHandoffMenuOpen] = useState<boolean>(false);
+  const [localHistoryExpanded, setLocalHistoryExpanded] = useState<boolean>(true);
 
   const closeHandoffMenu = useCallback((): void => {
     setHandoffMenuOpen(false);
@@ -192,8 +200,57 @@ export const SlackMessageThread = memo(function SlackMessageThread({
 
   const selectedIsDm = isDirectMessage(todo);
   const statusMeta = todoStatusLabel(todo.status);
+  const clusterAggregateKey = resolveConversationAggregateKey(todo);
   const isChannelMuted = !selectedIsDm && mutedChannelIds.includes(todo.channelId);
   const isBotMuted = Boolean(todo.botId && mutedBotIds.includes(todo.botId));
+
+  const sortedAggregatedTodos = useMemo<readonly SlackTodoItem[]>(() => {
+    if (!aggregatedTodos || aggregatedTodos.length === 0) {
+      return [];
+    }
+    return [...aggregatedTodos].sort(
+      (a, b) => a.messageCreatedAt - b.messageCreatedAt || a.id - b.id,
+    );
+  }, [aggregatedTodos]);
+
+  const archivedByTs = useMemo<ReadonlyMap<string, SlackTodoItem>>(() => {
+    const map = new Map<string, SlackTodoItem>();
+    for (const item of sortedAggregatedTodos) {
+      map.set(item.messageTs, item);
+    }
+    return map;
+  }, [sortedAggregatedTodos]);
+
+  const renderedContextMessages =
+    contextExpanded && contextState.status === 'ready'
+      ? contextState.messages
+      : !contextExpanded
+        ? cachedContext?.messages
+        : undefined;
+
+  const missingArchivedTodos = useMemo<readonly SlackTodoItem[]>(() => {
+    if (sortedAggregatedTodos.length <= 1) {
+      return [];
+    }
+    if (!renderedContextMessages) {
+      return sortedAggregatedTodos;
+    }
+    const presentTs = new Set(renderedContextMessages.map((msg) => msg.ts));
+    return sortedAggregatedTodos.filter((item) => !presentTs.has(item.messageTs));
+  }, [renderedContextMessages, sortedAggregatedTodos]);
+
+  const archivedInContextCount = useMemo<number>(() => {
+    if (archivedByTs.size === 0 || !renderedContextMessages) {
+      return 0;
+    }
+    let count = 0;
+    for (const msg of renderedContextMessages) {
+      if (archivedByTs.has(msg.ts)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [archivedByTs, renderedContextMessages]);
 
   const mergedTargetReactions = useMemo(
     () => mergeTargetReactions(todo.reactions, sessionReactions, removedReactions),
@@ -205,6 +262,11 @@ export const SlackMessageThread = memo(function SlackMessageThread({
     setLightboxImage(null);
     setHandoffMenuOpen(false);
   }, [todo.id]);
+
+  // Reset local archived history accordion when navigating to a different conversation cluster
+  useEffect(() => {
+    setLocalHistoryExpanded(true);
+  }, [clusterAggregateKey]);
 
   // When expanding thread/channel context, scroll the target message smoothly into view
   useEffect(() => {
@@ -427,10 +489,170 @@ export const SlackMessageThread = memo(function SlackMessageThread({
 
     const summaryBusy = summaryState?.status === 'streaming';
     const summaryTriggerDisabled = summaryBusy || agyBusy;
+    const targetRenderedInLocalHistory = missingArchivedTodos.some((item) => item.id === todo.id);
+
+    const renderAggregatedClusterBanner = (): ReactElement | null => {
+      if (sortedAggregatedTodos.length <= 1) {
+        return null;
+      }
+      return (
+        <div
+          data-testid="slack-aggregated-cluster-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-3 py-2 text-[11.5px] text-sf-text"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              aria-hidden="true"
+              className="inline-flex h-2 w-2 shrink-0 rounded-full bg-sf-emerald"
+            />
+            <span className="font-medium">
+              已按{selectedIsDm ? '联系人' : '线程'}聚合{' '}
+              <span className="sf-tabular font-semibold">{sortedAggregatedTodos.length}</span>{' '}
+              条{statusMeta.label}消息
+              {autoExpandContext ? ' · 自动展开完整会话' : ''}
+            </span>
+          </div>
+          {contextExpanded && contextState.status === 'ready' ? (
+            <span className="shrink-0 text-[10.5px] text-sf-muted sf-tabular">
+              会话内高亮 {archivedInContextCount} 条
+              {missingArchivedTodos.length > 0
+                ? ` · 另有 ${missingArchivedTodos.length} 条本地历史`
+                : ''}
+            </span>
+          ) : null}
+        </div>
+      );
+    };
+
+    const renderLocalArchivedHistory = (): ReactElement | null => {
+      if (sortedAggregatedTodos.length <= 1 || missingArchivedTodos.length === 0) {
+        return null;
+      }
+      return (
+        <section
+          data-testid="slack-local-archived-history"
+          aria-label="本地已归档历史记录"
+          className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-2.5"
+        >
+          <button
+            type="button"
+            aria-expanded={localHistoryExpanded}
+            onClick={() => setLocalHistoryExpanded((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 text-left text-[11.5px] font-medium text-sf-text transition hover:opacity-85"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="text-[11px] leading-none text-sf-muted">
+                {localHistoryExpanded ? '▾' : '▸'}
+              </span>
+              <span>本地已归档历史记录 ({missingArchivedTodos.length} 条)</span>
+            </span>
+            <span className="text-[10.5px] font-normal text-sf-muted">
+              {contextState.status === 'error'
+                ? '离线 / 拉取失败兜底展示'
+                : '早于 Slack 上下文窗口 · 点击可切换查看或恢复'}
+            </span>
+          </button>
+
+          {localHistoryExpanded ? (
+            <div className="mt-2 space-y-1.5 border-l-2 border-sf-emerald/30 pl-3">
+              {missingArchivedTodos.map((item) => {
+                const itemStatusMeta = todoStatusLabel(item.status);
+                const isSelectedItem = item.id === todo.id;
+                const hasDisplayText = item.displayText.trim().length > 0;
+                return (
+                  <div
+                    key={item.id}
+                    data-slack-archived-todo-id={item.id}
+                    onClick={(event) => {
+                      if ((event.target as HTMLElement).closest('button, a')) {
+                        return;
+                      }
+                      onSelectTodo?.(item.id);
+                    }}
+                    className={`rounded-xl border px-3 py-2 transition-colors ${
+                      onSelectTodo ? 'cursor-pointer' : ''
+                    } ${
+                      isSelectedItem
+                        ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-1 ring-sf-emerald/25'
+                        : 'border-sf-emerald/20 bg-[var(--sf-emerald-soft)] text-sf-text/95 hover:border-sf-emerald/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <SlackAvatar
+                          name={item.senderName}
+                          avatarUrl={item.senderAvatarUrl}
+                          sizeClass="h-5 w-5 text-[9.5px]"
+                          radiusClass="rounded-md"
+                        />
+                        {onSelectTodo ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectTodo(item.id)}
+                            className="truncate font-semibold text-sf-text hover:underline"
+                          >
+                            {item.senderName}
+                          </button>
+                        ) : (
+                          <span className="truncate font-semibold text-sf-text">
+                            {item.senderName}
+                          </span>
+                        )}
+                        <StatusPill tone={itemStatusMeta.tone} size="sm" indicator="none">
+                          {itemStatusMeta.label}
+                        </StatusPill>
+                        {isSelectedItem ? (
+                          <StatusPill tone="amber" size="sm" indicator="none">
+                            当前选中
+                          </StatusPill>
+                        ) : null}
+                      </div>
+                      <span className="shrink-0 font-mono text-[10.5px] text-sf-muted sf-tabular">
+                        {formatRelativeTime(item.messageCreatedAt)}
+                      </span>
+                    </div>
+
+                    {hasDisplayText ? (
+                      <SlackMessageContent
+                        text={item.displayText}
+                        onOpenUrl={onOpenUrl}
+                        className="mt-1 text-xs text-sf-text/95"
+                      />
+                    ) : item.hasFiles ? (
+                      <p className="mt-1 text-xs text-sf-muted">(含附件)</p>
+                    ) : null}
+
+                    {isSelectedItem && targetFiles.length > 0 ? (
+                      <SlackAttachments
+                        api={api}
+                        todoId={todo.id}
+                        files={targetFiles}
+                        previewCacheRef={previewCacheRef}
+                        permalink={todo.permalink}
+                        onOpenUrl={onOpenUrl}
+                        onOpenLightbox={handleOpenLightbox}
+                      />
+                    ) : null}
+
+                    {item.replyText ? (
+                      <p className="mt-1.5 rounded-lg border border-sf-emerald/20 bg-sf-recessed px-2 py-1 text-[11px] text-sf-muted">
+                        <span className="font-medium text-sf-emerald">已回复：</span>
+                        {item.replyText}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </section>
+      );
+    };
 
     if (!contextExpanded) {
       return (
         <div className="space-y-3 pt-4">
+          {renderAggregatedClusterBanner()}
           {targetMessageNode}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -475,6 +697,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
             </div>
           </div>
           {renderSummaryCard()}
+          {renderLocalArchivedHistory()}
         </div>
       );
     }
@@ -531,11 +754,16 @@ export const SlackMessageThread = memo(function SlackMessageThread({
       return (
         <div className="space-y-3">
           {headerBar}
+          {renderAggregatedClusterBanner()}
           {renderSummaryCard()}
           <div className="relative overflow-hidden rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2.5 flex items-center gap-2.5 text-xs text-sf-muted">
             <SpacefoldProgressBar active className="absolute inset-x-0 top-0 rounded-none" />
             <SpacefoldOrb size={20} armed />
-            <span>正在按需拉取{defaultContextLabel}…</span>
+            <span>
+              {autoExpandContext
+                ? `正在加载完整${defaultContextLabel}…`
+                : `正在按需拉取${defaultContextLabel}…`}
+            </span>
           </div>
           {targetMessageNode}
         </div>
@@ -546,6 +774,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
       return (
         <div className="space-y-3">
           {headerBar}
+          {renderAggregatedClusterBanner()}
           {renderSummaryCard()}
           <div className="flex items-center justify-between gap-3 rounded-xl border border-sf-crimson/25 bg-[var(--sf-crimson-soft)] px-3 py-2 text-xs">
             <span className="text-sf-crimson">{contextState.message}</span>
@@ -558,7 +787,8 @@ export const SlackMessageThread = memo(function SlackMessageThread({
               重试加载
             </SpacefoldButton>
           </div>
-          {targetMessageNode}
+          {renderLocalArchivedHistory()}
+          {!targetRenderedInLocalHistory ? targetMessageNode : null}
         </div>
       );
     }
@@ -568,21 +798,28 @@ export const SlackMessageThread = memo(function SlackMessageThread({
     return (
       <div className="space-y-2.5">
         {headerBar}
+        {renderAggregatedClusterBanner()}
         {renderSummaryCard()}
+        {renderLocalArchivedHistory()}
         {contextState.messages.length === 0 ? (
           <div className="space-y-2.5">
-            {targetMessageNode}
+            {!targetRenderedInLocalHistory ? targetMessageNode : null}
             <p className="text-[11px] text-sf-muted">暂无更多上下文消息。</p>
           </div>
         ) : (
           <>
-            {!hasTargetInTimeline ? (
+            {!hasTargetInTimeline && !targetRenderedInLocalHistory ? (
               <div className="rounded-xl border border-[var(--sf-border-strong)] bg-sf-accent-soft px-3 py-2.5">
                 {targetMessageNode}
               </div>
             ) : null}
             <div className="space-y-1.5 border-l-2 border-[var(--sf-border)] pl-3">
               {contextState.messages.map((msg) => {
+                const archivedMatch = archivedByTs.get(msg.ts);
+                const isArchivedInCluster = Boolean(archivedMatch);
+                const archivedStatusMeta = archivedMatch
+                  ? todoStatusLabel(archivedMatch.status)
+                  : null;
                 const msgFiles =
                   msg.files && msg.files.length > 0
                     ? msg.files
@@ -600,14 +837,19 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                   <div
                     key={msg.ts}
                     data-slack-target-message={msg.isTarget ? 'true' : undefined}
+                    data-slack-archived-message={isArchivedInCluster ? 'true' : undefined}
                     className={`rounded-xl border px-3 py-2 transition-colors ${
                       msg.isTarget
-                        ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
-                        : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text/90'
+                        ? isArchivedInCluster
+                          ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-1 ring-sf-emerald/25'
+                          : 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                        : isArchivedInCluster
+                          ? 'border-sf-emerald/30 bg-[var(--sf-emerald-soft)] text-sf-text'
+                          : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text/90'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1.5 font-semibold text-sf-text">
+                      <span className="inline-flex flex-wrap items-center gap-1.5 font-semibold text-sf-text">
                         <SlackAvatar
                           name={msg.senderName}
                           avatarUrl={msg.senderAvatarUrl}
@@ -620,13 +862,38 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                             目标消息
                           </StatusPill>
                         ) : null}
+                        {isArchivedInCluster && archivedStatusMeta ? (
+                          <StatusPill
+                            tone={archivedStatusMeta.tone}
+                            size="sm"
+                            indicator="none"
+                            title={
+                              archivedMatch && onSelectTodo && archivedMatch.id !== todo.id
+                                ? `${archivedStatusMeta.label} · 点击切换至该记录以查看或恢复`
+                                : archivedStatusMeta.label
+                            }
+                            onClick={
+                              archivedMatch && onSelectTodo && archivedMatch.id !== todo.id
+                                ? () => onSelectTodo(archivedMatch.id)
+                                : undefined
+                            }
+                          >
+                            已归档
+                          </StatusPill>
+                        ) : null}
                       </span>
-                      <span className="font-mono text-sf-muted sf-tabular">{msg.time}</span>
+                      <span className="shrink-0 font-mono text-sf-muted sf-tabular">
+                        {msg.time}
+                      </span>
                     </div>
                     <SlackMessageContent
                       text={msg.text}
                       onOpenUrl={onOpenUrl}
-                      className={msg.isTarget ? 'mt-1.5 text-[13px] text-sf-text' : 'mt-1 text-xs'}
+                      className={
+                        msg.isTarget || isArchivedInCluster
+                          ? 'mt-1.5 text-[13px] text-sf-text'
+                          : 'mt-1 text-xs'
+                      }
                     />
                     <SlackAttachments
                       api={api}

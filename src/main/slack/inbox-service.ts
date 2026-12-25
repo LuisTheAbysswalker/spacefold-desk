@@ -436,6 +436,20 @@ export class SlackInboxService {
           store.updateTodoFiles(todo.id, files, this.now());
         }
       },
+      onTargetText: ({ text, displayText, files, hasFiles }) => {
+        if (todo.displayText.trim().length === 0) {
+          const healed = store.backfillEmptyTodoText(todo.channelId, todo.messageTs, {
+            text,
+            displayText,
+            files: files.length > 0 ? [...files] : undefined,
+            hasFiles,
+            nowMs: this.now(),
+          });
+          if (healed) {
+            this.onCountsChanged?.(store.getCounts(this.now()), { broadcast: true });
+          }
+        }
+      },
     });
   }
 

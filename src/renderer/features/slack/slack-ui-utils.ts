@@ -66,6 +66,24 @@ export interface TodoChannelGroup {
   readonly items: readonly SlackTodoItem[];
 }
 
+export interface TodoConversationCluster {
+  readonly key: string;
+  readonly isDm: boolean;
+  readonly representative: SlackTodoItem; // newest item in cluster
+  readonly items: readonly SlackTodoItem[]; // chronological oldest -> newest (for timeline)
+  readonly latestCreatedAt: number;
+  readonly participantNames: readonly string[]; // unique senderNames newest-first
+}
+
+export interface TodoChannelClusterGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly isDmGroup: boolean;
+  readonly latestCreatedAt: number;
+  readonly totalMessageCount: number;
+  readonly clusters: readonly TodoConversationCluster[];
+}
+
 export const EMPTY_CONTEXT_MESSAGES: readonly SlackContextMessage[] = [];
 export const EMPTY_REACTION_LIST: readonly string[] = [];
 
@@ -146,6 +164,10 @@ export function formatFileSize(bytes: number): string {
   return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
+export function isCompletedAggregateFilter(filter: SlackTodoStatus): boolean {
+  return filter === 'done' || filter === 'replied' || filter === 'ignored';
+}
+
 export function isDirectMessage(item: SlackTodoItem): boolean {
   return item.channelType === 'im' || item.source.toLowerCase() === 'dm';
 }
@@ -157,6 +179,120 @@ export function formatChannelDisplayName(channelName: string): string {
 
 export function resolveGroupKey(item: SlackTodoItem): string {
   return isDirectMessage(item) ? '__dm__' : item.channelId;
+}
+
+export function resolveConversationAggregateKey(item: SlackTodoItem): string {
+  const canonical = item.conversationKey?.trim();
+  if (canonical && canonical.length > 0) {
+    return canonical;
+  }
+  if (isDirectMessage(item)) {
+    return `dm:${item.channelId}`;
+  }
+  const normalizedThreadTs = item.threadTs?.trim();
+  const anchorTs =
+    normalizedThreadTs && normalizedThreadTs.length > 0 ? normalizedThreadTs : item.messageTs;
+  return `thread:${item.channelId}:${anchorTs}`;
+}
+
+export function aggregateTodosByConversation(
+  items: readonly SlackTodoItem[],
+): readonly TodoConversationCluster[] {
+  const byKey = new Map<string, SlackTodoItem[]>();
+
+  for (const item of items) {
+    const key = resolveConversationAggregateKey(item);
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = [];
+      byKey.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+
+  const clusters: TodoConversationCluster[] = [];
+  for (const [key, bucket] of byKey.entries()) {
+    bucket.sort((a, b) => a.messageCreatedAt - b.messageCreatedAt || a.id - b.id);
+    const representative = bucket[bucket.length - 1]!;
+    const participantNames: string[] = [];
+    const seenParticipants = new Set<string>();
+    for (let idx = bucket.length - 1; idx >= 0; idx -= 1) {
+      const name = bucket[idx]!.senderName.trim();
+      if (name.length > 0 && !seenParticipants.has(name)) {
+        seenParticipants.add(name);
+        participantNames.push(name);
+      }
+    }
+
+    clusters.push({
+      key,
+      isDm: isDirectMessage(representative),
+      representative,
+      items: bucket,
+      latestCreatedAt: representative.messageCreatedAt,
+      participantNames,
+    });
+  }
+
+  clusters.sort(
+    (a, b) => b.latestCreatedAt - a.latestCreatedAt || b.representative.id - a.representative.id,
+  );
+  return clusters;
+}
+
+export function groupClustersByChannel(
+  clusters: readonly TodoConversationCluster[],
+): readonly TodoChannelClusterGroup[] {
+  const byKey = new Map<
+    string,
+    {
+      readonly key: string;
+      readonly isDmGroup: boolean;
+      clusters: TodoConversationCluster[];
+    }
+  >();
+
+  for (const cluster of clusters) {
+    const key = resolveGroupKey(cluster.representative);
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        isDmGroup: cluster.isDm,
+        clusters: [],
+      };
+      byKey.set(key, bucket);
+    }
+    bucket.clusters.push(cluster);
+  }
+
+  const groups: TodoChannelClusterGroup[] = [];
+  for (const bucket of byKey.values()) {
+    bucket.clusters.sort(
+      (a, b) => b.latestCreatedAt - a.latestCreatedAt || b.representative.id - a.representative.id,
+    );
+    const newestCluster = bucket.clusters[0]!;
+    const label = bucket.isDmGroup
+      ? '私信 DM'
+      : formatChannelDisplayName(newestCluster.representative.channelName);
+    let totalMessageCount = 0;
+    for (const cluster of bucket.clusters) {
+      totalMessageCount += cluster.items.length;
+    }
+    groups.push({
+      key: bucket.key,
+      label,
+      isDmGroup: bucket.isDmGroup,
+      latestCreatedAt: newestCluster.latestCreatedAt,
+      totalMessageCount,
+      clusters: bucket.clusters,
+    });
+  }
+
+  groups.sort(
+    (a, b) => b.latestCreatedAt - a.latestCreatedAt || a.label.localeCompare(b.label),
+  );
+  return groups;
 }
 
 export function groupTodosByChannel(items: readonly SlackTodoItem[]): readonly TodoChannelGroup[] {
