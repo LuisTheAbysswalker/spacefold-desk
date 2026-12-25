@@ -1,6 +1,6 @@
 {
   "name": "spacefold-desk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "description": "Spacefold Desk — macOS Personal Command Center unifying Tailscale, RustDesk, embedded SSH, and local Slack Todo Inbox",
