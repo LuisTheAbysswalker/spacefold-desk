@@ -4,6 +4,7 @@ import {
   type VaultEntryPayload,
 } from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, StatusPill } from '../../components/ui';
+import { VaultStarIcon } from './vault-primitives';
 import { safeGenerateTotpCode, sortVaultEntriesFavoritesFirst } from './vault-ui-utils';
 
 export interface TotpCountdownRingProps {
@@ -115,24 +116,6 @@ function badgeTintClassFor(key: string): string {
   return BADGE_TINTS[hash % BADGE_TINTS.length] ?? BADGE_TINTS[0]!;
 }
 
-function StarGlyph({ filled }: { readonly filled: boolean }): ReactElement {
-  return (
-    <svg
-      width={13}
-      height={13}
-      viewBox="0 0 24 24"
-      fill={filled ? 'currentColor' : 'none'}
-      stroke="currentColor"
-      strokeWidth={1.7}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-    </svg>
-  );
-}
-
 export interface VaultTotpAuthenticatorViewProps {
   readonly entries: readonly VaultEntryPayload[];
   readonly nowMs: number;
@@ -237,7 +220,7 @@ export function VaultTotpAuthenticatorView({
           }`}
         >
           <span className={favoritesOnly ? 'text-sf-amber' : ''}>
-            <StarGlyph filled={favoritesOnly} />
+            <VaultStarIcon filled={favoritesOnly} size={13} strokeWidth={1.7} className="" />
           </span>
           <span>收藏</span>
           <span className="font-mono text-[11px] sf-tabular opacity-75">{favCount}</span>
@@ -376,7 +359,7 @@ export function VaultTotpAuthenticatorView({
                           entry.favorite ? 'text-sf-amber' : 'text-sf-muted hover:text-sf-text'
                         }`}
                       >
-                        <StarGlyph filled={entry.favorite} />
+                        <VaultStarIcon filled={entry.favorite} size={13} strokeWidth={1.7} className="" />
                       </button>
                       <SpacefoldButton
                         variant="ghost"

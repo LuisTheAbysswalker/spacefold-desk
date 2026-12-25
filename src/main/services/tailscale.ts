@@ -1,9 +1,7 @@
-import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
   ActionResult,
@@ -18,8 +16,16 @@ import {
   isValidIpAddress,
   shellSingleQuote,
 } from './net-validation';
+import {
+  defaultFileExists,
+  defaultRunCommand,
+  defaultSleep,
+  escapeXml,
+  extractExecErrorMessage as extractSharedExecErrorMessage,
+  type ExecCommandResult,
+} from './service-utils';
 
-const execFileAsync = promisify(execFile);
+export type { ExecCommandResult };
 
 export const EMBEDDED_SOCKET_PATH = '/var/run/spacefold-tailscaled.sock';
 export const EMBEDDED_LAUNCH_DAEMON_LABEL = 'com.spacefold.tailscaled';
@@ -76,11 +82,6 @@ export interface LocalApiResponse {
   body: string;
 }
 
-export interface ExecCommandResult {
-  stdout: string;
-  stderr: string;
-}
-
 export interface TailscaleServiceDeps {
   resourcesBinDir?: string;
   socketPath?: string;
@@ -102,27 +103,6 @@ export interface TailscaleServiceDeps {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   statusCacheTtlMs?: number;
-}
-
-async function defaultFileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function defaultRunCommand(
-  cmd: string,
-  args: string[],
-  timeoutMs: number,
-): Promise<ExecCommandResult> {
-  const { stdout, stderr } = await execFileAsync(cmd, args, {
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  return { stdout, stderr };
 }
 
 function defaultLocalApiRequest(options: {
@@ -176,10 +156,6 @@ function defaultLocalApiRequest(options: {
     }
     req.end();
   });
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function pickPrimaryIp(ips: string[] | null | undefined): { primary: string; all: string[] } {
@@ -446,15 +422,6 @@ export function buildLaunchDaemonPlist(binaryPath: string): string {
 </dict>
 </plist>
 `;
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
 }
 
 export class TailscaleService {
@@ -945,11 +912,5 @@ export class TailscaleService {
 }
 
 function extractExecErrorMessage(err: unknown): string {
-  if (typeof err === 'object' && err !== null) {
-    const stderr = 'stderr' in err && typeof err.stderr === 'string' ? err.stderr.trim() : '';
-    const stdout = 'stdout' in err && typeof err.stdout === 'string' ? err.stdout.trim() : '';
-    const message = 'message' in err && typeof err.message === 'string' ? err.message.trim() : '';
-    return stderr || stdout || message || '命令执行失败';
-  }
-  return String(err);
+  return extractSharedExecErrorMessage(err, { stringifyPrimitive: true });
 }

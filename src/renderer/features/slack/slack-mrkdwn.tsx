@@ -7,17 +7,9 @@ import {
   normalizeSlackControlSeparators,
   replaceSlackEmojiShortcodes,
 } from '../../../shared/slack-plain-preview';
+import { isSafeHttpUrl } from '../../../shared/url-utils';
 
 export { formatEnrichedSlackTagsInCode, formatSlackPlainPreview };
-
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === 'https:' || u.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
 
 interface SlackListItemNode {
   readonly bullet: string;

@@ -1,3 +1,4 @@
+export { formatFileSize } from '../../../shared/format-utils';
 import { CURATED_SLACK_REACTIONS } from '../../../shared/slack-emoji';
 import type {
   SlackContextMessage,
@@ -147,21 +148,6 @@ export function formatSnoozeTargetLabel(until?: string): string {
       return until;
     }
   }
-}
-
-export function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const kb = bytes / 1024;
-  if (kb < 1024) {
-    return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB`;
-  }
-  const mb = kb / 1024;
-  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
 export function isCompletedAggregateFilter(filter: SlackTodoStatus): boolean {

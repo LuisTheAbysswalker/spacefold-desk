@@ -7,6 +7,8 @@
  * - 6 breathing 4-point celestial diamond starbursts
  */
 
+import { clamp } from '../../../shared/format-utils';
+
 export const WORMHOLE_DESKTOP_SCALE = 1.38;
 
 interface DriftSparkSpec {
@@ -59,10 +61,6 @@ function halton(index: number, base: number): number {
     i = Math.floor(i / base);
   }
   return r;
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
 }
 
 function rgba(c: RgbTuple, alpha: number): string {

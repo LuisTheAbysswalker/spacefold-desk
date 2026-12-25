@@ -26,6 +26,7 @@ import {
   validateLocalImProjectDir,
   type ProjectValidationResult,
 } from './local-im/project-validator';
+import { defaultSleep } from './service-utils';
 
 export {
   buildEnrichedNodeEnv,
@@ -78,13 +79,6 @@ function isAuthErrorStatus(status: LocalImStatus): boolean {
   return Boolean(status.error && /\b(401|403)\b|令牌|token|未授权/i.test(status.error));
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((res) => {
-    const t = setTimeout(res, Math.max(0, ms));
-    t.unref();
-  });
-}
-
 /**
  * Facade coordinating detached `local-im-agent` lifecycle operations (start, stop, restart,
  * status inspection, and redacted log retrieval) using focused helpers under `./local-im/`.
@@ -113,7 +107,7 @@ export class LocalImLauncherService {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
-    this.sleep = options.sleep ?? defaultSleep;
+    this.sleep = options.sleep ?? ((ms: number) => defaultSleep(ms, { unref: true }));
     this.projectPath = (options.initialProjectPath ?? '').trim();
 
     this.nodeResolver = new CachedNode22Resolver(

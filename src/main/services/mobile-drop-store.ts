@@ -11,6 +11,7 @@ import {
   type MobileDropKind,
 } from '../../shared/types';
 import { validateExternalUrl } from './net-validation';
+import { isEnoent } from './service-utils';
 
 export const MAX_DROP_ITEMS = 50;
 export const MAX_DROP_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -70,15 +71,6 @@ const EXT_BY_MIME: Readonly<Record<string, string>> = {
   'application/zip': '.zip',
   'video/mp4': '.mp4',
 };
-
-function isEnoent(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    Reflect.get(error, 'code') === 'ENOENT'
-  );
-}
 
 function normalizeMime(rawMime: string | undefined): string | undefined {
   if (!rawMime) return undefined;

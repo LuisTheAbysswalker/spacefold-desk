@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { firstHeaderString, normalizeHeaderMime } from './service-utils';
 import {
   LOCAL_IM_MAX_ATTACHMENT_BYTES,
   LocalImActionPayloadSchema,
@@ -166,18 +167,6 @@ const UPSTREAM_AUTH_FAILED_BODY = {
 } as const;
 
 const MAX_SLACK_BRIDGE_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB — matches local-im-agent Slack assist/handoff cap
-
-function normalizeHeaderMime(rawHeader: string | string[] | undefined): string {
-  const first = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  if (!first) return '';
-  return first.split(';')[0]?.trim().toLowerCase() ?? '';
-}
-
-function firstHeaderString(rawHeader: string | string[] | undefined): string | undefined {
-  if (typeof rawHeader === 'string') return rawHeader;
-  if (Array.isArray(rawHeader) && typeof rawHeader[0] === 'string') return rawHeader[0];
-  return undefined;
-}
 
 /**
  * Formats allowlisted Agent IM push events (`im_pts`, `im_stream`, `im_status`) for

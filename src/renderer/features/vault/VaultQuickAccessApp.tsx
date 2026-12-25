@@ -16,6 +16,7 @@ import {
 } from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton, StatusPill } from '../../components/ui';
 import { getBridgeState } from '../../lib/bridge';
+import { VaultStarIcon } from './vault-primitives';
 import {
   VAULT_CATEGORY_LABEL_MAP,
   safeGenerateTotpCode,
@@ -24,25 +25,6 @@ import {
 
 export interface VaultQuickAccessViewProps {
   readonly api: SpacefoldDeskApi;
-}
-
-function StarGlyph({ filled }: { readonly filled: boolean }): ReactElement {
-  return (
-    <svg
-      width={12}
-      height={12}
-      viewBox="0 0 24 24"
-      fill={filled ? 'currentColor' : 'none'}
-      stroke="currentColor"
-      strokeWidth={1.7}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="shrink-0"
-    >
-      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-    </svg>
-  );
 }
 
 function filterQuickEntries(
@@ -652,7 +634,7 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
                     <div className="flex items-center gap-1.5">
                       {entry.favorite ? (
                         <span className="text-sf-amber" title="已收藏">
-                          <StarGlyph filled />
+                          <VaultStarIcon filled size={12} strokeWidth={1.7} />
                         </span>
                       ) : null}
                       <span className="truncate text-xs font-semibold text-sf-text">

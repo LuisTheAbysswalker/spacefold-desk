@@ -1,4 +1,5 @@
 import { SLACK_EMOJI_MAP } from './slack-emoji';
+import { isSafeHttpUrl } from './url-utils';
 
 export function decodeSlackEntities(text: string): string {
   if (!text.includes('&')) {
@@ -21,15 +22,6 @@ export function replaceSlackEmojiShortcodes(text: string): string {
       const mapped = SLACK_EMOJI_MAP[code.toLowerCase()];
       return mapped ?? match;
     });
-}
-
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === 'https:' || u.protocol === 'http:';
-  } catch {
-    return false;
-  }
 }
 
 export function formatSlackLinkLabel(url: string, explicitLabel?: string): string {

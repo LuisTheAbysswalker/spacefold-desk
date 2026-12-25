@@ -29,6 +29,16 @@ import {
   resolveRustDeskIpcSocketPaths,
   type RustDeskIpcOptionsAdapter,
 } from './rustdesk-ipc';
+import {
+  defaultFileExists,
+  defaultRunCommand,
+  defaultSleep,
+  escapeXml,
+  extractExecErrorMessage,
+  type ExecCommandResult,
+} from './service-utils';
+
+export type { ExecCommandResult };
 
 const execFileAsync = promisify(execFile);
 
@@ -61,11 +71,6 @@ export const MAC_PRIVACY_PANE_URLS: Record<MacPrivacyPane, string> = {
     'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
 };
 
-export interface ExecCommandResult {
-  stdout: string;
-  stderr: string;
-}
-
 export interface MacPermissionStatus {
   screenRecordingGranted: boolean | null;
   accessibilityGranted: boolean | null;
@@ -94,31 +99,6 @@ export interface RustDeskServiceDeps {
   runCommand?: (cmd: string, args: string[], timeoutMs: number) => Promise<ExecCommandResult>;
   getLocalTailscaleIp?: () => Promise<string | null>;
   sleep?: (ms: number) => Promise<void>;
-}
-
-async function defaultFileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function defaultRunCommand(
-  cmd: string,
-  args: string[],
-  timeoutMs: number,
-): Promise<ExecCommandResult> {
-  const { stdout, stderr } = await execFileAsync(cmd, args, {
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  return { stdout, stderr };
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function defaultGetUid(): number | null {
@@ -191,15 +171,6 @@ export function probeTcpPort(
     socket.once('error', () => finish(false));
     socket.once('close', () => finish(false));
   });
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
 }
 
 /**
@@ -377,21 +348,6 @@ export function buildUninstallHostShellScript(options: UninstallHostScriptOption
   );
 
   return commands.join(' && ');
-}
-
-function extractExecErrorMessage(err: unknown): string {
-  if (typeof err === 'object' && err !== null) {
-    if ('stderr' in err && typeof err.stderr === 'string' && err.stderr.trim().length > 0) {
-      return err.stderr.trim();
-    }
-    if ('stdout' in err && typeof err.stdout === 'string' && err.stdout.trim().length > 0) {
-      return err.stdout.trim();
-    }
-    if ('message' in err && typeof err.message === 'string' && err.message.trim().length > 0) {
-      return err.message.trim();
-    }
-  }
-  return '命令执行失败';
 }
 
 /**

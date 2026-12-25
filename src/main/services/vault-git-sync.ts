@@ -1,19 +1,20 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import {
-  access,
   chmod,
   mkdir,
   readdir,
-  rename,
   rm,
-  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { buildEnrichedEnv, GH_CLI_AUTH_ENV_KEYS } from './env-utils';
+import {
+  areEncryptedEntriesEqual,
+  defaultFileExists,
+  writeFileAtomic0600,
+} from './service-utils';
 import {
   VAULT_MAX_SYNC_BODY_BYTES,
   VaultEnvelopeSchema,
@@ -266,16 +267,6 @@ function serializeEnvelopeCanonical(envelope: VaultEnvelope): string {
   return `${JSON.stringify(envelope, null, 2)}\n`;
 }
 
-function areEncryptedEntriesEqual(a: VaultEncryptedEntry, b: VaultEncryptedEntry): boolean {
-  return (
-    a.id === b.id &&
-    a.updatedAt === b.updatedAt &&
-    a.deletedAt === b.deletedAt &&
-    a.iv === b.iv &&
-    a.ciphertext === b.ciphertext
-  );
-}
-
 /**
  * Compares the semantic E2EE vault state (crypto envelope headers + all encrypted entries / tombstones).
  * Ignores pure local metadata bumps (`revision` / `updatedAt`) when entries and key material are
@@ -310,28 +301,6 @@ function envelopesHaveSameContent(a: VaultEnvelope, b: VaultEnvelope): boolean {
     }
   }
   return true;
-}
-
-async function writeFileAtomic0600(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-    await chmod(tmpPath, 0o600);
-    await rename(tmpPath, targetPath);
-  } catch (err: unknown) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw err;
-  }
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 interface RemoteBranchSnapshot {
@@ -880,7 +849,7 @@ export class VaultGitSyncService {
     await chmod(this.repoDir, 0o700);
 
     const gitDirPath = join(this.repoDir, '.git');
-    if (!(await pathExists(gitDirPath))) {
+    if (!(await defaultFileExists(gitDirPath))) {
       await execGit(['-c', 'init.templateDir=', 'init'], {
         cwd: this.repoDir,
         timeoutMs: this.gitTimeoutMs,

@@ -1,7 +1,6 @@
 import {
   createCipheriv,
   createDecipheriv,
-  createHash,
   pbkdf2,
   randomBytes,
   randomUUID,
@@ -11,6 +10,12 @@ import { readFileSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import {
+  areEncryptedEntriesEqual,
+  isNodeErrno,
+  sha256Digest,
+  writeFileAtomic0600,
+} from './service-utils';
 import {
   VAULT_DEFAULT_AUTO_LOCK_SECONDS,
   VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
@@ -159,14 +164,6 @@ function decodeStrictBase64(value: string): Buffer | null {
     return null;
   }
   return decoded;
-}
-
-function sha256Digest(text: string): Buffer {
-  return createHash('sha256').update(text, 'utf8').digest();
-}
-
-function isNodeErrno(err: unknown): err is NodeJS.ErrnoException {
-  return typeof err === 'object' && err !== null && 'code' in err;
 }
 
 export function buildVaultKeyCheckAad(vaultId: string, keyEpoch: number): string {
@@ -504,16 +501,6 @@ export function mergeVaultEnvelopes(
   };
 }
 
-function areEncryptedEntriesEqual(a: VaultEncryptedEntry, b: VaultEncryptedEntry): boolean {
-  return (
-    a.id === b.id &&
-    a.updatedAt === b.updatedAt &&
-    a.deletedAt === b.deletedAt &&
-    a.iv === b.iv &&
-    a.ciphertext === b.ciphertext
-  );
-}
-
 /**
  * Deterministic LWW conflict resolution for two encrypted entries sharing the same ID:
  * 1. Higher `updatedAt` wins.
@@ -591,19 +578,6 @@ function formatBackupError(err: unknown): string {
     return err.message.trim().slice(0, 500);
   }
   return '写入自动加密备份失败';
-}
-
-async function writeFileAtomic0600(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-    await chmod(tmpPath, 0o600);
-    await rename(tmpPath, targetPath);
-  } catch (err: unknown) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw err;
-  }
 }
 
 function createNoopClipboard(): VaultClipboardLike {

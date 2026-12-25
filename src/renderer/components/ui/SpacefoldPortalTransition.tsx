@@ -5,6 +5,7 @@ import {
   useRef,
   type ReactElement,
 } from 'react';
+import { clamp } from '../../../shared/format-utils';
 import { useIsDarkTheme, usePrefersReducedMotion } from '../../lib/theme';
 import { createFullscreenProgram, type FullscreenProgramHandle } from '../../lib/webgl';
 
@@ -198,10 +199,6 @@ export interface PortalTriggerOptions {
 export interface SpacefoldPortalHandle {
   readonly trigger: (origin: PortalOrigin, options?: PortalTriggerOptions) => void;
   readonly cancel: () => void;
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
 }
 
 function easeOutQuart(t: number): number {

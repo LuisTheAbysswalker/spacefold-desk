@@ -19,6 +19,12 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
+  firstHeaderString,
+  normalizeHeaderMime,
+  sha256Digest,
+  sha256Hex,
+} from './service-utils';
+import {
   AgyEffortLevelSchema,
   DEFAULT_MOBILE_COMPANION_PORT,
   MAX_KEEP_AWAKE_MINUTES,
@@ -410,14 +416,6 @@ function normalizeClientIpKey(rawIp: string): string {
   return stripIpv4MappedPrefix(rawIp).toLowerCase();
 }
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function sha256Digest(value: string): Buffer {
-  return createHash('sha256').update(value, 'utf8').digest();
-}
-
 function parsePositiveTodoId(raw: string): number | null {
   if (!/^[1-9]\d{0,12}$/.test(raw)) {
     return null;
@@ -584,18 +582,6 @@ function clampUtf8Text(text: string, maxBytes: number): string {
   }
   const buf = Buffer.from(text, 'utf8').subarray(0, maxBytes);
   return buf.toString('utf8');
-}
-
-function normalizeHeaderMime(rawHeader: string | string[] | undefined): string {
-  const first = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  if (!first) return '';
-  return first.split(';')[0]?.trim().toLowerCase() ?? '';
-}
-
-function firstHeaderString(rawHeader: string | string[] | undefined): string | undefined {
-  if (typeof rawHeader === 'string') return rawHeader;
-  if (Array.isArray(rawHeader) && typeof rawHeader[0] === 'string') return rawHeader[0];
-  return undefined;
 }
 
 function formatClipboardImageFileName(nowMs: number): string {

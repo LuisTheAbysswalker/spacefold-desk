@@ -16,6 +16,7 @@ import type {
   LocalImUnifiedApprovalStatus,
   SpacefoldDeskImApi,
 } from '../../../shared/local-im-types';
+export { formatFileSize } from '../../../shared/format-utils';
 import type { CosmicGlyph, StatusTone } from '../../components/ui';
 import { formatRelativeTime } from '../../lib/bridge';
 
@@ -281,19 +282,6 @@ export function formatImDayLabel(iso?: string | null, nowMs: number = Date.now()
     return `${mm}月${dd}日`;
   }
   return `${d.getFullYear()}-${mm}-${dd}`;
-}
-
-export function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function sortChatsTelegramStyle(chats: readonly LocalImChat[]): LocalImChat[] {

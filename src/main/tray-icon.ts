@@ -1,4 +1,5 @@
 import { deflateSync } from 'node:zlib';
+import { clamp } from '../shared/format-utils';
 
 function crc32(buf: Buffer): number {
   let crc = 0xffffffff;
@@ -20,10 +21,6 @@ function makePngChunk(type: string, data: Buffer): Buffer {
   const crcBuf = Buffer.alloc(4);
   crcBuf.writeUInt32BE(crc32(crcInput), 0);
   return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
 }
 
 /**

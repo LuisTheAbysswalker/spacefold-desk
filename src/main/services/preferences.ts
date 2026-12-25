@@ -25,6 +25,7 @@ import {
   type UpsertPortPresetInput,
 } from '../../shared/types';
 import { isValidIpAddress, isValidSshUsername } from './net-validation';
+import { isNodeErrno } from './service-utils';
 
 const PREFERENCES_FILENAME = 'spacefold-desk.json';
 const LOCAL_IM_TOKEN_FILENAME = 'local-im-token.enc';
@@ -506,8 +507,4 @@ export class PreferencesStore {
     this.writeQueue = run.catch(() => undefined);
     return run;
   }
-}
-
-function isNodeErrno(err: unknown): err is NodeJS.ErrnoException {
-  return typeof err === 'object' && err !== null && 'code' in err;
 }

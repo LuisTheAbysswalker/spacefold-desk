@@ -2,6 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { z } from 'zod';
+import { isEnoent } from './service-utils';
 
 const MAX_MOBILE_APK_BYTES = 512 * 1024 * 1024;
 const SAFE_APK_FILENAME_RE = /^[A-Za-z0-9._-]+\.apk$/;
@@ -53,15 +54,6 @@ export type ReadMobileUpdateResult =
 
 export function defaultMobileUpdatesDir(): string {
   return join(homedir(), '.spacefold-desk', 'updates');
-}
-
-function isEnoent(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  );
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
+import { isSafeHttpUrl } from '../../../shared/url-utils';
 import { CosmicIcon } from '../../components/ui';
 
 export interface ImMarkdownContentProps {
@@ -71,15 +72,6 @@ const PLAIN_CODE_RE = /`([^`\n]+)`/g;
 const PLAIN_WS_RE = /\s+/g;
 
 const MAX_INLINE_DEPTH = 4;
-
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
 
 export function isFileSchemeUrl(raw: string): boolean {
   return raw.startsWith('file:///') && raw.length > 'file:///'.length;
