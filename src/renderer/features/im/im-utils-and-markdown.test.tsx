@@ -785,4 +785,37 @@ describe('ImMarkdownContent', () => {
     expect(clearedTopics['forum:engineering']?.[0]?.unreadCount).toBe(0);
     expect(clearedTopics['forum:engineering']?.[0]?.readSeq).toBe(5);
   });
+
+  it('renders nested Markdown lists with indentation, indented continuations, Slack angle tokens, and collapsible long code blocks', () => {
+    const onOpenUrl = vi.fn();
+    const longCode = Array.from({ length: 20 }, (_, i) => `console.log(${i + 1});`).join('\n');
+    const md = [
+      '1. **头条标题**',
+      '   这是一段缩进续行说明，归属于第一条。',
+      '   - **看点**：测试二级缩进',
+      '     - 三级缩进项',
+      '请 <@U01DEV001|Alice> 在 <#C01OPS001|ops> 确认 <!here> <https://example.com/run|查看报告>',
+      '```ts',
+      longCode,
+      '```',
+    ].join('\n');
+
+    const { container } = render(<ImMarkdownContent text={md} onOpenUrl={onOpenUrl} />);
+    const listItems = Array.from(container.querySelectorAll('li'));
+    expect(listItems).toHaveLength(3);
+    expect(listItems[0]?.textContent).toContain('这是一段缩进续行说明');
+    expect(listItems[1]?.getAttribute('style')).toContain('padding-left: 16px');
+    expect(listItems[2]?.getAttribute('style')).toContain('padding-left: 32px');
+
+    expect(screen.getByText('@Alice')).toBeInTheDocument();
+    expect(screen.getByText('#ops')).toBeInTheDocument();
+    expect(screen.getByText('@here')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看报告' }));
+    expect(onOpenUrl).toHaveBeenCalledWith('https://example.com/run');
+
+    const toggleBtn = screen.getByRole('button', { name: '展开全部 (20 行)' });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggleBtn);
+    expect(screen.getByRole('button', { name: '收起代码' })).toHaveAttribute('aria-expanded', 'true');
+  });
 });

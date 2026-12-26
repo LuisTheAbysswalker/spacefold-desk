@@ -1,4 +1,4 @@
-import { Fragment, memo, type ReactElement, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useState, type ReactElement, type ReactNode } from 'react';
 import {
   decodeSlackEntities,
   formatEnrichedSlackTagsInCode,
@@ -19,14 +19,19 @@ interface SlackListItemNode {
 
 type BlockNode =
   | { readonly kind: 'code'; readonly lang: string; readonly code: string }
+  | { readonly kind: 'heading'; readonly level: 1 | 2 | 3; readonly text: string }
+  | { readonly kind: 'hr' }
   | { readonly kind: 'quote'; readonly lines: readonly string[] }
   | { readonly kind: 'list'; readonly items: readonly SlackListItemNode[] }
   | { readonly kind: 'paragraph'; readonly lines: readonly string[] };
 
 const LIST_ITEM_RE = /^([ \t]*)([-*•◦▪]|\d+\.)\s+(.+)$/;
+const HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const QUOTE_MULTI_START_RE = /^(?:>>>|&gt;&gt;&gt;)\s?/;
 const QUOTE_SINGLE_START_RE = /^(?:>|&gt;)(?:\s|$)/;
 const QUOTE_SINGLE_STRIP_RE = /^(?:>|&gt;)\s?/;
+const SLACK_CODE_COLLAPSE_LINES = 16;
 
 function parseListItem(line: string): SlackListItemNode | null {
   const m = LIST_ITEM_RE.exec(line);
@@ -75,6 +80,22 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
         continue;
       }
 
+      // Horizontal rule
+      if (HR_RE.test(line)) {
+        blocks.push({ kind: 'hr' });
+        i += 1;
+        continue;
+      }
+
+      // Markdown heading (e.g. Slack `markdown` blocks using `### Heading`)
+      const headingMatch = HEADING_RE.exec(line);
+      if (headingMatch && headingMatch[1] && headingMatch[2]) {
+        const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
+        blocks.push({ kind: 'heading', level, text: headingMatch[2].trim() });
+        i += 1;
+        continue;
+      }
+
       // Multi-line quote `>>>`
       if (QUOTE_MULTI_START_RE.test(line)) {
         const quoteLines: string[] = [line.replace(QUOTE_MULTI_START_RE, '')];
@@ -113,12 +134,14 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
         continue;
       }
 
-      // Normal paragraph lines until blank line / quote / list
+      // Normal paragraph lines until blank line / heading / hr / quote / list
       const paraLines: string[] = [];
       while (i < lines.length) {
         const cur = lines[i] ?? '';
         if (
           cur.trim().length === 0 ||
+          HR_RE.test(cur) ||
+          HEADING_RE.test(cur) ||
           QUOTE_MULTI_START_RE.test(cur) ||
           QUOTE_SINGLE_START_RE.test(cur) ||
           LIST_ITEM_RE.test(cur)
@@ -192,6 +215,73 @@ function findAngleTokenEnd(text: string, openIdx: number): number {
   return -1;
 }
 
+function matchMarkdownLinkAt(
+  text: string,
+  start: number,
+): { readonly label: string; readonly href: string; readonly endIndex: number } | null {
+  if (text[start] !== '[') return null;
+  const closeBracket = text.indexOf(']', start + 1);
+  if (closeBracket === -1 || closeBracket === start + 1) return null;
+  const label = text.slice(start + 1, closeBracket);
+  if (label.includes('\n')) return null;
+  if (text[closeBracket + 1] !== '(') return null;
+  const hrefStart = closeBracket + 2;
+  let cursor = hrefStart;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === ')') {
+      if (cursor === hrefStart) return null;
+      return {
+        label,
+        href: text.slice(hrefStart, cursor),
+        endIndex: cursor + 1,
+      };
+    }
+    if (WHITESPACE_CHAR_RE.test(ch)) {
+      return null;
+    }
+    cursor += 1;
+  }
+  return null;
+}
+
+function findClosingDoubleDelim(text: string, startIdx: number, delim: '**' | '~~'): number {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\n') return -1;
+    if (ch === '`') {
+      const codeEnd = findInlineCodeEnd(text, i);
+      if (codeEnd !== -1) {
+        i = codeEnd + 1;
+        continue;
+      }
+    }
+    if (ch === '<') {
+      const angleEnd = findAngleTokenEnd(text, i);
+      if (angleEnd !== -1) {
+        i = angleEnd + 1;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      const link = matchMarkdownLinkAt(text, i);
+      if (link) {
+        i = link.endIndex;
+        continue;
+      }
+    }
+    if (ch === delim[0] && text[i + 1] === delim[1]) {
+      if (i > startIdx && text.slice(startIdx, i).trim().length > 0) {
+        return i;
+      }
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 function boundaryReForDelim(delim: '*' | '_' | '~'): RegExp {
   if (delim === '*') return ALNUM_OR_STAR_RE;
   if (delim === '_') return ALNUM_OR_UNDER_RE;
@@ -228,6 +318,14 @@ function findClosingSlackDelim(
       const angleEnd = findAngleTokenEnd(text, i);
       if (angleEnd !== -1) {
         i = angleEnd + 1;
+        continue;
+      }
+    }
+
+    if (ch === '[') {
+      const link = matchMarkdownLinkAt(text, i);
+      if (link) {
+        i = link.endIndex;
         continue;
       }
     }
@@ -463,7 +561,7 @@ function renderInlineMrkdwn(
         nodes.push(
           <code
             key={`${keyPrefix}-c-${idx}`}
-            className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
+            className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-[1px] font-mono text-[0.88em] text-sf-text"
           >
             {decodeSlackEntities(formatEnrichedSlackTagsInCode(inlineCode))}
           </code>,
@@ -471,6 +569,34 @@ function renderInlineMrkdwn(
         idx += 1;
         i = codeEnd + 1;
         plainStart = i;
+        continue;
+      }
+    }
+
+    // 1b. Markdown link `[label](url)` (commonly emitted by Slack `markdown` blocks)
+    if (ch === '[') {
+      const link = matchMarkdownLinkAt(line, i);
+      if (link) {
+        const cleanHref = decodeSlackEntities(link.href);
+        if (isSafeHttpUrl(cleanHref)) {
+          flushPlain(i);
+          nodes.push(
+            <button
+              key={`${keyPrefix}-ml-${idx}`}
+              type="button"
+              title={cleanHref}
+              onClick={() => opts.onOpenUrl?.(cleanHref)}
+              className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
+            >
+              {formatSlackLinkLabel(cleanHref, decodeSlackEntities(link.label))}
+            </button>,
+          );
+          idx += 1;
+          i = link.endIndex;
+          plainStart = i;
+          continue;
+        }
+        i = link.endIndex;
         continue;
       }
     }
@@ -488,6 +614,38 @@ function renderInlineMrkdwn(
         }
         idx += 1;
         i = angleEnd + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    // 2b. Markdown double-delimiter **bold** and ~~strike~~ (from Slack `markdown` blocks)
+    if (
+      ((ch === '*' && line[i + 1] === '*') || (ch === '~' && line[i + 1] === '~')) &&
+      depth < MAX_SLACK_INLINE_DEPTH
+    ) {
+      const doubleDelim: '**' | '~~' = ch === '*' ? '**' : '~~';
+      const closeIdx = findClosingDoubleDelim(line, i + 2, doubleDelim);
+      if (closeIdx !== -1) {
+        flushPlain(i);
+        const inner = line.slice(i + 2, closeIdx);
+        const childPrefix = `${keyPrefix}-${doubleDelim === '**' ? 'mb' : 'ms'}-${idx}`;
+        const children = renderInlineMrkdwn(inner, childPrefix, opts, depth + 1);
+        if (doubleDelim === '**') {
+          nodes.push(
+            <strong key={childPrefix} className="font-semibold text-sf-text">
+              {children}
+            </strong>,
+          );
+        } else {
+          nodes.push(
+            <del key={childPrefix} className="line-through text-sf-muted">
+              {children}
+            </del>,
+          );
+        }
+        idx += 1;
+        i = closeIdx + 2;
         plainStart = i;
         continue;
       }
@@ -541,6 +699,49 @@ function renderInlineMrkdwn(
   return nodes;
 }
 
+const SlackCodeBlock = memo(function SlackCodeBlock({
+  lang,
+  code,
+}: {
+  readonly lang: string;
+  readonly code: string;
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  const lineCount = code ? code.split('\n').length : 0;
+  const isCollapsible = lineCount > SLACK_CODE_COLLAPSE_LINES;
+  const toggle = useCallback(() => setExpanded((prev) => !prev), []);
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed">
+      {lang || isCollapsible ? (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-3 py-1 text-[10px] text-sf-muted">
+          <span className="font-mono">
+            {lang ? <span className="uppercase">{lang}</span> : 'code'}
+            {lineCount > 1 ? <span className="ml-1.5 opacity-75 sf-tabular">· {lineCount} 行</span> : null}
+          </span>
+          {isCollapsible ? (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={toggle}
+              className="rounded px-1.5 py-0.5 font-medium text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text cursor-pointer"
+            >
+              {expanded ? '收起' : `展开全部 (${lineCount} 行)`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <pre
+        className={`overflow-x-auto px-3 py-2 font-mono text-[11.5px] leading-relaxed text-sf-text/90 ${
+          isCollapsible && !expanded ? 'max-h-[300px] overflow-y-hidden' : ''
+        }`}
+      >
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+});
+
 export interface SlackMessageContentProps {
   readonly text: string;
   readonly onOpenUrl?: (url: string) => void;
@@ -548,9 +749,10 @@ export interface SlackMessageContentProps {
 }
 
 /**
- * Renders Slack `mrkdwn` safely into styled monochrome React nodes (zero `dangerouslySetInnerHTML`):
- * code blocks, inline code, blockquotes, nested bullet/ordered lists, clickable links, `<tel:>`/`<mailto:>`,
- * `@mentions`, `#channels`, `<!here>`/`<!channel>`, nested `*bold*`/`_italic_`/`~strike~`, and `:emoji:`.
+ * Renders Slack `mrkdwn` (and Slack `markdown` block syntax) safely into styled monochrome React nodes:
+ * code blocks (with collapse cap), headings, horizontal rules, inline code, blockquotes, nested lists,
+ * clickable links (`<url|label>` and `[label](url)`), `<tel:>`/`<mailto:>`, `@mentions`, `#channels`,
+ * `<!here>`/`<!channel>`, nested `*bold*`/`**bold**`/`_italic_`/`~strike~`/`~~strike~~`, and `:emoji:`.
  */
 export const SlackMessageContent = memo(function SlackMessageContent({
   text,
@@ -569,20 +771,30 @@ export const SlackMessageContent = memo(function SlackMessageContent({
       {blocks.map((block, bIdx) => {
         switch (block.kind) {
           case 'code':
+            return <SlackCodeBlock key={`b-${bIdx}`} lang={block.lang} code={block.code} />;
+
+          case 'heading': {
+            const cls =
+              block.level === 1
+                ? 'border-b border-[var(--sf-border-subtle)] pb-1 pt-1 text-[14.5px] font-semibold text-sf-text'
+                : block.level === 2
+                  ? 'pt-0.5 text-[13.5px] font-semibold text-sf-text'
+                  : 'text-[13px] font-semibold text-sf-text';
             return (
-              <pre
-                key={`b-${bIdx}`}
-                className="overflow-x-auto rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-3 py-2 font-mono text-[11.5px] leading-relaxed text-sf-text/90"
-              >
-                <code>{block.code}</code>
-              </pre>
+              <p key={`b-${bIdx}`} className={cls}>
+                {renderInlineMrkdwn(block.text, `h-${bIdx}`, opts)}
+              </p>
             );
+          }
+
+          case 'hr':
+            return <hr key={`b-${bIdx}`} className="border-[var(--sf-border)] my-1" />;
 
           case 'quote':
             return (
               <blockquote
                 key={`b-${bIdx}`}
-                className="space-y-1 border-l-2 border-[var(--sf-border-strong)] pl-3 text-sf-muted"
+                className="space-y-1 rounded-r-lg border-l-[3px] border-[var(--sf-border-strong)] bg-sf-recessed py-1.5 pl-3 pr-2.5 text-sf-muted"
               >
                 {block.lines.map((line, lIdx) => (
                   <p key={`q-${bIdx}-${lIdx}`}>

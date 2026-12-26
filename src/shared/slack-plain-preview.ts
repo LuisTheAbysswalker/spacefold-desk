@@ -142,8 +142,12 @@ export function formatSlackPlainPreview(rawText: string): string {
 
   // Strip inline code BEFORE emphasis so `*`JOBS_CHAT_STARTED`:*` cleanly strips outer `*...*` too
   out = out
+    .replace(/^#{1,6}\s+/gm, '')
     .replace(/^>{1,3}\s?/gm, '')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1')
     .replace(/`([^`\n]+)`/g, (_m, code: string) => formatEnrichedSlackTagsInCode(code))
+    .replace(/\*\*([^\s*](?:[^\n*]*?[^\s*])?)\*\*/g, '$1')
+    .replace(/~~([^\s~](?:[^\n~]*?[^\s~])?)~~/g, '$1')
     .replace(/(^|[^A-Za-z0-9*])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?=$|[^A-Za-z0-9*])/g, '$1$2')
     .replace(/(^|[^A-Za-z0-9_])_([^\s_](?:[^\n_]*?[^\s_])?)_(?=$|[^A-Za-z0-9_])/g, '$1$2')
     .replace(/(^|[^A-Za-z0-9~])~([^\s~](?:[^\n~]*?[^\s~])?)~(?=$|[^A-Za-z0-9~])/g, '$1$2')

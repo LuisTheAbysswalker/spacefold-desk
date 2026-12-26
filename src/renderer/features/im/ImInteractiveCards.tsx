@@ -1,4 +1,5 @@
 import { memo, type ReactElement } from 'react';
+import { parseGitHubLink } from '../../../shared/github-link';
 import type {
   LocalImApprovalCard,
   LocalImAutomationCard,
@@ -9,7 +10,9 @@ import type {
   LocalImUnifiedApprovalCard,
   LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
+import { parseSlackPermalink } from '../../../shared/slack-permalink';
 import { CosmicIcon, SpacefoldButton, StatusPill } from '../../components/ui';
+import { ImMarkdownContent } from './im-markdown';
 import {
   formatImClock,
   getAutomationEventToneClasses,
@@ -17,6 +20,34 @@ import {
   IM_BACKEND_LABELS,
   IM_EFFORT_LABELS,
 } from './im-ui-utils';
+
+function formatCompactOriginChatLabel(rawLabel: string): string {
+  const trimmed = rawLabel.trim();
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  const gh = parseGitHubLink(trimmed);
+  if (gh) {
+    if (gh.kind === 'pull' || gh.kind === 'issue') {
+      return `${gh.repo} #${gh.number ?? ''}`;
+    }
+    if (gh.kind === 'commit') {
+      return `${gh.repo}@${(gh.sha ?? '').slice(0, 7)}`;
+    }
+    return `${gh.owner}/${gh.repo}`;
+  }
+  const slack = parseSlackPermalink(trimmed);
+  if (slack) {
+    return `#${slack.channelId}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const compact = `${parsed.host}${parsed.pathname}`.replace(/\/$/, '');
+    return compact.length > 40 ? `${compact.slice(0, 37)}…` : compact;
+  } catch {
+    return trimmed.length > 40 ? `${trimmed.slice(0, 37)}…` : trimmed;
+  }
+}
 
 const VALID_IM_EFFORTS: ReadonlySet<string> = new Set<LocalImEffort>([
   'low',
@@ -164,8 +195,8 @@ export const ImUnifiedApprovalCardView = memo(function ImUnifiedApprovalCardView
             <span className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-1.5 py-0.5 font-medium text-sf-text/85">
               {unifiedApproval.sourceLabel}
             </span>
-            <span>
-              {unifiedApproval.originPlatform} · {unifiedApproval.originChatLabel}
+            <span title={unifiedApproval.originChatLabel}>
+              {unifiedApproval.originPlatform} · {formatCompactOriginChatLabel(unifiedApproval.originChatLabel)}
             </span>
             {unifiedApproval.originSenderLabel ? (
               <span>· {unifiedApproval.originSenderLabel}</span>
@@ -203,9 +234,13 @@ export const ImUnifiedApprovalCardView = memo(function ImUnifiedApprovalCardView
 
       {/* Trigger context preview */}
       {unifiedApproval.triggerPreview ? (
-        <div className="rounded-lg border border-[var(--sf-border-subtle)] border-l-2 border-l-[var(--sf-border-strong)] bg-sf-recessed px-2.5 py-1.5 text-[11px] leading-relaxed text-sf-muted">
-          <span className="mr-1.5 font-medium text-sf-text/80">触发上下文：</span>
-          <span>{unifiedApproval.triggerPreview}</span>
+        <div className="rounded-lg border border-[var(--sf-border-subtle)] border-l-2 border-l-[var(--sf-border-strong)] bg-sf-recessed px-2.5 py-1.5 text-[11px] leading-relaxed text-sf-muted space-y-0.5">
+          <p className="font-medium text-sf-text/80">触发上下文</p>
+          <ImMarkdownContent
+            text={unifiedApproval.triggerPreview}
+            onOpenUrl={onOpenUrl}
+            className="!space-y-1 !text-[11.5px] !leading-relaxed text-sf-muted"
+          />
         </div>
       ) : null}
 
@@ -223,8 +258,12 @@ export const ImUnifiedApprovalCardView = memo(function ImUnifiedApprovalCardView
       {unifiedApproval.proposedText ? (
         <div className="space-y-1">
           <p className="text-[10px] font-medium uppercase tracking-wider text-sf-muted">拟执行内容</p>
-          <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-3 py-2 text-xs leading-relaxed text-sf-text whitespace-pre-wrap break-words">
-            {unifiedApproval.proposedText}
+          <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--sf-border)] bg-sf-recessed px-3 py-2">
+            <ImMarkdownContent
+              text={unifiedApproval.proposedText}
+              onOpenUrl={onOpenUrl}
+              className="!space-y-1.5 !text-xs !leading-relaxed text-sf-text"
+            />
           </div>
         </div>
       ) : null}
@@ -292,6 +331,7 @@ export interface ImAutomationEventHeaderProps {
   readonly event: LocalImAutomationCard;
   readonly collapsed: boolean;
   readonly hasBody: boolean;
+  readonly hiddenLinkUrls?: ReadonlySet<string>;
   readonly onToggleCollapse: () => void;
   readonly onOpenUrl: (url: string) => void;
 }
@@ -300,10 +340,14 @@ export const ImAutomationEventHeader = memo(function ImAutomationEventHeader({
   event,
   collapsed,
   hasBody,
+  hiddenLinkUrls,
   onToggleCollapse,
   onOpenUrl,
 }: ImAutomationEventHeaderProps): ReactElement {
   const toneClasses = getAutomationEventToneClasses(event.tone);
+  const visibleLinks = event.links?.filter(
+    (link) => !hiddenLinkUrls?.has(link.url.trim().replace(/\/$/, '')),
+  );
 
   return (
     <div
@@ -339,7 +383,7 @@ export const ImAutomationEventHeader = memo(function ImAutomationEventHeader({
         <p className="text-[12.5px] font-semibold leading-snug text-sf-text">{event.headline}</p>
       ) : null}
 
-      {(event.details && event.details.length > 0) || (event.links && event.links.length > 0) ? (
+      {(event.details && event.details.length > 0) || (visibleLinks && visibleLinks.length > 0) ? (
         <div className="flex flex-wrap items-center gap-1.5">
           {event.details?.map((detail, idx) => (
             <span
@@ -350,7 +394,7 @@ export const ImAutomationEventHeader = memo(function ImAutomationEventHeader({
               <span className="truncate font-mono text-sf-text/90">{detail.value}</span>
             </span>
           ))}
-          {event.links?.map((link, idx) => (
+          {visibleLinks?.map((link, idx) => (
             <button
               key={`${link.url}-${idx}`}
               type="button"

@@ -161,4 +161,35 @@ describe('Slack mrkdwn parser & renderer', () => {
     expect(preview).toContain('📋 PR #1809 is merged (152737a39) and on dev.');
     expect(preview).toContain('[代码: hello world]');
   });
+
+  it('renders Slack markdown-block syntax (headings, **bold**, ~~strike~~, [label](url)) and collapses long code blocks', () => {
+    const onOpenUrl = vi.fn();
+    const longCode = Array.from({ length: 20 }, (_, i) => `line_${i + 1}();`).join('\n');
+    const raw = [
+      '### State of dev',
+      '**Deploys**: both are green ([PR #42](https://github.com/acme/demo/pull/42)), ~~old build~~ removed.',
+      '```ts',
+      longCode,
+      '```',
+    ].join('\n');
+
+    const { container } = render(<SlackMessageContent text={raw} onOpenUrl={onOpenUrl} />);
+    expect(screen.getByText('State of dev')).toBeInTheDocument();
+    expect(container.querySelector('strong')?.textContent).toBe('Deploys');
+    expect(container.querySelector('del')?.textContent).toBe('old build');
+
+    const mdLink = screen.getByRole('button', { name: 'PR #42' });
+    fireEvent.click(mdLink);
+    expect(onOpenUrl).toHaveBeenCalledWith('https://github.com/acme/demo/pull/42');
+
+    const expandBtn = screen.getByRole('button', { name: '展开全部 (20 行)' });
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(expandBtn);
+    expect(screen.getByRole('button', { name: '收起' })).toHaveAttribute('aria-expanded', 'true');
+
+    const preview = formatSlackPlainPreview(raw);
+    expect(preview).toContain('State of dev Deploys: both are green (PR #42), old build removed.');
+    expect(preview).not.toContain('**');
+    expect(preview).not.toContain('~~');
+  });
 });

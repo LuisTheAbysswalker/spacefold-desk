@@ -50,6 +50,49 @@ const PROGRESS_HEADER_RE = /^(?:✨|🤖)\s*\*\*([^*]+)\*\*(.*)$/;
 const PROGRESS_STATUS_LINE_RE =
   /^(?:(?:🧠|📝|🚀|🔧|⚙️|⏳|💭|✅|🔍|⚡)\s*|思考中|正在思考|正在拟定|已批准|运行中|准备中|处理中|Thinking|Working)/i;
 const LEADING_STATUS_EMOJI_RE = /^(?:🧠|📝|🚀|🔧|⚙️|⏳|💭|✅|🔍|⚡|✨|🤖)\s*/u;
+const LONG_ALERT_LINE_THRESHOLD = 14;
+const LONG_ALERT_CHAR_THRESHOLD = 900;
+
+function normalizeHeadlineComparison(raw: string): string {
+  return raw
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripDuplicateAutomationHeadline(bodyMd: string, headline: string | undefined): string {
+  if (!bodyMd || !headline) {
+    return bodyMd;
+  }
+  const normalizedHeadline = normalizeHeadlineComparison(headline);
+  if (normalizedHeadline.length < 4) {
+    return bodyMd;
+  }
+  const lines = bodyMd.split('\n');
+  let firstNonEmptyIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if ((lines[i] ?? '').trim().length > 0) {
+      firstNonEmptyIdx = i;
+      break;
+    }
+  }
+  if (firstNonEmptyIdx === -1) {
+    return bodyMd;
+  }
+  const firstLineNorm = normalizeHeadlineComparison(lines[firstNonEmptyIdx] ?? '');
+  if (firstLineNorm === normalizedHeadline) {
+    return lines
+      .slice(firstNonEmptyIdx + 1)
+      .join('\n')
+      .trim();
+  }
+  return bodyMd;
+}
 
 interface ParsedStreamingView {
   readonly isThinkingPlaceholder: boolean;
@@ -226,6 +269,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 }: ImMessageBubbleProps): ReactElement {
   const [traceExpanded, setTraceExpanded] = useState(false);
   const [automationCollapsed, setAutomationCollapsed] = useState(true);
+  const [longAlertExpanded, setLongAlertExpanded] = useState(false);
 
   const handleToggleTrace = useCallback((): void => {
     setTraceExpanded((prev) => !prev);
@@ -233,6 +277,10 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
   const handleToggleAutomationCollapse = useCallback((): void => {
     setAutomationCollapsed((prev) => !prev);
+  }, []);
+
+  const handleToggleLongAlert = useCallback((): void => {
+    setLongAlertExpanded((prev) => !prev);
   }, []);
 
   const isUser = message.senderRole === 'user';
@@ -290,6 +338,9 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
   const renderedBodyMd = useMemo(() => {
     let next = displayBodyMd;
+    if (automationEvent?.headline) {
+      next = stripDuplicateAutomationHeadline(next, automationEvent.headline);
+    }
     if (slackPermalinks.length > 0) {
       next = stripRedundantSlackPermalinkMarkup(next, slackPermalinks);
     }
@@ -297,7 +348,27 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       next = stripRedundantGitHubLinkMarkup(next, githubLinks);
     }
     return next;
-  }, [displayBodyMd, githubLinks, slackPermalinks]);
+  }, [automationEvent?.headline, displayBodyMd, githubLinks, slackPermalinks]);
+
+  const hiddenAutomationLinkUrls = useMemo<ReadonlySet<string> | undefined>(() => {
+    if (githubLinks.length === 0) {
+      return undefined;
+    }
+    return new Set(githubLinks.map((link) => link.url.trim().replace(/\/$/, '')));
+  }, [githubLinks]);
+
+  const isLongDiagnosticBody = useMemo(() => {
+    if (isStreaming || !renderedBodyMd || automationEvent?.collapsible) {
+      return false;
+    }
+    const isDiagnosticTone =
+      isAlert || automationEvent?.tone === 'error' || automationEvent?.tone === 'warn';
+    if (!isDiagnosticTone) {
+      return false;
+    }
+    const lineCount = renderedBodyMd.split('\n').length;
+    return lineCount > LONG_ALERT_LINE_THRESHOLD || renderedBodyMd.length > LONG_ALERT_CHAR_THRESHOLD;
+  }, [automationEvent?.collapsible, automationEvent?.tone, isAlert, isStreaming, renderedBodyMd]);
 
   const handleOpenSlackQuoteCard = useCallback(
     (url: string, preview?: SlackPermalinkPreview): void => {
@@ -523,7 +594,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             <ImAutomationEventHeader
               event={automationEvent}
               collapsed={automationCollapsed}
-              hasBody={displayBodyMd.trim().length > 0}
+              hasBody={renderedBodyMd.trim().length > 0}
+              hiddenLinkUrls={hiddenAutomationLinkUrls}
               onToggleCollapse={handleToggleAutomationCollapse}
               onOpenUrl={effectiveExternalUrlOpener}
             />
@@ -531,12 +603,49 @@ export const ImMessageBubble = memo(function ImMessageBubble({
 
           {/* Main Markdown Text (suppressed when collapsible automation card is folded, or when unifiedApproval natively renders the entire card) */}
           {showBodyContent && renderedBodyMd.trim().length > 0 ? (
-            <ImMarkdownContent
-              text={renderedBodyMd}
-              onOpenUrl={onOpenUrl}
-              onOpenFileChip={onOpenFileChip}
-              onCopyCode={handleCopyCode}
-            />
+            isLongDiagnosticBody && !longAlertExpanded ? (
+              <div className="relative">
+                <div className="max-h-[260px] overflow-hidden">
+                  <ImMarkdownContent
+                    text={renderedBodyMd}
+                    onOpenUrl={onOpenUrl}
+                    onOpenFileChip={onOpenFileChip}
+                    onCopyCode={handleCopyCode}
+                  />
+                </div>
+                <div className="absolute inset-x-0 bottom-0 flex items-end justify-center bg-gradient-to-t from-[var(--sf-im-bubble-assistant)] via-[var(--sf-im-bubble-assistant)]/85 to-transparent pb-1 pt-8">
+                  <button
+                    type="button"
+                    aria-expanded={false}
+                    onClick={handleToggleLongAlert}
+                    className="rounded-full border border-[var(--sf-border-strong)] bg-sf-elevated px-3 py-0.5 text-[11px] font-medium text-sf-text shadow-sm transition hover:bg-sf-accent-soft cursor-pointer"
+                  >
+                    展开完整诊断 / 日志
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <ImMarkdownContent
+                  text={renderedBodyMd}
+                  onOpenUrl={onOpenUrl}
+                  onOpenFileChip={onOpenFileChip}
+                  onCopyCode={handleCopyCode}
+                />
+                {isLongDiagnosticBody ? (
+                  <div className="mt-1.5 flex justify-end">
+                    <button
+                      type="button"
+                      aria-expanded={true}
+                      onClick={handleToggleLongAlert}
+                      className="rounded-md border border-[var(--sf-border)] bg-sf-recessed px-2 py-0.5 text-[10.5px] font-medium text-sf-muted transition hover:border-[var(--sf-border-strong)] hover:text-sf-text cursor-pointer"
+                    >
+                      收起长日志
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            )
           ) : isStreaming ? (
             <span className="sf-thinking-shimmer text-xs font-medium">正在组织回复…</span>
           ) : null}

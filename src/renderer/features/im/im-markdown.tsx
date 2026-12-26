@@ -30,6 +30,8 @@ type MarkdownBlock =
       readonly items: readonly {
         readonly bullet: string;
         readonly text: string;
+        readonly indent: number;
+        readonly continuations?: readonly string[];
         readonly checked?: boolean;
       }[];
     }
@@ -49,8 +51,10 @@ const HEADING_RE = /^(#{1,6})\s+(.+)$/;
 const HEADING_START_RE = /^#{1,6}\s+/;
 const TABLE_SEP_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/;
 const QUOTE_RE = /^>\s?/;
-const LIST_ITEM_RE = /^\s*([-*•]|\d+\.)\s+(.+)$/;
+const LIST_ITEM_RE = /^([ \t]*)([-*•◦▪]|\d+\.)\s+(.+)$/;
+const INDENTED_CONTINUATION_RE = /^(?: {2,}|\t+)\S/;
 const TASK_ITEM_RE = /^\[(x|X| )\]\s+(.+)$/;
+const CODE_COLLAPSE_LINE_THRESHOLD = 16;
 const FILE_SCHEME_PREFIX_RE = /^file:\/\//;
 const TRAILING_SLASH_RE = /\/$/;
 const LEADING_PIPE_RE = /^\|/;
@@ -124,6 +128,58 @@ function isTableSeparatorLine(line: string): boolean {
   return TABLE_SEP_RE.test(trimmed);
 }
 
+function parseImListItemHeader(line: string): {
+  readonly bullet: string;
+  readonly text: string;
+  readonly indent: number;
+  readonly checked?: boolean;
+} | null {
+  const lm = LIST_ITEM_RE.exec(line);
+  if (!lm || !lm[2] || !lm[3]) {
+    return null;
+  }
+  const lead = lm[1] ?? '';
+  const rawBullet = lm[2];
+  const body = lm[3];
+  const spaces = lead.replace(/\t/g, '  ').length;
+  let indent = Math.min(3, Math.floor(spaces / 2));
+  if (rawBullet === '◦' && indent === 0) {
+    indent = 1;
+  } else if (rawBullet === '▪' && indent < 2) {
+    indent = 2;
+  }
+
+  const taskMatch = TASK_ITEM_RE.exec(body);
+  if (taskMatch && taskMatch[2]) {
+    return {
+      bullet: '•',
+      text: taskMatch[2],
+      indent,
+      checked: taskMatch[1]?.toLowerCase() === 'x',
+    };
+  }
+
+  const bullet =
+    rawBullet === '-' || rawBullet === '*'
+      ? indent >= 2
+        ? '▪'
+        : indent === 1
+          ? '◦'
+          : '•'
+      : rawBullet;
+  return { bullet, text: body, indent };
+}
+
+function isListContinuationLine(line: string): boolean {
+  return (
+    INDENTED_CONTINUATION_RE.test(line) &&
+    !LIST_ITEM_RE.test(line) &&
+    !HEADING_START_RE.test(line) &&
+    !QUOTE_RE.test(line) &&
+    !HR_RE.test(line)
+  );
+}
+
 /**
  * Splits a non-fenced Markdown text segment into individual raw block strings so
  * completed blocks stay strictly equal (`===`) across 60fps streaming frames and
@@ -180,8 +236,19 @@ function pushRawTextBlocks(segment: string, out: string[]): void {
 
     if (LIST_ITEM_RE.test(line)) {
       const start = i;
-      while (i < lines.length && LIST_ITEM_RE.test(lines[i] ?? '')) {
-        i += 1;
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i] ?? '';
+        if (LIST_ITEM_RE.test(cur) || isListContinuationLine(cur)) {
+          i += 1;
+          continue;
+        }
+        // Keep separated list items in one list block only when immediately followed by another list item after a single blank line
+        if (cur.trim().length === 0 && i + 1 < lines.length && LIST_ITEM_RE.test(lines[i + 1] ?? '')) {
+          i += 1;
+          continue;
+        }
+        break;
       }
       out.push(lines.slice(start, i).join('\n'));
       continue;
@@ -307,34 +374,50 @@ function parseMarkdownBlocks(raw: string): readonly MarkdownBlock[] {
         continue;
       }
 
-      // List (bullet, numbered, or task list)
-      if (LIST_ITEM_RE.test(line)) {
+      // List (bullet, nested bullet, numbered, task list, with indented continuation lines)
+      const firstListItem = parseImListItemHeader(line);
+      if (firstListItem) {
         const items: {
           readonly bullet: string;
           readonly text: string;
+          readonly indent: number;
+          continuations: string[];
           readonly checked?: boolean;
-        }[] = [];
+        }[] = [{ ...firstListItem, continuations: [] }];
+        i += 1;
         while (i < lines.length) {
-          const lm = LIST_ITEM_RE.exec(lines[i] ?? '');
-          if (!lm || !lm[1] || !lm[2]) {
-            break;
+          const cur = lines[i] ?? '';
+          const parsedItem = parseImListItemHeader(cur);
+          if (parsedItem) {
+            items.push({ ...parsedItem, continuations: [] });
+            i += 1;
+            continue;
           }
-          const taskMatch = TASK_ITEM_RE.exec(lm[2]);
-          if (taskMatch && taskMatch[2]) {
-            items.push({
-              bullet: '•',
-              text: taskMatch[2],
-              checked: taskMatch[1]?.toLowerCase() === 'x',
-            });
-          } else {
-            items.push({
-              bullet: lm[1] === '-' || lm[1] === '*' ? '•' : lm[1],
-              text: lm[2],
-            });
+          if (isListContinuationLine(cur)) {
+            items[items.length - 1]?.continuations.push(cur.trim());
+            i += 1;
+            continue;
           }
-          i += 1;
+          if (
+            cur.trim().length === 0 &&
+            i + 1 < lines.length &&
+            LIST_ITEM_RE.test(lines[i + 1] ?? '')
+          ) {
+            i += 1;
+            continue;
+          }
+          break;
         }
-        blocks.push({ kind: 'list', items });
+        blocks.push({
+          kind: 'list',
+          items: items.map((it) => ({
+            bullet: it.bullet,
+            text: it.text,
+            indent: it.indent,
+            ...(it.continuations.length > 0 ? { continuations: it.continuations } : {}),
+            ...(it.checked !== undefined ? { checked: it.checked } : {}),
+          })),
+        });
         continue;
       }
 
@@ -466,6 +549,91 @@ function findInlineCodeEnd(text: string, openIdx: number): number {
   return -1;
 }
 
+function findSlackAngleTokenEnd(text: string, openIdx: number): number {
+  let cursor = openIdx + 1;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === '\n' || ch === '<') return -1;
+    if (ch === '>') {
+      return cursor > openIdx + 1 ? cursor : -1;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+function renderSlackAngleTokenInIm(
+  angleInner: string,
+  key: string,
+  opts: InlineOptions,
+): ReactNode | null {
+  const pipeIdx = angleInner.indexOf('|');
+  const target = (pipeIdx >= 0 ? angleInner.slice(0, pipeIdx) : angleInner).trim();
+  const label = pipeIdx >= 0 ? angleInner.slice(pipeIdx + 1).replace(/\u200b/g, '').trim() : '';
+
+  if (/^@[UW][A-Z0-9]{4,}$/.test(target)) {
+    const display = label ? `@${label.replace(/^@/, '')}` : target;
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[0.86em] font-medium text-sf-text leading-tight"
+      >
+        {display}
+      </span>
+    );
+  }
+  if (/^#[CGD][A-Z0-9]{4,}$/.test(target)) {
+    const display = label ? `#${label.replace(/^#/, '')}` : target;
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[0.86em] font-medium text-sf-text leading-tight"
+      >
+        {display}
+      </span>
+    );
+  }
+  if (target === '!here' || target === '!channel' || target === '!everyone') {
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[0.86em] font-medium text-sf-amber leading-tight"
+      >
+        @{target.slice(1)}
+      </span>
+    );
+  }
+  if (target.startsWith('!subteam^')) {
+    const display = label
+      ? label.startsWith('@')
+        ? label
+        : `@${label}`
+      : `@${target.slice('!subteam^'.length)}`;
+    return (
+      <span
+        key={key}
+        className="inline-block rounded-md bg-sf-accent-soft px-1.5 py-0.5 text-[0.86em] font-medium text-sf-text leading-tight"
+      >
+        {display}
+      </span>
+    );
+  }
+  if (isSafeHttpUrl(target)) {
+    return (
+      <button
+        key={key}
+        type="button"
+        title={target}
+        onClick={() => opts.onOpenUrl?.(target)}
+        className="inline text-left font-medium text-sf-text underline decoration-sf-muted/55 underline-offset-2 transition hover:decoration-sf-text cursor-pointer break-all"
+      >
+        {formatHttpLinkLabel(target, label || undefined)}
+      </button>
+    );
+  }
+  return null;
+}
+
 /**
  * Finds the matching closing emphasis delimiter (`**`, `~~`, or `*`) on the same line
  * while skipping nested inline `` `code` `` spans and `[label](url)` links so delimiters
@@ -493,6 +661,15 @@ function findClosingEmphasis(text: string, startIdx: number, delim: '**' | '~~' 
       const link = matchMarkdownLinkAt(text, i);
       if (link) {
         i = link.endIndex;
+        continue;
+      }
+    }
+
+    // Skip over Slack angle tokens (<@U...|name>, <https://...|label>)
+    if (ch === '<') {
+      const angleEnd = findSlackAngleTokenEnd(text, i);
+      if (angleEnd !== -1) {
+        i = angleEnd + 1;
         continue;
       }
     }
@@ -578,7 +755,7 @@ function renderInlineMarkdown(
           nodes.push(
             <code
               key={`${keyPrefix}-c-${idx}`}
-              className="rounded-md border border-[var(--sf-border)] bg-[var(--sf-im-code-bg)] px-1.5 py-0.5 font-mono text-[11px] text-sf-text"
+              className="rounded-md border border-[var(--sf-border)] bg-[var(--sf-im-code-bg)] px-1.5 py-[1px] font-mono text-[0.86em] text-sf-text"
             >
               {inlineCode}
             </code>,
@@ -588,6 +765,23 @@ function renderInlineMarkdown(
         i = codeEnd + 1;
         plainStart = i;
         continue;
+      }
+    }
+
+    // 1b. Slack angle-bracket tokens (<@U...|name>, <#C...|ch>, <!here>, <https://...|label>)
+    if (ch === '<') {
+      const angleEnd = findSlackAngleTokenEnd(line, i);
+      if (angleEnd !== -1) {
+        const inner = line.slice(i + 1, angleEnd);
+        const rendered = renderSlackAngleTokenInIm(inner, `${keyPrefix}-sa-${idx}`, opts);
+        if (rendered !== null) {
+          flushPlain(i);
+          nodes.push(rendered);
+          idx += 1;
+          i = angleEnd + 1;
+          plainStart = i;
+          continue;
+        }
       }
     }
 
@@ -759,7 +953,10 @@ const ImCodeBlock = memo(function ImCodeBlock({
   onCopyCode,
 }: CodeBlockProps): ReactElement {
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code]);
+  const isCollapsible = lineCount > CODE_COLLAPSE_LINE_THRESHOLD;
 
   useEffect(() => {
     return () => {
@@ -786,24 +983,60 @@ const ImCodeBlock = memo(function ImCodeBlock({
     }, 1600);
   }, [code, onCopyCode]);
 
+  const handleToggleExpand = useCallback((): void => {
+    setExpanded((prev) => !prev);
+  }, []);
+
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--sf-border)] bg-[var(--sf-im-code-bg)]">
       <div className="flex items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-3 py-1.5">
-        <span className="font-mono text-[10px] uppercase tracking-wider text-sf-muted">
-          {lang || 'code'}
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] tracking-wider text-sf-muted">
+          <span className="uppercase">{lang || 'code'}</span>
+          {lineCount > 1 ? (
+            <span className="normal-case text-sf-muted/75 sf-tabular">· {lineCount} 行</span>
+          ) : null}
         </span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text cursor-pointer"
-        >
-          <CosmicIcon glyph={copied ? 'checkMark' : 'holoCopy'} size={12} />
-          <span>{copied ? '已复制' : '复制代码'}</span>
-        </button>
+        <div className="flex items-center gap-1">
+          {isCollapsible ? (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={handleToggleExpand}
+              className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text cursor-pointer"
+            >
+              {expanded ? '收起代码' : `展开全部 (${lineCount} 行)`}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-sf-muted transition hover:bg-sf-accent-soft hover:text-sf-text cursor-pointer"
+          >
+            <CosmicIcon glyph={copied ? 'checkMark' : 'holoCopy'} size={12} />
+            <span>{copied ? '已复制' : '复制代码'}</span>
+          </button>
+        </div>
       </div>
-      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-sf-text/90">
-        <code>{code}</code>
-      </pre>
+      <div className="relative">
+        <pre
+          className={`overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-sf-text/90 ${
+            isCollapsible && !expanded ? 'max-h-[340px] overflow-y-hidden' : ''
+          }`}
+        >
+          <code>{code}</code>
+        </pre>
+        {isCollapsible && !expanded ? (
+          <div className="absolute inset-x-0 bottom-0 flex items-end justify-center bg-gradient-to-t from-[var(--sf-im-code-bg)] via-[var(--sf-im-code-bg)]/85 to-transparent pb-2 pt-8">
+            <button
+              type="button"
+              onClick={handleToggleExpand}
+              className="rounded-full border border-[var(--sf-border-strong)] bg-sf-elevated px-3 py-0.5 text-[11px] font-medium text-sf-text shadow-sm transition hover:bg-sf-accent-soft cursor-pointer"
+            >
+              展开全部 {lineCount} 行
+            </button>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 });
@@ -851,10 +1084,10 @@ const ImMarkdownBlockSegment = memo(function ImMarkdownBlockSegment({
           case 'heading': {
             const cls =
               block.level === 1
-                ? 'text-[16px] font-semibold tracking-tight text-sf-text pt-1'
+                ? 'border-b border-[var(--sf-border-subtle)] pb-1 pt-1.5 text-[16px] font-semibold tracking-tight text-sf-text'
                 : block.level === 2
-                  ? 'text-[15px] font-semibold tracking-tight text-sf-text pt-0.5'
-                  : 'text-[14px] font-semibold text-sf-text';
+                  ? 'pt-1 text-[14.5px] font-semibold tracking-tight text-sf-text'
+                  : 'pt-0.5 text-[13.5px] font-semibold text-sf-text';
             return (
               <p key={`b-${keyBase}`} className={cls}>
                 {renderInlineMarkdown(block.text, `h-${keyBase}`, opts)}
@@ -869,7 +1102,7 @@ const ImMarkdownBlockSegment = memo(function ImMarkdownBlockSegment({
             return (
               <blockquote
                 key={`b-${keyBase}`}
-                className="space-y-1 border-l-2 border-[var(--sf-border-strong)] pl-3 text-sf-muted"
+                className="space-y-1 rounded-r-lg border-l-[3px] border-[var(--sf-border-strong)] bg-sf-recessed py-1.5 pl-3 pr-2.5 text-sf-muted"
               >
                 {block.lines.map((line, lIdx) => (
                   <p key={`q-${keyBase}-${lIdx}`}>
@@ -883,7 +1116,11 @@ const ImMarkdownBlockSegment = memo(function ImMarkdownBlockSegment({
             return (
               <ul key={`b-${keyBase}`} className="space-y-1.5 pl-1">
                 {block.items.map((item, lIdx) => (
-                  <li key={`li-${keyBase}-${lIdx}`} className="flex items-start gap-2">
+                  <li
+                    key={`li-${keyBase}-${lIdx}`}
+                    className="flex items-start gap-2"
+                    style={item.indent > 0 ? { paddingLeft: `${item.indent * 16}px` } : undefined}
+                  >
                     {item.checked !== undefined ? (
                       <span
                         aria-hidden="true"
@@ -900,9 +1137,18 @@ const ImMarkdownBlockSegment = memo(function ImMarkdownBlockSegment({
                         {item.bullet}
                       </span>
                     )}
-                    <span className="min-w-0 flex-1">
-                      {renderInlineMarkdown(item.text, `li-${keyBase}-${lIdx}`, opts)}
-                    </span>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div>{renderInlineMarkdown(item.text, `li-${keyBase}-${lIdx}`, opts)}</div>
+                      {item.continuations && item.continuations.length > 0 ? (
+                        <div className="space-y-0.5 text-sf-text/90">
+                          {item.continuations.map((cont, cIdx) => (
+                            <p key={`lic-${keyBase}-${lIdx}-${cIdx}`}>
+                              {renderInlineMarkdown(cont, `lic-${keyBase}-${lIdx}-${cIdx}`, opts)}
+                            </p>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
                   </li>
                 ))}
               </ul>

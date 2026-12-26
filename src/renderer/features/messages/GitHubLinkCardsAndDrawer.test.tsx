@@ -212,4 +212,137 @@ describe('UnifiedMessagesView GitHub cards and drawer integration', () => {
     });
     expect(harness.api.openExternalUrl).not.toHaveBeenCalled();
   });
+
+  it('deduplicates automation event headline & exact PR link when GitHub card is rendered, formats approval origin URL, and folds long diagnostic alerts', async () => {
+    const prUrl = 'https://github.com/acme/demo-app/pull/42';
+    const diffUrl = `${prUrl}/files`;
+    const longStack = Array.from({ length: 18 }, (_, idx) => `ERR line ${idx + 1}: ENOENT`).join('\n');
+    const imMessages: readonly LocalImMessage[] = [
+      {
+        id: 'msg-auto-dedup',
+        seq: 1,
+        chatId: 'assistant:main',
+        topicId: null,
+        senderRole: 'assistant',
+        senderName: '主助手',
+        msgKind: 'text',
+        textMd: `🎉 **PR #42 已合并** · Demo App\n[#42 fix(auth): refresh session](${prUrl})`,
+        card: {
+          automationEvent: {
+            sourceKind: 'engineering_pr',
+            sourceLabel: '工程交付 · Demo App',
+            headline: '🎉 PR #42 已合并 · Demo App',
+            badgeText: '监控中',
+            tone: 'info',
+            details: [{ label: 'PR', value: '#42' }],
+            links: [
+              { label: '打开 PR #42', url: prUrl },
+              { label: '查看 Diff', url: diffUrl },
+            ],
+            collapsible: false,
+          },
+        },
+        attachments: [],
+        reactionState: 'done',
+        status: 'final',
+        createdAt: '2026-12-26T05:24:00.000Z',
+      },
+      {
+        id: 'msg-long-alert',
+        seq: 2,
+        chatId: 'assistant:main',
+        topicId: null,
+        senderRole: 'assistant',
+        senderName: '系统告警',
+        msgKind: 'alert',
+        textMd: `构建失败详情：\n${longStack}`,
+        attachments: [],
+        reactionState: null,
+        status: 'final',
+        createdAt: '2026-12-26T05:25:00.000Z',
+      },
+      {
+        id: 'msg-unified-approval',
+        seq: 3,
+        chatId: 'assistant:main',
+        topicId: null,
+        senderRole: 'assistant',
+        senderName: '主助手',
+        msgKind: 'approval',
+        textMd: 'fallback',
+        card: {
+          unifiedApproval: {
+            approvalId: 'apr_test_42',
+            shortId: 'test42',
+            sourceKind: 'post_deploy_hotfix',
+            sourceLabel: '上线监控 (dev)',
+            title: '上线回归 Hotfix · PR #42',
+            status: 'pending',
+            originPlatform: 'slack',
+            originChatLabel: prUrl,
+            originUrl: prUrl,
+            proposedText: '检查 `session.ts` 中的刷新锁',
+            allowSaveDraft: false,
+            needsAttention: false,
+          },
+        },
+        attachments: [],
+        reactionState: null,
+        status: 'final',
+        createdAt: '2026-12-26T05:26:00.000Z',
+      },
+    ];
+
+    const harness = createMockDeskApi();
+    vi.mocked(harness.api.im.listChats).mockResolvedValue({
+      ok: true,
+      chats: [...SAMPLE_CHATS],
+      latestPts: 3,
+    });
+    vi.mocked(harness.api.im.getSession).mockResolvedValue({
+      ok: true,
+      session: SAMPLE_SESSION,
+    });
+    vi.mocked(harness.api.im.getMessages).mockResolvedValue({
+      ok: true,
+      messages: [...imMessages],
+      hasMore: false,
+      latestPts: 3,
+      session: SAMPLE_SESSION,
+    });
+
+    render(
+      <UnifiedMessagesView
+        api={harness.api}
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        imFocusTarget={null}
+        onClearImFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('github-link-card')).toBeInTheDocument();
+    });
+
+    // Headline appears ONCE (in header card), not duplicated in body below
+    expect(screen.getAllByText('🎉 PR #42 已合并 · Demo App')).toHaveLength(1);
+    // Exact duplicate `打开 PR #42` button hidden, while `查看 Diff` stays visible
+    expect(screen.queryByRole('button', { name: /打开 PR #42/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /查看 Diff/ })).toBeInTheDocument();
+
+    // Long alert defaults collapsed with toggle button
+    const expandAlertBtn = screen.getByRole('button', { name: '展开完整诊断 / 日志' });
+    expect(expandAlertBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(expandAlertBtn);
+    expect(screen.getByRole('button', { name: '收起长日志' })).toHaveAttribute('aria-expanded', 'true');
+
+    // Unified approval compacts GitHub originChatLabel and renders inline code inside proposedText
+    expect(screen.getByText('slack · demo-app #42')).toBeInTheDocument();
+    expect(screen.getByText('session.ts')).toBeInTheDocument();
+  });
 });
