@@ -72,13 +72,22 @@ describe('github-link parser and markup helpers', () => {
     expect(extracted[1]?.key).toBe('commit:acme/demo-app@abcdef1234');
   });
 
-  it('strips redundant bare/generic link wrappers while preserving semantic Markdown links and code', () => {
+  it('strips standalone and redundant link wrappers while preserving mid-sentence Markdown links and code', () => {
     const prUrl = 'https://github.com/acme/demo-app/pull/42';
     const links = extractGitHubLinksFromText(prUrl);
 
-    // Semantic Markdown link stays intact in prose
-    const semantic = `- PR：[#42 fix(auth): refresh session](${prUrl})`;
-    expect(stripRedundantGitHubLinkMarkup(semantic, links)).toBe(semantic);
+    // Mid-sentence semantic Markdown link stays intact in prose
+    const inlineProse = `已合并 [#42 fix(auth): refresh session](${prUrl}) 并开启上线监控`;
+    expect(stripRedundantGitHubLinkMarkup(inlineProse, links)).toBe(inlineProse);
+
+    // Standalone PR link line (even with title label) is stripped because card renders it right below
+    const standaloneTitled = [
+      '🎉 PR #42 已合并 · Demo App',
+      `- PR：[#42 fix(auth): refresh session](${prUrl})`,
+    ].join('\n');
+    expect(stripRedundantGitHubLinkMarkup(standaloneTitled, links)).toBe(
+      '🎉 PR #42 已合并 · Demo App',
+    );
 
     // Standalone bare PR link line is stripped
     const standalone = ['🚀 PR #42 已通过检查', `- 链接：${prUrl}`, '- 等待合并'].join('\n');

@@ -7,6 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { parseGitHubLink } from '../../../shared/github-link';
 import {
   parseSlackPermalink,
@@ -73,6 +74,16 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
     containerRef: drawerRef,
     onDismiss: onClose,
   });
+
+  useEffect(() => {
+    const prevAttr = document.documentElement.getAttribute('data-sf-modal-open');
+    document.documentElement.setAttribute('data-sf-modal-open', 'true');
+    return () => {
+      if (prevAttr === null) {
+        document.documentElement.removeAttribute('data-sf-modal-open');
+      }
+    };
+  }, []);
 
   const loadThread = useCallback(async (): Promise<void> => {
     const seq = ++loadSeqRef.current;
@@ -205,18 +216,19 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
         ? '线程'
         : '上下文';
 
-  return (
+  const drawerNode = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`Slack 线程 ${headerTitle}`}
       data-testid="slack-permalink-thread-drawer"
-      className="fixed inset-0 z-50 flex justify-end bg-black/40"
+      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
     >
       <div
         ref={drawerRef}
-        className="flex h-full w-full max-w-[540px] flex-col border-l border-[var(--sf-border-strong)] bg-sf-elevated shadow-sf-glass"
+        className="sf-no-drag flex h-full w-full max-w-[540px] flex-col border-l border-[var(--sf-border-strong)] bg-[var(--sf-bg)] shadow-sf-glass"
       >
+        <div className="sf-popover flex h-full w-full min-h-0 flex-col">
         {/* Drawer Header */}
         <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--sf-border-subtle)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -418,7 +430,10 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
             </div>
           </div>
         </footer>
+        </div>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(drawerNode, document.body) : drawerNode;
 });

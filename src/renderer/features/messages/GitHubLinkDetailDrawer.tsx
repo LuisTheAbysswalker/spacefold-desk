@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 import type { ParsedGitHubLink } from '../../../shared/github-link';
 import type { GitHubLinkDetail, SpacefoldDeskApi } from '../../../shared/types';
 import {
@@ -113,6 +114,16 @@ export const GitHubLinkDetailDrawer = memo(function GitHubLinkDetailDrawer({
     onDismiss: onClose,
   });
 
+  useEffect(() => {
+    const prevAttr = document.documentElement.getAttribute('data-sf-modal-open');
+    document.documentElement.setAttribute('data-sf-modal-open', 'true');
+    return () => {
+      if (prevAttr === null) {
+        document.documentElement.removeAttribute('data-sf-modal-open');
+      }
+    };
+  }, []);
+
   const loadDetail = useCallback(
     async (forceRefresh = false): Promise<void> => {
       const seq = ++loadSeqRef.current;
@@ -161,18 +172,19 @@ export const GitHubLinkDetailDrawer = memo(function GitHubLinkDetailDrawer({
   const refLabel = formatParsedGitHubRef(target);
   const externalUrl = preview?.url ?? target.url;
 
-  return (
+  const drawerNode = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`GitHub 速览 ${refLabel}`}
       data-testid="github-link-detail-drawer"
-      className="fixed inset-0 z-50 flex justify-end bg-black/40"
+      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
     >
       <div
         ref={drawerRef}
-        className="flex h-full w-full max-w-[580px] flex-col border-l border-[var(--sf-border-strong)] bg-sf-elevated shadow-sf-glass"
+        className="sf-no-drag flex h-full w-full max-w-[580px] flex-col border-l border-[var(--sf-border-strong)] bg-[var(--sf-bg)] shadow-sf-glass"
       >
+        <div className="sf-popover flex h-full w-full min-h-0 flex-col">
         {/* Header */}
         <header className="shrink-0 border-b border-[var(--sf-border-subtle)] px-5 py-3.5">
           <div className="flex items-start justify-between gap-2">
@@ -542,7 +554,10 @@ export const GitHubLinkDetailDrawer = memo(function GitHubLinkDetailDrawer({
             </>
           )}
         </div>
+        </div>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(drawerNode, document.body) : drawerNode;
 });

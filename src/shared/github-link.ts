@@ -249,7 +249,7 @@ function matchesTargetKey(rawUrl: string, targetKeys: ReadonlySet<string>): bool
 }
 
 const STANDALONE_GITHUB_LINE_RE = new RegExp(
-  `^\\s*(?:[-*•]\\s*)?(?:(?:PR|Issue|Commit|链接|仓库|GitHub|PR\\s*链接|Issue\\s*链接|GitHub\\s*链接)\\s*[:：]\\s*)?(?:\\[${GENERIC_GITHUB_LINK_LABELS}\\]\\((https:\\/\\/(?:www\\.)?github\\.com\\/[^)\\s]+)\\)|<(https:\\/\\/(?:www\\.)?github\\.com\\/[^|>\\s]+)(?:\\|(?:${GENERIC_GITHUB_LINK_LABELS}|\\u200b|\\s*))?>|(https:\\/\\/(?:www\\.)?github\\.com\\/\\S+))\\s*$`,
+  `^\\s*(?:[-*•]\\s*)?(?:(?:PR|Issue|Commit|链接|仓库|GitHub|PR\\s*链接|Issue\\s*链接|GitHub\\s*链接)\\s*[:：]\\s*)?(?:\\[[^\\]]+\\]\\((https:\\/\\/(?:www\\.)?github\\.com\\/[^)\\s]+)\\)|<(https:\\/\\/(?:www\\.)?github\\.com\\/[^|>\\s]+)(?:\\|[^>]*)?>|(https:\\/\\/(?:www\\.)?github\\.com\\/\\S+))\\s*$`,
   'i',
 );
 const MARKDOWN_GENERIC_GITHUB_LINK_RE = new RegExp(

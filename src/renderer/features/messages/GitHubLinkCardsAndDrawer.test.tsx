@@ -201,8 +201,8 @@ describe('UnifiedMessagesView GitHub cards and drawer integration', () => {
       expect(screen.getByTestId('github-link-card')).toBeInTheDocument();
     });
 
-    // Semantic Markdown link preserved while redundant `- 链接：https://...` line was stripped
-    expect(screen.getByText('#42 fix(auth): refresh session')).toBeInTheDocument();
+    // Standalone PR link lines are stripped because the GitHub card right below already shows PR #42 + title
+    expect(screen.queryByText('#42 fix(auth): refresh session')).not.toBeInTheDocument();
     expect(screen.queryByText(/链接：/)).not.toBeInTheDocument();
 
     // Clicking the GitHub card opens the in-app detail drawer instead of external browser
