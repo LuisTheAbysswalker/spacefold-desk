@@ -3,6 +3,10 @@ import {
   LocalImManagedChannelIdSchema,
   type LocalImChat,
 } from '../../../shared/local-im-types';
+import {
+  parseSlackPermalink,
+  type ParsedSlackPermalink,
+} from '../../../shared/slack-permalink';
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import {
   EmptyErrorState,
@@ -24,6 +28,7 @@ import {
 import { ImMessageStream } from './ImMessageStream';
 import { ImOfflineWorkspace } from './ImOfflineWorkspace';
 import { ImRecoveryBanner } from './ImRecoveryBanner';
+import { SlackPermalinkThreadDrawer } from '../slack/SlackPermalinkThreadDrawer';
 import { useImViewActions } from './useImViewActions';
 import { useLocalImStore, type ImFocusTarget } from './useLocalImStore';
 
@@ -64,6 +69,7 @@ export const LocalImView = memo(function LocalImView({
   const [deletingChat, setDeletingChat] = useState(false);
   const [filePreviewTarget, setFilePreviewTarget] = useState<ImFilePreviewTarget | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
+  const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -180,6 +186,33 @@ export const LocalImView = memo(function LocalImView({
       setDeletingChat(false);
     }
   }, [handleDeleteChat, pendingDeleteChat]);
+
+  const handleCloseSlackDrawer = useCallback((): void => {
+    setSlackDrawerTarget(null);
+  }, []);
+
+  const handleOpenSlackPermalinkInApp = useCallback(
+    (rawUrl: string): void => {
+      const parsed = parseSlackPermalink(rawUrl);
+      if (!parsed) {
+        actions.handleOpenUrl(rawUrl);
+        return;
+      }
+      setSlackDrawerTarget(parsed);
+    },
+    [actions.handleOpenUrl],
+  );
+
+  const handleOpenUrlWithSlackIntercept = useCallback(
+    (url: string): void => {
+      if (parseSlackPermalink(url)) {
+        handleOpenSlackPermalinkInApp(url);
+        return;
+      }
+      actions.handleOpenUrl(url);
+    },
+    [actions.handleOpenUrl, handleOpenSlackPermalinkInApp],
+  );
 
   const parsedManagedChannel =
     store.selectedChat?.kind === 'channel'
@@ -329,7 +362,7 @@ export const LocalImView = memo(function LocalImView({
               onTogglePin={actions.handleHeaderTogglePin}
               onToggleMute={actions.handleHeaderToggleMute}
               onCopyText={actions.handleCopyText}
-              onOpenUrl={actions.handleOpenUrl}
+              onOpenUrl={handleOpenUrlWithSlackIntercept}
               onOpenFileChip={handleOpenFileChip}
               onAskAssistant={actions.handleAskAssistant}
               onNotify={onNotify}
@@ -346,7 +379,7 @@ export const LocalImView = memo(function LocalImView({
                 onSelectEffort={actions.handleSelectEffort}
                 onSetWorkspace={actions.handleSetWorkspace}
                 onStopRun={actions.handleStopRun}
-                onOpenUrl={actions.handleOpenUrl}
+                onOpenUrl={handleOpenUrlWithSlackIntercept}
                 onToggleArchiveTopic={
                   store.selectedTopic ? actions.handleToggleArchiveSelectedTopic : undefined
                 }
@@ -375,7 +408,9 @@ export const LocalImView = memo(function LocalImView({
                 onReply={store.handleSetReplyTarget}
                 onJumpToMessage={store.highlightMessage}
                 onCopyText={actions.handleCopyText}
-                onOpenUrl={actions.handleOpenUrl}
+                onOpenUrl={handleOpenUrlWithSlackIntercept}
+                onOpenExternalUrl={actions.handleOpenUrl}
+                onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
                 onOpenFileChip={handleOpenFileChip}
                 onOpenLightbox={setLightboxImage}
                 onApprovalDecision={actions.handleApprovalDecision}
@@ -466,6 +501,17 @@ export const LocalImView = memo(function LocalImView({
 
       {lightboxImage ? (
         <ImImageLightboxModal image={lightboxImage} onClose={handleCloseLightbox} />
+      ) : null}
+
+      {slackDrawerTarget ? (
+        <SlackPermalinkThreadDrawer
+          api={api}
+          target={slackDrawerTarget}
+          onClose={handleCloseSlackDrawer}
+          onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onOpenExternalUrl={actions.handleOpenUrl}
+          onNotify={onNotify}
+        />
       ) : null}
     </div>
   );

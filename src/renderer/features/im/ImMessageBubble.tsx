@@ -15,9 +15,14 @@ import type {
   LocalImTraceStep,
   LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
-import type { SpacefoldDeskApi } from '../../../shared/types';
+import {
+  extractSlackPermalinksFromText,
+  stripRedundantSlackPermalinkMarkup,
+} from '../../../shared/slack-permalink';
+import type { SlackPermalinkPreview, SpacefoldDeskApi } from '../../../shared/types';
 import agentMascotUrl from '../../assets/agent-mascot.jpg';
 import { SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { SlackPermalinkQuoteCards } from '../slack/SlackPermalinkQuoteCards';
 import { ImAttachmentGallery, type ImAttachmentImage } from './ImAttachmentGallery';
 import { ImAvatar } from './ImAvatar';
 import {
@@ -160,6 +165,8 @@ export interface ImMessageBubbleProps {
   readonly onJumpToMessage: (messageId: string) => void;
   readonly onCopyText: (text: string, toastLabel?: string) => void;
   readonly onOpenUrl: (url: string) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
   readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
@@ -195,6 +202,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   onJumpToMessage,
   onCopyText,
   onOpenUrl,
+  onOpenExternalUrl,
+  onOpenSlackPermalink,
   onOpenFileChip,
   onOpenLightbox,
   onApprovalDecision,
@@ -245,6 +254,40 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     isStreaming && !streamingView?.isThinkingPlaceholder
       ? stabilizeStreamingMarkdown(smoothBodyMd)
       : smoothBodyMd;
+
+  const canResolveSlackPermalinks = typeof api.resolveSlackPermalink === 'function';
+  const showBodyContent =
+    !(automationEvent?.collapsible && automationCollapsed) &&
+    !(unifiedApproval && !automationEvent);
+
+  const slackPermalinks = useMemo(
+    () =>
+      !isStreaming && showBodyContent && canResolveSlackPermalinks
+        ? extractSlackPermalinksFromText(displayBodyMd)
+        : [],
+    [canResolveSlackPermalinks, displayBodyMd, isStreaming, showBodyContent],
+  );
+
+  const renderedBodyMd = useMemo(
+    () =>
+      slackPermalinks.length > 0
+        ? stripRedundantSlackPermalinkMarkup(displayBodyMd, slackPermalinks)
+        : displayBodyMd,
+    [displayBodyMd, slackPermalinks],
+  );
+
+  const handleOpenSlackQuoteCard = useCallback(
+    (url: string, preview?: SlackPermalinkPreview): void => {
+      if (onOpenSlackPermalink) {
+        onOpenSlackPermalink(url, preview);
+      } else {
+        onOpenUrl(url);
+      }
+    },
+    [onOpenSlackPermalink, onOpenUrl],
+  );
+
+  const effectiveExternalUrlOpener = onOpenExternalUrl ?? onOpenUrl;
 
   const handleCopyCode = useCallback(
     (code: string): void => {
@@ -453,17 +496,26 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           ) : null}
 
           {/* Main Markdown Text (suppressed when collapsible automation card is folded, or when unifiedApproval natively renders the entire card) */}
-          {displayBodyMd.trim().length > 0 &&
-          !(automationEvent?.collapsible && automationCollapsed) &&
-          !(unifiedApproval && !automationEvent) ? (
+          {showBodyContent && renderedBodyMd.trim().length > 0 ? (
             <ImMarkdownContent
-              text={displayBodyMd}
+              text={renderedBodyMd}
               onOpenUrl={onOpenUrl}
               onOpenFileChip={onOpenFileChip}
               onCopyCode={handleCopyCode}
             />
           ) : isStreaming ? (
             <span className="sf-thinking-shimmer text-xs font-medium">正在组织回复…</span>
+          ) : null}
+
+          {/* Slack-Style Quoted Message Cards for referenced Slack permalinks */}
+          {slackPermalinks.length > 0 ? (
+            <SlackPermalinkQuoteCards
+              api={api}
+              permalinks={slackPermalinks}
+              onOpenInApp={handleOpenSlackQuoteCard}
+              onOpenExternalUrl={effectiveExternalUrlOpener}
+              className={renderedBodyMd.trim().length > 0 ? 'mt-2' : 'mt-0.5'}
+            />
           ) : null}
 
           {/* Image & File Attachments */}

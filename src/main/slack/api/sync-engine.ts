@@ -1,4 +1,5 @@
 import type {
+  SlackChannelType,
   SlackContextMessage,
   SlackContextResult,
   SlackMessageReaction,
@@ -27,6 +28,7 @@ import {
   extractSlackReactionsFromRaw,
   extractThreadTsFromPermalink,
   formatMessageTime,
+  isSafeSlackAvatarUrl,
   MAX_EXACT_REPLY_CHECKS,
   MAX_SEARCH_PAGES,
   REPLY_CHECK_CACHE_TTL_MS,
@@ -70,6 +72,54 @@ export interface SingleMessageTextResult {
   files: StoredSlackFileAttachment[];
   hasFiles: boolean;
 }
+
+export interface PermalinkPreviewRef {
+  readonly permalink: string;
+  readonly channelId: string;
+  readonly messageTs: string;
+  readonly threadTs: string | null;
+}
+
+export interface PermalinkMessagePreviewData {
+  readonly permalink: string;
+  readonly channelId: string;
+  readonly channelName: string;
+  readonly channelType: SlackChannelType;
+  readonly messageTs: string;
+  readonly threadTs: string | null;
+  readonly isThreadReply: boolean;
+  readonly senderName: string;
+  readonly senderAvatarUrl: string | null;
+  readonly text: string;
+  readonly time: string;
+  readonly replyCount?: number;
+}
+
+export type FetchPermalinkPreviewResult =
+  | { readonly ok: true; readonly preview: PermalinkMessagePreviewData }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly code?: 'not_found' | 'api_error';
+    };
+
+export type FetchThreadByRefResult =
+  | {
+      readonly ok: true;
+      readonly permalink: string;
+      readonly channelId: string;
+      readonly channelName: string;
+      readonly channelType: SlackChannelType;
+      readonly messageTs: string;
+      readonly threadTs: string | null;
+      readonly mode: 'thread' | 'channel';
+      readonly messages: SlackContextMessage[];
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly code?: 'not_found' | 'api_error';
+    };
 
 interface RawCandidate {
   dedupKey: string;
@@ -1022,6 +1072,320 @@ export class SlackSyncEngine {
     }
   }
 
+  /**
+   * Fetches structured quote-card metadata for any Slack message permalink.
+   * Handles both thread replies (`conversations.replies`) and channel/DM messages (`conversations.history`).
+   */
+  async fetchPermalinkPreview(ref: PermalinkPreviewRef): Promise<FetchPermalinkPreviewResult> {
+    const cleanChannelId = ref.channelId.trim();
+    const cleanMessageTs = ref.messageTs.trim();
+    if (!cleanChannelId || !cleanMessageTs) {
+      return { ok: false, code: 'not_found', message: '无效的 Slack 消息引用' };
+    }
+
+    const cleanThreadTs = ref.threadTs?.trim() ?? '';
+    const isExplicitThreadReply = cleanThreadTs.length > 0 && cleanThreadTs !== cleanMessageTs;
+
+    try {
+      let matched: HistoryMessage | undefined;
+      let lastApiError: string | undefined;
+
+      if (isExplicitThreadReply) {
+        const narrowRes = await this.http.requestJson({
+          method: 'conversations.replies',
+          httpMethod: 'GET',
+          query: {
+            channel: cleanChannelId,
+            ts: cleanThreadTs,
+            oldest: cleanMessageTs,
+            latest: cleanMessageTs,
+            inclusive: 'true',
+            limit: '10',
+          },
+          schema: ConversationsHistoryResponseSchema,
+        });
+        if (narrowRes.data.ok && Array.isArray(narrowRes.data.messages)) {
+          matched = narrowRes.data.messages.find((msg) => msg.ts === cleanMessageTs);
+        } else if (!narrowRes.data.ok) {
+          lastApiError = narrowRes.data.error;
+        }
+
+        if (!matched) {
+          const wideRes = await this.http.requestJson({
+            method: 'conversations.replies',
+            httpMethod: 'GET',
+            query: {
+              channel: cleanChannelId,
+              ts: cleanThreadTs,
+              limit: '50',
+            },
+            schema: ConversationsHistoryResponseSchema,
+          });
+          if (wideRes.data.ok && Array.isArray(wideRes.data.messages)) {
+            matched = wideRes.data.messages.find((msg) => msg.ts === cleanMessageTs);
+          } else if (!wideRes.data.ok) {
+            lastApiError = wideRes.data.error;
+          }
+        }
+      } else {
+        const histRes = await this.http.requestJson({
+          method: 'conversations.history',
+          httpMethod: 'GET',
+          query: {
+            channel: cleanChannelId,
+            oldest: cleanMessageTs,
+            latest: cleanMessageTs,
+            inclusive: 'true',
+            limit: '3',
+          },
+          schema: ConversationsHistoryResponseSchema,
+        });
+        if (histRes.data.ok && Array.isArray(histRes.data.messages)) {
+          matched = histRes.data.messages.find((msg) => msg.ts === cleanMessageTs);
+        } else if (!histRes.data.ok) {
+          lastApiError = histRes.data.error;
+        }
+
+        if (!matched) {
+          const replyRootRes = await this.http.requestJson({
+            method: 'conversations.replies',
+            httpMethod: 'GET',
+            query: {
+              channel: cleanChannelId,
+              ts: cleanMessageTs,
+              limit: '5',
+            },
+            schema: ConversationsHistoryResponseSchema,
+          });
+          if (replyRootRes.data.ok && Array.isArray(replyRootRes.data.messages)) {
+            matched = replyRootRes.data.messages.find((msg) => msg.ts === cleanMessageTs);
+          } else if (!replyRootRes.data.ok && !lastApiError) {
+            lastApiError = replyRootRes.data.error;
+          }
+        }
+      }
+
+      if (!matched) {
+        if (lastApiError) {
+          return {
+            ok: false,
+            code: 'api_error',
+            message: `无法拉取 Slack 消息预览: ${redactSlackTokens(lastApiError)}`,
+          };
+        }
+        return {
+          ok: false,
+          code: 'not_found',
+          message: '未找到对应的 Slack 消息（可能已删除或无频道访问权限）',
+        };
+      }
+
+      const resolvedThreadTs = matched.thread_ts ?? (cleanThreadTs || null);
+      const isThreadReply = resolvedThreadTs !== null && resolvedThreadTs !== cleanMessageTs;
+      const sender = await this.resolveHistoryMessageSender(matched);
+      const channelInfo = await this.directory.resolveChannelInfo(
+        cleanChannelId,
+        undefined,
+        sender.senderName,
+      );
+      const extractedText = extractSlackMessageText(matched);
+      const displayText = await this.directory.enrichDisplayText(extractedText);
+      const filesSuffix =
+        Array.isArray(matched.files) && matched.files.length > 0
+          ? `${displayText ? '\n' : ''}[附件 ×${matched.files.length}]`
+          : '';
+      const replyCount =
+        typeof matched.reply_count === 'number' && matched.reply_count > 0
+          ? matched.reply_count
+          : undefined;
+
+      return {
+        ok: true,
+        preview: {
+          permalink: ref.permalink,
+          channelId: cleanChannelId,
+          channelName: channelInfo.name,
+          channelType: channelInfo.channelType,
+          messageTs: cleanMessageTs,
+          threadTs: resolvedThreadTs,
+          isThreadReply,
+          senderName: sender.senderName,
+          senderAvatarUrl: sender.senderAvatarUrl,
+          text: `${displayText}${filesSuffix}` || '(空消息)',
+          time: formatMessageTime(cleanMessageTs),
+          ...(replyCount !== undefined ? { replyCount } : {}),
+        },
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        code: 'api_error',
+        message: redactSlackTokens(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  /**
+   * Loads full in-app thread (or surrounding channel/DM) context for any Slack permalink,
+   * even when the channel is suppressed or the message is not in the local Todo Inbox.
+   */
+  async getThreadContextByRef(
+    ref: PermalinkPreviewRef,
+    options?: GetTodoContextOptions,
+  ): Promise<FetchThreadByRefResult> {
+    const cleanChannelId = ref.channelId.trim();
+    const cleanMessageTs = ref.messageTs.trim();
+    if (!cleanChannelId || !cleanMessageTs) {
+      return { ok: false, code: 'not_found', message: '无效的 Slack 消息引用' };
+    }
+
+    const cleanThreadTs = ref.threadTs?.trim() ?? '';
+    const replyRootTs = cleanThreadTs || cleanMessageTs;
+
+    try {
+      const [channelInfo, repliesRes] = await Promise.all([
+        this.directory.resolveChannelInfo(cleanChannelId),
+        this.http.requestJson({
+          method: 'conversations.replies',
+          httpMethod: 'GET',
+          query: {
+            channel: cleanChannelId,
+            ts: replyRootTs,
+            limit: '50',
+          },
+          schema: ConversationsHistoryResponseSchema,
+        }),
+      ]);
+
+      const rawReplies = repliesRes.data.ok ? (repliesRes.data.messages ?? []) : [];
+      const hasExplicitThread = cleanThreadTs.length > 0;
+      const isMultiMessageThread = rawReplies.length > 1;
+      const rootMsgThreadTs = rawReplies[0]?.thread_ts ?? null;
+
+      if (repliesRes.data.ok && rawReplies.length > 0 && (hasExplicitThread || isMultiMessageThread)) {
+        const messages = await this.mapContextMessages(rawReplies, cleanMessageTs, options);
+        return {
+          ok: true,
+          permalink: ref.permalink,
+          channelId: cleanChannelId,
+          channelName: channelInfo.name,
+          channelType: channelInfo.channelType,
+          messageTs: cleanMessageTs,
+          threadTs: rootMsgThreadTs ?? replyRootTs,
+          mode: 'thread',
+          messages,
+        };
+      }
+
+      // Standalone channel/DM message or `thread_not_found`: load surrounding channel history
+      const recentRes = await this.http.requestJson({
+        method: 'conversations.history',
+        httpMethod: 'GET',
+        query: {
+          channel: cleanChannelId,
+          limit: '25',
+        },
+        schema: ConversationsHistoryResponseSchema,
+      });
+
+      if (recentRes.data.ok) {
+        const recentMsgs = recentRes.data.messages ?? [];
+        const hasTargetInRecent = recentMsgs.some((m) => m.ts === cleanMessageTs);
+        if (hasTargetInRecent) {
+          const chronological = [...recentMsgs].reverse();
+          const messages = await this.mapContextMessages(chronological, cleanMessageTs, options);
+          return {
+            ok: true,
+            permalink: ref.permalink,
+            channelId: cleanChannelId,
+            channelName: channelInfo.name,
+            channelType: channelInfo.channelType,
+            messageTs: cleanMessageTs,
+            threadTs: null,
+            mode: 'channel',
+            messages,
+          };
+        }
+
+        // Target message is older than the newest 25 messages: anchor history around `messageTs`
+        const aroundRes = await this.http.requestJson({
+          method: 'conversations.history',
+          httpMethod: 'GET',
+          query: {
+            channel: cleanChannelId,
+            latest: cleanMessageTs,
+            inclusive: 'true',
+            limit: '20',
+          },
+          schema: ConversationsHistoryResponseSchema,
+        });
+        if (aroundRes.data.ok && (aroundRes.data.messages?.length ?? 0) > 0) {
+          const chronological = [...(aroundRes.data.messages ?? [])].reverse();
+          const messages = await this.mapContextMessages(chronological, cleanMessageTs, options);
+          return {
+            ok: true,
+            permalink: ref.permalink,
+            channelId: cleanChannelId,
+            channelName: channelInfo.name,
+            channelType: channelInfo.channelType,
+            messageTs: cleanMessageTs,
+            threadTs: null,
+            mode: 'channel',
+            messages,
+          };
+        }
+      }
+
+      // Fall back to the single message returned by conversations.replies if history failed
+      if (repliesRes.data.ok && rawReplies.length > 0) {
+        const messages = await this.mapContextMessages(rawReplies, cleanMessageTs, options);
+        return {
+          ok: true,
+          permalink: ref.permalink,
+          channelId: cleanChannelId,
+          channelName: channelInfo.name,
+          channelType: channelInfo.channelType,
+          messageTs: cleanMessageTs,
+          threadTs: rootMsgThreadTs,
+          mode: rootMsgThreadTs ? 'thread' : 'channel',
+          messages,
+        };
+      }
+
+      const apiError = recentRes.data.error ?? repliesRes.data.error ?? 'unknown';
+      return {
+        ok: false,
+        code: apiError === 'thread_not_found' || apiError === 'channel_not_found' ? 'not_found' : 'api_error',
+        message: `拉取 Slack 线程上下文失败: ${redactSlackTokens(apiError)}`,
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        code: 'api_error',
+        message: redactSlackTokens(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  private async resolveHistoryMessageSender(
+    msg: HistoryMessage,
+  ): Promise<{ senderName: string; senderAvatarUrl: string | null }> {
+    if (msg.user) {
+      const senderName = await this.directory.resolveUserName(msg.user);
+      const senderAvatarUrl = this.directory.getUserAvatarUrl(msg.user);
+      return { senderName, senderAvatarUrl };
+    }
+    const senderName = msg.bot_profile?.name?.trim() || msg.username?.trim() || 'Slack';
+    const rawBotIcon =
+      msg.bot_profile?.icons?.image_72 ??
+      msg.bot_profile?.icons?.image_48 ??
+      msg.bot_profile?.icons?.image_36 ??
+      null;
+    const senderAvatarUrl =
+      rawBotIcon && isSafeSlackAvatarUrl(rawBotIcon) ? rawBotIcon : null;
+    return { senderName, senderAvatarUrl };
+  }
+
   private async mapContextMessages(
     rawMsgs: readonly HistoryMessage[],
     targetTs: string,
@@ -1037,10 +1401,7 @@ export class SlackSyncEngine {
       CONTEXT_MAP_CONCURRENCY,
       async (msg): Promise<SlackContextMessage> => {
         const ts = msg.ts ?? '';
-        const senderName = msg.user
-          ? await this.directory.resolveUserName(msg.user)
-          : msg.username ?? 'Slack';
-        const senderAvatarUrl = msg.user ? this.directory.getUserAvatarUrl(msg.user) : null;
+        const { senderName, senderAvatarUrl } = await this.resolveHistoryMessageSender(msg);
         const extractedText = extractSlackMessageText(msg);
         const displayText = await this.directory.enrichDisplayText(extractedText);
         const storedFiles = extractSlackFilesFromRaw(msg.files);

@@ -1585,4 +1585,94 @@ describe('SlackApiClient safety redlines', () => {
     expect(usersDb.get('U0CEV58BZL3')?.displayName).toBe('troy-agent');
     expect(usersDb.get('U0CEV58BZL3')?.isBot).toBe(true);
   });
+
+  it('fetches permalink preview and full thread context via conversations.replies with bot_profile metadata', async () => {
+    const fetchMock = vi.fn<FetchLike>(async (rawUrl) => {
+      const url = new URL(rawUrl);
+      const method = url.pathname.replace('/api/', '');
+      if (method === 'conversations.replies') {
+        return makeResponse({
+          ok: true,
+          messages: [
+            {
+              ts: '1798260281.003499',
+              thread_ts: '1798260281.003499',
+              reply_count: 1,
+              user: 'U01DEV001',
+              text: 'Please review PR #42',
+            },
+            {
+              ts: '1798261315.870959',
+              thread_ts: '1798260281.003499',
+              bot_id: 'B01REV001',
+              bot_profile: {
+                name: 'review-bot',
+                icons: {
+                  image_72: 'https://avatars.slack-edge.com/2025-01-01/review_bot_72.png',
+                },
+              },
+              text: 'Blocking: none. Ready to merge.',
+            },
+          ],
+        });
+      }
+      if (method === 'conversations.info') {
+        return makeResponse({
+          ok: true,
+          channel: {
+            id: 'C01OPS001',
+            name: 'release-ops',
+            is_private: false,
+          },
+        });
+      }
+      if (method === 'users.info') {
+        return makeResponse({
+          ok: true,
+          user: {
+            id: 'U01DEV001',
+            name: 'alice',
+            profile: { display_name: 'Alice', real_name: 'Alice Dev' },
+          },
+        });
+      }
+      return makeResponse({ ok: true });
+    });
+
+    const client = new SlackApiClient({
+      userToken: 'xoxp-test-secret-token',
+      fetchImpl: fetchMock,
+    });
+
+    const ref = {
+      permalink:
+        'https://acme.slack.com/archives/C01OPS001/p1798261315870959?thread_ts=1798260281.003499&cid=C01OPS001',
+      channelId: 'C01OPS001',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+    };
+
+    const previewRes = await client.fetchPermalinkPreview(ref);
+    expect(previewRes.ok).toBe(true);
+    if (previewRes.ok) {
+      expect(previewRes.preview.channelName).toBe('#release-ops');
+      expect(previewRes.preview.isThreadReply).toBe(true);
+      expect(previewRes.preview.senderName).toBe('review-bot');
+      expect(previewRes.preview.senderAvatarUrl).toBe(
+        'https://avatars.slack-edge.com/2025-01-01/review_bot_72.png',
+      );
+      expect(previewRes.preview.text).toBe('Blocking: none. Ready to merge.');
+    }
+
+    const threadRes = await client.getThreadContextByRef(ref);
+    expect(threadRes.ok).toBe(true);
+    if (threadRes.ok) {
+      expect(threadRes.mode).toBe('thread');
+      expect(threadRes.channelName).toBe('#release-ops');
+      expect(threadRes.messages).toHaveLength(2);
+      expect(threadRes.messages[0]?.isTarget).toBe(false);
+      expect(threadRes.messages[1]?.isTarget).toBe(true);
+      expect(threadRes.messages[1]?.senderName).toBe('review-bot');
+    }
+  });
 });

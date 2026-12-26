@@ -88,6 +88,12 @@ import {
   type SlackDraftsResult,
   type SlackFilePreviewInput,
   type SlackFilePreviewResult,
+  type SlackLinkThreadInput,
+  type SlackLinkThreadResult,
+  type SlackPermalinkPreviewResult,
+  type SlackPermalinkResolveInput,
+  type SlackReplyByLinkInput,
+  type SlackReplyByLinkResult,
   type SlackFrequentReactionsInput,
   type SlackFrequentReactionsResult,
   type SlackListResult,
@@ -425,6 +431,14 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.SLACK_LIST_TODOS, filter),
   getSlackTodoContext: (todoId: number): Promise<SlackContextResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.SLACK_GET_CONTEXT, todoId),
+  resolveSlackPermalink: (
+    input: SlackPermalinkResolveInput,
+  ): Promise<SlackPermalinkPreviewResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SLACK_RESOLVE_PERMALINK, input),
+  getSlackThreadByLink: (input: SlackLinkThreadInput): Promise<SlackLinkThreadResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SLACK_GET_THREAD_BY_LINK, input),
+  replySlackThreadByLink: (input: SlackReplyByLinkInput): Promise<SlackReplyByLinkResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SLACK_REPLY_BY_LINK, input),
   fetchSlackFilePreview: (input: SlackFilePreviewInput): Promise<SlackFilePreviewResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.SLACK_FETCH_FILE_PREVIEW, input),
   updateSlackTodoStatus: (input: SlackStatusUpdateInput): Promise<SlackActionResult> =>

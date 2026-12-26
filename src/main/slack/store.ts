@@ -61,6 +61,11 @@ const IdRowSchema = z.object({
   id: z.number(),
 });
 
+const TodoRefMatchRowSchema = z.object({
+  id: z.number(),
+  status: SlackTodoStatusSchema,
+});
+
 const MetaRowSchema = z.object({
   value: z.string(),
 });
@@ -1135,6 +1140,68 @@ export class SlackInboxStore {
       return txResult.todo;
     }
     return this.selectTodoByIdRaw(todoId);
+  }
+
+  /**
+   * Finds the highest-priority local Slack Todo matching a Slack permalink reference:
+   * exact `(channel_id, message_ts)` match first, then same-thread match (`thread_ts` or root),
+   * prioritizing `pending > snoozed > replied > done > ignored`.
+   */
+  findTodoBySlackRef(
+    channelId: string,
+    messageTs: string,
+    threadTs?: string | null,
+  ): { id: number; status: SlackTodoStatus } | null {
+    const cleanChannelId = channelId.trim();
+    const cleanMessageTs = messageTs.trim();
+    if (!cleanChannelId || !cleanMessageTs) {
+      return null;
+    }
+
+    const exactRow = this.getStmt(
+      'find_todo_by_exact_ref',
+      `SELECT id, status
+       FROM todos
+       WHERE channel_id = ? AND message_ts = ?
+       ORDER BY
+         CASE status
+           WHEN 'pending' THEN 0
+           WHEN 'snoozed' THEN 1
+           WHEN 'replied' THEN 2
+           WHEN 'done' THEN 3
+           ELSE 4
+         END ASC,
+         updated_at DESC
+       LIMIT 1`,
+    ).get(cleanChannelId, cleanMessageTs);
+    const parsedExact = TodoRefMatchRowSchema.safeParse(exactRow);
+    if (parsedExact.success) {
+      return parsedExact.data;
+    }
+
+    const effectiveThreadRoot = threadTs?.trim() || cleanMessageTs;
+    const threadRow = this.getStmt(
+      'find_todo_by_thread_ref',
+      `SELECT id, status
+       FROM todos
+       WHERE channel_id = ? AND (thread_ts = ? OR message_ts = ?)
+       ORDER BY
+         CASE status
+           WHEN 'pending' THEN 0
+           WHEN 'snoozed' THEN 1
+           WHEN 'replied' THEN 2
+           WHEN 'done' THEN 3
+           ELSE 4
+         END ASC,
+         updated_at DESC
+       LIMIT 1`,
+    ).get(cleanChannelId, effectiveThreadRoot, effectiveThreadRoot);
+    const parsedThread = TodoRefMatchRowSchema.safeParse(threadRow);
+    if (parsedThread.success) {
+      return parsedThread.data;
+    }
+
+    return null;
   }
 
   updateStatus(

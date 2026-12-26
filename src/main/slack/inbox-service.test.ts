@@ -1249,4 +1249,164 @@ describe('SlackInboxService', () => {
     expect(healed?.note).toBe('already checked');
     expect(broadcasts).toEqual([true]);
   });
+
+  it('resolves permalink previews with bounded cache, singleflight dedup, and live SQLite todo match refresh', async () => {
+    const store = createMemoryStore();
+    const inserted = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C01ENG001',
+      channelName: '#engineering',
+      channelType: 'channel',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+      senderId: 'U_ALICE',
+      senderName: 'Alice',
+      text: '@reviewer merge',
+      displayText: '@reviewer merge',
+      permalink:
+        'https://acme.slack.com/archives/C01ENG001/p1798261315870959?thread_ts=1798260281.003499&cid=C01ENG001',
+      hasFiles: false,
+      messageCreatedAt: 1798261315870,
+    });
+    expect(inserted.inserted).toBe(true);
+
+    let resolveFetch: (() => void) | null = null;
+    const fetchPermalinkPreview = vi.fn(async (ref) => {
+      await new Promise<void>((resolve) => {
+        resolveFetch = resolve;
+      });
+      return {
+        ok: true as const,
+        preview: {
+          permalink: ref.permalink,
+          channelId: ref.channelId,
+          channelName: 'engineering',
+          channelType: 'channel' as const,
+          messageTs: ref.messageTs,
+          threadTs: ref.threadTs,
+          isThreadReply: true,
+          senderName: 'Alice',
+          senderAvatarUrl: null,
+          text: '@reviewer merge',
+          time: '13:01',
+          replyCount: 2,
+        },
+      };
+    });
+
+    const service = new SlackInboxService({
+      store,
+      listener: createStubListener(createStubApi({ fetchPermalinkPreview })),
+    });
+
+    const url =
+      'https://acme.slack.com/archives/C01ENG001/p1798261315870959?thread_ts=1798260281.003499&cid=C01ENG001';
+
+    // Concurrent calls share one singleflight Slack API request
+    const p1 = service.resolvePermalinkPreview({ url });
+    const p2 = service.resolvePermalinkPreview({ url });
+    resolveFetch!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    expect(fetchPermalinkPreview).toHaveBeenCalledTimes(1);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.preview.matchingTodoId).toBe(inserted.id);
+      expect(r1.preview.matchingTodoStatus).toBe('pending');
+    }
+
+    // Mutate local todo status; cached preview still reflects live SQLite status without re-fetching
+    store.updateStatus(inserted.id, 'done');
+    const r3 = await service.resolvePermalinkPreview({ url });
+    expect(fetchPermalinkPreview).toHaveBeenCalledTimes(1);
+    expect(r3.ok).toBe(true);
+    if (r3.ok) {
+      expect(r3.preview.matchingTodoId).toBe(inserted.id);
+      expect(r3.preview.matchingTodoStatus).toBe('done');
+    }
+
+    // Rejects non-Slack URLs fail-closed
+    const invalid = await service.resolvePermalinkPreview({ url: 'https://evil.example.com/archives/C01ENG001/p1798261315870959' });
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.code).toBe('invalid_url');
+    }
+  });
+
+  it('enforces confirmed: true, in-flight lock, and watermark reconciliation on replyByLink', async () => {
+    const store = createMemoryStore();
+    const inserted = store.insertTodoIfNew({
+      source: 'mention',
+      channelId: 'C01ENG001',
+      channelName: '#engineering',
+      channelType: 'channel',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+      senderId: 'U_ALICE',
+      senderName: 'Alice',
+      text: 'Please confirm deploy',
+      displayText: 'Please confirm deploy',
+      permalink: null,
+      hasFiles: false,
+      messageCreatedAt: 1798261315870,
+    });
+    expect(inserted.inserted).toBe(true);
+
+    let finishPost: (() => void) | null = null;
+    const postMessage = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        finishPost = resolve;
+      });
+      return { ok: true as const, ts: '1798261400.000100' };
+    });
+
+    const service = new SlackInboxService({
+      store,
+      listener: createStubListener(createStubApi({ postMessage })),
+      now: () => 1798261400000,
+    });
+
+    // Unconfirmed reply is rejected before API call
+    const unconfirmed = await service.replyByLink({
+      channelId: 'C01ENG001',
+      channelType: 'channel',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+      text: 'Deploying now',
+      sendToMainChannel: false,
+      confirmed: false,
+    });
+    expect(unconfirmed.ok).toBe(false);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Concurrent reply to same thread is rejected by in-flight lock
+    const first = service.replyByLink({
+      channelId: 'C01ENG001',
+      channelType: 'channel',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+      text: 'Deploying now',
+      sendToMainChannel: false,
+      confirmed: true,
+    });
+    const dup = await service.replyByLink({
+      channelId: 'C01ENG001',
+      channelType: 'channel',
+      messageTs: '1798261315.870959',
+      threadTs: '1798260281.003499',
+      text: 'Duplicate click',
+      sendToMainChannel: false,
+      confirmed: true,
+    });
+    expect(dup.ok).toBe(false);
+
+    finishPost!();
+    const res = await first;
+    expect(res.ok).toBe(true);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+
+    // Matching pending todo in the same thread was reconciled automatically
+    expect(store.getTodoById(inserted.id)?.status).toBe('replied');
+  });
 });

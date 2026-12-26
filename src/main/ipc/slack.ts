@@ -11,10 +11,13 @@ import type {
   SlackDraftsResult,
   SlackFilePreviewResult,
   SlackFrequentReactionsResult,
+  SlackLinkThreadResult,
   SlackListResult,
   SlackListenerState,
   SlackMentionTargetsResult,
+  SlackPermalinkPreviewResult,
   SlackReplyAssistResult,
+  SlackReplyByLinkResult,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
 import { runSlackDoctor } from '../slack/api';
@@ -45,6 +48,27 @@ export function registerSlackIpc(container: MainServiceContainer): void {
     IPC_CHANNELS.SLACK_GET_CONTEXT,
     async (_ev, rawTodoId: unknown): Promise<SlackContextResult> => {
       return container.runTrackedSlackOp(() => slackInboxService.getTodoContext(rawTodoId));
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.SLACK_RESOLVE_PERMALINK,
+    async (_ev, rawInput: unknown): Promise<SlackPermalinkPreviewResult> => {
+      return container.runTrackedSlackOp(() => slackInboxService.resolvePermalinkPreview(rawInput));
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.SLACK_GET_THREAD_BY_LINK,
+    async (_ev, rawInput: unknown): Promise<SlackLinkThreadResult> => {
+      return container.runTrackedSlackOp(() => slackInboxService.getThreadByLink(rawInput));
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.SLACK_REPLY_BY_LINK,
+    async (_ev, rawInput: unknown): Promise<SlackReplyByLinkResult> => {
+      return container.runTrackedSlackOp(() => slackInboxService.replyByLink(rawInput));
     },
   );
 

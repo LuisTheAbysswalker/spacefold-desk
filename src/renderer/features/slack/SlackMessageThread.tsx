@@ -1,9 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { canonicalReactionKey } from '../../../shared/slack-emoji';
+import {
+  extractSlackPermalinksFromText,
+  parseSlackPermalink,
+  stripRedundantSlackPermalinkMarkup,
+} from '../../../shared/slack-permalink';
 import type {
   LocalImManagedSlackChannel,
   LocalImSlackHandoffTarget,
   SlackMessageReaction,
+  SlackPermalinkPreview,
   SlackReactionOption,
   SlackTodoItem,
   SpacefoldDeskApi,
@@ -25,6 +31,7 @@ import {
 } from './SlackAttachments';
 import { SlackAvatar } from './SlackAvatar';
 import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
+import { SlackPermalinkQuoteCards } from './SlackPermalinkQuoteCards';
 import type { ToggleReactionOptions } from './hooks/useSlackInboxActions';
 import { SlackMessageContent } from './slack-mrkdwn';
 import {
@@ -67,6 +74,7 @@ export interface SlackMessageThreadProps {
   readonly handoffBusy?: boolean;
   readonly imConnected?: boolean;
   readonly onOpenUrl: (url: string) => void;
+  readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
   readonly onSelectTodo?: (todoId: number) => void;
   readonly onToggleContext: (todo: SlackTodoItem) => void;
   readonly onCollapseContext: () => void;
@@ -86,6 +94,86 @@ export interface SlackMessageThreadProps {
     target: LocalImSlackHandoffTarget,
   ) => void | Promise<void>;
 }
+
+interface SlackBodyWithQuoteCardsProps {
+  readonly api: SpacefoldDeskApi;
+  readonly text: string;
+  readonly excludeChannelId: string;
+  readonly excludeMessageTs: string;
+  readonly className?: string;
+  readonly onOpenExternalUrl: (url: string) => void;
+  readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
+}
+
+const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
+  api,
+  text,
+  excludeChannelId,
+  excludeMessageTs,
+  className,
+  onOpenExternalUrl,
+  onOpenSlackPermalink,
+}: SlackBodyWithQuoteCardsProps): ReactElement {
+  const canResolve = typeof api.resolveSlackPermalink === 'function';
+  const permalinks = useMemo(
+    () =>
+      canResolve
+        ? extractSlackPermalinksFromText(text, {
+            excludeChannelId,
+            excludeMessageTs,
+          })
+        : [],
+    [canResolve, excludeChannelId, excludeMessageTs, text],
+  );
+
+  const cleanedText = useMemo(
+    () => (permalinks.length > 0 ? stripRedundantSlackPermalinkMarkup(text, permalinks) : text),
+    [permalinks, text],
+  );
+
+  const handleOpenInlineUrl = useCallback(
+    (url: string): void => {
+      if (onOpenSlackPermalink && parseSlackPermalink(url)) {
+        onOpenSlackPermalink(url);
+      } else {
+        onOpenExternalUrl(url);
+      }
+    },
+    [onOpenExternalUrl, onOpenSlackPermalink],
+  );
+
+  const handleOpenQuoteCard = useCallback(
+    (url: string, preview?: SlackPermalinkPreview): void => {
+      if (onOpenSlackPermalink) {
+        onOpenSlackPermalink(url, preview);
+      } else {
+        onOpenExternalUrl(url);
+      }
+    },
+    [onOpenExternalUrl, onOpenSlackPermalink],
+  );
+
+  return (
+    <>
+      {cleanedText.trim().length > 0 ? (
+        <SlackMessageContent
+          text={cleanedText}
+          onOpenUrl={handleOpenInlineUrl}
+          className={className}
+        />
+      ) : null}
+      {permalinks.length > 0 ? (
+        <SlackPermalinkQuoteCards
+          api={api}
+          permalinks={permalinks}
+          onOpenInApp={handleOpenQuoteCard}
+          onOpenExternalUrl={onOpenExternalUrl}
+          className={cleanedText.trim().length > 0 ? 'mt-2' : 'mt-1'}
+        />
+      ) : null}
+    </>
+  );
+});
 
 const HANDOFF_TARGET_OPTIONS: readonly {
   readonly target: LocalImSlackHandoffTarget;
@@ -173,6 +261,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   handoffBusy = false,
   imConnected = true,
   onOpenUrl,
+  onOpenSlackPermalink,
   onSelectTodo,
   onToggleContext,
   onCollapseContext,
@@ -486,9 +575,13 @@ export const SlackMessageThread = memo(function SlackMessageThread({
     const targetFiles = todo.files ?? [];
     const targetMessageNode = (
       <div>
-        <SlackMessageContent
+        <SlackBodyWithQuoteCards
+          api={api}
           text={todo.displayText}
-          onOpenUrl={onOpenUrl}
+          excludeChannelId={todo.channelId}
+          excludeMessageTs={todo.messageTs}
+          onOpenExternalUrl={onOpenUrl}
+          onOpenSlackPermalink={onOpenSlackPermalink}
           className="text-[13px] text-sf-text"
         />
         <SlackAttachments
@@ -656,9 +749,13 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                     </div>
 
                     {hasDisplayText ? (
-                      <SlackMessageContent
+                      <SlackBodyWithQuoteCards
+                        api={api}
                         text={item.displayText}
-                        onOpenUrl={onOpenUrl}
+                        excludeChannelId={item.channelId}
+                        excludeMessageTs={item.messageTs}
+                        onOpenExternalUrl={onOpenUrl}
+                        onOpenSlackPermalink={onOpenSlackPermalink}
                         className="mt-1 text-xs text-sf-text/95"
                       />
                     ) : item.hasFiles ? (
@@ -1007,9 +1104,13 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                         ) : null}
                       </div>
                     </div>
-                    <SlackMessageContent
+                    <SlackBodyWithQuoteCards
+                      api={api}
                       text={msg.text}
-                      onOpenUrl={onOpenUrl}
+                      excludeChannelId={todo.channelId}
+                      excludeMessageTs={msg.ts}
+                      onOpenExternalUrl={onOpenUrl}
+                      onOpenSlackPermalink={onOpenSlackPermalink}
                       className={
                         msg.isTarget || isArchivedInCluster
                           ? 'mt-1.5 text-[13px] text-sf-text'

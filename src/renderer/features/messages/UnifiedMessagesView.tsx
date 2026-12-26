@@ -29,15 +29,22 @@ import {
   type LocalImSearchResultItem,
   type LocalImSlackHandoffTarget,
 } from '../../../shared/local-im-types';
+import {
+  findMatchingSlackTodoByPermalink,
+  parseSlackPermalink,
+  type ParsedSlackPermalink,
+} from '../../../shared/slack-permalink';
 import type {
   DeskPreferences,
   SlackAgyConfigInput,
   SlackDoctorResult,
   SlackListenerState,
+  SlackPermalinkPreview,
   SlackPreferencesPatch,
   SlackPushEvent,
   SlackTodoCounts,
   SlackTodoItem,
+  SlackTodoStatus,
   SpacefoldDeskApi,
 } from '../../../shared/types';
 import {
@@ -68,6 +75,7 @@ import { useLocalImStore, type ImFocusTarget } from '../im/useLocalImStore';
 import { SlackDoctorPanel } from '../slack/SlackDoctorPanel';
 import { SlackEmptyPane } from '../slack/SlackEmptyPane';
 import { SlackMessageThread, type SlackThreadSummaryState } from '../slack/SlackMessageThread';
+import { SlackPermalinkThreadDrawer } from '../slack/SlackPermalinkThreadDrawer';
 import { SlackReactionBar } from '../slack/SlackReactionBar';
 import { SlackReplyComposer } from '../slack/SlackReplyComposer';
 import { SlackTodoSidebar } from '../slack/SlackTodoSidebar';
@@ -192,6 +200,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const [deletingChat, setDeletingChat] = useState(false);
   const [filePreviewTarget, setFilePreviewTarget] = useState<ImFilePreviewTarget | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
+  const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
   const [syncHoursMenuOpen, setSyncHoursMenuOpen] = useState<boolean>(false);
   const syncHoursMenuRef = useRef<HTMLDivElement | null>(null);
   const closeSyncHoursMenu = useCallback((): void => {
@@ -777,6 +786,67 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const handleCloseLightbox = useCallback((): void => {
     setLightboxImage(null);
   }, []);
+
+  const handleCloseSlackDrawer = useCallback((): void => {
+    setSlackDrawerTarget(null);
+  }, []);
+
+  const slackRawItemsRef = useRef(slackData.rawItems);
+  slackRawItemsRef.current = slackData.rawItems;
+  const pendingSlackTodosRef = useRef(pendingSlackTodos);
+  pendingSlackTodosRef.current = pendingSlackTodos;
+
+  const handleJumpToSlackTodo = useCallback(
+    (todoId: number, status: SlackTodoStatus): void => {
+      setSlackDrawerTarget(null);
+      setActivePaneKind('slack');
+      if (status !== 'pending' || activeImFolderRef.current !== 'all') {
+        setSidebarMode('slack');
+      }
+      void slackData.focusTodoById(todoId, {
+        expandContext: true,
+        preferredStatus: status,
+      });
+    },
+    [slackData.focusTodoById],
+  );
+
+  const handleOpenSlackPermalinkInApp = useCallback(
+    (rawUrl: string, preview?: SlackPermalinkPreview): void => {
+      const parsed = parseSlackPermalink(rawUrl);
+      if (!parsed) {
+        imActions.handleOpenUrl(rawUrl);
+        return;
+      }
+
+      if (preview && preview.matchingTodoId !== null && preview.matchingTodoStatus !== null) {
+        handleJumpToSlackTodo(preview.matchingTodoId, preview.matchingTodoStatus);
+        return;
+      }
+
+      const localHit =
+        findMatchingSlackTodoByPermalink(slackRawItemsRef.current, parsed) ??
+        findMatchingSlackTodoByPermalink(pendingSlackTodosRef.current, parsed);
+      if (localHit) {
+        handleJumpToSlackTodo(localHit.id, localHit.status);
+        return;
+      }
+
+      setSlackDrawerTarget(parsed);
+    },
+    [handleJumpToSlackTodo, imActions.handleOpenUrl],
+  );
+
+  const handleOpenImUrlWithSlackIntercept = useCallback(
+    (url: string): void => {
+      if (parseSlackPermalink(url)) {
+        handleOpenSlackPermalinkInApp(url);
+        return;
+      }
+      imActions.handleOpenUrl(url);
+    },
+    [handleOpenSlackPermalinkInApp, imActions.handleOpenUrl],
+  );
 
   const handleOpenSearch = useCallback((): void => {
     setSidebarMode('im');
@@ -1467,6 +1537,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                     handoffBusy={handoffBusy}
                     imConnected={!isImDisconnected}
                     onOpenUrl={slackActions.handleOpenPermalink}
+                    onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
                     onSelectTodo={handleSelectSlackTodoInFolder}
                     onToggleContext={slackData.handleToggleContext}
                     onCollapseContext={handleCollapseContext}
@@ -1603,7 +1674,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
               onTogglePin={imActions.handleHeaderTogglePin}
               onToggleMute={imActions.handleHeaderToggleMute}
               onCopyText={imActions.handleCopyText}
-              onOpenUrl={imActions.handleOpenUrl}
+              onOpenUrl={handleOpenImUrlWithSlackIntercept}
               onOpenFileChip={handleOpenFileChip}
               onAskAssistant={imActions.handleAskAssistant}
               onNotify={notifySimple}
@@ -1620,7 +1691,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 onSelectEffort={imActions.handleSelectEffort}
                 onSetWorkspace={imActions.handleSetWorkspace}
                 onStopRun={imActions.handleStopRun}
-                onOpenUrl={imActions.handleOpenUrl}
+                onOpenUrl={handleOpenImUrlWithSlackIntercept}
                 onToggleArchiveTopic={
                   imStore.selectedTopic ? imActions.handleToggleArchiveSelectedTopic : undefined
                 }
@@ -1649,7 +1720,9 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 onReply={imStore.handleSetReplyTarget}
                 onJumpToMessage={imStore.highlightMessage}
                 onCopyText={imActions.handleCopyText}
-                onOpenUrl={imActions.handleOpenUrl}
+                onOpenUrl={handleOpenImUrlWithSlackIntercept}
+                onOpenExternalUrl={imActions.handleOpenUrl}
+                onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
                 onOpenFileChip={handleOpenFileChip}
                 onOpenLightbox={setLightboxImage}
                 onApprovalDecision={imActions.handleApprovalDecision}
@@ -1741,6 +1814,18 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
 
       {lightboxImage ? (
         <ImImageLightboxModal image={lightboxImage} onClose={handleCloseLightbox} />
+      ) : null}
+
+      {slackDrawerTarget ? (
+        <SlackPermalinkThreadDrawer
+          api={api}
+          target={slackDrawerTarget}
+          onClose={handleCloseSlackDrawer}
+          onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onJumpToTodo={handleJumpToSlackTodo}
+          onOpenExternalUrl={imActions.handleOpenUrl}
+          onNotify={notifySimple}
+        />
       ) : null}
 
       {/* Slack Channel Group Batch Status Confirmation Modal */}

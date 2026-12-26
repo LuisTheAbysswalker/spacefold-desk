@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import { canonicalReactionKey, stripEmojiSkinTone } from '../../shared/slack-emoji';
+import {
+  buildSlackPermalinkCacheKey,
+  parseSlackPermalink,
+} from '../../shared/slack-permalink';
 import { normalizeToSlackMrkdwn } from '../../shared/slack-rich-text';
 import {
   AgyEffortLevelSchema,
@@ -9,9 +13,12 @@ import {
   SlackBatchStatusUpdateInputSchema,
   SlackFilePreviewInputSchema,
   SlackFrequentReactionsInputSchema,
+  SlackLinkThreadInputSchema,
   SlackMentionTargetsInputSchema,
+  SlackPermalinkResolveInputSchema,
   SlackReactionInputSchema,
   SlackReplyAssistInputSchema,
+  SlackReplyByLinkInputSchema,
   SlackReplyInputSchema,
   SlackSaveDraftInputSchema,
   SlackStatusUpdateInputSchema,
@@ -26,23 +33,31 @@ import {
   type SlackDraftsResult,
   type SlackFilePreviewResult,
   type SlackFrequentReactionsResult,
+  type SlackLinkThreadResult,
   type SlackListResult,
   type SlackListenerState,
   type SlackMentionCandidate,
   type SlackMentionTargetsResult,
   type SlackMessageReaction,
+  type SlackPermalinkPreviewResult,
   type SlackPushEvent,
   type SlackReplyAssistResult,
+  type SlackReplyByLinkResult,
   type SlackTodoCounts,
   type SlackTodoDraft,
   type SlackTodoItem,
 } from '../../shared/types';
 import type { AgyAssistRequest } from '../services/agy-assist';
 import {
+  BoundedTtlCache,
   buildPresetReactionOptions,
   normalizeEmojiShortcode,
   resolveReplyThreadTs,
+  type FetchPermalinkPreviewResult,
+  type FetchThreadByRefResult,
   type GetTodoContextOptions,
+  type PermalinkMessagePreviewData,
+  type PermalinkPreviewRef,
   type SlackAddReactionInput,
   type SlackPostMessageInput,
   type StoredSlackFileAttachment,
@@ -66,6 +81,8 @@ const SlackReplyAssistWithOverridesSchema = SlackReplyAssistInputSchema.extend({
 export const MAX_FILE_PREVIEW_CACHE_ENTRIES = 32;
 export const MAX_FILE_PREVIEW_CACHE_BYTES = 24 * 1024 * 1024; // 24 MB cap
 const MAX_CONTEXT_FILE_CACHE_ENTRIES = 500;
+const PERMALINK_PREVIEW_CACHE_MAX_ENTRIES = 200;
+const PERMALINK_PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
 
 interface CachedFilePreviewBytes {
   readonly bytes: Buffer;
@@ -201,6 +218,11 @@ export interface SlackInboxApiLike {
     item: SlackTodoItem,
     options?: GetTodoContextOptions,
   ): Promise<SlackContextResult>;
+  fetchPermalinkPreview?(ref: PermalinkPreviewRef): Promise<FetchPermalinkPreviewResult>;
+  getThreadContextByRef?(
+    ref: PermalinkPreviewRef,
+    options?: GetTodoContextOptions,
+  ): Promise<FetchThreadByRefResult>;
   postMessage(
     input: SlackPostMessageInput,
   ): Promise<{ ok: true; ts: string | null } | { ok: false; message: string }>;
@@ -300,6 +322,12 @@ export class SlackInboxService {
   private readonly onDraftUpdated?: (todoId: number, draft: SlackTodoDraft | null) => void;
   private readonly now: () => number;
   private readonly replyInFlightTodoIds = new Set<number>();
+  private readonly replyByLinkInFlightKeys = new Set<string>();
+  private readonly permalinkPreviewCache: BoundedTtlCache<PermalinkMessagePreviewData>;
+  private readonly permalinkPreviewInFlight = new Map<
+    string,
+    Promise<FetchPermalinkPreviewResult>
+  >();
   private readonly contextFileCache = new Map<string, StoredSlackFileAttachment>();
   private readonly filePreviewCache = new BoundedFilePreviewLruCache(
     MAX_FILE_PREVIEW_CACHE_ENTRIES,
@@ -322,6 +350,10 @@ export class SlackInboxService {
     this.onAssistStream = deps.onAssistStream;
     this.onDraftUpdated = deps.onDraftUpdated;
     this.now = deps.now ?? (() => Date.now());
+    this.permalinkPreviewCache = new BoundedTtlCache<PermalinkMessagePreviewData>(
+      PERMALINK_PREVIEW_CACHE_MAX_ENTRIES,
+      PERMALINK_PREVIEW_CACHE_TTL_MS,
+    );
   }
 
   private rememberContextFiles(todoId: number, files: readonly StoredSlackFileAttachment[]): void {
@@ -451,6 +483,246 @@ export class SlackInboxService {
         }
       },
     });
+  }
+
+  /**
+   * Resolves a Slack message permalink into a Slack-style quote preview with bounded TTL cache
+   * and singleflight deduplication, always refreshing live `matchingTodoId` / `matchingTodoStatus`
+   * against local SQLite so Todo Inbox jumps stay consistent.
+   */
+  async resolvePermalinkPreview(rawInput: unknown): Promise<SlackPermalinkPreviewResult> {
+    const parsedInput = SlackPermalinkResolveInputSchema.safeParse(rawInput);
+    if (!parsedInput.success) {
+      return {
+        ok: false,
+        code: 'invalid_url',
+        message: formatFirstZodIssue(parsedInput.error),
+      };
+    }
+
+    const parsedLink = parseSlackPermalink(parsedInput.data.url);
+    if (!parsedLink) {
+      return {
+        ok: false,
+        code: 'invalid_url',
+        message: '不支持的 Slack 消息链接格式',
+      };
+    }
+
+    const store = this.storeProvider();
+    const attachTodoMatch = (
+      preview: PermalinkMessagePreviewData,
+    ): SlackPermalinkPreviewResult => {
+      const todoMatch =
+        store?.findTodoBySlackRef(preview.channelId, preview.messageTs, preview.threadTs) ?? null;
+      return {
+        ok: true,
+        preview: {
+          ...preview,
+          matchingTodoId: todoMatch?.id ?? null,
+          matchingTodoStatus: todoMatch?.status ?? null,
+        },
+      };
+    };
+
+    const cached = this.permalinkPreviewCache.get(parsedLink.key, this.now());
+    if (cached) {
+      return attachTodoMatch(cached);
+    }
+
+    const api = this.listenerProvider()?.getApiClient();
+    if (!api || !api.fetchPermalinkPreview) {
+      return {
+        ok: false,
+        code: 'unconfigured',
+        message: '未配置有效的 SLACK_USER_TOKEN，无法预览 Slack 消息',
+      };
+    }
+
+    let pending = this.permalinkPreviewInFlight.get(parsedLink.key);
+    if (!pending) {
+      pending = api
+        .fetchPermalinkPreview({
+          permalink: parsedLink.permalink,
+          channelId: parsedLink.channelId,
+          messageTs: parsedLink.messageTs,
+          threadTs: parsedLink.threadTs,
+        })
+        .finally(() => {
+          this.permalinkPreviewInFlight.delete(parsedLink.key);
+        });
+      this.permalinkPreviewInFlight.set(parsedLink.key, pending);
+    }
+
+    const fetchRes = await pending;
+    if (!fetchRes.ok) {
+      return {
+        ok: false,
+        code: fetchRes.code ?? 'api_error',
+        message: redactSlackTokens(fetchRes.message),
+      };
+    }
+
+    this.permalinkPreviewCache.set(parsedLink.key, fetchRes.preview, this.now());
+    return attachTodoMatch(fetchRes.preview);
+  }
+
+  /**
+   * Loads live Slack thread or channel context for any valid Slack permalink (used by the
+   * in-app Slack Thread Drawer when a referenced thread is not in the local Todo Inbox).
+   */
+  async getThreadByLink(rawInput: unknown): Promise<SlackLinkThreadResult> {
+    const parsedInput = SlackLinkThreadInputSchema.safeParse(rawInput);
+    if (!parsedInput.success) {
+      return {
+        ok: false,
+        code: 'invalid_url',
+        message: formatFirstZodIssue(parsedInput.error),
+      };
+    }
+
+    const parsedLink = parseSlackPermalink(parsedInput.data.url);
+    if (!parsedLink) {
+      return {
+        ok: false,
+        code: 'invalid_url',
+        message: '不支持的 Slack 消息链接格式',
+      };
+    }
+
+    const api = this.listenerProvider()?.getApiClient();
+    if (!api || !api.getThreadContextByRef) {
+      return {
+        ok: false,
+        code: 'unconfigured',
+        message: '未配置有效的 SLACK_USER_TOKEN，无法加载 Slack 线程',
+      };
+    }
+
+    const store = this.storeProvider();
+    const res = await api.getThreadContextByRef(
+      {
+        permalink: parsedLink.permalink,
+        channelId: parsedLink.channelId,
+        messageTs: parsedLink.messageTs,
+        threadTs: parsedLink.threadTs,
+      },
+      {
+        myUserId: store?.getMeta('my_user_id') ?? null,
+      },
+    );
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: res.code ?? 'api_error',
+        message: redactSlackTokens(res.message),
+      };
+    }
+
+    const todoMatch =
+      store?.findTodoBySlackRef(res.channelId, res.messageTs, res.threadTs) ?? null;
+
+    return {
+      ok: true,
+      permalink: res.permalink,
+      channelId: res.channelId,
+      channelName: res.channelName,
+      channelType: res.channelType,
+      messageTs: res.messageTs,
+      threadTs: res.threadTs,
+      mode: res.mode,
+      messages: res.messages,
+      matchingTodoId: todoMatch?.id ?? null,
+      matchingTodoStatus: todoMatch?.status ?? null,
+    };
+  }
+
+  /**
+   * Replies directly to a Slack thread opened via permalink in the in-app Thread Drawer.
+   * Enforces explicit `confirmed: true`, single-flight per-thread send lock, and watermark reconciliation.
+   */
+  async replyByLink(rawInput: unknown): Promise<SlackReplyByLinkResult> {
+    const parsed = SlackReplyByLinkInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        message: `发送回复参数校验失败（必须显式确认 confirmed: true）: ${formatFirstZodIssue(parsed.error)}`,
+      };
+    }
+
+    const { channelId, messageTs, text, sendToMainChannel, confirmed } = parsed.data;
+    const threadTs = parsed.data.threadTs ?? null;
+    const channelType = parsed.data.channelType ?? inferChannelType(undefined, channelId);
+    const lockKey = `${channelId}:${threadTs ?? messageTs}`;
+
+    if (this.replyByLinkInFlightKeys.has(lockKey)) {
+      return {
+        ok: false,
+        message: '该线程回复正在发送中，请勿重复提交',
+      };
+    }
+
+    this.replyByLinkInFlightKeys.add(lockKey);
+    try {
+      const api = this.listenerProvider()?.getApiClient();
+      if (!api) {
+        return { ok: false, message: '未配置有效的 SLACK_USER_TOKEN，无法发送回复' };
+      }
+
+      const postRes = await api.postMessage({
+        channelId,
+        channelType,
+        messageTs,
+        threadTs,
+        text,
+        sendToMainChannel,
+        confirmed,
+      });
+      if (!postRes.ok) {
+        return { ok: false, message: redactSlackTokens(postRes.message) };
+      }
+
+      const canonicalReplyText = normalizeToSlackMrkdwn(text, { stripFenceLanguage: true });
+      const resolvedThreadTs =
+        resolveReplyThreadTs({
+          channelType,
+          messageTs,
+          threadTs,
+          sendToMainChannel,
+        }) ?? null;
+
+      // Reconcile any matching pending/snoozed todos in local SQLite so Inbox stays in sync
+      this.reconcileExternalReply({
+        channelId,
+        threadTs: resolvedThreadTs,
+        messageTs,
+        summary: canonicalReplyText,
+        executedAt: new Date(this.now()).toISOString(),
+      });
+
+      // Invalidate cached preview so reply count refreshes on next view
+      this.permalinkPreviewCache.delete(
+        buildSlackPermalinkCacheKey({ channelId, messageTs, threadTs }),
+      );
+      if (resolvedThreadTs && resolvedThreadTs !== threadTs) {
+        this.permalinkPreviewCache.delete(
+          buildSlackPermalinkCacheKey({
+            channelId,
+            messageTs: resolvedThreadTs,
+            threadTs: null,
+          }),
+        );
+      }
+
+      return {
+        ok: true,
+        ts: postRes.ts,
+        message: '已回复到 Slack 线程',
+      };
+    } finally {
+      this.replyByLinkInFlightKeys.delete(lockKey);
+    }
   }
 
   /**

@@ -84,6 +84,13 @@ export interface UseSlackInboxDataResult {
   readonly selectedTodo: SlackTodoItem | null;
   readonly effectiveSelectedId: number | null;
   readonly selectTodo: (todoId: number) => void;
+  readonly focusTodoById: (
+    targetId: number,
+    options?: {
+      readonly expandContext?: boolean;
+      readonly preferredStatus?: SlackTodoStatus;
+    },
+  ) => Promise<void>;
   readonly selectAdjacentTodo: (direction: 'next' | 'prev') => boolean;
   readonly fetchTodos: (
     filter: SlackTodoFilter,
@@ -141,6 +148,11 @@ export function useSlackInboxData({
     () => new Set(),
   );
   const [selectedTodoId, setSelectedTodoId] = useState<number | null>(null);
+  const pendingExpandTodoIdRef = useRef<number | null>(null);
+  const effectiveSelectedIdRef = useRef<number | null>(null);
+  const loadContextRef = useRef<
+    ((todoId: number, options?: { readonly force?: boolean }) => Promise<readonly SlackContextMessage[]>) | null
+  >(null);
 
   const [contextExpanded, setContextExpanded] = useState<boolean>(false);
   const contextExpandedRef = useRef<boolean>(contextExpanded);
@@ -372,7 +384,26 @@ export function useSlackInboxData({
   }, [activeFilter, fetchTodos]);
 
   const focusTodoById = useCallback(
-    async (targetId: number): Promise<void> => {
+    async (
+      targetId: number,
+      options?: {
+        readonly expandContext?: boolean;
+        readonly preferredStatus?: SlackTodoStatus;
+      },
+    ): Promise<void> => {
+      if (options?.expandContext) {
+        setSearchQuery('');
+        setSourceFilter('all');
+        pendingExpandTodoIdRef.current = targetId;
+      }
+
+      const preferredStatus = options?.preferredStatus;
+      if (preferredStatus && preferredStatus !== activeFilterRef.current) {
+        setActiveFilter(preferredStatus);
+        setSelectedTodoId(targetId);
+        return;
+      }
+
       try {
         const items = await fetchTodos(activeFilterRef.current, targetId);
         const hit = items.find((item) => item.id === targetId);
@@ -385,6 +416,12 @@ export function useSlackInboxData({
             return next;
           });
           setSelectedTodoId(targetId);
+          if (options?.expandContext && effectiveSelectedIdRef.current === targetId) {
+            pendingExpandTodoIdRef.current = null;
+            contextExpandedRef.current = true;
+            setContextExpanded(true);
+            void loadContextRef.current?.(targetId, { force: false });
+          }
           return;
         }
         const allRes = await api.listSlackTodos('all');
@@ -554,6 +591,7 @@ export function useSlackInboxData({
   );
 
   const effectiveSelectedId = selectedTodo?.id ?? null;
+  effectiveSelectedIdRef.current = effectiveSelectedId;
 
   const selectedAggregatedTodos = useMemo<readonly SlackTodoItem[] | undefined>(() => {
     if (!autoExpandContext || !selectedTodo) {
@@ -723,6 +761,7 @@ export function useSlackInboxData({
     },
     [fetchContextResult],
   );
+  loadContextRef.current = loadContext;
 
   const ensureContextForTodo = useCallback(
     async (todoId: number): Promise<EnsureSlackContextResult> => {
@@ -771,7 +810,11 @@ export function useSlackInboxData({
       return;
     }
     const cached = contextCacheRef.current[effectiveSelectedId];
-    if (autoExpandContext) {
+    const shouldExpandForJump = pendingExpandTodoIdRef.current === effectiveSelectedId;
+    if (shouldExpandForJump) {
+      pendingExpandTodoIdRef.current = null;
+    }
+    if (autoExpandContext || shouldExpandForJump) {
       contextExpandedRef.current = true;
       setContextExpanded(true);
       if (cached) {
@@ -847,6 +890,7 @@ export function useSlackInboxData({
     selectedTodo,
     effectiveSelectedId,
     selectTodo,
+    focusTodoById,
     selectAdjacentTodo,
     fetchTodos,
     refreshCurrentFilter,

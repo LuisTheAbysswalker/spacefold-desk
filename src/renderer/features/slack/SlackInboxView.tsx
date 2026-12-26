@@ -11,15 +11,22 @@ import {
   type AgyEffortLevel,
   type SlackSyncHours,
 } from '../../../shared/constants';
+import {
+  findMatchingSlackTodoByPermalink,
+  parseSlackPermalink,
+  type ParsedSlackPermalink,
+} from '../../../shared/slack-permalink';
 import type {
   DeskPreferences,
   SlackAgyConfigInput,
   SlackDoctorResult,
   SlackListenerState,
+  SlackPermalinkPreview,
   SlackPreferencesPatch,
   SlackPushEvent,
   SlackTodoCounts,
   SlackTodoItem,
+  SlackTodoStatus,
   SpacefoldDeskApi,
 } from '../../../shared/types';
 import { SpacefoldButton, SpacefoldModal, type StatusTone } from '../../components/ui';
@@ -30,6 +37,7 @@ import { SlackDoctorPanel } from './SlackDoctorPanel';
 import { SlackEmptyPane } from './SlackEmptyPane';
 import { SlackInboxTopBar } from './SlackInboxTopBar';
 import { SlackMessageThread, type SlackThreadSummaryState } from './SlackMessageThread';
+import { SlackPermalinkThreadDrawer } from './SlackPermalinkThreadDrawer';
 import { SlackReactionBar } from './SlackReactionBar';
 import { SlackReplyComposer } from './SlackReplyComposer';
 import { SlackTodoSidebar } from './SlackTodoSidebar';
@@ -359,6 +367,45 @@ export const SlackInboxView = memo(function SlackInboxView({
   const handleCollapseContext = useCallback((): void => {
     data.setContextExpanded(false);
   }, [data.setContextExpanded]);
+
+  const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
+  const handleCloseSlackDrawer = useCallback((): void => {
+    setSlackDrawerTarget(null);
+  }, []);
+  const slackRawItemsRef = useRef(data.rawItems);
+  slackRawItemsRef.current = data.rawItems;
+
+  const handleJumpToSlackTodo = useCallback(
+    (todoId: number, status: SlackTodoStatus): void => {
+      setSlackDrawerTarget(null);
+      void data.focusTodoById(todoId, {
+        expandContext: true,
+        preferredStatus: status,
+      });
+    },
+    [data.focusTodoById],
+  );
+
+  const handleOpenSlackPermalinkInApp = useCallback(
+    (rawUrl: string, preview?: SlackPermalinkPreview): void => {
+      const parsed = parseSlackPermalink(rawUrl);
+      if (!parsed) {
+        actions.handleOpenPermalink(rawUrl);
+        return;
+      }
+      if (preview && preview.matchingTodoId !== null && preview.matchingTodoStatus !== null) {
+        handleJumpToSlackTodo(preview.matchingTodoId, preview.matchingTodoStatus);
+        return;
+      }
+      const localHit = findMatchingSlackTodoByPermalink(slackRawItemsRef.current, parsed);
+      if (localHit) {
+        handleJumpToSlackTodo(localHit.id, localHit.status);
+        return;
+      }
+      setSlackDrawerTarget(parsed);
+    },
+    [actions.handleOpenPermalink, handleJumpToSlackTodo],
+  );
 
   const handleRefreshContext = useCallback(
     (todoId: number): void => {
@@ -690,6 +737,7 @@ export const SlackInboxView = memo(function SlackInboxView({
                 summaryState={selectedSummaryState}
                 agyBusy={isAnyAgyBusy}
                 onOpenUrl={actions.handleOpenPermalink}
+                onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
                 onSelectTodo={data.selectTodo}
                 onToggleContext={data.handleToggleContext}
                 onCollapseContext={handleCollapseContext}
@@ -804,6 +852,18 @@ export const SlackInboxView = memo(function SlackInboxView({
             」。操作完成后可通过右下角提示栏中的「撤销」一键恢复原状态。
           </p>
         </SpacefoldModal>
+      ) : null}
+
+      {slackDrawerTarget ? (
+        <SlackPermalinkThreadDrawer
+          api={api}
+          target={slackDrawerTarget}
+          onClose={handleCloseSlackDrawer}
+          onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onJumpToTodo={handleJumpToSlackTodo}
+          onOpenExternalUrl={actions.handleOpenPermalink}
+          onNotify={onNotify}
+        />
       ) : null}
 
       {/* Doctor Diagnostics Modal */}

@@ -487,6 +487,9 @@ export type ActionResult = z.infer<typeof ActionResultSchema>;
 // Slack Todo Inbox Domain (Bridges local slack-inbox sidecar)
 // ---------------------------------------------------------------------------
 
+export const SlackChannelTypeSchema = z.enum(['channel', 'group', 'im', 'mpim']);
+export type SlackChannelType = z.infer<typeof SlackChannelTypeSchema>;
+
 export const SlackTodoStatusSchema = z.enum([
   'pending',
   'snoozed',
@@ -638,6 +641,104 @@ export const SlackContextResultSchema = z.discriminatedUnion('ok', [
   }),
 ]);
 export type SlackContextResult = z.infer<typeof SlackContextResultSchema>;
+
+export const SlackPermalinkResolveInputSchema = z.object({
+  url: z.string().trim().min(1).max(1024),
+});
+export type SlackPermalinkResolveInput = z.infer<typeof SlackPermalinkResolveInputSchema>;
+
+export const SlackPermalinkPreviewSchema = z.object({
+  permalink: z.string().min(1),
+  channelId: z.string().min(1),
+  channelName: z.string().min(1),
+  channelType: SlackChannelTypeSchema,
+  messageTs: z.string().min(1),
+  threadTs: z.string().nullable(),
+  isThreadReply: z.boolean(),
+  senderName: z.string().min(1),
+  senderAvatarUrl: z.string().nullable().optional(),
+  text: z.string(),
+  time: z.string(),
+  replyCount: z.number().int().nonnegative().optional(),
+  matchingTodoId: z.number().int().positive().nullable(),
+  matchingTodoStatus: SlackTodoStatusSchema.nullable(),
+});
+export type SlackPermalinkPreview = z.infer<typeof SlackPermalinkPreviewSchema>;
+
+export const SlackPermalinkPreviewResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    preview: SlackPermalinkPreviewSchema,
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+    code: z.enum(['invalid_url', 'unconfigured', 'not_found', 'api_error']).optional(),
+  }),
+]);
+export type SlackPermalinkPreviewResult = z.infer<typeof SlackPermalinkPreviewResultSchema>;
+
+export const SlackLinkThreadInputSchema = z.object({
+  url: z.string().trim().min(1).max(1024),
+});
+export type SlackLinkThreadInput = z.infer<typeof SlackLinkThreadInputSchema>;
+
+export const SlackLinkThreadResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    permalink: z.string().min(1),
+    channelId: z.string().min(1),
+    channelName: z.string().min(1),
+    channelType: SlackChannelTypeSchema,
+    messageTs: z.string().min(1),
+    threadTs: z.string().nullable(),
+    mode: z.enum(['thread', 'channel']),
+    messages: z.array(SlackContextMessageSchema),
+    matchingTodoId: z.number().int().positive().nullable(),
+    matchingTodoStatus: SlackTodoStatusSchema.nullable(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+    code: z.enum(['invalid_url', 'unconfigured', 'not_found', 'api_error']).optional(),
+  }),
+]);
+export type SlackLinkThreadResult = z.infer<typeof SlackLinkThreadResultSchema>;
+
+export const SlackReplyByLinkInputSchema = z.object({
+  channelId: z
+    .string()
+    .trim()
+    .regex(/^[CGD][A-Z0-9]{4,20}$/, '无效的 Slack 频道 ID'),
+  channelType: SlackChannelTypeSchema.optional(),
+  messageTs: z
+    .string()
+    .trim()
+    .regex(/^\d{10}\.\d{3,10}$/, '无效的 Slack 消息时间戳'),
+  threadTs: z
+    .string()
+    .trim()
+    .regex(/^\d{10}\.\d{3,10}$/, '无效的 Slack 线程时间戳')
+    .nullable()
+    .optional(),
+  text: z.string().trim().min(1, '回复内容不能为空').max(4000, '回复内容不能超过 4000 字符'),
+  sendToMainChannel: z.boolean().default(false),
+  confirmed: z.literal(true),
+});
+export type SlackReplyByLinkInput = z.infer<typeof SlackReplyByLinkInputSchema>;
+
+export const SlackReplyByLinkResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    ts: z.string().nullable(),
+    message: z.string().optional(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+  }),
+]);
+export type SlackReplyByLinkResult = z.infer<typeof SlackReplyByLinkResultSchema>;
 
 export const SlackStatusUpdateInputSchema = z.object({
   todoId: z.number().int().positive(),
@@ -1387,6 +1488,11 @@ export interface SpacefoldDeskApi {
   restartSlackListener: () => Promise<ActionResult>;
   listSlackTodos: (filter: SlackTodoFilter) => Promise<SlackListResult>;
   getSlackTodoContext: (todoId: number) => Promise<SlackContextResult>;
+  resolveSlackPermalink: (
+    input: SlackPermalinkResolveInput,
+  ) => Promise<SlackPermalinkPreviewResult>;
+  getSlackThreadByLink: (input: SlackLinkThreadInput) => Promise<SlackLinkThreadResult>;
+  replySlackThreadByLink: (input: SlackReplyByLinkInput) => Promise<SlackReplyByLinkResult>;
   fetchSlackFilePreview: (input: SlackFilePreviewInput) => Promise<SlackFilePreviewResult>;
   updateSlackTodoStatus: (input: SlackStatusUpdateInput) => Promise<SlackActionResult>;
   batchUpdateSlackTodoStatus: (input: SlackBatchStatusUpdateInput) => Promise<SlackActionResult>;

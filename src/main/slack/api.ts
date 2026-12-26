@@ -51,7 +51,11 @@ import {
 } from './api/schemas';
 import {
   SlackSyncEngine,
+  type FetchPermalinkPreviewResult,
+  type FetchThreadByRefResult,
   type GetTodoContextOptions,
+  type PermalinkMessagePreviewData,
+  type PermalinkPreviewRef,
   type SingleMessageTextResult,
   type SyncMissedMessagesParams,
 } from './api/sync-engine';
@@ -91,7 +95,11 @@ export {
   toPublicSlackFileAttachment,
   type FetchLike,
   type FetchLikeResponse,
+  type FetchPermalinkPreviewResult,
+  type FetchThreadByRefResult,
   type GetTodoContextOptions,
+  type PermalinkMessagePreviewData,
+  type PermalinkPreviewRef,
   type SingleMessageTextResult,
   type SlackAddReactionInput,
   type SlackApiClientOptions,
@@ -193,6 +201,17 @@ export class SlackApiClient {
     options?: GetTodoContextOptions,
   ): Promise<SlackContextResult> {
     return this.syncEngine.getTodoContext(item, options);
+  }
+
+  fetchPermalinkPreview(ref: PermalinkPreviewRef): Promise<FetchPermalinkPreviewResult> {
+    return this.syncEngine.fetchPermalinkPreview(ref);
+  }
+
+  getThreadContextByRef(
+    ref: PermalinkPreviewRef,
+    options?: GetTodoContextOptions,
+  ): Promise<FetchThreadByRefResult> {
+    return this.syncEngine.getThreadContextByRef(ref, options);
   }
 
   postMessage(

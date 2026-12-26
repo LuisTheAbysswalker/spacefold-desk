@@ -196,6 +196,10 @@ export class BoundedTtlCache<V> {
     this.entries.set(key, { value, expiresAt: nowMs + this.ttlMs });
   }
 
+  delete(key: string): boolean {
+    return this.entries.delete(key);
+  }
+
   clear(): void {
     this.entries.clear();
   }
@@ -356,9 +360,22 @@ export const HistoryMessageSchema = z.object({
   hidden: z.boolean().optional(),
   ts: z.string().optional(),
   thread_ts: z.string().optional(),
+  reply_count: z.number().int().nonnegative().optional(),
   user: z.string().optional(),
   bot_id: z.string().optional(),
   username: z.string().optional(),
+  bot_profile: z
+    .object({
+      name: z.string().optional(),
+      icons: z
+        .object({
+          image_72: z.string().optional(),
+          image_48: z.string().optional(),
+          image_36: z.string().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
   text: z.string().optional(),
   files: z.array(z.unknown()).optional(),
   blocks: z.array(z.unknown()).optional(),
