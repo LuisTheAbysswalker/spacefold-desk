@@ -21,6 +21,10 @@ export const IPC_CHANNELS = {
   OPEN_EXTERNAL_URL: 'spacefold:os:open-external-url',
   COPY_TO_CLIPBOARD: 'spacefold:os:copy-to-clipboard',
 
+  // GitHub Link Preview & In-App Quick Drawer
+  GITHUB_RESOLVE_LINK: 'spacefold:github:resolve-link',
+  GITHUB_GET_LINK_DETAIL: 'spacefold:github:get-link-detail',
+
   // Port forwards & tunnels
   TUNNELS_LIST: 'spacefold:tunnels:list',
   TUNNELS_OPEN: 'spacefold:tunnels:open',

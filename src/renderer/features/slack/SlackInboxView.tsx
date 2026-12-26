@@ -11,6 +11,7 @@ import {
   type AgyEffortLevel,
   type SlackSyncHours,
 } from '../../../shared/constants';
+import { parseGitHubLink, type ParsedGitHubLink } from '../../../shared/github-link';
 import {
   findMatchingSlackTodoByPermalink,
   parseSlackPermalink,
@@ -33,6 +34,7 @@ import { SpacefoldButton, SpacefoldModal, type StatusTone } from '../../componen
 import { createClientId, getErrorMessage } from '../../lib/bridge';
 import { isEditableKeyboardTarget } from '../../lib/shortcuts';
 import { useLocalStorageFlag } from '../../lib/useLocalStorageFlag';
+import { GitHubLinkDetailDrawer } from '../messages/GitHubLinkDetailDrawer';
 import { SlackDoctorPanel } from './SlackDoctorPanel';
 import { SlackEmptyPane } from './SlackEmptyPane';
 import { SlackInboxTopBar } from './SlackInboxTopBar';
@@ -369,8 +371,12 @@ export const SlackInboxView = memo(function SlackInboxView({
   }, [data.setContextExpanded]);
 
   const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
+  const [githubDrawerTarget, setGithubDrawerTarget] = useState<ParsedGitHubLink | null>(null);
   const handleCloseSlackDrawer = useCallback((): void => {
     setSlackDrawerTarget(null);
+  }, []);
+  const handleCloseGitHubDrawer = useCallback((): void => {
+    setGithubDrawerTarget(null);
   }, []);
   const slackRawItemsRef = useRef(data.rawItems);
   slackRawItemsRef.current = data.rawItems;
@@ -378,6 +384,7 @@ export const SlackInboxView = memo(function SlackInboxView({
   const handleJumpToSlackTodo = useCallback(
     (todoId: number, status: SlackTodoStatus): void => {
       setSlackDrawerTarget(null);
+      setGithubDrawerTarget(null);
       void data.focusTodoById(todoId, {
         expandContext: true,
         preferredStatus: status,
@@ -402,9 +409,38 @@ export const SlackInboxView = memo(function SlackInboxView({
         handleJumpToSlackTodo(localHit.id, localHit.status);
         return;
       }
+      setGithubDrawerTarget(null);
       setSlackDrawerTarget(parsed);
     },
     [actions.handleOpenPermalink, handleJumpToSlackTodo],
+  );
+
+  const handleOpenGitHubLinkInApp = useCallback(
+    (rawUrl: string): void => {
+      const parsed = parseGitHubLink(rawUrl);
+      if (!parsed) {
+        actions.handleOpenPermalink(rawUrl);
+        return;
+      }
+      setSlackDrawerTarget(null);
+      setGithubDrawerTarget(parsed);
+    },
+    [actions.handleOpenPermalink],
+  );
+
+  const handleOpenGitHubDrawerInlineUrl = useCallback(
+    (url: string): void => {
+      if (parseSlackPermalink(url)) {
+        handleOpenSlackPermalinkInApp(url);
+        return;
+      }
+      if (parseGitHubLink(url)) {
+        handleOpenGitHubLinkInApp(url);
+        return;
+      }
+      actions.handleOpenPermalink(url);
+    },
+    [actions.handleOpenPermalink, handleOpenGitHubLinkInApp, handleOpenSlackPermalinkInApp],
   );
 
   const handleRefreshContext = useCallback(
@@ -738,6 +774,7 @@ export const SlackInboxView = memo(function SlackInboxView({
                 agyBusy={isAnyAgyBusy}
                 onOpenUrl={actions.handleOpenPermalink}
                 onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
+                onOpenGitHubLink={handleOpenGitHubLinkInApp}
                 onSelectTodo={data.selectTodo}
                 onToggleContext={data.handleToggleContext}
                 onCollapseContext={handleCollapseContext}
@@ -860,9 +897,20 @@ export const SlackInboxView = memo(function SlackInboxView({
           target={slackDrawerTarget}
           onClose={handleCloseSlackDrawer}
           onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onOpenGitHubLink={handleOpenGitHubLinkInApp}
           onJumpToTodo={handleJumpToSlackTodo}
           onOpenExternalUrl={actions.handleOpenPermalink}
           onNotify={onNotify}
+        />
+      ) : null}
+
+      {githubDrawerTarget ? (
+        <GitHubLinkDetailDrawer
+          api={api}
+          target={githubDrawerTarget}
+          onClose={handleCloseGitHubDrawer}
+          onOpenUrl={handleOpenGitHubDrawerInlineUrl}
+          onOpenExternalUrl={actions.handleOpenPermalink}
         />
       ) : null}
 

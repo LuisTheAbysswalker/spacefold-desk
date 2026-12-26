@@ -21,7 +21,11 @@ import type {
   LocalImTopic,
   LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
-import type { SlackPermalinkPreview, SpacefoldDeskApi } from '../../../shared/types';
+import type {
+  GitHubLinkPreview,
+  SlackPermalinkPreview,
+  SpacefoldDeskApi,
+} from '../../../shared/types';
 import { CosmicIcon, EmptyErrorState, SpacefoldButton } from '../../components/ui';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import type { ImAttachmentImage } from './ImAttachmentGallery';
@@ -59,6 +63,7 @@ export interface ImMessageStreamProps {
   readonly onOpenUrl: (url: string) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
+  readonly onOpenGitHubLink?: (url: string, preview?: GitHubLinkPreview) => void;
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
   readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
@@ -110,6 +115,7 @@ export const ImMessageStream = memo(function ImMessageStream({
   onOpenUrl,
   onOpenExternalUrl,
   onOpenSlackPermalink,
+  onOpenGitHubLink,
   onOpenFileChip,
   onOpenLightbox,
   onApprovalDecision,
@@ -557,6 +563,7 @@ export const ImMessageStream = memo(function ImMessageStream({
                 onOpenUrl={onOpenUrl}
                 onOpenExternalUrl={onOpenExternalUrl}
                 onOpenSlackPermalink={onOpenSlackPermalink}
+                onOpenGitHubLink={onOpenGitHubLink}
                 onOpenFileChip={onOpenFileChip}
                 onOpenLightbox={onOpenLightbox}
                 onApprovalDecision={onApprovalDecision}

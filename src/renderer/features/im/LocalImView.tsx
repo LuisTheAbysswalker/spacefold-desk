@@ -3,6 +3,7 @@ import {
   LocalImManagedChannelIdSchema,
   type LocalImChat,
 } from '../../../shared/local-im-types';
+import { parseGitHubLink, type ParsedGitHubLink } from '../../../shared/github-link';
 import {
   parseSlackPermalink,
   type ParsedSlackPermalink,
@@ -28,6 +29,7 @@ import {
 import { ImMessageStream } from './ImMessageStream';
 import { ImOfflineWorkspace } from './ImOfflineWorkspace';
 import { ImRecoveryBanner } from './ImRecoveryBanner';
+import { GitHubLinkDetailDrawer } from '../messages/GitHubLinkDetailDrawer';
 import { SlackPermalinkThreadDrawer } from '../slack/SlackPermalinkThreadDrawer';
 import { useImViewActions } from './useImViewActions';
 import { useLocalImStore, type ImFocusTarget } from './useLocalImStore';
@@ -70,6 +72,7 @@ export const LocalImView = memo(function LocalImView({
   const [filePreviewTarget, setFilePreviewTarget] = useState<ImFilePreviewTarget | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
   const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
+  const [githubDrawerTarget, setGithubDrawerTarget] = useState<ParsedGitHubLink | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -191,6 +194,10 @@ export const LocalImView = memo(function LocalImView({
     setSlackDrawerTarget(null);
   }, []);
 
+  const handleCloseGitHubDrawer = useCallback((): void => {
+    setGithubDrawerTarget(null);
+  }, []);
+
   const handleOpenSlackPermalinkInApp = useCallback(
     (rawUrl: string): void => {
       const parsed = parseSlackPermalink(rawUrl);
@@ -198,7 +205,21 @@ export const LocalImView = memo(function LocalImView({
         actions.handleOpenUrl(rawUrl);
         return;
       }
+      setGithubDrawerTarget(null);
       setSlackDrawerTarget(parsed);
+    },
+    [actions.handleOpenUrl],
+  );
+
+  const handleOpenGitHubLinkInApp = useCallback(
+    (rawUrl: string): void => {
+      const parsed = parseGitHubLink(rawUrl);
+      if (!parsed) {
+        actions.handleOpenUrl(rawUrl);
+        return;
+      }
+      setSlackDrawerTarget(null);
+      setGithubDrawerTarget(parsed);
     },
     [actions.handleOpenUrl],
   );
@@ -209,9 +230,13 @@ export const LocalImView = memo(function LocalImView({
         handleOpenSlackPermalinkInApp(url);
         return;
       }
+      if (parseGitHubLink(url)) {
+        handleOpenGitHubLinkInApp(url);
+        return;
+      }
       actions.handleOpenUrl(url);
     },
-    [actions.handleOpenUrl, handleOpenSlackPermalinkInApp],
+    [actions.handleOpenUrl, handleOpenGitHubLinkInApp, handleOpenSlackPermalinkInApp],
   );
 
   const parsedManagedChannel =
@@ -379,7 +404,7 @@ export const LocalImView = memo(function LocalImView({
                 onSelectEffort={actions.handleSelectEffort}
                 onSetWorkspace={actions.handleSetWorkspace}
                 onStopRun={actions.handleStopRun}
-                onOpenUrl={handleOpenUrlWithSlackIntercept}
+                onOpenUrl={actions.handleOpenUrl}
                 onToggleArchiveTopic={
                   store.selectedTopic ? actions.handleToggleArchiveSelectedTopic : undefined
                 }
@@ -411,6 +436,7 @@ export const LocalImView = memo(function LocalImView({
                 onOpenUrl={handleOpenUrlWithSlackIntercept}
                 onOpenExternalUrl={actions.handleOpenUrl}
                 onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
+                onOpenGitHubLink={handleOpenGitHubLinkInApp}
                 onOpenFileChip={handleOpenFileChip}
                 onOpenLightbox={setLightboxImage}
                 onApprovalDecision={actions.handleApprovalDecision}
@@ -509,8 +535,20 @@ export const LocalImView = memo(function LocalImView({
           target={slackDrawerTarget}
           onClose={handleCloseSlackDrawer}
           onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onOpenGitHubLink={handleOpenGitHubLinkInApp}
           onOpenExternalUrl={actions.handleOpenUrl}
           onNotify={onNotify}
+        />
+      ) : null}
+
+      {githubDrawerTarget ? (
+        <GitHubLinkDetailDrawer
+          api={api}
+          target={githubDrawerTarget}
+          onClose={handleCloseGitHubDrawer}
+          onOpenUrl={handleOpenUrlWithSlackIntercept}
+          onOpenExternalUrl={actions.handleOpenUrl}
+          onCopyText={actions.handleCopyText}
         />
       ) : null}
     </div>

@@ -7,6 +7,7 @@ import {
 import { MainServiceContainer } from './bootstrap';
 import { LOCAL_IM_MEDIA_PROTOCOL_SCHEME } from './services/local-im-bridge';
 import { registerDesktopUpdaterIpc } from './ipc/desktop-updater';
+import { registerGitHubIpc } from './ipc/github';
 import { registerLocalImIpc } from './ipc/local-im';
 import { registerMobileCompanionIpc } from './ipc/mobile-companion';
 import { configureTrustedIpcOrigin } from './ipc/origin-guard';
@@ -23,6 +24,7 @@ function registerAllIpcHandlers(container: MainServiceContainer): void {
   registerRustDeskIpc(container);
   registerSshAndTunnelIpc(container);
   registerSlackIpc(container);
+  registerGitHubIpc(container);
   registerMobileCompanionIpc(container);
   registerLocalImIpc(container);
   registerDesktopUpdaterIpc(container);

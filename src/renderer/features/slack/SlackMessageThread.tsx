@@ -1,4 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import {
+  extractGitHubLinksFromText,
+  parseGitHubLink,
+  stripRedundantGitHubLinkMarkup,
+} from '../../../shared/github-link';
 import { canonicalReactionKey } from '../../../shared/slack-emoji';
 import {
   extractSlackPermalinksFromText,
@@ -6,6 +11,7 @@ import {
   stripRedundantSlackPermalinkMarkup,
 } from '../../../shared/slack-permalink';
 import type {
+  GitHubLinkPreview,
   LocalImManagedSlackChannel,
   LocalImSlackHandoffTarget,
   SlackMessageReaction,
@@ -29,6 +35,7 @@ import {
   type CachedFilePreview,
   type LightboxImageItem,
 } from './SlackAttachments';
+import { GitHubLinkCards } from '../messages/GitHubLinkCards';
 import { SlackAvatar } from './SlackAvatar';
 import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
 import { SlackPermalinkQuoteCards } from './SlackPermalinkQuoteCards';
@@ -75,6 +82,7 @@ export interface SlackMessageThreadProps {
   readonly imConnected?: boolean;
   readonly onOpenUrl: (url: string) => void;
   readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
+  readonly onOpenGitHubLink?: (url: string, preview?: GitHubLinkPreview) => void;
   readonly onSelectTodo?: (todoId: number) => void;
   readonly onToggleContext: (todo: SlackTodoItem) => void;
   readonly onCollapseContext: () => void;
@@ -103,6 +111,7 @@ interface SlackBodyWithQuoteCardsProps {
   readonly className?: string;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
+  readonly onOpenGitHubLink?: (url: string, preview?: GitHubLinkPreview) => void;
 }
 
 const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
@@ -113,33 +122,47 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
   className,
   onOpenExternalUrl,
   onOpenSlackPermalink,
+  onOpenGitHubLink,
 }: SlackBodyWithQuoteCardsProps): ReactElement {
-  const canResolve = typeof api.resolveSlackPermalink === 'function';
+  const canResolveSlack = typeof api.resolveSlackPermalink === 'function';
+  const canResolveGitHub = typeof api.resolveGitHubLink === 'function';
   const permalinks = useMemo(
     () =>
-      canResolve
+      canResolveSlack
         ? extractSlackPermalinksFromText(text, {
             excludeChannelId,
             excludeMessageTs,
           })
         : [],
-    [canResolve, excludeChannelId, excludeMessageTs, text],
+    [canResolveSlack, excludeChannelId, excludeMessageTs, text],
+  );
+  const githubLinks = useMemo(
+    () => (canResolveGitHub ? extractGitHubLinksFromText(text) : []),
+    [canResolveGitHub, text],
   );
 
-  const cleanedText = useMemo(
-    () => (permalinks.length > 0 ? stripRedundantSlackPermalinkMarkup(text, permalinks) : text),
-    [permalinks, text],
-  );
+  const cleanedText = useMemo(() => {
+    let next = text;
+    if (permalinks.length > 0) {
+      next = stripRedundantSlackPermalinkMarkup(next, permalinks);
+    }
+    if (githubLinks.length > 0) {
+      next = stripRedundantGitHubLinkMarkup(next, githubLinks);
+    }
+    return next;
+  }, [githubLinks, permalinks, text]);
 
   const handleOpenInlineUrl = useCallback(
     (url: string): void => {
       if (onOpenSlackPermalink && parseSlackPermalink(url)) {
         onOpenSlackPermalink(url);
+      } else if (onOpenGitHubLink && parseGitHubLink(url)) {
+        onOpenGitHubLink(url);
       } else {
         onOpenExternalUrl(url);
       }
     },
-    [onOpenExternalUrl, onOpenSlackPermalink],
+    [onOpenExternalUrl, onOpenGitHubLink, onOpenSlackPermalink],
   );
 
   const handleOpenQuoteCard = useCallback(
@@ -151,6 +174,17 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
       }
     },
     [onOpenExternalUrl, onOpenSlackPermalink],
+  );
+
+  const handleOpenGitHubCard = useCallback(
+    (url: string, preview?: GitHubLinkPreview): void => {
+      if (onOpenGitHubLink) {
+        onOpenGitHubLink(url, preview);
+      } else {
+        onOpenExternalUrl(url);
+      }
+    },
+    [onOpenExternalUrl, onOpenGitHubLink],
   );
 
   return (
@@ -169,6 +203,15 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
           onOpenInApp={handleOpenQuoteCard}
           onOpenExternalUrl={onOpenExternalUrl}
           className={cleanedText.trim().length > 0 ? 'mt-2' : 'mt-1'}
+        />
+      ) : null}
+      {githubLinks.length > 0 ? (
+        <GitHubLinkCards
+          api={api}
+          links={githubLinks}
+          onOpenInApp={handleOpenGitHubCard}
+          onOpenExternalUrl={onOpenExternalUrl}
+          className={cleanedText.trim().length > 0 || permalinks.length > 0 ? 'mt-2' : 'mt-1'}
         />
       ) : null}
     </>
@@ -262,6 +305,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   imConnected = true,
   onOpenUrl,
   onOpenSlackPermalink,
+  onOpenGitHubLink,
   onSelectTodo,
   onToggleContext,
   onCollapseContext,
@@ -582,6 +626,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
           excludeMessageTs={todo.messageTs}
           onOpenExternalUrl={onOpenUrl}
           onOpenSlackPermalink={onOpenSlackPermalink}
+          onOpenGitHubLink={onOpenGitHubLink}
           className="text-[13px] text-sf-text"
         />
         <SlackAttachments
@@ -756,6 +801,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                         excludeMessageTs={item.messageTs}
                         onOpenExternalUrl={onOpenUrl}
                         onOpenSlackPermalink={onOpenSlackPermalink}
+                        onOpenGitHubLink={onOpenGitHubLink}
                         className="mt-1 text-xs text-sf-text/95"
                       />
                     ) : item.hasFiles ? (
@@ -1111,6 +1157,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                       excludeMessageTs={msg.ts}
                       onOpenExternalUrl={onOpenUrl}
                       onOpenSlackPermalink={onOpenSlackPermalink}
+                      onOpenGitHubLink={onOpenGitHubLink}
                       className={
                         msg.isTarget || isArchivedInCluster
                           ? 'mt-1.5 text-[13px] text-sf-text'

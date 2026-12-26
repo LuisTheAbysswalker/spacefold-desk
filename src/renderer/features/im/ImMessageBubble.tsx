@@ -16,12 +16,21 @@ import type {
   LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
 import {
+  extractGitHubLinksFromText,
+  stripRedundantGitHubLinkMarkup,
+} from '../../../shared/github-link';
+import {
   extractSlackPermalinksFromText,
   stripRedundantSlackPermalinkMarkup,
 } from '../../../shared/slack-permalink';
-import type { SlackPermalinkPreview, SpacefoldDeskApi } from '../../../shared/types';
+import type {
+  GitHubLinkPreview,
+  SlackPermalinkPreview,
+  SpacefoldDeskApi,
+} from '../../../shared/types';
 import agentMascotUrl from '../../assets/agent-mascot.jpg';
 import { SpacefoldButton, SpacefoldOrb } from '../../components/ui';
+import { GitHubLinkCards } from '../messages/GitHubLinkCards';
 import { SlackPermalinkQuoteCards } from '../slack/SlackPermalinkQuoteCards';
 import { ImAttachmentGallery, type ImAttachmentImage } from './ImAttachmentGallery';
 import { ImAvatar } from './ImAvatar';
@@ -167,6 +176,7 @@ export interface ImMessageBubbleProps {
   readonly onOpenUrl: (url: string) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
+  readonly onOpenGitHubLink?: (url: string, preview?: GitHubLinkPreview) => void;
   readonly onOpenFileChip: (fileUrl: string, label: string) => void;
   readonly onOpenLightbox: (image: ImAttachmentImage) => void;
   readonly onApprovalDecision: (message: LocalImMessage, approved: boolean) => void;
@@ -204,6 +214,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   onOpenUrl,
   onOpenExternalUrl,
   onOpenSlackPermalink,
+  onOpenGitHubLink,
   onOpenFileChip,
   onOpenLightbox,
   onApprovalDecision,
@@ -256,6 +267,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       : smoothBodyMd;
 
   const canResolveSlackPermalinks = typeof api.resolveSlackPermalink === 'function';
+  const canResolveGitHubLinks = typeof api.resolveGitHubLink === 'function';
   const showBodyContent =
     !(automationEvent?.collapsible && automationCollapsed) &&
     !(unifiedApproval && !automationEvent);
@@ -268,13 +280,24 @@ export const ImMessageBubble = memo(function ImMessageBubble({
     [canResolveSlackPermalinks, displayBodyMd, isStreaming, showBodyContent],
   );
 
-  const renderedBodyMd = useMemo(
+  const githubLinks = useMemo(
     () =>
-      slackPermalinks.length > 0
-        ? stripRedundantSlackPermalinkMarkup(displayBodyMd, slackPermalinks)
-        : displayBodyMd,
-    [displayBodyMd, slackPermalinks],
+      !isStreaming && showBodyContent && canResolveGitHubLinks
+        ? extractGitHubLinksFromText(displayBodyMd)
+        : [],
+    [canResolveGitHubLinks, displayBodyMd, isStreaming, showBodyContent],
   );
+
+  const renderedBodyMd = useMemo(() => {
+    let next = displayBodyMd;
+    if (slackPermalinks.length > 0) {
+      next = stripRedundantSlackPermalinkMarkup(next, slackPermalinks);
+    }
+    if (githubLinks.length > 0) {
+      next = stripRedundantGitHubLinkMarkup(next, githubLinks);
+    }
+    return next;
+  }, [displayBodyMd, githubLinks, slackPermalinks]);
 
   const handleOpenSlackQuoteCard = useCallback(
     (url: string, preview?: SlackPermalinkPreview): void => {
@@ -285,6 +308,17 @@ export const ImMessageBubble = memo(function ImMessageBubble({
       }
     },
     [onOpenSlackPermalink, onOpenUrl],
+  );
+
+  const handleOpenGitHubCard = useCallback(
+    (url: string, preview?: GitHubLinkPreview): void => {
+      if (onOpenGitHubLink) {
+        onOpenGitHubLink(url, preview);
+      } else {
+        onOpenUrl(url);
+      }
+    },
+    [onOpenGitHubLink, onOpenUrl],
   );
 
   const effectiveExternalUrlOpener = onOpenExternalUrl ?? onOpenUrl;
@@ -491,7 +525,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               collapsed={automationCollapsed}
               hasBody={displayBodyMd.trim().length > 0}
               onToggleCollapse={handleToggleAutomationCollapse}
-              onOpenUrl={onOpenUrl}
+              onOpenUrl={effectiveExternalUrlOpener}
             />
           ) : null}
 
@@ -515,6 +549,21 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               onOpenInApp={handleOpenSlackQuoteCard}
               onOpenExternalUrl={effectiveExternalUrlOpener}
               className={renderedBodyMd.trim().length > 0 ? 'mt-2' : 'mt-0.5'}
+            />
+          ) : null}
+
+          {/* GitHub PR / Issue / Commit / Repository Preview Cards */}
+          {githubLinks.length > 0 ? (
+            <GitHubLinkCards
+              api={api}
+              links={githubLinks}
+              onOpenInApp={handleOpenGitHubCard}
+              onOpenExternalUrl={effectiveExternalUrlOpener}
+              className={
+                renderedBodyMd.trim().length > 0 || slackPermalinks.length > 0
+                  ? 'mt-2'
+                  : 'mt-0.5'
+              }
             />
           ) : null}
 

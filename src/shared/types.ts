@@ -740,6 +740,154 @@ export const SlackReplyByLinkResultSchema = z.discriminatedUnion('ok', [
 ]);
 export type SlackReplyByLinkResult = z.infer<typeof SlackReplyByLinkResultSchema>;
 
+// ---------------------------------------------------------------------------
+// GitHub Link Preview & In-App Quick Drawer
+// ---------------------------------------------------------------------------
+
+export const GitHubLinkKindSchema = z.enum(['pull', 'issue', 'commit', 'repo']);
+export type GitHubLinkKind = z.infer<typeof GitHubLinkKindSchema>;
+
+export const GitHubLinkStateSchema = z.enum([
+  'open',
+  'closed',
+  'merged',
+  'draft',
+  'closed_not_planned',
+]);
+export type GitHubLinkState = z.infer<typeof GitHubLinkStateSchema>;
+
+export const GitHubCiStatusSchema = z.enum(['success', 'failure', 'pending', 'neutral']);
+export type GitHubCiStatus = z.infer<typeof GitHubCiStatusSchema>;
+
+export const GitHubLabelSchema = z.object({
+  name: z.string(),
+  color: z.string().optional(),
+});
+export type GitHubLabel = z.infer<typeof GitHubLabelSchema>;
+
+export const GitHubCiSummarySchema = z.object({
+  status: GitHubCiStatusSchema,
+  passed: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+});
+export type GitHubCiSummary = z.infer<typeof GitHubCiSummarySchema>;
+
+export const GitHubLinkResolveInputSchema = z.object({
+  url: z.string().trim().min(1).max(1024),
+});
+export type GitHubLinkResolveInput = z.infer<typeof GitHubLinkResolveInputSchema>;
+
+export const GitHubLinkDetailInputSchema = z.object({
+  url: z.string().trim().min(1).max(1024),
+  forceRefresh: z.boolean().optional(),
+});
+export type GitHubLinkDetailInput = z.infer<typeof GitHubLinkDetailInputSchema>;
+
+export const GitHubLinkPreviewSchema = z.object({
+  url: z.string().min(1),
+  kind: GitHubLinkKindSchema,
+  owner: z.string().min(1),
+  repo: z.string().min(1),
+  fullRepo: z.string().min(1),
+  number: z.number().int().positive().optional(),
+  sha: z.string().optional(),
+  title: z.string(),
+  subtitle: z.string().optional(),
+  state: GitHubLinkStateSchema.optional(),
+  authorLogin: z.string().optional(),
+  authorAvatarUrl: z.string().nullable().optional(),
+  updatedAt: z.string().optional(),
+  headRef: z.string().optional(),
+  baseRef: z.string().optional(),
+  additions: z.number().int().nonnegative().optional(),
+  deletions: z.number().int().nonnegative().optional(),
+  changedFiles: z.number().int().nonnegative().optional(),
+  commentsCount: z.number().int().nonnegative().optional(),
+  labels: z.array(GitHubLabelSchema).optional(),
+  ci: GitHubCiSummarySchema.nullable().optional(),
+  language: z.string().nullable().optional(),
+  stars: z.number().int().nonnegative().optional(),
+  forks: z.number().int().nonnegative().optional(),
+  isPrivate: z.boolean().optional(),
+});
+export type GitHubLinkPreview = z.infer<typeof GitHubLinkPreviewSchema>;
+
+export const GitHubLinkPreviewResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    preview: GitHubLinkPreviewSchema,
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+    code: z.enum(['invalid_url', 'auth_required', 'not_found', 'rate_limited', 'api_error']).optional(),
+  }),
+]);
+export type GitHubLinkPreviewResult = z.infer<typeof GitHubLinkPreviewResultSchema>;
+
+export const GitHubCheckRunItemSchema = z.object({
+  name: z.string(),
+  status: z.string(),
+  conclusion: z.string().nullable(),
+  detailsUrl: z.string().nullable().optional(),
+});
+export type GitHubCheckRunItem = z.infer<typeof GitHubCheckRunItemSchema>;
+
+export const GitHubReviewItemSchema = z.object({
+  authorLogin: z.string(),
+  authorAvatarUrl: z.string().nullable().optional(),
+  state: z.string(),
+  submittedAt: z.string().optional(),
+});
+export type GitHubReviewItem = z.infer<typeof GitHubReviewItemSchema>;
+
+export const GitHubChangedFileItemSchema = z.object({
+  filename: z.string(),
+  status: z.string(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+});
+export type GitHubChangedFileItem = z.infer<typeof GitHubChangedFileItemSchema>;
+
+export const GitHubCommentItemSchema = z.object({
+  id: z.number().int().positive(),
+  authorLogin: z.string(),
+  authorAvatarUrl: z.string().nullable().optional(),
+  body: z.string(),
+  createdAt: z.string(),
+  url: z.string().optional(),
+});
+export type GitHubCommentItem = z.infer<typeof GitHubCommentItemSchema>;
+
+export const GitHubLinkDetailSchema = z.object({
+  preview: GitHubLinkPreviewSchema,
+  body: z.string(),
+  checks: z.array(GitHubCheckRunItemSchema).optional(),
+  reviews: z.array(GitHubReviewItemSchema).optional(),
+  files: z.array(GitHubChangedFileItemSchema).optional(),
+  comments: z.array(GitHubCommentItemSchema).optional(),
+  topics: z.array(z.string()).optional(),
+  defaultBranch: z.string().optional(),
+  licenseName: z.string().nullable().optional(),
+  openIssuesCount: z.number().int().nonnegative().optional(),
+});
+export type GitHubLinkDetail = z.infer<typeof GitHubLinkDetailSchema>;
+
+export const GitHubLinkDetailResultSchema = z.discriminatedUnion('ok', [
+  z.object({
+    ok: z.literal(true),
+    detail: GitHubLinkDetailSchema,
+  }),
+  z.object({
+    ok: z.literal(false),
+    message: z.string(),
+    code: z.enum(['invalid_url', 'auth_required', 'not_found', 'rate_limited', 'api_error']).optional(),
+  }),
+]);
+export type GitHubLinkDetailResult = z.infer<typeof GitHubLinkDetailResultSchema>;
+
 export const SlackStatusUpdateInputSchema = z.object({
   todoId: z.number().int().positive(),
   status: SlackTodoStatusSchema,
@@ -1470,6 +1618,10 @@ export interface SpacefoldDeskApi {
   revealRustDeskHostInFinder: () => Promise<ActionResult>;
   openExternalUrl: (url: string) => Promise<ActionResult>;
   copyToClipboard: (text: string) => Promise<ActionResult>;
+
+  // GitHub Link Preview & Quick Drawer
+  resolveGitHubLink: (input: GitHubLinkResolveInput) => Promise<GitHubLinkPreviewResult>;
+  getGitHubLinkDetail: (input: GitHubLinkDetailInput) => Promise<GitHubLinkDetailResult>;
 
   // Port forwards & tunnels
   listActiveTunnels: () => Promise<ActiveTunnel[]>;

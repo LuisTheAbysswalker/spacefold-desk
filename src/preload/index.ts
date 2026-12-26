@@ -11,6 +11,10 @@ import {
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
+  type GitHubLinkDetailInput,
+  type GitHubLinkDetailResult,
+  type GitHubLinkPreviewResult,
+  type GitHubLinkResolveInput,
   type LocalImActionInput,
   type LocalImActionResponseData,
   type LocalImAttachmentDataResult,
@@ -387,6 +391,12 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.OPEN_EXTERNAL_URL, url),
   copyToClipboard: (text: string): Promise<ActionResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.COPY_TO_CLIPBOARD, text),
+
+  // GitHub Link Preview & Quick Drawer
+  resolveGitHubLink: (input: GitHubLinkResolveInput): Promise<GitHubLinkPreviewResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.GITHUB_RESOLVE_LINK, input),
+  getGitHubLinkDetail: (input: GitHubLinkDetailInput): Promise<GitHubLinkDetailResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.GITHUB_GET_LINK_DETAIL, input),
 
   // Port forwards & tunnels
   listActiveTunnels: (): Promise<ActiveTunnel[]> =>

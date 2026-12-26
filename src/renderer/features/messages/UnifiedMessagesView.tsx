@@ -29,6 +29,7 @@ import {
   type LocalImSearchResultItem,
   type LocalImSlackHandoffTarget,
 } from '../../../shared/local-im-types';
+import { parseGitHubLink, type ParsedGitHubLink } from '../../../shared/github-link';
 import {
   findMatchingSlackTodoByPermalink,
   parseSlackPermalink,
@@ -76,6 +77,7 @@ import { SlackDoctorPanel } from '../slack/SlackDoctorPanel';
 import { SlackEmptyPane } from '../slack/SlackEmptyPane';
 import { SlackMessageThread, type SlackThreadSummaryState } from '../slack/SlackMessageThread';
 import { SlackPermalinkThreadDrawer } from '../slack/SlackPermalinkThreadDrawer';
+import { GitHubLinkDetailDrawer } from './GitHubLinkDetailDrawer';
 import { SlackReactionBar } from '../slack/SlackReactionBar';
 import { SlackReplyComposer } from '../slack/SlackReplyComposer';
 import { SlackTodoSidebar } from '../slack/SlackTodoSidebar';
@@ -201,6 +203,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const [filePreviewTarget, setFilePreviewTarget] = useState<ImFilePreviewTarget | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImAttachmentImage | null>(null);
   const [slackDrawerTarget, setSlackDrawerTarget] = useState<ParsedSlackPermalink | null>(null);
+  const [githubDrawerTarget, setGithubDrawerTarget] = useState<ParsedGitHubLink | null>(null);
   const [syncHoursMenuOpen, setSyncHoursMenuOpen] = useState<boolean>(false);
   const syncHoursMenuRef = useRef<HTMLDivElement | null>(null);
   const closeSyncHoursMenu = useCallback((): void => {
@@ -791,6 +794,10 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
     setSlackDrawerTarget(null);
   }, []);
 
+  const handleCloseGitHubDrawer = useCallback((): void => {
+    setGithubDrawerTarget(null);
+  }, []);
+
   const slackRawItemsRef = useRef(slackData.rawItems);
   slackRawItemsRef.current = slackData.rawItems;
   const pendingSlackTodosRef = useRef(pendingSlackTodos);
@@ -799,6 +806,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const handleJumpToSlackTodo = useCallback(
     (todoId: number, status: SlackTodoStatus): void => {
       setSlackDrawerTarget(null);
+      setGithubDrawerTarget(null);
       setActivePaneKind('slack');
       if (status !== 'pending' || activeImFolderRef.current !== 'all') {
         setSidebarMode('slack');
@@ -832,9 +840,23 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
         return;
       }
 
+      setGithubDrawerTarget(null);
       setSlackDrawerTarget(parsed);
     },
     [handleJumpToSlackTodo, imActions.handleOpenUrl],
+  );
+
+  const handleOpenGitHubLinkInApp = useCallback(
+    (rawUrl: string): void => {
+      const parsed = parseGitHubLink(rawUrl);
+      if (!parsed) {
+        imActions.handleOpenUrl(rawUrl);
+        return;
+      }
+      setSlackDrawerTarget(null);
+      setGithubDrawerTarget(parsed);
+    },
+    [imActions.handleOpenUrl],
   );
 
   const handleOpenImUrlWithSlackIntercept = useCallback(
@@ -843,9 +865,13 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
         handleOpenSlackPermalinkInApp(url);
         return;
       }
+      if (parseGitHubLink(url)) {
+        handleOpenGitHubLinkInApp(url);
+        return;
+      }
       imActions.handleOpenUrl(url);
     },
-    [handleOpenSlackPermalinkInApp, imActions.handleOpenUrl],
+    [handleOpenGitHubLinkInApp, handleOpenSlackPermalinkInApp, imActions.handleOpenUrl],
   );
 
   const handleOpenSearch = useCallback((): void => {
@@ -1538,6 +1564,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                     imConnected={!isImDisconnected}
                     onOpenUrl={slackActions.handleOpenPermalink}
                     onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
+                    onOpenGitHubLink={handleOpenGitHubLinkInApp}
                     onSelectTodo={handleSelectSlackTodoInFolder}
                     onToggleContext={slackData.handleToggleContext}
                     onCollapseContext={handleCollapseContext}
@@ -1691,7 +1718,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 onSelectEffort={imActions.handleSelectEffort}
                 onSetWorkspace={imActions.handleSetWorkspace}
                 onStopRun={imActions.handleStopRun}
-                onOpenUrl={handleOpenImUrlWithSlackIntercept}
+                onOpenUrl={imActions.handleOpenUrl}
                 onToggleArchiveTopic={
                   imStore.selectedTopic ? imActions.handleToggleArchiveSelectedTopic : undefined
                 }
@@ -1723,6 +1750,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 onOpenUrl={handleOpenImUrlWithSlackIntercept}
                 onOpenExternalUrl={imActions.handleOpenUrl}
                 onOpenSlackPermalink={handleOpenSlackPermalinkInApp}
+                onOpenGitHubLink={handleOpenGitHubLinkInApp}
                 onOpenFileChip={handleOpenFileChip}
                 onOpenLightbox={setLightboxImage}
                 onApprovalDecision={imActions.handleApprovalDecision}
@@ -1822,9 +1850,21 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
           target={slackDrawerTarget}
           onClose={handleCloseSlackDrawer}
           onNavigatePermalink={handleOpenSlackPermalinkInApp}
+          onOpenGitHubLink={handleOpenGitHubLinkInApp}
           onJumpToTodo={handleJumpToSlackTodo}
           onOpenExternalUrl={imActions.handleOpenUrl}
           onNotify={notifySimple}
+        />
+      ) : null}
+
+      {githubDrawerTarget ? (
+        <GitHubLinkDetailDrawer
+          api={api}
+          target={githubDrawerTarget}
+          onClose={handleCloseGitHubDrawer}
+          onOpenUrl={handleOpenImUrlWithSlackIntercept}
+          onOpenExternalUrl={imActions.handleOpenUrl}
+          onCopyText={imActions.handleCopyText}
         />
       ) : null}
 

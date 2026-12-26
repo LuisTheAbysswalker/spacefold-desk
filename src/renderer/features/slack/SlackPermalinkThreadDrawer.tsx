@@ -7,6 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from 'react';
+import { parseGitHubLink } from '../../../shared/github-link';
 import {
   parseSlackPermalink,
   type ParsedSlackPermalink,
@@ -36,6 +37,7 @@ export interface SlackPermalinkThreadDrawerProps {
   readonly target: ParsedSlackPermalink;
   readonly onClose: () => void;
   readonly onNavigatePermalink: (url: string) => void;
+  readonly onOpenGitHubLink?: (url: string) => void;
   readonly onJumpToTodo?: (todoId: number, status: SlackTodoStatus) => void;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onNotify: (message: string, tone: StatusTone) => void;
@@ -51,6 +53,7 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
   target,
   onClose,
   onNavigatePermalink,
+  onOpenGitHubLink,
   onJumpToTodo,
   onOpenExternalUrl,
   onNotify,
@@ -120,11 +123,13 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
     (url: string): void => {
       if (parseSlackPermalink(url)) {
         onNavigatePermalink(url);
+      } else if (onOpenGitHubLink && parseGitHubLink(url)) {
+        onOpenGitHubLink(url);
       } else {
         onOpenExternalUrl(url);
       }
     },
-    [onNavigatePermalink, onOpenExternalUrl],
+    [onNavigatePermalink, onOpenExternalUrl, onOpenGitHubLink],
   );
 
   const handleSendReply = useCallback(async (): Promise<void> => {

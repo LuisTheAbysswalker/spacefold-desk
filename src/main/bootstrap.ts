@@ -31,6 +31,7 @@ import {
 } from '../shared/types';
 import { AgyAssistService } from './services/agy-assist';
 import { DesktopUpdateService } from './services/desktop-updater';
+import { GitHubLinkService } from './services/github-link-service';
 import {
   createLocalImMediaProtocolHandler,
   LOCAL_IM_MEDIA_PROTOCOL_SCHEME,
@@ -207,6 +208,7 @@ export class MainServiceContainer {
   readonly preferencesStore: PreferencesStore;
   readonly windowTray: WindowTrayController;
   readonly slackInboxService: SlackInboxService;
+  readonly githubLinkService: GitHubLinkService;
 
   tailscaleService: TailscaleService | null = null;
   rustDeskService: RustDeskService | null = null;
@@ -280,6 +282,7 @@ export class MainServiceContainer {
     this.userDataPath = options.userDataPath;
     this.windowTray = options.windowTray;
     this.preferencesStore = new PreferencesStore(options.userDataPath, { safeStorage });
+    this.githubLinkService = new GitHubLinkService();
 
     this.slackInboxService = new SlackInboxService({
       store: () => this.slackStore,
