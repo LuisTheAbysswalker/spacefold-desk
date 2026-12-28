@@ -360,26 +360,14 @@ export const ImChatList = memo(function ImChatList({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-1.5">
-            <div className="flex min-w-0 items-center gap-1">
-              <span
-                className={`truncate text-[12px] tracking-tight ${
-                  active || topic.unreadCount > 0 ? 'font-semibold text-sf-text' : 'font-medium text-sf-text/90'
-                }`}
-              >
-                {topic.title}
-              </span>
-              {showBadgePill ? (
-                <span
-                  className={`shrink-0 rounded border px-1 py-[1px] text-[9px] font-medium leading-none ${badgeMeta.pillClass}`}
-                >
-                  {badgeMeta.label}
-                </span>
-              ) : topic.status === 'closed' && !badgeMeta ? (
-                <span className="shrink-0 rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1 py-[1px] text-[9px] font-medium leading-none text-sf-muted">
-                  已归档
-                </span>
-              ) : null}
-            </div>
+            <span
+              title={topic.title}
+              className={`min-w-0 flex-1 truncate text-[12px] tracking-tight ${
+                active || topic.unreadCount > 0 ? 'font-semibold text-sf-text' : 'font-medium text-sf-text/90'
+              }`}
+            >
+              {topic.title}
+            </span>
             <span className="shrink-0 text-[10px] text-sf-muted sf-tabular">{timeText}</span>
           </div>
 
@@ -399,6 +387,17 @@ export const ImChatList = memo(function ImChatList({
               {pendingApproval ? (
                 <span className="rounded-full bg-[var(--sf-amber-soft)] px-1.5 py-0.5 text-[9px] font-semibold leading-none text-sf-amber sf-tabular">
                   {pendingCount > 1 ? `待审批 ${pendingCount}` : '待审批'}
+                </span>
+              ) : null}
+              {showBadgePill ? (
+                <span
+                  className={`shrink-0 rounded border px-1 py-[1px] text-[9px] font-medium leading-none ${badgeMeta.pillClass}`}
+                >
+                  {badgeMeta.label}
+                </span>
+              ) : topic.status === 'closed' && !badgeMeta ? (
+                <span className="shrink-0 rounded border border-[var(--sf-border-subtle)] bg-sf-recessed px-1 py-[1px] text-[9px] font-medium leading-none text-sf-muted">
+                  已归档
                 </span>
               ) : null}
               {topic.unreadCount > 0 ? (

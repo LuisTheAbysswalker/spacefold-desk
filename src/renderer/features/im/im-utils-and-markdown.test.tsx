@@ -818,4 +818,12 @@ describe('ImMarkdownContent', () => {
     fireEvent.click(toggleBtn);
     expect(screen.getByRole('button', { name: '收起代码' })).toHaveAttribute('aria-expanded', 'true');
   });
+
+  it('formats Slack angle mention/channel/link tokens cleanly in plain sidebar previews', () => {
+    expect(
+      formatImPlainPreview(
+        '<@U0CEV58BZL3|troy-agent> Please review <#C0CJQ7SNY9Y|eng-pr> <!here> <https://github.com/getBigDog/office-agent/pull/1922|PR #1922>',
+      ),
+    ).toBe('@troy-agent Please review #eng-pr @here PR #1922');
+  });
 });

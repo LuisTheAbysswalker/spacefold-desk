@@ -1224,6 +1224,29 @@ export function formatImPlainPreview(rawMd: string): string {
       const compact = code.trim().replace(PLAIN_WS_RE, ' ');
       return compact ? `[代码: ${compact.slice(0, 42)}]` : '[代码]';
     })
+    .replace(
+      /<(@[UW][A-Z0-9_]+|#[CGD][A-Z0-9_]+|!subteam\^[A-Z0-9_]+|!(?:here|channel|everyone)|https?:\/\/[^|>\s]+)(?:\|([^>]*))?>/g,
+      (_m, target: string, label?: string) => {
+        const cleanLabel = (label ?? '').replace(/\u200b/g, '').trim();
+        if (target.startsWith('@')) {
+          return cleanLabel ? `@${cleanLabel.replace(/^@+/, '')}` : target;
+        }
+        if (target.startsWith('#')) {
+          return cleanLabel ? `#${cleanLabel.replace(/^#+/, '')}` : target;
+        }
+        if (target.startsWith('!subteam^')) {
+          return cleanLabel
+            ? cleanLabel.startsWith('@')
+              ? cleanLabel
+              : `@${cleanLabel}`
+            : `@${target.slice('!subteam^'.length)}`;
+        }
+        if (target === '!here' || target === '!channel' || target === '!everyone') {
+          return `@${target.slice(1)}`;
+        }
+        return cleanLabel || target;
+      },
+    )
     .replace(PLAIN_LINK_RE, '$1')
     .replace(PLAIN_HEADING_RE, '')
     .replace(PLAIN_QUOTE_RE, '')
