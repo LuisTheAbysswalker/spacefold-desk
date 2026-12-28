@@ -1,4 +1,4 @@
-import { memo, useCallback, useState, type ReactElement } from 'react';
+import { memo, useCallback, useMemo, useState, type ReactElement } from 'react';
 import type { LocalImAlertEvent, LocalImChannelFeed } from '../../../../shared/local-im-types';
 import { EmptyErrorState, SpacefoldButton, StatusPill, type StatusTone } from '../../../components/ui';
 import { formatImListTime } from '../im-ui-utils';
@@ -10,6 +10,24 @@ export interface ImAlertsChannelProps {
   readonly disconnected: boolean;
   readonly onRunAction: RunChannelActionFn;
   readonly onAskAssistant: (prompt: string) => void;
+}
+
+interface AggregatedAlertGroup {
+  readonly groupKey: string;
+  readonly latest: LocalImAlertEvent;
+  readonly items: readonly LocalImAlertEvent[];
+  readonly totalOccurrences: number;
+  readonly acked: boolean;
+  readonly recovered: boolean;
+  readonly firstSeenAt: string;
+  readonly lastSeenAt: string;
+  readonly latestSortMs: number;
+}
+
+function severityRank(severity: 'info' | 'warn' | 'error'): number {
+  if (severity === 'error') return 3;
+  if (severity === 'warn') return 2;
+  return 1;
 }
 
 function severityTone(severity: 'info' | 'warn' | 'error'): StatusTone {
@@ -31,6 +49,67 @@ function formatCooldownLabel(sec: number): string {
   return `${(sec / 3600).toFixed(sec % 3600 === 0 ? 0 : 1)} 小时`;
 }
 
+function isAlertRecovered(alert: LocalImAlertEvent): boolean {
+  return Boolean(alert.resolvedAt || alert.details?.recovered === true);
+}
+
+function groupAlertEvents(alerts: readonly LocalImAlertEvent[]): AggregatedAlertGroup[] {
+  const buckets = new Map<string, LocalImAlertEvent[]>();
+  for (const alert of alerts) {
+    const ackBucket = alert.acknowledgedAt ? 'acked' : 'open';
+    const key = `${alert.ruleKey}::${alert.scopeKey}::${ackBucket}`;
+    const list = buckets.get(key);
+    if (list) {
+      list.push(alert);
+    } else {
+      buckets.set(key, [alert]);
+    }
+  }
+
+  const groups: AggregatedAlertGroup[] = [];
+  for (const [groupKey, rawItems] of buckets.entries()) {
+    const items = rawItems.slice().sort((a, b) => {
+      const ams = a.lastSeenAtMs ?? a.createdAtMs;
+      const bms = b.lastSeenAtMs ?? b.createdAtMs;
+      if (bms !== ams) return bms - ams;
+      return b.id - a.id;
+    });
+    const latest = items[0]!;
+    let totalOccurrences = 0;
+    let earliest = latest;
+    let highestSeverity = latest.severity;
+    for (const item of items) {
+      totalOccurrences += Math.max(1, item.occurrenceCount ?? 1);
+      if (item.createdAtMs < earliest.createdAtMs) {
+        earliest = item;
+      }
+      if (severityRank(item.severity) > severityRank(highestSeverity)) {
+        highestSeverity = item.severity;
+      }
+    }
+    const mergedLatest: LocalImAlertEvent =
+      highestSeverity !== latest.severity ? { ...latest, severity: highestSeverity } : latest;
+    groups.push({
+      groupKey,
+      latest: mergedLatest,
+      items,
+      totalOccurrences,
+      acked: Boolean(latest.acknowledgedAt),
+      recovered: isAlertRecovered(latest),
+      firstSeenAt: earliest.createdAt,
+      lastSeenAt: latest.lastSeenAt || latest.createdAt,
+      latestSortMs: latest.lastSeenAtMs ?? latest.createdAtMs,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.acked !== b.acked) return a.acked ? 1 : -1;
+    if (b.latestSortMs !== a.latestSortMs) return b.latestSortMs - a.latestSortMs;
+    return b.latest.id - a.latest.id;
+  });
+  return groups;
+}
+
 export const ImAlertsChannel = memo(function ImAlertsChannel({
   data,
   busyAction,
@@ -40,19 +119,42 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
 }: ImAlertsChannelProps): ReactElement {
   const [alertsTab, setAlertsTab] = useState<'history' | 'rules'>('history');
   const [alertsOnlyUnacked, setAlertsOnlyUnacked] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
 
-  const askAboutAlert = useCallback(
-    (alert: LocalImAlertEvent): void => {
-      onAskAssistant(
-        `请帮我排查这条系统告警：\n- 告警标题：${alert.title}\n- 规则键：${alert.ruleKey}（级别：${alert.severity}）\n- 时间：${alert.createdAt}\n- 详情：${alert.message}`,
-      );
+  const toggleGroupExpanded = useCallback((groupKey: string): void => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  }, []);
+
+  const askAboutGroup = useCallback(
+    (group: AggregatedAlertGroup): void => {
+      const { latest, totalOccurrences, firstSeenAt, lastSeenAt } = group;
+      const lines = [
+        '请帮我排查这条系统告警：',
+        `- 告警标题：${latest.title}`,
+        `- 规则键：${latest.ruleKey}（级别：${latest.severity}，作用域：${latest.scopeKey}）`,
+        totalOccurrences > 1
+          ? `- 触发次数：累计 ${totalOccurrences} 次（首次 ${firstSeenAt}，最近 ${lastSeenAt}）`
+          : `- 时间：${latest.createdAt}`,
+        `- 详情：${latest.message}`,
+      ];
+      onAskAssistant(lines.join('\n'));
     },
     [onAskAssistant],
   );
 
-  const visibleAlerts = alertsOnlyUnacked
-    ? data.alerts.filter((a) => !a.acknowledgedAt)
-    : data.alerts;
+  const allGroups = useMemo(() => groupAlertEvents(data.alerts), [data.alerts]);
+  const visibleGroups = useMemo(
+    () => (alertsOnlyUnacked ? allGroups.filter((g) => !g.acked) : allGroups),
+    [allGroups, alertsOnlyUnacked],
+  );
 
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -74,7 +176,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                 : 'border border-transparent text-sf-muted hover:text-sf-text'
             }`}
           >
-            告警记录 ({data.alerts.length})
+            告警记录 ({allGroups.length})
           </button>
           <button
             type="button"
@@ -116,7 +218,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
             description="当前 local-im-agent 实例未启用 AlertEngine 模块。"
           />
         ) : alertsTab === 'history' ? (
-          visibleAlerts.length === 0 ? (
+          visibleGroups.length === 0 ? (
             <EmptyErrorState
               kind="empty"
               variant="bare"
@@ -137,57 +239,123 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
               }
             />
           ) : (
-            visibleAlerts.map((alert) => {
-              const acked = Boolean(alert.acknowledgedAt);
-              const leftAccent =
-                alert.severity === 'error'
+            visibleGroups.map((group) => {
+              const { latest, items, totalOccurrences, acked, recovered, firstSeenAt, lastSeenAt } =
+                group;
+              const isMultiRow = items.length > 1;
+              const isExpanded = expandedGroups.has(group.groupKey);
+              const leftAccent = recovered
+                ? 'border-l-sf-emerald'
+                : latest.severity === 'error'
                   ? 'border-l-sf-crimson'
-                  : alert.severity === 'warn'
+                  : latest.severity === 'warn'
                     ? 'border-l-sf-amber'
                     : 'border-l-sf-muted';
+              const ackActionKey = isMultiRow
+                ? `ack_group:${latest.ruleKey}:${latest.scopeKey}`
+                : `ack:${latest.id}`;
+              const showTimeSpan = totalOccurrences > 1 && firstSeenAt !== lastSeenAt;
+
               return (
                 <article
-                  key={alert.id}
+                  key={group.groupKey}
                   className={`rounded-xl border border-[var(--sf-border)] border-l-2 ${leftAccent} bg-[var(--sf-im-bubble-assistant)] px-4 py-3 transition-opacity ${
                     acked ? 'opacity-65' : ''
                   }`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <StatusPill tone={severityTone(alert.severity)} size="sm">
-                        {severityLabel(alert.severity)}
+                      <StatusPill tone={severityTone(latest.severity)} size="sm">
+                        {severityLabel(latest.severity)}
                       </StatusPill>
-                      <h3 className="text-[13px] font-semibold text-sf-text">{alert.title}</h3>
+                      <h3 className="text-[13px] font-semibold text-sf-text">{latest.title}</h3>
+                      {totalOccurrences > 1 ? (
+                        <span
+                          className="rounded-md border border-[var(--sf-border-strong)] bg-sf-recessed px-1.5 py-0.5 text-[10.5px] font-semibold text-sf-text sf-tabular"
+                          title={`同类告警累计触发 ${totalOccurrences} 次`}
+                        >
+                          ×{totalOccurrences} 次
+                        </span>
+                      ) : null}
                       <code className="rounded border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-1.5 py-0.5 font-mono text-[10px] text-sf-muted">
-                        {alert.ruleKey}
+                        {latest.ruleKey}
                       </code>
-                      {acked ? <span className="text-[10.5px] text-sf-emerald">已确认</span> : null}
+                      {recovered ? (
+                        <StatusPill tone="emerald" size="sm">
+                          已恢复
+                        </StatusPill>
+                      ) : acked ? (
+                        <span className="text-[10.5px] text-sf-emerald">已确认</span>
+                      ) : null}
                     </div>
                     <span className="shrink-0 text-[11px] text-sf-muted sf-tabular">
-                      {formatImListTime(alert.createdAt)}
+                      {formatImListTime(lastSeenAt)}
                     </span>
                   </div>
                   <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-sf-text/90">
-                    {alert.message}
+                    {latest.message}
                   </p>
+                  {showTimeSpan ? (
+                    <p className="mt-1 text-[10.5px] text-sf-muted sf-tabular">
+                      首次 {formatImListTime(firstSeenAt)} · 最近 {formatImListTime(lastSeenAt)}
+                    </p>
+                  ) : null}
+
+                  {isMultiRow && isExpanded ? (
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-[var(--sf-border-subtle)] bg-[var(--sf-im-inset)] px-3 py-2">
+                      {items.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-start justify-between gap-2 text-[11px] text-sf-muted"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-mono text-[10px] text-sf-muted/80">
+                              #{item.id}
+                            </span>
+                            {(item.occurrenceCount ?? 1) > 1 ? (
+                              <span className="ml-1.5 rounded bg-sf-recessed px-1 py-0.2 text-[10px] text-sf-text/80 sf-tabular">
+                                ×{item.occurrenceCount}
+                              </span>
+                            ) : null}
+                            <span className="ml-1.5 text-sf-text/80">{item.message}</span>
+                          </div>
+                          <span className="shrink-0 text-[10px] sf-tabular">
+                            {formatImListTime(item.lastSeenAt || item.createdAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] pt-2.5">
-                    <span className="text-[10.5px] text-sf-muted">
-                      #{alert.id} · 作用域 {alert.scopeKey}
-                      {alert.deliveryError ? ` · 投递异常：${alert.deliveryError}` : ''}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10.5px] text-sf-muted">
+                        #{latest.id} · 作用域 {latest.scopeKey}
+                        {latest.deliveryError ? ` · 投递异常：${latest.deliveryError}` : ''}
+                      </span>
+                      {isMultiRow ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupExpanded(group.groupKey)}
+                          className="rounded-md border border-[var(--sf-border-subtle)] bg-sf-recessed px-2 py-0.5 text-[10.5px] font-medium text-sf-muted transition-colors hover:text-sf-text"
+                        >
+                          {isExpanded ? `收起记录 (${items.length}) ▴` : `展开记录 (${items.length}) ▾`}
+                        </button>
+                      ) : null}
+                    </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {alert.ruleKey === 'context_bloat' && alert.scopeKey ? (
+                      {latest.ruleKey === 'context_bloat' && latest.scopeKey ? (
                         <SpacefoldButton
                           variant={acked ? 'secondary' : 'primary'}
                           size="xs"
                           icon="orbitalSync"
-                          loading={busyAction === `compact:${alert.id}`}
+                          loading={busyAction === `compact:${latest.id}`}
                           disabled={busyAction !== null || disconnected}
                           onClick={() =>
-                            void onRunAction(`compact:${alert.id}`, {
+                            void onRunAction(`compact:${latest.id}`, {
                               type: 'compact_session',
-                              sessionKey: alert.scopeKey,
-                              alertId: alert.id,
+                              sessionKey: latest.scopeKey,
+                              alertId: latest.id,
                             })
                           }
                         >
@@ -199,16 +367,25 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                           variant="secondary"
                           size="xs"
                           icon="checkMark"
-                          loading={busyAction === `ack:${alert.id}`}
+                          loading={busyAction === ackActionKey}
                           disabled={busyAction !== null || disconnected}
                           onClick={() =>
-                            void onRunAction(`ack:${alert.id}`, {
-                              type: 'ack_alert',
-                              alertId: alert.id,
-                            })
+                            void onRunAction(
+                              ackActionKey,
+                              isMultiRow
+                                ? {
+                                    type: 'ack_alert_group',
+                                    ruleKey: latest.ruleKey,
+                                    scopeKey: latest.scopeKey,
+                                  }
+                                : {
+                                    type: 'ack_alert',
+                                    alertId: latest.id,
+                                  },
+                            )
                           }
                         >
-                          确认已读
+                          {isMultiRow ? `确认整组 (${items.length})` : '确认已读'}
                         </SpacefoldButton>
                       ) : null}
                       <SpacefoldButton
@@ -216,7 +393,7 @@ export const ImAlertsChannel = memo(function ImAlertsChannel({
                         size="xs"
                         icon="sparkle"
                         disabled={disconnected}
-                        onClick={() => askAboutAlert(alert)}
+                        onClick={() => askAboutGroup(group)}
                       >
                         让主助手排查 →
                       </SpacefoldButton>

@@ -39,6 +39,10 @@ export const LocalImAlertEventSchema = z.object({
   deliveryTarget: z.string().nullish(),
   deliveryError: z.string().nullish(),
   acknowledgedAt: z.string().nullish(),
+  resolvedAt: z.string().nullish(),
+  occurrenceCount: z.number().int().positive().optional(),
+  lastSeenAt: z.string().nullish(),
+  lastSeenAtMs: z.number().optional(),
   details: z.record(z.string(), z.unknown()).optional(),
   createdAt: z.string(),
   createdAtMs: z.number(),
@@ -233,6 +237,11 @@ export const LocalImChannelActionPayloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('ack_alert'),
     alertId: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('ack_alert_group'),
+    ruleKey: z.string().trim().min(1).max(120),
+    scopeKey: z.string().trim().min(1).max(200),
   }),
   z.object({
     type: z.literal('compact_session'),
