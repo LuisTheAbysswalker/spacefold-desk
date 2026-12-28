@@ -422,7 +422,15 @@ export class WindowTrayController {
   }
 
   showSlackNotification(
-    todos: SlackTodoItem[],
+    todos: ReadonlyArray<{
+      readonly id: number;
+      readonly source: string;
+      readonly channelId: string;
+      readonly channelType?: string;
+      readonly channelName: string;
+      readonly senderName: string;
+      readonly displayText: string;
+    }>,
     source: 'realtime' | 'sync',
     filter?: SlackNotificationFilter,
   ): void {

@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useRef, useState, type ReactElement } fro
 import {
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
-  DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DEFAULT_SLACK_SYNC_HOURS,
   clampAgyEffortForModel,
   formatSlackSyncHoursLabel,
@@ -70,8 +69,10 @@ export interface SlackInboxViewProps {
   readonly api: SpacefoldDeskApi;
   readonly isActive?: boolean;
   readonly listenerState: SlackListenerState;
+  readonly localImDisconnected?: boolean;
+  readonly startingLocalIm?: boolean;
+  readonly onStartLocalIm?: () => void;
   readonly preferences?: DeskPreferences;
-  readonly slackEnvPath?: string;
   readonly slackSyncHours?: SlackSyncHours;
   readonly slackAgyModel?: string;
   readonly slackAgyEffort?: AgyEffortLevel;
@@ -100,8 +101,10 @@ export const SlackInboxView = memo(function SlackInboxView({
   api,
   isActive = true,
   listenerState,
+  localImDisconnected = false,
+  startingLocalIm = false,
+  onStartLocalIm,
   preferences,
-  slackEnvPath,
   slackSyncHours,
   slackAgyModel,
   slackAgyEffort,
@@ -123,9 +126,6 @@ export const SlackInboxView = memo(function SlackInboxView({
   const handleToggleSidebar = useCallback((): void => {
     setSidebarCollapsed((prev) => !prev);
   }, [setSidebarCollapsed]);
-
-  const activeEnvDisplayPath =
-    (slackEnvPath ?? preferences?.slackEnvPath)?.trim() || DEFAULT_SLACK_ENV_DISPLAY_PATH;
 
   // Uncontrolled fallback state; controlled props always take precedence without sync effects
   const [localSyncHours, setLocalSyncHours] = useState<SlackSyncHours>(
@@ -196,7 +196,6 @@ export const SlackInboxView = memo(function SlackInboxView({
   const data = useSlackInboxData({
     api,
     listenerStatus: listenerState.status,
-    activeEnvDisplayPath,
     focusTodoId,
     onClearFocusTodo,
     onCountsUpdated,
@@ -684,6 +683,9 @@ export const SlackInboxView = memo(function SlackInboxView({
     <div className="flex h-full flex-col overflow-hidden">
       <SlackInboxTopBar
         listenerStatus={listenerState.status}
+        localImDisconnected={localImDisconnected}
+        startingLocalIm={startingLocalIm}
+        onStartLocalIm={onStartLocalIm}
         activeFilter={data.activeFilter}
         counts={data.counts}
         activeSyncHours={activeSyncHours}
@@ -705,8 +707,10 @@ export const SlackInboxView = memo(function SlackInboxView({
         {!sidebarCollapsed ? (
           <SlackTodoSidebar
             listenerState={listenerState}
+            localImDisconnected={localImDisconnected}
+            startingLocalIm={startingLocalIm}
+            onStartLocalIm={onStartLocalIm}
             activeFilter={data.activeFilter}
-            activeEnvDisplayPath={activeEnvDisplayPath}
             listState={data.listState}
             rawItems={data.rawItems}
             filteredItems={data.filteredItems}
@@ -741,7 +745,9 @@ export const SlackInboxView = memo(function SlackInboxView({
               hasActiveSearchFilter={data.hasActiveSearchFilter}
               activeFilter={data.activeFilter}
               listenerState={listenerState}
-              activeEnvDisplayPath={activeEnvDisplayPath}
+              localImDisconnected={localImDisconnected}
+              startingLocalIm={startingLocalIm}
+              onStartLocalIm={onStartLocalIm}
               counts={data.counts}
               syncing={actions.syncing}
               restartingListener={actions.restartingListener}

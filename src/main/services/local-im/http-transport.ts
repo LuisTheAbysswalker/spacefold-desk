@@ -891,6 +891,59 @@ export class LocalImHttpTransport {
     });
   }
 
+  async downloadSlackFilePreview(
+    todoId: number,
+    fileId: string,
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; bytes: Buffer; mimetype: string; name: string; size: number }
+    | { ok: false; message: string; statusCode?: number }
+  > {
+    const query = `todoId=${encodeURIComponent(String(todoId))}&fileId=${encodeURIComponent(fileId)}`;
+    const raw = await this.requestRaw({
+      method: 'GET',
+      path: `/api/im/v1/slack/files/preview?${query}`,
+      headers: { Accept: 'image/*' },
+      timeoutMs: this.uploadTimeoutMs,
+      maxResponseBytes: 4 * 1024 * 1024 + 4096,
+      signal,
+    });
+    if (!raw.ok) {
+      return { ok: false, message: raw.message, statusCode: raw.statusCode };
+    }
+    const contentType =
+      typeof raw.headers['content-type'] === 'string'
+        ? raw.headers['content-type'].split(';')[0]?.trim().toLowerCase() ?? ''
+        : '';
+    if (!isSafeMediaProtocolImageMime(contentType)) {
+      return { ok: false, message: `不支持的预览图片类型: ${contentType || 'unknown'}` };
+    }
+    const encodedName =
+      typeof raw.headers['x-slack-file-name'] === 'string'
+        ? raw.headers['x-slack-file-name']
+        : '';
+    let name = 'attachment';
+    if (encodedName) {
+      try {
+        name = decodeURIComponent(encodedName) || 'attachment';
+      } catch {
+        name = encodedName;
+      }
+    }
+    const sizeHeader =
+      typeof raw.headers['x-slack-file-size'] === 'string'
+        ? Number(raw.headers['x-slack-file-size'])
+        : NaN;
+    const size = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : raw.bytes.byteLength;
+    return {
+      ok: true,
+      bytes: raw.bytes,
+      mimetype: contentType,
+      name,
+      size,
+    };
+  }
+
   private async requestRaw(options: {
     readonly method: HttpMethod;
     readonly path: string;

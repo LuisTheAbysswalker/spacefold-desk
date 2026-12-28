@@ -93,7 +93,6 @@ export const SAMPLE_PREFERENCES: DeskPreferences = {
   sendClipboardShortcut: DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   vaultQuickAccessShortcut: DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   desktopUpdateFeedUrl: '',
-  slackEnvPath: '',
   slackSyncHours: 24,
   slackAgyModel: 'gemini-4-hydrogen',
   slackAgyEffort: 'low',
@@ -253,7 +252,7 @@ export const SAMPLE_SLACK_MENTION_TARGETS: readonly SlackMentionCandidate[] = [
 
 export const SAMPLE_DOCTOR_OK: SlackDoctorResult = {
   ok: true,
-  envFilePath: '~/.config/slack-mcp/.env',
+  envFilePath: 'local-im-agent (.env)',
   envFileExists: true,
   dbOk: true,
   userAuthOk: true,
@@ -636,10 +635,6 @@ export function createMockDeskApi(
     })),
     cancelSlackReplyAssist: vi.fn(async () => ({ ok: true as const })),
     doctorSlackInbox: vi.fn(async () => SAMPLE_DOCTOR_OK),
-    pickSlackEnvFile: vi.fn(async () => ({
-      canceled: false as const,
-      filePath: '~/.config/custom-slack/.env',
-    })),
     onSlackEvent: vi.fn((listener: (event: SlackPushEvent) => void) => {
       slackListeners.add(listener);
       return () => {
@@ -689,14 +684,6 @@ export function createMockDeskApi(
     }),
     setVaultQuickAccessShortcut: vi.fn(async (vaultQuickAccessShortcut) => {
       currentPrefs = { ...currentPrefs, vaultQuickAccessShortcut: vaultQuickAccessShortcut.trim() };
-      return currentPrefs;
-    }),
-    setSlackEnvPath: vi.fn(async (envPath) => {
-      const trimmed = envPath.trim();
-      currentPrefs = {
-        ...currentPrefs,
-        slackEnvPath: trimmed === '~/.config/slack-mcp/.env' ? '' : trimmed,
-      };
       return currentPrefs;
     }),
     setSlackSyncHours: vi.fn(async (slackSyncHours) => {

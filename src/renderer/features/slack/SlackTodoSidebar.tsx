@@ -33,7 +33,9 @@ import {
 export interface SlackTodoSidebarProps {
   readonly listenerState: SlackListenerState;
   readonly activeFilter: SlackTodoStatus;
-  readonly activeEnvDisplayPath: string;
+  readonly localImDisconnected?: boolean;
+  readonly startingLocalIm?: boolean;
+  readonly onStartLocalIm?: () => void;
   readonly listState: ListSliceState;
   readonly rawItems: readonly SlackTodoItem[];
   readonly filteredItems: readonly SlackTodoItem[];
@@ -162,7 +164,9 @@ function renderSidebarProfile(state: SlackListenerState): ReactElement {
 export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   listenerState,
   activeFilter,
-  activeEnvDisplayPath,
+  localImDisconnected = false,
+  startingLocalIm = false,
+  onStartLocalIm,
   listState,
   rawItems,
   filteredItems,
@@ -410,42 +414,67 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
           </div>
         );
 
-      case 'error':
+      case 'error': {
+        const isLocalImOffline =
+          localImDisconnected || listState.message.includes('local-im-agent');
         return (
           <div className="flex h-full min-h-[240px] items-center justify-center">
             <EmptyErrorState
-              kind="error"
+              kind={isLocalImOffline ? 'action' : 'error'}
               variant="bare"
               size="sm"
-              title="无法加载 Slack 待办"
+              title={isLocalImOffline ? 'local-im-agent 未连接' : '无法加载 Slack 待办'}
               description={
-                listState.missingSidecar
-                  ? `${listState.message}\n请检查 ${activeEnvDisplayPath} 或前往系统设置修改路径。`
+                isLocalImOffline
+                  ? 'Slack 服务由 local-im-agent 托管，启动后即可恢复收件箱。'
                   : listState.message
               }
               actions={
-                <>
-                  <SpacefoldButton
-                    variant="primary"
-                    size="xs"
-                    icon="orbitalSync"
-                    onClick={onRetryLoad}
-                  >
-                    重试
-                  </SpacefoldButton>
-                  <SpacefoldButton
-                    variant="secondary"
-                    size="xs"
-                    icon="daemonShield"
-                    onClick={onRunDoctor}
-                  >
-                    诊断 Doctor
-                  </SpacefoldButton>
-                </>
+                isLocalImOffline && onStartLocalIm ? (
+                  <>
+                    <SpacefoldButton
+                      variant="primary"
+                      size="xs"
+                      icon="pulsarOps"
+                      loading={startingLocalIm}
+                      onClick={onStartLocalIm}
+                    >
+                      启动服务
+                    </SpacefoldButton>
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="xs"
+                      icon="orbitalSync"
+                      onClick={onRetryLoad}
+                    >
+                      重试
+                    </SpacefoldButton>
+                  </>
+                ) : (
+                  <>
+                    <SpacefoldButton
+                      variant="primary"
+                      size="xs"
+                      icon="orbitalSync"
+                      onClick={onRetryLoad}
+                    >
+                      重试
+                    </SpacefoldButton>
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="xs"
+                      icon="daemonShield"
+                      onClick={onRunDoctor}
+                    >
+                      诊断 Doctor
+                    </SpacefoldButton>
+                  </>
+                )
               }
             />
           </div>
         );
+      }
 
       case 'ready': {
         if (rawItems.length === 0) {

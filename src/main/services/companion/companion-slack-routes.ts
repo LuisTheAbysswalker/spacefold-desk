@@ -12,7 +12,7 @@ import {
   type SlackReplyAssistResult,
   type SlackTodoCounts,
 } from '../../../shared/types';
-import { redactSlackTokens } from '../../slack/env';
+import { redactSlackTokens } from '../../utils/slack-redaction';
 import {
   AssistBodySchema,
   BatchStatusBodySchema,
@@ -91,7 +91,7 @@ export async function handleCompanionSlackRoutes(
       if (typeof deps.slackInboxService.getTodoById === 'function') {
         return deps.slackInboxService.getTodoById(todoId);
       }
-      const list = deps.slackInboxService.listTodos('all');
+      const list = await deps.slackInboxService.listTodos('all');
       if (!list.ok) {
         return { ok: false as const, message: list.message };
       }

@@ -28,8 +28,8 @@ export function SlackDoctorPanel({
         <EmptyErrorState
           kind="action"
           glyph="daemonShield"
-          title="尚未运行 Slack 收件箱自检"
-          description="点击下方按钮检查本地凭据文件、SQLite WAL 数据库、Slack User Auth、Socket Mode 通道及外部进程冲突（绝不展示任何 Token）。"
+          title="尚未运行 Slack 服务自检"
+          description="点击下方按钮检查 local-im-agent 的 Slack 凭据、SQLite WAL 待办库、User Auth 与 Socket Mode 通道（绝不展示任何 Token）。"
           actions={
             <SpacefoldButton variant="primary" size="sm" icon="pulsarOps" onClick={() => void onRunDoctor()}>
               运行诊断 Doctor
@@ -42,8 +42,8 @@ export function SlackDoctorPanel({
       return (
         <EmptyErrorState
           kind="loading"
-          title="正在诊断 Slack 收件箱…"
-          description="正在核验本地环境配置、SQLite 状态与 Socket Mode 连通性。"
+          title="正在诊断 Slack 服务…"
+          description="正在核验 local-im-agent 环境配置、SQLite 状态与 Socket Mode 连通性。"
         />
       );
 
@@ -65,12 +65,12 @@ export function SlackDoctorPanel({
       const report = state.data;
       const rows: readonly CheckRow[] = [
         {
-          label: `本地配置文件 (${report.envFilePath})`,
+          label: `local-im-agent 凭据配置 (${report.envFilePath})`,
           ok: report.envFileExists,
-          detail: report.envFileExists ? '已检测到配置文件（凭据已脱敏）' : '未找到配置文件',
+          detail: report.envFileExists ? '已检测到凭据配置（敏感信息已脱敏）' : '未在 local-im-agent 中检测到 Slack 凭据',
         },
         {
-          label: '本地 SQLite WAL 待办库',
+          label: 'local-im-agent 待办库 (SQLite WAL)',
           ok: report.dbOk,
           detail: report.dbOk ? '读写正常' : '数据库不可用',
         },

@@ -133,15 +133,6 @@ function bootstrapMainProcess(): void {
     activeContainer.startMobileCompanionIfEnabled();
     activeContainer.startLocalImBridge();
     activeContainer.startVaultGitSync();
-
-    void activeContainer
-      .initSlackRuntime(false)
-      .then(() => {
-        if (!activeContainer.isDisposed) {
-          activeContainer.startSlackListener();
-        }
-      })
-      .catch(() => undefined);
   });
 
   app.on('activate', () => {

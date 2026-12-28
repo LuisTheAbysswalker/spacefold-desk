@@ -1,5 +1,3 @@
-export const DEFAULT_SLACK_ENV_DISPLAY_PATH = '~/.config/slack-mcp/.env';
-
 export const SLACK_SYNC_HOUR_OPTIONS = [6, 24, 72, 168] as const;
 export type SlackSyncHours = (typeof SLACK_SYNC_HOUR_OPTIONS)[number];
 export const DEFAULT_SLACK_SYNC_HOURS: SlackSyncHours = 24;

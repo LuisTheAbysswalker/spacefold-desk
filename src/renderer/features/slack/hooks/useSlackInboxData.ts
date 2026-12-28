@@ -44,7 +44,6 @@ const PUSH_DEDUP_WINDOW_MS = 350;
 export interface UseSlackInboxDataOptions {
   readonly api: SpacefoldDeskApi;
   readonly listenerStatus: SlackListenerState['status'];
-  readonly activeEnvDisplayPath: string;
   readonly focusTodoId: number | null;
   readonly onClearFocusTodo: () => void;
   readonly onCountsUpdated: (counts: SlackTodoCounts) => void;
@@ -128,7 +127,6 @@ export interface UseSlackInboxDataResult {
 export function useSlackInboxData({
   api,
   listenerStatus,
-  activeEnvDisplayPath,
   focusTodoId,
   onClearFocusTodo,
   onCountsUpdated,
@@ -180,7 +178,7 @@ export function useSlackInboxData({
 
   const loadSeqRef = useRef<number>(0);
   const contextSeqRef = useRef<number>(0);
-  const envEpochRef = useRef<number>(0);
+  const prevListenerStatusRef = useRef<SlackListenerState['status']>(listenerStatus);
   const inFlightContextByTodoIdRef = useRef<
     Map<
       number,
@@ -255,11 +253,11 @@ export function useSlackInboxData({
   );
 
   useEffect(() => {
-    if (listenerStatus === 'unconfigured') {
+    if (listenerStatus === 'unconfigured' || listenerStatus === 'error') {
       return;
     }
     void loadFrequentReactions(false);
-  }, [activeEnvDisplayPath, listenerStatus, loadFrequentReactions]);
+  }, [listenerStatus, loadFrequentReactions]);
 
   const loadMentionTargets = useCallback(
     async (forceRefresh = false): Promise<void> => {
@@ -299,13 +297,13 @@ export function useSlackInboxData({
   );
 
   useEffect(() => {
-    if (listenerStatus === 'unconfigured') {
+    if (listenerStatus === 'unconfigured' || listenerStatus === 'error') {
       setMentionTargets([]);
       setMentionDirectoryCounts({ userCount: 0, groupCount: 0 });
       return;
     }
     void loadMentionTargets(false);
-  }, [activeEnvDisplayPath, listenerStatus, loadMentionTargets]);
+  }, [listenerStatus, loadMentionTargets]);
 
   const fetchTodos = useCallback(
     async (
@@ -382,6 +380,14 @@ export function useSlackInboxData({
     setListState({ status: 'loading' });
     void fetchTodos(activeFilter);
   }, [activeFilter, fetchTodos]);
+
+  useEffect(() => {
+    const prev = prevListenerStatusRef.current;
+    prevListenerStatusRef.current = listenerStatus;
+    if (listenerStatus === 'connected' && prev !== 'connected') {
+      void fetchTodos(activeFilterRef.current);
+    }
+  }, [fetchTodos, listenerStatus]);
 
   const focusTodoById = useCallback(
     async (
@@ -699,7 +705,6 @@ export function useSlackInboxData({
       }
 
       const seq = ++contextSeqRef.current;
-      const epoch = envEpochRef.current;
       setContextState({ status: 'loading' });
 
       let requestPromise = !options.force
@@ -712,12 +717,10 @@ export function useSlackInboxData({
             if (!res.ok) {
               return { ok: false as const, message: res.message };
             }
-            if (epoch === envEpochRef.current) {
-              setContextCacheByTodoId((prev) => ({
-                ...prev,
-                [todoId]: { mode: res.mode, messages: res.messages },
-              }));
-            }
+            setContextCacheByTodoId((prev) => ({
+              ...prev,
+              [todoId]: { mode: res.mode, messages: res.messages },
+            }));
             return { ok: true as const, mode: res.mode, messages: res.messages };
           })
           .catch((error: unknown) => ({
@@ -792,16 +795,6 @@ export function useSlackInboxData({
   }, []);
 
   useEffect(() => {
-    envEpochRef.current += 1;
-    inFlightContextByTodoIdRef.current.clear();
-    contextCacheRef.current = {};
-    setContextCacheByTodoId({});
-    contextExpandedRef.current = false;
-    setContextExpanded(false);
-    setContextState({ status: 'idle' });
-  }, [activeEnvDisplayPath]);
-
-  useEffect(() => {
     contextSeqRef.current += 1;
     if (effectiveSelectedId === null) {
       contextExpandedRef.current = false;
@@ -839,7 +832,7 @@ export function useSlackInboxData({
     } else {
       setContextState({ status: 'idle' });
     }
-  }, [activeEnvDisplayPath, autoExpandContext, effectiveSelectedId, loadContext]);
+  }, [autoExpandContext, effectiveSelectedId, loadContext]);
 
   const handleToggleContext = useCallback(
     (todo: SlackTodoItem): void => {

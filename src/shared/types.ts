@@ -70,7 +70,6 @@ export {
   AGY_MODEL_OPTIONS,
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
-  DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DEFAULT_SLACK_SYNC_HOURS,
   SLACK_ASSIST_CONTEXT_MAX_INPUT_ITEMS,
   SLACK_ASSIST_CONTEXT_MAX_INPUT_SENDER_CHARS,
@@ -120,17 +119,6 @@ export const SlackAgyConfigInputSchema = z.object({
 });
 export type SlackAgyConfigInput = z.infer<typeof SlackAgyConfigInputSchema>;
 
-export const SlackEnvPathInputSchema = z
-  .string()
-  .max(1024)
-  .refine((v) => !/[\0\r\n]/.test(v), '配置文件路径包含非法控制字符');
-
-export const PickSlackEnvFileResultSchema = z.discriminatedUnion('canceled', [
-  z.object({ canceled: z.literal(true) }),
-  z.object({ canceled: z.literal(false), filePath: z.string().min(1) }),
-]);
-export type PickSlackEnvFileResult = z.infer<typeof PickSlackEnvFileResultSchema>;
-
 export const DEFAULT_MOBILE_COMPANION_PORT = 19488;
 export const DEFAULT_SEND_CLIPBOARD_SHORTCUT = 'CommandOrControl+Shift+D';
 export const DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT = 'CommandOrControl+Shift+\\';
@@ -167,7 +155,6 @@ export const DeskPreferencesSchema = z.object({
   sendClipboardShortcut: z.string().max(128).default(DEFAULT_SEND_CLIPBOARD_SHORTCUT),
   vaultQuickAccessShortcut: z.string().max(128).default(DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT),
   desktopUpdateFeedUrl: z.string().max(1024).default(''),
-  slackEnvPath: z.string().max(1024).default(''),
   slackSyncHours: SlackSyncHoursSchema.default(DEFAULT_SLACK_SYNC_HOURS),
   slackAgyModel: SlackAgyModelInputSchema.default(DEFAULT_SLACK_AGY_MODEL),
   slackAgyEffort: AgyEffortLevelSchema.default(DEFAULT_SLACK_AGY_EFFORT),
@@ -197,7 +184,6 @@ export function createDefaultDeskPreferences(): DeskPreferences {
     sendClipboardShortcut: DEFAULT_SEND_CLIPBOARD_SHORTCUT,
     vaultQuickAccessShortcut: DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
     desktopUpdateFeedUrl: '',
-    slackEnvPath: '',
     slackSyncHours: DEFAULT_SLACK_SYNC_HOURS,
     slackAgyModel: DEFAULT_SLACK_AGY_MODEL,
     slackAgyEffort: DEFAULT_SLACK_AGY_EFFORT,
@@ -1635,7 +1621,7 @@ export interface SpacefoldDeskApi {
   closeSshSession: (sessionId: string) => Promise<ActionResult>;
   onSshEvent: (listener: (event: SshSessionEvent) => void) => () => void;
 
-  // Slack Todo Inbox (Native main-process Socket Mode + SQLite WAL)
+  // Slack Todo Inbox (Managed by local-im-agent Slack Service Plugin)
   getSlackListenerState: () => Promise<SlackListenerState>;
   restartSlackListener: () => Promise<ActionResult>;
   listSlackTodos: (filter: SlackTodoFilter) => Promise<SlackListResult>;
@@ -1662,7 +1648,6 @@ export interface SpacefoldDeskApi {
   assistSlackReply: (input: SlackReplyAssistInput) => Promise<SlackReplyAssistResult>;
   cancelSlackReplyAssist: () => Promise<ActionResult>;
   doctorSlackInbox: () => Promise<SlackDoctorResult>;
-  pickSlackEnvFile: () => Promise<PickSlackEnvFileResult>;
   onSlackEvent: (listener: (event: SlackPushEvent) => void) => () => void;
 
   // Mobile Companion (Tailnet-only bridge for Spacefold Mobile)
@@ -1705,7 +1690,6 @@ export interface SpacefoldDeskApi {
   setTheme: (theme: ThemeMode) => Promise<DeskPreferences>;
   setSshFontSize: (fontSize: number) => Promise<DeskPreferences>;
   setVaultQuickAccessShortcut: (shortcut: string) => Promise<DeskPreferences>;
-  setSlackEnvPath: (envPath: string) => Promise<DeskPreferences>;
   setSlackSyncHours: (hours: z.infer<typeof SlackSyncHoursSchema>) => Promise<DeskPreferences>;
   setSlackAgyConfig: (input: SlackAgyConfigInput) => Promise<DeskPreferences>;
   updateSlackSettings: (patch: SlackPreferencesPatch) => Promise<DeskPreferences>;

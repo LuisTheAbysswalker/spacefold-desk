@@ -3,7 +3,6 @@ import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import {
   SavePeerConfigInputSchema,
   SlackAgyConfigInputSchema,
-  SlackEnvPathInputSchema,
   SlackPreferencesPatchSchema,
   SlackSyncHoursSchema,
   ThemeModeSchema,
@@ -73,27 +72,10 @@ export function registerPreferencesIpc(container: MainServiceContainer): void {
   );
 
   handleTrustedIpc(
-    IPC_CHANNELS.PREFS_SET_SLACK_ENV_PATH,
-    async (_ev, rawEnvPath: unknown): Promise<DeskPreferences> => {
-      const envPath = parseIpcOrThrowClean(
-        SlackEnvPathInputSchema,
-        rawEnvPath,
-        'Slack 配置文件路径',
-      );
-      const nextPrefs = await preferencesStore.setSlackEnvPath(envPath);
-      container.configuredSlackEnvPath = nextPrefs.slackEnvPath;
-      await container.initSlackRuntime(true);
-      return nextPrefs;
-    },
-  );
-
-  handleTrustedIpc(
     IPC_CHANNELS.PREFS_SET_SLACK_SYNC_HOURS,
     async (_ev, rawHours: unknown): Promise<DeskPreferences> => {
       const hours = parseIpcOrThrowClean(SlackSyncHoursSchema, rawHours, 'Slack 补拉时长');
-      const nextPrefs = await preferencesStore.setSlackSyncHours(hours);
-      container.configuredSlackSyncHours = nextPrefs.slackSyncHours;
-      return nextPrefs;
+      return container.updateSlackSyncHours(hours);
     },
   );
 

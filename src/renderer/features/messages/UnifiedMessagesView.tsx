@@ -10,7 +10,6 @@ import {
 import {
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
-  DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DEFAULT_SLACK_SYNC_HOURS,
   SLACK_SYNC_HOUR_OPTIONS,
   clampAgyEffortForModel,
@@ -108,7 +107,6 @@ export interface UnifiedMessagesViewProps {
   // Slack props
   readonly listenerState: SlackListenerState;
   readonly preferences?: DeskPreferences;
-  readonly slackEnvPath?: string;
   readonly slackSyncHours?: SlackSyncHours;
   readonly slackAgyModel?: string;
   readonly slackAgyEffort?: AgyEffortLevel;
@@ -150,7 +148,6 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   isActive = true,
   listenerState,
   preferences,
-  slackEnvPath,
   slackSyncHours,
   slackAgyModel,
   slackAgyEffort,
@@ -306,9 +303,6 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   // 3. Slack Inbox State, Draft Cache, AI Assist Stream & Actions
   // -------------------------------------------------------------------------
 
-  const activeEnvDisplayPath =
-    (slackEnvPath ?? preferences?.slackEnvPath)?.trim() || DEFAULT_SLACK_ENV_DISPLAY_PATH;
-
   const [localSyncHours, setLocalSyncHours] = useState<SlackSyncHours>(
     slackSyncHours ?? preferences?.slackSyncHours ?? DEFAULT_SLACK_SYNC_HOURS,
   );
@@ -376,7 +370,6 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   const slackData = useSlackInboxData({
     api,
     listenerStatus: listenerState.status,
-    activeEnvDisplayPath,
     focusTodoId,
     onClearFocusTodo,
     onCountsUpdated,
@@ -1132,15 +1125,17 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
   // -------------------------------------------------------------------------
 
   const renderSlackFolderBody = useCallback((): ReactElement => {
-    const statusDotClass =
-      listenerState.status === 'connected'
+    const statusDotClass = isImDisconnected
+      ? 'bg-sf-crimson'
+      : listenerState.status === 'connected'
         ? 'bg-sf-emerald'
         : listenerState.status === 'connecting' ||
             listenerState.status === 'paused_external_conflict'
           ? 'bg-sf-amber'
           : 'bg-sf-crimson';
-    const statusHeadline =
-      listenerState.status === 'connected'
+    const statusHeadline = isImDisconnected
+      ? 'local-im-agent 未连接'
+      : listenerState.status === 'connected'
         ? listenerState.team.trim() || listenerState.userLabel.trim() || 'Slack 在线'
         : listenerState.status === 'connecting'
           ? '正在连接 Slack…'
@@ -1273,12 +1268,23 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 size="xs"
                 icon="orbitalSync"
                 loading={slackActions.syncing}
+                disabled={isImDisconnected}
                 aria-label="同步 Slack"
                 title={`补拉最近 ${activeSyncLabel} 消息`}
                 onClick={handleTriggerSync}
               />
-              {listenerState.status === 'paused_external_conflict' ||
-              listenerState.status === 'error' ? (
+              {isImDisconnected ? (
+                <SpacefoldButton
+                  variant="primary"
+                  size="xs"
+                  icon="pulsarOps"
+                  loading={imStore.serviceActionBusy}
+                  onClick={() => void imStore.handleStartService()}
+                >
+                  启动
+                </SpacefoldButton>
+              ) : listenerState.status === 'paused_external_conflict' ||
+                listenerState.status === 'error' ? (
                 <SpacefoldButton
                   variant="secondary"
                   size="xs"
@@ -1315,8 +1321,10 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
           embedded
           managedChannelMap={managedChannelMap}
           listenerState={listenerState}
+          localImDisconnected={isImDisconnected}
+          startingLocalIm={imStore.serviceActionBusy}
+          onStartLocalIm={imStore.handleStartService}
           activeFilter={slackData.activeFilter}
-          activeEnvDisplayPath={activeEnvDisplayPath}
           listState={slackData.listState}
           rawItems={slackData.rawItems}
           filteredItems={slackData.filteredItems}
@@ -1343,7 +1351,6 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
       </div>
     );
   }, [
-    activeEnvDisplayPath,
     activeSyncHours,
     activeSyncLabel,
     handleRequestBatchGroupAction,
@@ -1353,6 +1360,9 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
     handleTriggerDoctor,
     handleTriggerRestartListener,
     handleTriggerSync,
+    imStore.handleStartService,
+    imStore.serviceActionBusy,
+    isImDisconnected,
     listenerState,
     managedChannelMap,
     onOpenSlackSettings,
@@ -1528,7 +1538,9 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                   hasActiveSearchFilter={slackData.hasActiveSearchFilter}
                   activeFilter={slackData.activeFilter}
                   listenerState={listenerState}
-                  activeEnvDisplayPath={activeEnvDisplayPath}
+                  localImDisconnected={isImDisconnected}
+                  startingLocalIm={imStore.serviceActionBusy}
+                  onStartLocalIm={imStore.handleStartService}
                   counts={slackData.counts}
                   syncing={slackActions.syncing}
                   restartingListener={slackActions.restartingListener}

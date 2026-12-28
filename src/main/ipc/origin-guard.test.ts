@@ -212,14 +212,9 @@ describe('IPC origin guard (isTrustedIpcUrl & handleTrustedIpc)', () => {
       rustDeskService: null,
       sshPtyManager: null,
       tunnelManager: null,
-      slackStore: null,
-      slackListener: null,
       localImBridge: null,
       localImLauncher: null,
-      waitForSlackReady: vi.fn(async () => undefined),
       runTrackedSlackOp: vi.fn(async <T>(fn: () => Promise<T>) => fn()),
-      loadActiveSlackEnv: vi.fn(),
-      configuredSlackEnvPath: '',
     };
 
     registerTailscaleIpc(fakeContainer as never);
@@ -229,7 +224,7 @@ describe('IPC origin guard (isTrustedIpcUrl & handleTrustedIpc)', () => {
     registerPreferencesIpc(fakeContainer as never);
     registerLocalImIpc(fakeContainer as never);
 
-    expect(registeredHandlers.size).toBeGreaterThanOrEqual(70);
+    expect(registeredHandlers.size).toBeGreaterThanOrEqual(68);
     for (const [channel, handler] of registeredHandlers.entries()) {
       await expect(
         handler({ senderFrame: { url: 'https://evil.example.com/phish' } }),

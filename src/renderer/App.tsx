@@ -8,9 +8,10 @@ import {
   useState,
   type ReactElement,
 } from 'react';
-import { DEFAULT_SLACK_ENV_DISPLAY_PATH, type SlackSyncHours } from '../shared/constants';
+import type { SlackSyncHours } from '../shared/constants';
 import {
   DEFAULT_DESK_PREFERENCES,
+  DEFAULT_LOCAL_IM_URL,
   EMPTY_SLACK_COUNTS,
   type DeskPreferences,
   type DesktopUpdatePushEvent,
@@ -22,7 +23,6 @@ import {
   type MobileCompanionStatus,
   type MobilePairingResult,
   type NavTab,
-  type PickSlackEnvFileResult,
   type SavePeerConfigInput,
   type SlackAgyConfigInput,
   type SlackDoctorResult,
@@ -245,6 +245,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [hasVisitedMessages, setHasVisitedMessages] = useState<boolean>(false);
   const [hasVisitedVault, setHasVisitedVault] = useState<boolean>(false);
   const [imUnreadTotal, setImUnreadTotal] = useState<number>(0);
+  const [localImConnected, setLocalImConnected] = useState<boolean>(true);
+  const [localImUrl, setLocalImUrl] = useState<string>(DEFAULT_LOCAL_IM_URL);
+  const [startingLocalIm, setStartingLocalIm] = useState<boolean>(false);
   const [imFocusTarget, setImFocusTarget] = useState<ImFocusTarget | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const activeTabRef = useRef<NavTab>('devices');
@@ -560,6 +563,10 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       }
       if (imStatusRes.status === 'fulfilled' && imStatusRes.value) {
         setImUnreadTotal(imStatusRes.value.unreadTotal);
+        setLocalImConnected(imStatusRes.value.connected);
+        if (imStatusRes.value.url) {
+          setLocalImUrl(imStatusRes.value.url);
+        }
       }
     });
 
@@ -662,6 +669,10 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       switch (event.type) {
         case 'im_status':
           setImUnreadTotal(event.status.unreadTotal);
+          setLocalImConnected(event.status.connected);
+          if (event.status.url) {
+            setLocalImUrl(event.status.url);
+          }
           break;
         case 'im_navigate':
           setImFocusTarget({
@@ -848,32 +859,57 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     [],
   );
 
-  const handleSaveSlackEnvPath = useCallback(
-    async (envPath: string): Promise<void> => {
-      try {
-        const next = await api.setSlackEnvPath(envPath);
-        commitPreferences(next);
+  const handleStartLocalIm = useCallback(async (): Promise<void> => {
+    if (!api.im?.startService || startingLocalIm) {
+      return;
+    }
+    setStartingLocalIm(true);
+    try {
+      const res = await api.im.startService();
+      if (res.ok) {
+        clearCachedSlackDoctor();
+        setSlackDoctor({ state: { status: 'idle' }, checkedAt: null });
+        notify('local-im-agent 已启动，正在恢复 Slack 与 Agent IM 连接', 'emerald');
+        const [status, listener] = await Promise.all([
+          api.im.getStatus().catch(() => null),
+          api.getSlackListenerState().catch(() => null),
+        ]);
+        if (status) {
+          setLocalImConnected(status.connected);
+          setImUnreadTotal(status.unreadTotal);
+          if (status.url) {
+            setLocalImUrl(status.url);
+          }
+        }
+        if (listener) {
+          setSlackListenerState(listener);
+        }
+      } else {
+        notify(res.message || '启动 local-im-agent 失败', 'crimson');
+      }
+    } catch (error: unknown) {
+      notify(getErrorMessage(error, '启动 local-im-agent 失败'), 'crimson');
+    } finally {
+      setStartingLocalIm(false);
+    }
+  }, [api, notify, startingLocalIm]);
+
+  const handleRestartSlackListener = useCallback(async (): Promise<void> => {
+    try {
+      const res = await api.restartSlackListener();
+      if (res.ok) {
         clearCachedSlackDoctor();
         setSlackDoctor({ state: { status: 'idle' }, checkedAt: null });
         const listener = await api.getSlackListenerState().catch(() => null);
         if (listener) {
           setSlackListenerState(listener);
         }
-        const effectivePath = next.slackEnvPath.trim() || DEFAULT_SLACK_ENV_DISPLAY_PATH;
-        notify(`已切换 Slack 配置路径至 ${effectivePath} 并触发重连`, 'emerald');
-      } catch (error: unknown) {
-        notify(getErrorMessage(error, '保存 Slack 配置文件路径失败'), 'crimson');
+        notify('已向 local-im-agent 发送 Slack 监听重连指令', 'emerald');
+      } else {
+        notify(res.message || '重连 Slack 监听失败', 'crimson');
       }
-    },
-    [api, commitPreferences, notify],
-  );
-
-  const handlePickSlackEnvFile = useCallback(async (): Promise<PickSlackEnvFileResult> => {
-    try {
-      return await api.pickSlackEnvFile();
     } catch (error: unknown) {
-      notify(getErrorMessage(error, '打开文件选择器失败'), 'crimson');
-      return { canceled: true };
+      notify(getErrorMessage(error, '重连 Slack 监听失败'), 'crimson');
     }
   }, [api, notify]);
 
@@ -1617,7 +1653,6 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                       isActive={activeTab === 'messages'}
                       listenerState={slackListenerState}
                       preferences={preferences}
-                      slackEnvPath={preferences.slackEnvPath}
                       slackSyncHours={preferences.slackSyncHours}
                       slackAgyModel={preferences.slackAgyModel}
                       slackAgyEffort={preferences.slackAgyEffort}
@@ -1695,6 +1730,9 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     rustDeskStatus={engines.rustDeskStatus}
                     rustDeskAccessConfig={engines.rustDeskAccessConfig}
                     slackListenerState={slackListenerState}
+                    localImConnected={localImConnected}
+                    localImUrl={localImUrl || preferences.localImUrl}
+                    startingLocalIm={startingLocalIm}
                     slackDoctorState={slackDoctor.state}
                     slackDoctorCheckedAt={slackDoctor.checkedAt}
                     activeSection={settingsSection}
@@ -1717,8 +1755,8 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     onOpenMacPrivacySettings={engines.handleOpenMacPrivacySettings}
                     onRevealRustDeskHostInFinder={engines.handleRevealRustDeskHostInFinder}
                     onRunSlackDoctor={handleRunSlackDoctor}
-                    onSaveSlackEnvPath={handleSaveSlackEnvPath}
-                    onPickSlackEnvFile={handlePickSlackEnvFile}
+                    onStartLocalIm={handleStartLocalIm}
+                    onRestartSlackListener={handleRestartSlackListener}
                     onChangeSlackSyncHours={handleChangeSlackSyncHours}
                     onChangeSlackAgyConfig={handleChangeSlackAgyConfig}
                     onUpdateSlackSettings={handleUpdateSlackSettings}

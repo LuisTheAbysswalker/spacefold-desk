@@ -495,15 +495,15 @@ export function classifyFilePreviewErrorStatus(message: string): number {
 
 export interface MobileCompanionSlackServiceLike {
   getListenerState(): SlackListenerState;
-  listTodos(rawFilter: unknown): SlackListResult;
-  getTodoById?(rawTodoId: unknown): SlackActionResult;
+  listTodos(rawFilter: unknown): SlackListResult | Promise<SlackListResult>;
+  getTodoById?(rawTodoId: unknown): SlackActionResult | Promise<SlackActionResult>;
   getTodoContext(rawTodoId: unknown): Promise<SlackContextResult>;
   fetchFilePreviewBytes(rawInput: unknown): Promise<SlackFilePreviewBytesResult>;
-  updateTodoStatus(rawInput: unknown): SlackActionResult;
-  batchUpdateStatus(rawInput: unknown): SlackActionResult;
-  listDrafts(): SlackDraftsResult;
-  saveDraft(rawInput: unknown): ActionResult;
-  deleteDraft(rawTodoId: unknown): ActionResult;
+  updateTodoStatus(rawInput: unknown): SlackActionResult | Promise<SlackActionResult>;
+  batchUpdateStatus(rawInput: unknown): SlackActionResult | Promise<SlackActionResult>;
+  listDrafts(): SlackDraftsResult | Promise<SlackDraftsResult>;
+  saveDraft(rawInput: unknown): ActionResult | Promise<ActionResult>;
+  deleteDraft(rawTodoId: unknown): ActionResult | Promise<ActionResult>;
   syncTodos(rawHours?: unknown): Promise<SlackActionResult>;
   replyTodo(rawInput: unknown): Promise<SlackActionResult>;
   reactTodo(rawInput: unknown): Promise<SlackActionResult>;

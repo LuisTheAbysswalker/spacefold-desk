@@ -17,23 +17,30 @@ import {
   MacFsDirectoryListingSchema,
   MacFsFilePreviewSchema,
   SlackActionResultSchema,
+  SlackBatchStatusUpdateInputSchema,
   SlackContextResultSchema,
   SlackListResultSchema,
+  SlackReactionInputSchema,
+  SlackReplyAssistInputSchema,
   SlackReplyAssistResultSchema,
+  SlackReplyInputSchema,
+  SlackSaveDraftInputSchema,
+  SlackStatusUpdateInputSchema,
+  SlackTodoFilterSchema,
+  clampAgyEffortForModel,
+  stripAgyEffortSuffix,
   type AgyEffortLevel,
   type MobileBridgePushEvent,
+  type SlackListenerState,
   type SlackPushEvent,
   type SlackSyncHours,
+  type SlackTodoCounts,
+  type SlackTodoDraft,
+  type SlackTodoItem,
 } from '../../shared/types';
 import { LocalImBridgeService } from './local-im-bridge';
 import { MacFsBrowserService } from './mac-fs-browser';
 import { PasswordVaultService } from './password-vault';
-import {
-  SlackInboxService,
-  type SlackInboxApiLike,
-  type SlackInboxListenerLike,
-} from '../slack/inbox-service';
-import { SlackInboxStore } from '../slack/store';
 import {
   MobileCompanionServer,
   isAllowedCompanionHostHeader,
@@ -326,11 +333,140 @@ function openSseConnection(
   });
 }
 
-function createStubApi(overrides: Partial<SlackInboxApiLike> = {}): SlackInboxApiLike {
-  return {
-    getTodoContext: vi.fn(async () => ({
+interface InMemorySlackStub {
+  readonly service: MobileCompanionSlackServiceLike;
+  readonly getCounts: () => SlackTodoCounts;
+  readonly insertTodo: (input: {
+    source: string;
+    channelId: string;
+    channelName: string;
+    channelType: string;
+    messageTs: string;
+    threadTs: string | null;
+    senderId: string;
+    senderName: string;
+    displayText: string;
+    permalink: string | null;
+    hasFiles: boolean;
+    messageCreatedAt: number;
+  }) => SlackTodoItem;
+  readonly api: {
+    postMessage: ReturnType<typeof vi.fn>;
+    addReaction: ReturnType<typeof vi.fn>;
+    getFrequentReactions: ReturnType<typeof vi.fn>;
+    syncUserDirectory: ReturnType<typeof vi.fn>;
+  };
+  readonly listener: {
+    syncNow: ReturnType<typeof vi.fn>;
+  };
+}
+
+function createInMemorySlackStub(options?: {
+  readonly getAgyConfig?: () => { model: string; effort: AgyEffortLevel };
+  readonly assistMock?: ReturnType<typeof vi.fn>;
+  readonly cancelAssistMock?: ReturnType<typeof vi.fn>;
+}): InMemorySlackStub {
+  const todos: SlackTodoItem[] = [];
+  const drafts = new Map<number, SlackTodoDraft>();
+  let nextId = 1;
+
+  const getCounts = (): SlackTodoCounts => {
+    const counts: SlackTodoCounts = {
+      pending: 0,
+      snoozed: 0,
+      replied: 0,
+      done: 0,
+      ignored: 0,
+      total: todos.length,
+    };
+    for (const todo of todos) {
+      counts[todo.status] += 1;
+    }
+    return counts;
+  };
+
+  const api = {
+    postMessage: vi.fn(async (_channelId: string, _text: string) => ({
       ok: true as const,
-      mode: 'thread' as const,
+      ts: '1700000500.000100',
+    })),
+    addReaction: vi.fn(async (_channelId: string, _ts: string, _emoji: string) => ({
+      ok: true as const,
+      alreadyReacted: false,
+    })),
+    getFrequentReactions: vi.fn(async (_opts?: { forceRefresh?: boolean }) => ({
+      ok: true as const,
+      reactions: [{ emoji: 'eyes', count: 12, source: 'frequent' as const }],
+      customEmojis: {},
+      fromCache: false,
+      hasCustomEmojiImages: false,
+      scannedItems: 12,
+    })),
+    syncUserDirectory: vi.fn(async () => ({ ok: true, count: 1 })),
+  };
+
+  const listener = {
+    syncNow: vi.fn(async (_hours?: unknown) => ({
+      ok: true as const,
+      insertedCount: 1,
+      skippedRepliedCount: 0,
+      autoResolvedCount: 0,
+      counts: getCounts(),
+    })),
+  };
+
+  const listenerState: SlackListenerState = {
+    status: 'connected',
+    connectedSince: 1700000000000,
+    userLabel: 'Lu',
+    team: 'Spacefold',
+    lastEventAt: 1700000100000,
+  };
+
+  const insertTodo: InMemorySlackStub['insertTodo'] = (input) => {
+    const item: SlackTodoItem = {
+      id: nextId++,
+      source: input.source,
+      channelId: input.channelId,
+      channelName: input.channelName,
+      channelType: input.channelType,
+      messageTs: input.messageTs,
+      threadTs: input.threadTs,
+      senderId: input.senderId,
+      senderName: input.senderName,
+      displayText: input.displayText,
+      permalink: input.permalink,
+      hasFiles: input.hasFiles,
+      status: 'pending',
+      snoozedUntil: null,
+      replyTs: null,
+      replyText: null,
+      note: null,
+      messageCreatedAt: input.messageCreatedAt,
+      updatedAt: input.messageCreatedAt,
+    };
+    todos.push(item);
+    return item;
+  };
+
+  const service: MobileCompanionSlackServiceLike = {
+    getListenerState: () => listenerState,
+    listTodos: (rawFilter) => {
+      const parsed = SlackTodoFilterSchema.safeParse(rawFilter);
+      if (!parsed.success) return { ok: false, message: 'invalid filter' };
+      const items =
+        parsed.data === 'all' ? [...todos] : todos.filter((t) => t.status === parsed.data);
+      return { ok: true, status: parsed.data, counts: getCounts(), items };
+    },
+    getTodoById: (rawTodoId) => {
+      const id = Number(rawTodoId);
+      const todo = todos.find((t) => t.id === id);
+      if (!todo) return { ok: false, message: `待办 #${id} 不存在` };
+      return { ok: true, todo, counts: getCounts() };
+    },
+    getTodoContext: async () => ({
+      ok: true,
+      mode: 'thread',
       messages: [
         {
           ts: '1700000100.000100',
@@ -340,47 +476,109 @@ function createStubApi(overrides: Partial<SlackInboxApiLike> = {}): SlackInboxAp
           isTarget: true,
         },
       ],
-    })),
-    postMessage: vi.fn(async () => ({ ok: true as const, ts: '1700000500.000100' })),
-    addReaction: vi.fn(async () => ({ ok: true as const, alreadyReacted: false })),
-    getFrequentReactions: vi.fn(async () => ({
-      ok: true as const,
-      reactions: [{ emoji: 'eyes', count: 12, source: 'frequent' as const }],
-      customEmojis: {},
-      fromCache: false,
-      hasCustomEmojiImages: false,
-      scannedItems: 12,
-    })),
-    syncUserDirectory: vi.fn(async () => ({ ok: true, count: 1 })),
-    syncUserGroupsDirectory: vi.fn(async () => ({ ok: true, count: 0 })),
-    ...overrides,
+    }),
+    fetchFilePreviewBytes: async () => ({ ok: false, message: '未找到附件' }),
+    updateTodoStatus: (rawInput) => {
+      const parsed = SlackStatusUpdateInputSchema.safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '状态更新参数无效' };
+      const todo = todos.find((t) => t.id === parsed.data.todoId);
+      if (!todo) return { ok: false, message: '待办不存在' };
+      todo.status = parsed.data.status;
+      todo.snoozedUntil = parsed.data.status === 'snoozed' ? Date.now() + 3600_000 : null;
+      if (parsed.data.note !== undefined) todo.note = parsed.data.note;
+      return { ok: true, todo: { ...todo }, counts: getCounts() };
+    },
+    batchUpdateStatus: (rawInput) => {
+      const parsed = SlackBatchStatusUpdateInputSchema.safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '批量状态更新参数无效' };
+      let updatedCount = 0;
+      for (const id of parsed.data.todoIds) {
+        const todo = todos.find((t) => t.id === id);
+        if (todo) {
+          todo.status = parsed.data.status;
+          updatedCount += 1;
+        }
+      }
+      return { ok: true, updatedCount, counts: getCounts() };
+    },
+    listDrafts: () => ({ ok: true, drafts: Array.from(drafts.values()) }),
+    saveDraft: (rawInput) => {
+      const parsed = SlackSaveDraftInputSchema.safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '草稿保存参数无效' };
+      if (!parsed.data.draftText.trim() && (parsed.data.pickedMentions?.length ?? 0) === 0) {
+        drafts.delete(parsed.data.todoId);
+      } else {
+        drafts.set(parsed.data.todoId, {
+          todoId: parsed.data.todoId,
+          draftText: parsed.data.draftText,
+          pickedMentions: parsed.data.pickedMentions ?? [],
+          updatedAt: Date.now(),
+        });
+      }
+      return { ok: true };
+    },
+    deleteDraft: (rawTodoId) => {
+      drafts.delete(Number(rawTodoId));
+      return { ok: true };
+    },
+    syncTodos: async (rawHours) => {
+      await listener.syncNow(rawHours);
+      return { ok: true, insertedCount: 1, counts: getCounts() };
+    },
+    replyTodo: async (rawInput) => {
+      const parsed = SlackReplyInputSchema.safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '发送回复参数校验失败' };
+      const todo = todos.find((t) => t.id === parsed.data.todoId);
+      if (!todo) return { ok: false, message: '待办不存在' };
+      await api.postMessage(todo.channelId, parsed.data.text);
+      todo.status = 'replied';
+      todo.replyText = parsed.data.text;
+      drafts.delete(todo.id);
+      return { ok: true, todo: { ...todo }, counts: getCounts() };
+    },
+    reactTodo: async (rawInput) => {
+      const parsed = SlackReactionInputSchema.safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '表情回应参数校验失败' };
+      const todo = todos.find((t) => t.id === parsed.data.todoId);
+      if (!todo) return { ok: false, message: '待办不存在' };
+      await api.addReaction(todo.channelId, parsed.data.targetTs ?? todo.messageTs, parsed.data.emoji);
+      if (parsed.data.markDone && !parsed.data.remove) {
+        todo.status = 'done';
+      }
+      return { ok: true, todo: { ...todo }, counts: getCounts() };
+    },
+    getFrequentReactions: async (rawInput) => {
+      const forceRefresh = Boolean((rawInput as { forceRefresh?: boolean } | undefined)?.forceRefresh);
+      return api.getFrequentReactions({ forceRefresh });
+    },
+    listMentionTargets: async (rawInput) => {
+      const forceRefresh = Boolean((rawInput as { forceRefresh?: boolean } | undefined)?.forceRefresh);
+      if (forceRefresh) {
+        await api.syncUserDirectory();
+      }
+      return { ok: true, candidates: [], userCount: 1, groupCount: 0, refreshed: forceRefresh };
+    },
+    assistReply: async (rawInput) => {
+      const parsed = SlackReplyAssistInputSchema.extend({
+        model: z.string().optional(),
+        effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
+      }).safeParse(rawInput);
+      if (!parsed.success) return { ok: false, message: '辅助请求参数无效' };
+      const base = options?.getAgyConfig?.() ?? { model: 'gemini-4-hydrogen', effort: 'low' as const };
+      const model = stripAgyEffortSuffix(parsed.data.model ?? base.model);
+      const effort = clampAgyEffortForModel(model, parsed.data.effort ?? base.effort);
+      if (options?.assistMock) {
+        return options.assistMock({ ...parsed.data, model, effort });
+      }
+      return { ok: true, text: `suggested(${model}/${effort})`, model, durationMs: 100 };
+    },
+    cancelAssist: () => {
+      options?.cancelAssistMock?.();
+      return { ok: true };
+    },
   };
-}
 
-function createStubListener(
-  api: SlackInboxApiLike,
-  store: SlackInboxStore,
-  overrides: Partial<SlackInboxListenerLike> = {},
-): SlackInboxListenerLike {
-  return {
-    getState: vi.fn(() => ({
-      status: 'connected' as const,
-      connectedSince: 1700000000000,
-      userLabel: 'Lu',
-      team: 'Spacefold',
-      lastEventAt: 1700000100000,
-    })),
-    restart: vi.fn(async () => undefined),
-    getApiClient: vi.fn(() => api),
-    syncNow: vi.fn(async () => ({
-      ok: true,
-      insertedCount: 1,
-      skippedRepliedCount: 0,
-      autoResolvedCount: 0,
-      counts: store.getCounts(),
-    })),
-    ...overrides,
-  };
+  return { service, getCounts, insertTodo, api, listener };
 }
 
 describe('isTailnetIpv4 & isLoopbackIp', () => {
@@ -418,7 +616,6 @@ describe('isTailnetIpv4 & isLoopbackIp', () => {
 describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
   const tempDirs: string[] = [];
   const servers: MobileCompanionServer[] = [];
-  const stores: SlackInboxStore[] = [];
   const sseConns: SseConnection[] = [];
 
   async function makeTempDir(): Promise<string> {
@@ -431,26 +628,6 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     dir: string,
     overrides: Partial<MobileCompanionServerOptions> = {},
   ) {
-    const store = new SlackInboxStore(':memory:');
-    stores.push(store);
-    const todo = store.insertTodoIfNew({
-      source: 'mention',
-      channelId: 'C100',
-      channelName: '#eng',
-      channelType: 'channel',
-      messageTs: '1700000100.000100',
-      threadTs: null,
-      senderId: 'U_ALICE',
-      senderName: 'Alice',
-      text: '<@U_ME> please check',
-      displayText: '<@U_ME|Lu> please check',
-      permalink: 'https://example.slack.com/archives/C100/p1700000100000100',
-      hasFiles: false,
-      messageCreatedAt: 1700000100000,
-    });
-
-    const api = createStubApi();
-    const listener = createStubListener(api, store);
     let agyConfig: { model: string; effort: AgyEffortLevel } = {
       model: 'gemini-4-hydrogen',
       effort: 'low',
@@ -465,14 +642,24 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     }));
     const cancelAssistMock = vi.fn(() => true);
 
-    const slackInboxService = new SlackInboxService({
-      store,
-      listener,
-      agyAssist: {
-        assistReply: assistMock,
-        cancelActive: cancelAssistMock,
-      },
+    const stub = createInMemorySlackStub({
       getAgyConfig: () => agyConfig,
+      assistMock,
+      cancelAssistMock,
+    });
+    const todo = stub.insertTodo({
+      source: 'mention',
+      channelId: 'C100',
+      channelName: '#eng',
+      channelType: 'channel',
+      messageTs: '1700000100.000100',
+      threadTs: null,
+      senderId: 'U_ALICE',
+      senderName: 'Alice',
+      displayText: '<@U_ME|Lu> please check',
+      permalink: 'https://example.slack.com/archives/C100/p1700000100000100',
+      hasFiles: false,
+      messageCreatedAt: 1700000100000,
     });
 
     const server = new MobileCompanionServer({
@@ -481,21 +668,28 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       enabled: false,
       macName: 'Studio-Mac',
       resolveBindHost: async () => '127.0.0.1',
-      slackInboxService,
+      slackInboxService: stub.service,
       getAgyConfig: () => agyConfig,
       updateAgyConfig: async (input) => {
         agyConfig = { model: input.model, effort: input.effort };
         return agyConfig;
       },
       getSyncHours: () => syncHours,
-      getCounts: () => store.getCounts(),
+      getCounts: () => stub.getCounts(),
       allowLoopbackForTest: true,
       sseHeartbeatMs: 5000,
       ...overrides,
     });
     servers.push(server);
 
-    return { server, store, todoId: todo.id, api, listener, assistMock, cancelAssistMock };
+    return {
+      server,
+      todoId: todo.id,
+      api: stub.api,
+      listener: stub.listener,
+      assistMock,
+      cancelAssistMock,
+    };
   }
 
   afterEach(async () => {
@@ -504,9 +698,6 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     }
     while (servers.length > 0) {
       await servers.pop()?.dispose();
-    }
-    while (stores.length > 0) {
-      stores.pop()?.close();
     }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
@@ -2966,8 +3157,8 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     const pngFixture = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     let clipToken = 'img-v1';
 
-    const store = new SlackInboxStore(':memory:');
-    const inserted = store.insertTodoIfNew({
+    const stub = createInMemorySlackStub();
+    const inserted = stub.insertTodo({
       source: 'mention',
       channelId: 'C77',
       channelName: '#ops',
@@ -2976,17 +3167,12 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       threadTs: null,
       senderId: 'U77',
       senderName: 'Grace',
-      text: 'Check single todo endpoint',
       displayText: 'Check single todo endpoint',
       permalink: null,
       hasFiles: false,
       messageCreatedAt: 1700000077000,
     });
-    const stubApi = createStubApi();
-    const slackService = new SlackInboxService({
-      store,
-      listener: createStubListener(stubApi, store),
-    });
+    const slackService = stub.service;
 
     const server = new MobileCompanionServer({
       userDataPath: dir,
@@ -3036,7 +3222,7 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       getAgyConfig: () => ({ model: 'gemini-4-hydrogen', effort: 'low' }),
       updateAgyConfig: async (input) => input,
       getSyncHours: () => 24,
-      getCounts: () => store.getCounts(),
+      getCounts: () => stub.getCounts(),
       clipboardPollIntervalMs: 30,
       clipboardAdapter: {
         getChangeToken: () => clipToken,
@@ -3260,17 +3446,12 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     slackSse.close();
     bridgeSse.close();
     await server.dispose();
-    store.close();
   });
 
   it('exposes allowlisted /api/v1/im/* proxy routes, rejects unknown paths/traversal/oversized uploads, and muxes IM SSE onto /bridge/events only', async () => {
     const dir = await makeTempDir();
-    const store = new SlackInboxStore(join(dir, 'im-proxy-slack.db'));
-    const stubApi = createStubApi();
-    const slackService = new SlackInboxService({
-      store,
-      listener: createStubListener(stubApi, store),
-    });
+    const stub = createInMemorySlackStub();
+    const slackService = stub.service;
 
     const imToken = 'agent-loopback-secret-42';
     let rejectUpstreamAuth = false;
@@ -3411,7 +3592,7 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       getAgyConfig: () => ({ model: 'gemini-4-hydrogen', effort: 'low' }),
       updateAgyConfig: async (input) => input,
       getSyncHours: () => 24,
-      getCounts: () => store.getCounts(),
+      getCounts: () => stub.getCounts(),
     });
 
     try {
@@ -3688,7 +3869,6 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
     } finally {
       imBridge.dispose();
       await server.dispose();
-      store.close();
       await new Promise<void>((resolve) => {
         upstreamServer.close(() => resolve());
         if (typeof upstreamServer.closeAllConnections === 'function') {

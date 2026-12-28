@@ -11,6 +11,9 @@ import { FILTER_TABS } from './slack-ui-utils';
 
 export interface SlackInboxTopBarProps {
   readonly listenerStatus: SlackListenerState['status'];
+  readonly localImDisconnected?: boolean;
+  readonly startingLocalIm?: boolean;
+  readonly onStartLocalIm?: () => void;
   readonly activeFilter: SlackTodoStatus;
   readonly counts: SlackTodoCounts;
   readonly activeSyncHours: SlackSyncHours;
@@ -29,6 +32,9 @@ export interface SlackInboxTopBarProps {
 
 export const SlackInboxTopBar = memo(function SlackInboxTopBar({
   listenerStatus,
+  localImDisconnected = false,
+  startingLocalIm = false,
+  onStartLocalIm,
   activeFilter,
   counts,
   activeSyncHours,
@@ -116,7 +122,17 @@ export const SlackInboxTopBar = memo(function SlackInboxTopBar({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
-        {listenerStatus === 'paused_external_conflict' || listenerStatus === 'error' ? (
+        {localImDisconnected && onStartLocalIm ? (
+          <SpacefoldButton
+            variant="primary"
+            size="xs"
+            icon="pulsarOps"
+            loading={startingLocalIm}
+            onClick={onStartLocalIm}
+          >
+            启动 local-im-agent
+          </SpacefoldButton>
+        ) : listenerStatus === 'paused_external_conflict' || listenerStatus === 'error' ? (
           <SpacefoldButton
             variant="secondary"
             size="xs"
@@ -134,7 +150,7 @@ export const SlackInboxTopBar = memo(function SlackInboxTopBar({
             icon="stylusEdit"
             onClick={onOpenSettings}
           >
-            配置路径
+            Slack 设置
           </SpacefoldButton>
         ) : null}
         <SlackSyncHoursControl

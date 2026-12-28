@@ -36,7 +36,6 @@ describe('PreferencesStore', () => {
       sendClipboardShortcut: 'CommandOrControl+Shift+D',
       vaultQuickAccessShortcut: 'CommandOrControl+Shift+\\',
       desktopUpdateFeedUrl: '',
-      slackEnvPath: '',
       slackSyncHours: 24,
       slackAgyModel: 'gemini-4-hydrogen',
       slackAgyEffort: 'low',
@@ -113,20 +112,26 @@ describe('PreferencesStore', () => {
     ).rejects.toThrow();
   });
 
-  it('persists custom slackEnvPath, normalizes default path to empty, and rejects control characters', async () => {
+  it('safely ignores legacy slackEnvPath keys in existing preferences JSON without corrupting load', async () => {
     const dir = await makeTempDir();
     const store = new PreferencesStore(dir);
 
-    const saved = await store.setSlackEnvPath('  ~/work/custom-slack.env  ');
-    expect(saved.slackEnvPath).toBe('~/work/custom-slack.env');
-    expect((await store.load()).slackEnvPath).toBe('~/work/custom-slack.env');
+    await writeFile(
+      store.path,
+      JSON.stringify({
+        theme: 'light',
+        slackEnvPath: '~/work/legacy-slack.env',
+        slackSyncHours: 72,
+      }),
+      'utf8',
+    );
 
-    // Setting back to the default display path normalizes to empty string
-    const normalized = await store.setSlackEnvPath('~/.config/slack-mcp/.env');
-    expect(normalized.slackEnvPath).toBe('');
-
-    await expect(store.setSlackEnvPath('~/bad\npath/.env')).rejects.toThrow();
-    await expect(store.setSlackEnvPath('~/bad\0path/.env')).rejects.toThrow();
+    const loaded = await store.load();
+    expect(loaded.theme).toBe('light');
+    expect(loaded.slackSyncHours).toBe(72);
+    expect('slackEnvPath' in loaded).toBe(false);
+    const files = await readdir(dir);
+    expect(files.some((name) => name.includes('.corrupt.'))).toBe(false);
   });
 
   it('persists slackSyncHours presets (6 / 24 / 72 / 168) and rejects invalid values', async () => {

@@ -1280,12 +1280,12 @@ describe('SlackInboxView', () => {
       />,
     );
 
-    // 1. unconfigured -> setup guide card, NEVER green Inbox Zero
+    // 1. unconfigured -> setup guide card pointing to local-im-agent (.env), NEVER green Inbox Zero
     await waitFor(() => {
       expect(screen.getByText('尚未配置 Slack 收件箱')).toBeInTheDocument();
     });
     expect(screen.queryByText('所有提醒均已清零')).not.toBeInTheDocument();
-    expect(screen.getByText('~/.config/slack-mcp/.env')).toBeInTheDocument();
+    expect(screen.getByText('local-im-agent (.env)')).toBeInTheDocument();
     expect(screen.getByText(/SLACK_USER_TOKEN=xoxp-\.\.\./)).toBeInTheDocument();
     expect(screen.getByText(/SLACK_APP_TOKEN=xapp-\.\.\./)).toBeInTheDocument();
     expect(screen.getByText('channels:history')).toBeInTheDocument();
@@ -1326,6 +1326,51 @@ describe('SlackInboxView', () => {
     // 3. error -> full error reason + reconnect & doctor buttons
     const longErrorMsg =
       'Slack Socket Mode 握手失败：invalid_auth（请确认 xapp 与 xoxp 凭据有效且未吊销）';
+    rerender(
+      <SlackInboxView
+        api={harness.api}
+        listenerState={{
+          status: 'error',
+          message: longErrorMsg,
+          nextRetryAt: null,
+        }}
+        focusTodoId={null}
+        onClearFocusTodo={onClearFocusTodo}
+        onCountsUpdated={onCountsUpdated}
+        onListenerStateUpdated={onListenerStateUpdated}
+        onOpenSettings={onOpenSettings}
+        onNotify={onNotify}
+      />,
+    );
+
+    // 4. local-im-agent offline -> dedicated offline pane with one-click start button
+    const onStartLocalIm = vi.fn();
+    rerender(
+      <SlackInboxView
+        api={harness.api}
+        localImDisconnected
+        onStartLocalIm={onStartLocalIm}
+        listenerState={{
+          status: 'error',
+          message: 'local-im-agent 未连接，请先启动 local-im-agent 服务后恢复 Slack 收件箱',
+          nextRetryAt: null,
+        }}
+        focusTodoId={null}
+        onClearFocusTodo={onClearFocusTodo}
+        onCountsUpdated={onCountsUpdated}
+        onListenerStateUpdated={onListenerStateUpdated}
+        onOpenSettings={onOpenSettings}
+        onNotify={onNotify}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getAllByText('local-im-agent 未连接').length).toBeGreaterThanOrEqual(1);
+    });
+    const startBtns = screen.getAllByRole('button', { name: '启动 local-im-agent' });
+    fireEvent.click(startBtns[0]!);
+    expect(onStartLocalIm).toHaveBeenCalledTimes(1);
+
+    // Restore generic Slack error state for subsequent assertions below
     rerender(
       <SlackInboxView
         api={harness.api}

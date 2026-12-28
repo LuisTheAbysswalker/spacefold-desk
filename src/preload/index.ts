@@ -77,7 +77,6 @@ import {
   type MobilePairingResult,
   type OpenPortInput,
   type OpenPortResult,
-  type PickSlackEnvFileResult,
   type RustDeskAccessConfig,
   type RustDeskLaunchResult,
   type RustDeskStatus,
@@ -479,8 +478,6 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.SLACK_CANCEL_ASSIST),
   doctorSlackInbox: (): Promise<SlackDoctorResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.SLACK_DOCTOR),
-  pickSlackEnvFile: (): Promise<PickSlackEnvFileResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS.SLACK_PICK_ENV_FILE),
   onSlackEvent: (listener: (event: SlackPushEvent) => void): (() => void) => {
     const entry: SlackListenerEntry = { fn: listener };
     if (slackEventListeners.size === 0) {
@@ -809,8 +806,6 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SSH_FONT_SIZE, fontSize),
   setVaultQuickAccessShortcut: (shortcut: string): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT, shortcut),
-  setSlackEnvPath: (envPath: string): Promise<DeskPreferences> =>
-    ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SLACK_ENV_PATH, envPath),
   setSlackSyncHours: (hours: SlackSyncHours): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SLACK_SYNC_HOURS, hours),
   setSlackAgyConfig: (input: SlackAgyConfigInput): Promise<DeskPreferences> =>

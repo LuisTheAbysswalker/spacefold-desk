@@ -12,7 +12,6 @@ import type {
   MacSystemStatus,
   MobileCompanionStatus,
   MobilePairingResult,
-  PickSlackEnvFileResult,
   RustDeskAccessConfig,
   RustDeskStatus,
   SlackAgyConfigInput,
@@ -47,6 +46,9 @@ export interface SettingsViewProps {
   readonly rustDeskStatus: RustDeskStatus | null;
   readonly rustDeskAccessConfig?: RustDeskAccessConfig | null;
   readonly slackListenerState: SlackListenerState;
+  readonly localImConnected?: boolean;
+  readonly localImUrl?: string;
+  readonly startingLocalIm?: boolean;
   readonly slackDoctorState?: AsyncState<SlackDoctorResult> | { readonly status: 'idle' };
   readonly slackDoctorCheckedAt?: number | null;
   readonly activeSection?: SettingsSection;
@@ -71,8 +73,8 @@ export interface SettingsViewProps {
   readonly onOpenMacPrivacySettings: (pane: MacPrivacyPane) => Promise<void>;
   readonly onRevealRustDeskHostInFinder?: () => Promise<void>;
   readonly onRunSlackDoctor: () => Promise<SlackDoctorResult>;
-  readonly onSaveSlackEnvPath: (envPath: string) => Promise<void>;
-  readonly onPickSlackEnvFile: () => Promise<PickSlackEnvFileResult>;
+  readonly onStartLocalIm?: () => Promise<void>;
+  readonly onRestartSlackListener?: () => Promise<void>;
   readonly onChangeSlackSyncHours?: (hours: SlackSyncHours) => Promise<void>;
   readonly onChangeSlackAgyConfig?: (input: SlackAgyConfigInput) => Promise<void>;
   readonly onUpdateSlackSettings?: (patch: SlackPreferencesPatch) => Promise<void>;
@@ -109,7 +111,7 @@ const SECTION_META: Readonly<Record<SettingsSection, SectionMeta>> = {
   network: { id: 'network', label: 'Tailnet 网络', subtitle: 'utun 守护 · 登录状态', glyph: 'daemonShield' },
   remote: { id: 'remote', label: '远程桌面核心', subtitle: 'RustDesk :21118 · 权限', glyph: 'portalDisplay' },
   mobile: { id: 'mobile', label: '手机联机', subtitle: '伴侣配对 · ⌘⇧D · 防休眠', glyph: 'deviceMobile' },
-  slack: { id: 'slack', label: 'Slack 与 AGY', subtitle: 'AGY 模型 · 凭据 · 静音与自检', glyph: 'slackInbox' },
+  slack: { id: 'slack', label: 'Slack 与 AGY', subtitle: 'local-im-agent 托管 · AGY · 自检', glyph: 'slackInbox' },
 };
 
 const SECTION_ORDER: readonly SettingsSection[] = ['general', 'network', 'remote', 'mobile', 'slack'];
@@ -277,7 +279,6 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
       case 'slack':
         return (
           <SlackSettingsSection
-            slackEnvPath={props.preferences.slackEnvPath ?? ''}
             slackSyncHours={props.preferences.slackSyncHours}
             slackAgyModel={props.preferences.slackAgyModel ?? DEFAULT_SLACK_AGY_MODEL}
             slackAgyEffort={props.preferences.slackAgyEffort ?? DEFAULT_SLACK_AGY_EFFORT}
@@ -290,11 +291,15 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
             slackDndStart={props.preferences.slackDndStart ?? ''}
             slackDndEnd={props.preferences.slackDndEnd ?? ''}
             slackListenerState={props.slackListenerState}
+            localImConnected={props.localImConnected}
+            localImUrl={props.localImUrl ?? props.preferences.localImUrl}
+            startingLocalIm={props.startingLocalIm}
             slackDoctorState={props.slackDoctorState}
             slackDoctorCheckedAt={props.slackDoctorCheckedAt}
             onRunSlackDoctor={props.onRunSlackDoctor}
-            onSaveSlackEnvPath={props.onSaveSlackEnvPath}
-            onPickSlackEnvFile={props.onPickSlackEnvFile}
+            onStartLocalIm={props.onStartLocalIm}
+            onRestartSlackListener={props.onRestartSlackListener}
+            onOpenExternalUrl={props.onOpenExternalUrl}
             onChangeSlackSyncHours={props.onChangeSlackSyncHours}
             onChangeSlackAgyConfig={props.onChangeSlackAgyConfig}
             onUpdateSlackSettings={props.onUpdateSlackSettings}

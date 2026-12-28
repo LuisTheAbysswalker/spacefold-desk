@@ -29,7 +29,6 @@ import {
   type SlackSyncHours,
   type SlackTodoCounts,
 } from '../shared/types';
-import { AgyAssistService } from './services/agy-assist';
 import { DesktopUpdateService } from './services/desktop-updater';
 import { GitHubLinkService } from './services/github-link-service';
 import {
@@ -38,7 +37,10 @@ import {
   LocalImBridgeService,
 } from './services/local-im-bridge';
 import { LocalImLauncherService } from './services/local-im-launcher';
-import { LocalImSlackAssistService } from './services/local-im-slack-assist';
+import {
+  LocalImSlackService,
+  type UpstreamSlackPreferences,
+} from './services/local-im-slack-service';
 import { MacFsBrowserService } from './services/mac-fs-browser';
 import { MacPowerControl } from './services/mac-power-control';
 import { MacWindowControl } from './services/mac-window-control';
@@ -56,10 +58,6 @@ import { RustDeskService } from './services/rustdesk';
 import { resolvePtyHelperPath, SshPtyManager, TunnelManager } from './services/ssh-pty';
 import { TailscaleService } from './services/tailscale';
 import { VaultGitSyncService } from './services/vault-git-sync';
-import { loadSlackEnv, redactSlackTokens, type SlackEnvConfig } from './slack/env';
-import { SlackInboxService } from './slack/inbox-service';
-import { SlackSocketListener } from './slack/listener';
-import { SlackInboxStore } from './slack/store';
 import type { WindowTrayController } from './window-tray';
 
 const CLIPBOARD_SAMPLE_FULL_LIMIT = 24 * 1024;
@@ -207,17 +205,13 @@ export interface MainServiceContainerOptions {
 export class MainServiceContainer {
   readonly preferencesStore: PreferencesStore;
   readonly windowTray: WindowTrayController;
-  readonly slackInboxService: SlackInboxService;
+  readonly slackInboxService: LocalImSlackService;
   readonly githubLinkService: GitHubLinkService;
 
   tailscaleService: TailscaleService | null = null;
   rustDeskService: RustDeskService | null = null;
   sshPtyManager: SshPtyManager | null = null;
   tunnelManager: TunnelManager | null = null;
-  slackStore: SlackInboxStore | null = null;
-  slackListener: SlackSocketListener | null = null;
-  agyAssistService: AgyAssistService | null = null;
-  localImSlackAssistService: LocalImSlackAssistService | null = null;
   macFsBrowser: MacFsBrowserService | null = null;
   macPowerControl: MacPowerControl | null = null;
   mobileCompanionServer: MobileCompanionServer | null = null;
@@ -230,7 +224,6 @@ export class MainServiceContainer {
   managedSlackChannels: LocalImManagedSlackChannel[] = [];
   managedHandoffChannelIds = new Set<string>();
 
-  configuredSlackEnvPath = '';
   configuredSlackSyncHours: SlackSyncHours = DEFAULT_SLACK_SYNC_HOURS;
   configuredSlackAgyModel: string = DEFAULT_SLACK_AGY_MODEL;
   configuredSlackAgyEffort: AgyEffortLevel = DEFAULT_SLACK_AGY_EFFORT;
@@ -245,8 +238,6 @@ export class MainServiceContainer {
 
   private localImMediaProtocolRegistered = false;
   private disposed = false;
-  private currentSlackDbPath: string | null = null;
-  private slackReconcileQueue: Promise<void> = Promise.resolve();
   private readonly activeSlackOps = new Set<Promise<unknown>>();
   private readonly cleanupHooks = new Set<() => void>();
   private readonly registeredShortcuts = new Set<string>();
@@ -284,15 +275,20 @@ export class MainServiceContainer {
     this.preferencesStore = new PreferencesStore(options.userDataPath, { safeStorage });
     this.githubLinkService = new GitHubLinkService();
 
-    this.slackInboxService = new SlackInboxService({
-      store: () => this.slackStore,
-      listener: () => this.slackListener,
-      agyAssist: () => this.localImSlackAssistService ?? this.agyAssistService,
+    this.slackInboxService = new LocalImSlackService({
+      bridge: () => this.localImBridge,
+      getLocalPreferences: () => this.preferencesStore.load(),
       getAgyConfig: () => ({
         model: this.configuredSlackAgyModel,
         effort: this.configuredSlackAgyEffort,
         stylePrompt: this.configuredSlackAgyStylePrompt,
       }),
+      onListenerStateChanged: (state) => {
+        this.emitSlackEvent({
+          type: 'listener_state',
+          state,
+        });
+      },
       onAssistStream: (event) => {
         this.emitSlackEvent(event);
       },
@@ -303,7 +299,7 @@ export class MainServiceContainer {
           draft,
         });
       },
-      onCountsChanged: (counts, { broadcast }) => {
+      onCountsChanged: (counts, { broadcast, newTodos }) => {
         this.windowTray.updateTrayBadge(counts);
         if (broadcast) {
           this.emitSlackEvent({
@@ -311,6 +307,28 @@ export class MainServiceContainer {
             counts,
           });
         }
+        if (newTodos && newTodos.length > 0) {
+          this.windowTray.showSlackNotification(newTodos, 'realtime', {
+            notifyDmOnly: this.configuredSlackNotifyDmOnly,
+            suppressedChannelIds: this.managedHandoffChannelIds,
+            dndStart: this.configuredSlackDndStart,
+            dndEnd: this.configuredSlackDndEnd,
+          });
+          this.mobileCompanionServer?.broadcastSlackEvent({
+            type: 'todos_updated',
+            counts,
+            newTodos: newTodos.map((item) => ({
+              id: item.id,
+              source: item.source,
+              channelName: item.channelName,
+              senderName: item.senderName,
+              displayText: item.displayText.slice(0, 180),
+            })),
+          });
+        }
+      },
+      onUpstreamPreferencesSynced: async (upstreamPrefs) => {
+        await this.mirrorUpstreamSlackPreferences(upstreamPrefs);
       },
     });
   }
@@ -333,26 +351,15 @@ export class MainServiceContainer {
     });
   }
 
-  loadActiveSlackEnv(): SlackEnvConfig {
-    return loadSlackEnv({ envFilePath: this.configuredSlackEnvPath });
-  }
-
   getSlackCounts(): SlackTodoCounts | null {
-    return this.slackStore ? this.slackStore.getCounts() : null;
+    return this.slackInboxService.getCounts();
   }
 
   async waitForSlackReady(): Promise<void> {
-    while (true) {
-      const currentQueue = this.slackReconcileQueue;
-      await currentQueue;
-      if (this.slackReconcileQueue === currentQueue) {
-        break;
-      }
-    }
+    return Promise.resolve();
   }
 
   async runTrackedSlackOp<T>(operation: () => Promise<T>): Promise<T> {
-    await this.waitForSlackReady();
     const opPromise = Promise.resolve().then(operation);
     this.activeSlackOps.add(opPromise);
     try {
@@ -364,14 +371,13 @@ export class MainServiceContainer {
 
   syncSlackNow(): void {
     void this.runTrackedSlackOp(async () => {
-      await this.slackListener?.syncNow(this.configuredSlackSyncHours);
+      await this.slackInboxService.syncTodos(this.configuredSlackSyncHours);
     }).catch(() => undefined);
   }
 
   handleSystemResume(): void {
     if (this.disposed) return;
     this.tailscaleService?.invalidateStatusCache();
-    this.slackListener?.handleSystemResume();
     this.localImBridge?.handleSystemResume();
     this.vaultGitSync?.handleSystemResume();
     if (this.mobileCompanionServer?.getStatus().enabled) {
@@ -384,10 +390,69 @@ export class MainServiceContainer {
     this.mobileCompanionServer?.broadcastSlackEvent(event);
   }
 
+  private async mirrorUpstreamSlackPreferences(
+    upstream: UpstreamSlackPreferences,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const prevSyncHours = this.configuredSlackSyncHours;
+    const prevModel = this.configuredSlackAgyModel;
+    const prevEffort = this.configuredSlackAgyEffort;
+
+    let changed = false;
+    if (upstream.slackSyncHours !== prevSyncHours) {
+      const next = await this.preferencesStore.setSlackSyncHours(upstream.slackSyncHours);
+      this.configuredSlackSyncHours = next.slackSyncHours;
+      changed = true;
+    }
+    if (upstream.slackAgyModel !== prevModel || upstream.slackAgyEffort !== prevEffort) {
+      const next = await this.preferencesStore.setSlackAgyConfig({
+        model: upstream.slackAgyModel,
+        effort: upstream.slackAgyEffort,
+      });
+      this.configuredSlackAgyModel = next.slackAgyModel;
+      this.configuredSlackAgyEffort = next.slackAgyEffort;
+      changed = true;
+    }
+
+    const patch: SlackPreferencesPatch = {
+      slackAgyStylePrompt: upstream.slackAgyStylePrompt,
+      slackMutedChannelIds: upstream.slackMutedChannelIds,
+      slackMutedChannelNames: upstream.slackMutedChannelNames,
+      slackMutedBotIds: upstream.slackMutedBotIds,
+      slackAllowedBotIds: upstream.slackAllowedBotIds,
+      slackNotifyDmOnly: upstream.slackNotifyDmOnly,
+      slackDndStart: upstream.slackDndStart,
+      slackDndEnd: upstream.slackDndEnd,
+    };
+    const prevJson = JSON.stringify(this.getSlackPrefsSnapshot());
+    const nextPrefs = await this.preferencesStore.updateSlackSettings(patch);
+    this.applySlackSettings(nextPrefs);
+    if (changed || JSON.stringify(this.getSlackPrefsSnapshot()) !== prevJson) {
+      this.windowTray.sendToRenderer(IPC_CHANNELS.MOBILE_BRIDGE_EVENT, {
+        type: 'preferences_updated',
+      });
+    }
+  }
+
+  async updateSlackSyncHours(hours: SlackSyncHours): Promise<DeskPreferences> {
+    const nextPrefs = await this.preferencesStore.setSlackSyncHours(hours);
+    this.configuredSlackSyncHours = nextPrefs.slackSyncHours;
+    await this.slackInboxService
+      .syncPreferencesToUpstream({ slackSyncHours: nextPrefs.slackSyncHours })
+      .catch(() => null);
+    return nextPrefs;
+  }
+
   async updateSlackAgyConfig(input: SlackAgyConfigInput): Promise<DeskPreferences> {
     const nextPrefs = await this.preferencesStore.setSlackAgyConfig(input);
     this.configuredSlackAgyModel = nextPrefs.slackAgyModel;
     this.configuredSlackAgyEffort = nextPrefs.slackAgyEffort;
+    await this.slackInboxService
+      .syncPreferencesToUpstream({
+        slackAgyModel: nextPrefs.slackAgyModel,
+        slackAgyEffort: nextPrefs.slackAgyEffort,
+      })
+      .catch(() => null);
     return nextPrefs;
   }
 
@@ -418,6 +483,7 @@ export class MainServiceContainer {
   async updateSlackSettings(patch: SlackPreferencesPatch): Promise<DeskPreferences> {
     const nextPrefs = await this.preferencesStore.updateSlackSettings(patch);
     this.applySlackSettings(nextPrefs);
+    await this.slackInboxService.syncPreferencesToUpstream(patch).catch(() => null);
     return nextPrefs;
   }
 
@@ -519,11 +585,6 @@ export class MainServiceContainer {
     return nextPrefs;
   }
 
-  startSlackListener(): void {
-    if (this.disposed) return;
-    void this.slackListener?.start().catch(() => undefined);
-  }
-
   startMobileCompanionIfEnabled(): void {
     if (this.disposed) return;
     if (this.mobileCompanionServer?.getStatus().enabled) {
@@ -622,137 +683,7 @@ export class MainServiceContainer {
     return this.mobileCompanionServer.sendDesktopFilesDrop(res.filePaths);
   }
 
-  initSlackRuntime(autoStart: boolean): Promise<void> {
-    if (this.disposed) {
-      return Promise.resolve();
-    }
-    const run = this.slackReconcileQueue.then(async () => {
-      if (this.disposed) {
-        return;
-      }
-      const env = this.loadActiveSlackEnv();
-      const needsStoreRebuild =
-        !this.slackStore || !this.slackListener || this.currentSlackDbPath !== env.dbPath;
-
-      if (needsStoreRebuild) {
-        const previousListener = this.slackListener;
-        const previousStore = this.slackStore;
-        // Stop old listener immediately and drain in-flight event/sync tasks before closing DB
-        this.slackListener = null;
-        this.slackStore = null;
-        this.currentSlackDbPath = null;
-
-        await previousListener?.stopAndDrain(1500);
-
-        // Wait for any in-flight syncNow / store operations on the previous store to finish
-        if (this.activeSlackOps.size > 0) {
-          await Promise.allSettled(Array.from(this.activeSlackOps));
-        }
-        previousStore?.close();
-
-        if (this.disposed) {
-          return;
-        }
-
-        try {
-          this.slackStore = new SlackInboxStore(env.dbPath);
-          this.currentSlackDbPath = env.dbPath;
-          const counts = this.slackStore.getCounts();
-          this.windowTray.updateTrayBadge(counts);
-
-          this.slackListener = new SlackSocketListener({
-            store: this.slackStore,
-            loadEnv: () => this.loadActiveSlackEnv(),
-            getSyncHours: () => this.configuredSlackSyncHours,
-            getFilterPrefs: () => ({
-              mutedChannelIds: this.configuredSlackMutedChannelIds,
-              mutedBotIds: this.configuredSlackMutedBotIds,
-              allowedBotIds: this.configuredSlackAllowedBotIds,
-            }),
-            getManagedHandoffChannelIds: () => this.managedHandoffChannelIds,
-            onStateChange: (state) => {
-              this.emitSlackEvent({
-                type: 'listener_state',
-                state,
-              });
-            },
-            onTodosUpdated: (nextCounts) => {
-              this.windowTray.updateTrayBadge(nextCounts);
-              this.emitSlackEvent({
-                type: 'todos_updated',
-                counts: nextCounts,
-              });
-            },
-            onNewTodos: (todos, source) => {
-              this.windowTray.showSlackNotification(todos, source, {
-                notifyDmOnly: this.configuredSlackNotifyDmOnly,
-                suppressedChannelIds: this.managedHandoffChannelIds,
-                dndStart: this.configuredSlackDndStart,
-                dndEnd: this.configuredSlackDndEnd,
-              });
-              if (source === 'realtime' && todos.length > 0) {
-                const currentCounts = this.getSlackCounts() ?? createEmptySlackCounts();
-                this.mobileCompanionServer?.broadcastSlackEvent({
-                  type: 'todos_updated',
-                  counts: currentCounts,
-                  newTodos: todos.map((item) => ({
-                    id: item.id,
-                    source: item.source,
-                    channelName: item.channelName,
-                    senderName: item.senderName,
-                    displayText: item.displayText.slice(0, 180),
-                  })),
-                });
-              }
-            },
-          });
-
-          this.emitSlackEvent({
-            type: 'todos_updated',
-            counts,
-          });
-        } catch (err: unknown) {
-          console.error(
-            '[spacefold-desk] Failed to initialize Slack store:',
-            redactSlackTokens(err instanceof Error ? err.message : String(err)),
-          );
-          this.slackStore = null;
-          this.slackListener = null;
-          this.currentSlackDbPath = null;
-          this.emitSlackEvent({
-            type: 'listener_state',
-            state: {
-              status: 'error',
-              message: redactSlackTokens(
-                err instanceof Error ? `初始化 Slack 待办库失败: ${err.message}` : '初始化 Slack 待办库失败',
-              ),
-              nextRetryAt: null,
-            },
-          });
-          return;
-        }
-      } else if (autoStart && this.slackListener) {
-        await this.slackListener.stopAndDrain(1500);
-        if (this.activeSlackOps.size > 0) {
-          await Promise.allSettled(Array.from(this.activeSlackOps));
-        }
-      }
-
-      if (this.disposed) {
-        return;
-      }
-
-      if (autoStart && this.slackListener) {
-        await this.slackListener.restart();
-      }
-    });
-
-    this.slackReconcileQueue = run.catch(() => undefined);
-    return run;
-  }
-
   initCoreServices(initialPrefs: DeskPreferences): void {
-    this.configuredSlackEnvPath = initialPrefs.slackEnvPath;
     this.configuredSlackSyncHours = initialPrefs.slackSyncHours;
     this.configuredSlackAgyModel = initialPrefs.slackAgyModel;
     this.configuredSlackAgyEffort = initialPrefs.slackAgyEffort;
@@ -794,11 +725,6 @@ export class MainServiceContainer {
       },
     });
 
-    this.agyAssistService = new AgyAssistService();
-    this.localImSlackAssistService = new LocalImSlackAssistService({
-      bridge: () => this.localImBridge,
-      fallbackAgyAssist: () => this.agyAssistService,
-    });
     this.macFsBrowser = new MacFsBrowserService({
       userDataDir: this.userDataPath,
     });
@@ -827,27 +753,23 @@ export class MainServiceContainer {
         if (event.type === 'im_status') {
           if (event.status.connected) {
             void this.refreshManagedSlackChannels();
+            void this.slackInboxService.handleBridgeConnected();
           } else {
             this.managedHandoffChannelIds = new Set();
+            this.slackInboxService.handleBridgeDisconnected();
           }
         } else if (event.type === 'im_ready') {
           void this.refreshManagedSlackChannels();
+          void this.slackInboxService.handleBridgeConnected();
         }
       },
       onSlackBridgeEvent: (bridgeEvent) => {
-        if (bridgeEvent.type === 'slack_reply_executed') {
-          void this.runTrackedSlackOp(async () => {
-            this.slackInboxService.reconcileExternalReply({
-              channelId: bridgeEvent.channelId,
-              threadTs: bridgeEvent.threadTs,
-              messageTs: bridgeEvent.messageTs,
-              summary: bridgeEvent.summary,
-              executedAt: bridgeEvent.executedAt,
-            });
-          }).catch(() => undefined);
-        } else if (bridgeEvent.type === 'managed_channels_changed') {
+        if (bridgeEvent.type === 'managed_channels_changed') {
           void this.refreshManagedSlackChannels();
         }
+      },
+      onSlackInboxEvent: (inboxEvent) => {
+        this.slackInboxService.handleInboxSseEvent(inboxEvent);
       },
       onNotification: (notice) => {
         this.windowTray.showLocalImNotification(notice);
@@ -1036,7 +958,6 @@ export class MainServiceContainer {
 
   async initServices(initialPrefs: DeskPreferences): Promise<void> {
     this.initCoreServices(initialPrefs);
-    await this.initSlackRuntime(false);
   }
 
   async cleanupResourcesAsync(timeoutMs: number = 3_000): Promise<void> {
@@ -1046,7 +967,6 @@ export class MainServiceContainer {
 
     const drainTasks: Array<Promise<unknown>> = [
       this.preferencesStore.drainWrites(),
-      this.slackReconcileQueue.catch(() => undefined),
     ];
     if (this.mobileCompanionServer) {
       drainTasks.push(this.mobileCompanionServer.dispose());
@@ -1056,9 +976,6 @@ export class MainServiceContainer {
     }
     if (this.passwordVault) {
       drainTasks.push(this.passwordVault.drainWrites());
-    }
-    if (this.slackListener) {
-      drainTasks.push(this.slackListener.stopAndDrain(Math.max(200, timeoutMs - 200)));
     }
     if (this.activeSlackOps.size > 0) {
       drainTasks.push(Promise.allSettled(Array.from(this.activeSlackOps)));
@@ -1072,11 +989,10 @@ export class MainServiceContainer {
         // Ignore teardown race during shutdown
       }
     }
+    this.slackInboxService.dispose();
     this.localImLauncher?.dispose();
     this.localImBridge?.dispose();
-    this.localImSlackAssistService?.dispose();
     this.macPowerControl?.dispose();
-    this.agyAssistService?.dispose();
     this.desktopUpdateService?.dispose();
     this.passwordVault?.dispose();
     this.sshPtyManager?.disposeAll();
@@ -1095,8 +1011,6 @@ export class MainServiceContainer {
       }
     }
 
-    this.slackStore?.close();
-    this.slackStore = null;
     this.windowTray.destroyTray();
   }
 }

@@ -91,7 +91,7 @@ import {
   type LocalImUploadAttachmentData,
   type LocalImUploadAttachmentInput,
 } from '../../shared/local-im-types';
-import { redactSlackTokens } from '../slack/env';
+import { redactSlackTokens } from '../utils/slack-redaction';
 import {
   DEFAULT_CHANNEL_ACTION_TIMEOUT_MS,
   LocalImHttpTransport,
@@ -152,6 +152,7 @@ export interface LocalImBridgeServiceOptions {
   readonly onEvent?: (event: LocalImPushEvent) => void;
   readonly onNotification?: (payload: LocalImNotificationPayload) => void;
   readonly onSlackBridgeEvent?: (event: LocalImSlackBridgeEvent) => void;
+  readonly onSlackInboxEvent?: (event: unknown) => void;
   readonly requestTimeoutMs?: number;
   readonly uploadTimeoutMs?: number;
   readonly sseConnectTimeoutMs?: number;
@@ -174,6 +175,7 @@ export class LocalImBridgeService {
   private readonly onEvent?: (event: LocalImPushEvent) => void;
   private readonly onNotification?: (payload: LocalImNotificationPayload) => void;
   private readonly onSlackBridgeEvent?: (event: LocalImSlackBridgeEvent) => void;
+  private readonly onSlackInboxEvent?: (event: unknown) => void;
   private readonly now: () => number;
   private readonly statusRefreshDebounceMs: number;
   private readonly transport: LocalImHttpTransport;
@@ -201,6 +203,7 @@ export class LocalImBridgeService {
     this.onEvent = options.onEvent;
     this.onNotification = options.onNotification;
     this.onSlackBridgeEvent = options.onSlackBridgeEvent;
+    this.onSlackInboxEvent = options.onSlackInboxEvent;
     this.now = options.now ?? (() => Date.now());
     this.statusRefreshDebounceMs =
       options.statusRefreshDebounceMs ?? DEFAULT_STATUS_REFRESH_DEBOUNCE_MS;
@@ -1010,6 +1013,42 @@ export class LocalImBridgeService {
     return { ok: true, ...res.data };
   }
 
+  /**
+   * Proxies a typed JSON request to `/api/im/v1/slack/*` on `local-im-agent`, reusing
+   * loopback validation, Bearer auth, timeout, and secret redaction.
+   */
+  requestSlackJson<T>(
+    method: HttpMethod,
+    path: string,
+    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    body?: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; data: T }
+    | { ok: false; message: string; statusCode?: number; errorCode?: string }
+  > {
+    if (!path.startsWith('/api/im/v1/slack/')) {
+      return Promise.resolve({
+        ok: false,
+        message: '非法的 Slack 插件请求路径',
+        statusCode: 400,
+      });
+    }
+    return this.transport.requestJson(method, path, schema, body, timeoutMs, signal);
+  }
+
+  downloadSlackFilePreview(
+    todoId: number,
+    fileId: string,
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; bytes: Buffer; mimetype: string; name: string; size: number }
+    | { ok: false; message: string; statusCode?: number }
+  > {
+    return this.transport.downloadSlackFilePreview(todoId, fileId, signal);
+  }
+
   // -------------------------------------------------------------------------
   // Internal Endpoint, SSE Frame & Status Coordination
   // -------------------------------------------------------------------------
@@ -1132,6 +1171,17 @@ export class LocalImBridgeService {
           this.onSlackBridgeEvent(parsed.data);
         } catch {
           // Isolate Slack bridge listener failures
+        }
+      }
+      return;
+    }
+
+    if (eventName === 'im_slack_inbox') {
+      if (this.onSlackInboxEvent) {
+        try {
+          this.onSlackInboxEvent(parsedJson);
+        } catch {
+          // Isolate Slack inbox SSE listener failures
         }
       }
     }

@@ -2,19 +2,18 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactEle
 import {
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
-  DEFAULT_SLACK_ENV_DISPLAY_PATH,
   clampAgyEffortForModel,
   formatAgyModelEffortSummary,
   stripAgyEffortSuffix,
   type AgyEffortLevel,
   type SlackSyncHours,
 } from '../../../../shared/constants';
-import type {
-  PickSlackEnvFileResult,
-  SlackAgyConfigInput,
-  SlackDoctorResult,
-  SlackListenerState,
-  SlackPreferencesPatch,
+import {
+  DEFAULT_LOCAL_IM_URL,
+  type SlackAgyConfigInput,
+  type SlackDoctorResult,
+  type SlackListenerState,
+  type SlackPreferencesPatch,
 } from '../../../../shared/types';
 import {
   CosmicIcon,
@@ -36,7 +35,6 @@ interface LocalDoctorSnapshot {
 }
 
 export interface SlackSettingsSectionProps {
-  readonly slackEnvPath: string;
   readonly slackSyncHours: SlackSyncHours;
   readonly slackAgyModel: string;
   readonly slackAgyEffort: AgyEffortLevel;
@@ -49,11 +47,15 @@ export interface SlackSettingsSectionProps {
   readonly slackDndStart?: string;
   readonly slackDndEnd?: string;
   readonly slackListenerState: SlackListenerState;
+  readonly localImConnected?: boolean;
+  readonly localImUrl?: string;
+  readonly startingLocalIm?: boolean;
   readonly slackDoctorState?: DoctorSliceState;
   readonly slackDoctorCheckedAt?: number | null;
   readonly onRunSlackDoctor: () => Promise<SlackDoctorResult>;
-  readonly onSaveSlackEnvPath: (envPath: string) => Promise<void>;
-  readonly onPickSlackEnvFile: () => Promise<PickSlackEnvFileResult>;
+  readonly onStartLocalIm?: () => Promise<void>;
+  readonly onRestartSlackListener?: () => Promise<void>;
+  readonly onOpenExternalUrl?: (url: string) => Promise<void>;
   readonly onChangeSlackSyncHours?: (hours: SlackSyncHours) => Promise<void>;
   readonly onChangeSlackAgyConfig?: (input: SlackAgyConfigInput) => Promise<void>;
   readonly onUpdateSlackSettings?: (patch: SlackPreferencesPatch) => Promise<void>;
@@ -102,7 +104,6 @@ function renderSlackHeaderBadge(state: SlackListenerState): ReactElement {
 }
 
 export function SlackSettingsSection({
-  slackEnvPath,
   slackSyncHours,
   slackAgyModel,
   slackAgyEffort,
@@ -115,11 +116,15 @@ export function SlackSettingsSection({
   slackDndStart = '',
   slackDndEnd = '',
   slackListenerState,
+  localImConnected,
+  localImUrl,
+  startingLocalIm = false,
   slackDoctorState,
   slackDoctorCheckedAt,
   onRunSlackDoctor,
-  onSaveSlackEnvPath,
-  onPickSlackEnvFile,
+  onStartLocalIm,
+  onRestartSlackListener,
+  onOpenExternalUrl,
   onChangeSlackSyncHours,
   onChangeSlackAgyConfig,
   onUpdateSlackSettings,
@@ -138,11 +143,15 @@ export function SlackSettingsSection({
     ? (slackDoctorCheckedAt ?? null)
     : localDoctor.checkedAt;
 
-  const savedSlackEnvRaw = slackEnvPath.trim();
-  const savedSlackEnvDisplay = savedSlackEnvRaw || DEFAULT_SLACK_ENV_DISPLAY_PATH;
-  const [slackEnvDraft, setSlackEnvDraft] = useState<string>(savedSlackEnvDisplay);
-  const [savingSlackEnv, setSavingSlackEnv] = useState<boolean>(false);
-  const [pickingSlackEnv, setPickingSlackEnv] = useState<boolean>(false);
+  const isLocalImOnline =
+    localImConnected ??
+    !(
+      slackListenerState.status === 'error' &&
+      slackListenerState.message.includes('local-im-agent')
+    );
+  const resolvedLocalImUrl = (localImUrl?.trim() || DEFAULT_LOCAL_IM_URL).replace(/\/+$/, '');
+  const adminConsoleUrl = `${resolvedLocalImUrl}/admin`;
+  const [restartingListener, setRestartingListener] = useState<boolean>(false);
   const [savingAgyConfig, setSavingAgyConfig] = useState<boolean>(false);
   const savingAgyConfigRef = useRef<boolean>(false);
 
@@ -175,10 +184,6 @@ export function SlackSettingsSection({
     slackAgyEffort || DEFAULT_SLACK_AGY_EFFORT,
   );
 
-  useEffect(() => {
-    setSlackEnvDraft(slackEnvPath.trim() || DEFAULT_SLACK_ENV_DISPLAY_PATH);
-  }, [slackEnvPath]);
-
   const handleRunDoctor = async (): Promise<void> => {
     if (!isDoctorControlled) {
       setLocalDoctor((prev) => ({ state: { status: 'loading' }, checkedAt: prev.checkedAt }));
@@ -193,7 +198,7 @@ export function SlackSettingsSection({
         setLocalDoctor((prev) => ({
           state: {
             status: 'error',
-            message: getErrorMessage(error, 'Slack 收件箱诊断失败'),
+            message: getErrorMessage(error, 'Slack 服务诊断失败'),
           },
           checkedAt: prev.checkedAt,
         }));
@@ -201,39 +206,15 @@ export function SlackSettingsSection({
     }
   };
 
-  const applySlackEnvPath = async (rawPath: string): Promise<void> => {
-    if (savingSlackEnv) {
+  const handleRestartListener = async (): Promise<void> => {
+    if (!onRestartSlackListener || restartingListener) {
       return;
     }
-    setSavingSlackEnv(true);
+    setRestartingListener(true);
     try {
-      await onSaveSlackEnvPath(rawPath);
-      if (doctorState.status !== 'idle') {
-        await handleRunDoctor();
-      }
+      await onRestartSlackListener();
     } finally {
-      setSavingSlackEnv(false);
-    }
-  };
-
-  const handleSubmitSlackEnvPath = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    void applySlackEnvPath(slackEnvDraft);
-  };
-
-  const handlePickSlackEnvFile = async (): Promise<void> => {
-    if (pickingSlackEnv || savingSlackEnv) {
-      return;
-    }
-    setPickingSlackEnv(true);
-    try {
-      const picked = await onPickSlackEnvFile();
-      if (!picked.canceled) {
-        setSlackEnvDraft(picked.filePath);
-        await applySlackEnvPath(picked.filePath);
-      }
-    } finally {
-      setPickingSlackEnv(false);
+      setRestartingListener(false);
     }
   };
 
@@ -369,11 +350,6 @@ export function SlackSettingsSection({
   };
 
   const isStylePromptDirty = stylePromptDraft !== slackAgyStylePrompt;
-
-  const normalizedDraft = slackEnvDraft.trim();
-  const normalizedSaved = savedSlackEnvDisplay.trim();
-  const isCustomSlackPathSaved = savedSlackEnvRaw.length > 0;
-  const isSlackDraftDirty = normalizedDraft !== normalizedSaved;
 
   return (
     <div className="space-y-4">
@@ -612,7 +588,7 @@ export function SlackSettingsSection({
                 </div>
               ) : (
                 <p className="mt-1.5 text-[10.5px] text-sf-muted">
-                  默认仅放行 .env 白名单；在此可追加允许的 Bot。
+                  默认沿用 local-im-agent 的 Bot 白名单；在此可追加允许的 Bot。
                 </p>
               )}
             </GlassCard>
@@ -689,7 +665,7 @@ export function SlackSettingsSection({
         </div>
       </GlassCard>
 
-      {/* Slack Inbox Config & Doctor Self-Check Card */}
+      {/* Managed Slack Service Plugin Status & Doctor Card */}
       <GlassCard
         variant="surface"
         padding="md"
@@ -697,10 +673,16 @@ export function SlackSettingsSection({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <CosmicIcon glyph="slackInbox" size={16} />
-              <h2 className="text-xs font-semibold text-sf-text">Slack 凭据、同步与诊断</h2>
+              <h2 className="text-xs font-semibold text-sf-text">Slack 服务托管、同步与诊断</h2>
             </div>
             <div className="flex items-center gap-2">
-              {renderSlackHeaderBadge(slackListenerState)}
+              {!isLocalImOnline ? (
+                <StatusPill tone="crimson" indicator="dot">
+                  local-im-agent 未连接
+                </StatusPill>
+              ) : (
+                renderSlackHeaderBadge(slackListenerState)
+              )}
               <SpacefoldButton
                 variant="secondary"
                 size="xs"
@@ -717,73 +699,63 @@ export function SlackSettingsSection({
         <div className="space-y-4">
           <GlassCard variant="recessed" padding="sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor="sf-slack-env-path"
-                className="text-xs font-medium text-sf-text"
-              >
-                凭据配置文件路径 (.env)
-              </label>
-              <StatusPill tone={isCustomSlackPathSaved ? 'amber' : 'neutral'} indicator="none">
-                {isCustomSlackPathSaved ? '自定义路径' : '默认路径'}
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-sf-text">
+                  Slack 服务由 local-im-agent 统一托管
+                </span>
+              </div>
+              <StatusPill tone={isLocalImOnline ? 'emerald' : 'crimson'} indicator="dot">
+                {isLocalImOnline ? 'local-im-agent 在线' : 'local-im-agent 未连接'}
               </StatusPill>
             </div>
 
-            <form
-              onSubmit={handleSubmitSlackEnvPath}
-              className="mt-2.5 flex flex-wrap items-center gap-2"
-            >
-              <input
-                id="sf-slack-env-path"
-                type="text"
-                value={slackEnvDraft}
-                onChange={(event) => setSlackEnvDraft(event.target.value)}
-                placeholder={DEFAULT_SLACK_ENV_DISPLAY_PATH}
-                disabled={savingSlackEnv || pickingSlackEnv}
-                spellCheck={false}
-                autoComplete="off"
-                className="min-w-[240px] flex-1 rounded-xl border border-[var(--sf-border)] bg-sf-surface px-3 py-1.5 font-mono text-xs text-sf-text placeholder:text-sf-muted/65 transition focus:border-[var(--sf-border-strong)] disabled:opacity-50"
-              />
-              <SpacefoldButton
-                variant="secondary"
-                size="sm"
-                icon="stellarVault"
-                loading={pickingSlackEnv}
-                disabled={savingSlackEnv}
-                onClick={() => void handlePickSlackEnvFile()}
-              >
-                浏览…
-              </SpacefoldButton>
-              <SpacefoldButton
-                type="submit"
-                variant="primary"
-                size="sm"
-                icon="checkMark"
-                loading={savingSlackEnv}
-                disabled={!isSlackDraftDirty || pickingSlackEnv}
-              >
-                保存并重连
-              </SpacefoldButton>
-              {isCustomSlackPathSaved ? (
-                <SpacefoldButton
-                  variant="ghost"
-                  size="sm"
-                  icon="orbitalSync"
-                  disabled={savingSlackEnv || pickingSlackEnv}
-                  onClick={() => {
-                    setSlackEnvDraft(DEFAULT_SLACK_ENV_DISPLAY_PATH);
-                    void applySlackEnvPath('');
-                  }}
-                >
-                  恢复默认
-                </SpacefoldButton>
-              ) : null}
-            </form>
-
             <p className="mt-2 text-[11px] leading-relaxed text-sf-muted">
-              默认读取{' '}
-              <code className="font-mono text-sf-text">{DEFAULT_SLACK_ENV_DISPLAY_PATH}</code>，支持{' '}
-              <code className="font-mono text-sf-text">~</code> 展开；保存后自动清空旧凭据缓存并重连 Socket Mode（不展示任何 Token）。
+              Slack Socket Mode 实时监听、凭据管理（<code className="font-mono text-sf-text">local-im-agent/.env</code>）、待办 SQLite 数据库与 AI 回复助手均已下沉至{' '}
+              <code className="font-mono text-sf-text">local-im-agent</code> 守护服务。Spacefold Desk 保持零直连，彻底消除多端抢占 Socket Mode 事件的问题。
             </p>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {!isLocalImOnline ? (
+                onStartLocalIm ? (
+                  <SpacefoldButton
+                    variant="primary"
+                    size="sm"
+                    icon="pulsarOps"
+                    loading={startingLocalIm}
+                    onClick={() => void onStartLocalIm()}
+                  >
+                    启动 local-im-agent
+                  </SpacefoldButton>
+                ) : null
+              ) : (
+                <>
+                  {onOpenExternalUrl ? (
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="sm"
+                      icon="externalLink"
+                      onClick={() => void onOpenExternalUrl(adminConsoleUrl)}
+                    >
+                      打开 local-im-agent 控制台
+                    </SpacefoldButton>
+                  ) : null}
+                  {onRestartSlackListener ? (
+                    <SpacefoldButton
+                      variant="secondary"
+                      size="sm"
+                      icon="orbitalSync"
+                      loading={restartingListener}
+                      onClick={() => void handleRestartListener()}
+                    >
+                      重连监听
+                    </SpacefoldButton>
+                  ) : null}
+                </>
+              )}
+              <span className="ml-auto font-mono text-[10.5px] text-sf-muted">
+                {resolvedLocalImUrl}
+              </span>
+            </div>
           </GlassCard>
 
           {onChangeSlackSyncHours ? (

@@ -71,7 +71,7 @@ function buildSettingsProps(overrides: Partial<SettingsViewProps> = {}): Setting
     onRevealRustDeskHostInFinder: vi.fn(async () => undefined),
     onRunSlackDoctor: vi.fn(async () => ({
       ok: true,
-      envFilePath: '~/.config/slack-mcp/.env',
+      envFilePath: 'local-im-agent (.env)',
       envFileExists: true,
       dbOk: true,
       userAuthOk: true,
@@ -80,11 +80,9 @@ function buildSettingsProps(overrides: Partial<SettingsViewProps> = {}): Setting
       missingRequiredScopes: [],
       missingRecommendedScopes: [],
     })),
-    onSaveSlackEnvPath: vi.fn(async () => undefined),
-    onPickSlackEnvFile: vi.fn(async () => ({
-      canceled: false as const,
-      filePath: '~/.config/custom-slack/.env',
-    })),
+    onStartLocalIm: vi.fn(async () => undefined),
+    onRestartSlackListener: vi.fn(async () => undefined),
+    onOpenExternalUrl: vi.fn(async () => undefined),
     onChangeSlackSyncHours: vi.fn(async () => undefined),
     onChangeSlackAgyConfig: vi.fn(async () => undefined),
     ...overrides,
@@ -1177,52 +1175,54 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     await waitFor(() => expect(onInstallUpgrade).toHaveBeenCalledTimes(1));
   });
 
-  it('allows viewing default ~/.config/slack-mcp/.env, saving custom path, picking a file, and resetting to default', async () => {
-    const onSaveSlackEnvPath = vi.fn(async () => undefined);
-    const onPickSlackEnvFile = vi.fn(async () => ({
-      canceled: false as const,
-      filePath: '~/work/team-slack.env',
-    }));
+  it('shows local-im-agent managed Slack card when online and one-click start button when offline', async () => {
+    const onOpenExternalUrl = vi.fn(async () => undefined);
+    const onRestartSlackListener = vi.fn(async () => undefined);
+    const onStartLocalIm = vi.fn(async () => undefined);
 
     const { rerender } = render(
       <SettingsView
         {...buildSettingsProps({
           activeSection: 'slack',
-          onSaveSlackEnvPath,
-          onPickSlackEnvFile,
+          localImConnected: true,
+          localImUrl: 'http://127.0.0.1:3890',
+          onOpenExternalUrl,
+          onRestartSlackListener,
+          onStartLocalIm,
         })}
       />,
     );
 
-    const input = screen.getByLabelText('凭据配置文件路径 (.env)') as HTMLInputElement;
-    expect(input.value).toBe('~/.config/slack-mcp/.env');
-    expect(screen.getByText('默认路径')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '恢复默认' })).not.toBeInTheDocument();
+    expect(screen.getByText('Slack 服务由 local-im-agent 统一托管')).toBeInTheDocument();
+    expect(screen.getByText('local-im-agent 在线')).toBeInTheDocument();
+    expect(screen.queryByLabelText('凭据配置文件路径 (.env)')).not.toBeInTheDocument();
 
-    // Edit path and submit
-    fireEvent.change(input, { target: { value: '~/custom/slack.env' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存并重连' }));
-    await waitFor(() => expect(onSaveSlackEnvPath).toHaveBeenCalledWith('~/custom/slack.env'));
+    fireEvent.click(screen.getByRole('button', { name: '打开 local-im-agent 控制台' }));
+    await waitFor(() =>
+      expect(onOpenExternalUrl).toHaveBeenCalledWith('http://127.0.0.1:3890/admin'),
+    );
 
-    // Browse via native dialog
-    fireEvent.click(screen.getByRole('button', { name: '浏览…' }));
-    await waitFor(() => expect(onPickSlackEnvFile).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(onSaveSlackEnvPath).toHaveBeenCalledWith('~/work/team-slack.env'));
+    fireEvent.click(screen.getByRole('button', { name: '重连监听' }));
+    await waitFor(() => expect(onRestartSlackListener).toHaveBeenCalledTimes(1));
 
-    // Rerender with saved custom preference -> shows 自定义路径 + 恢复默认 button
+    // Offline state renders one-click launch button without direct Slack .env path
     rerender(
       <SettingsView
         {...buildSettingsProps({
           activeSection: 'slack',
-          preferences: { ...SAMPLE_PREFERENCES, slackEnvPath: '~/work/team-slack.env' },
-          onSaveSlackEnvPath,
-          onPickSlackEnvFile,
+          localImConnected: false,
+          slackListenerState: {
+            status: 'error',
+            message: 'local-im-agent 未连接，请先启动 local-im-agent 服务后恢复 Slack 收件箱',
+            nextRetryAt: null,
+          },
+          onStartLocalIm,
         })}
       />,
     );
-    expect(screen.getByText('自定义路径')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
-    await waitFor(() => expect(onSaveSlackEnvPath).toHaveBeenCalledWith(''));
+    expect(screen.getAllByText('local-im-agent 未连接').length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole('button', { name: '启动 local-im-agent' }));
+    await waitFor(() => expect(onStartLocalIm).toHaveBeenCalledTimes(1));
   });
 
   it('navigates modular category tabs and configures AGY model & thinking depth with unsupported xhigh disabled', async () => {

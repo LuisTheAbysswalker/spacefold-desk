@@ -3,12 +3,10 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
-  DEFAULT_SLACK_ENV_DISPLAY_PATH,
   DeskPreferencesSchema,
   DesktopUpdateFeedUrlInputSchema,
   SavePeerConfigInputSchema,
   SlackAgyConfigInputSchema,
-  SlackEnvPathInputSchema,
   SlackPreferencesPatchSchema,
   SlackSyncHoursSchema,
   ThemeModeSchema,
@@ -223,14 +221,6 @@ export class PreferencesStore {
   async setDesktopUpdateFeedUrl(rawUrl: string): Promise<DeskPreferences> {
     const cleaned = DesktopUpdateFeedUrlInputSchema.parse(rawUrl).trim();
     return this.update((prev) => ({ ...prev, desktopUpdateFeedUrl: cleaned }));
-  }
-
-  async setSlackEnvPath(envPath: string): Promise<DeskPreferences> {
-    const validated = SlackEnvPathInputSchema.parse(envPath);
-    const trimmed = validated.trim();
-    const normalized =
-      trimmed.length === 0 || trimmed === DEFAULT_SLACK_ENV_DISPLAY_PATH ? '' : trimmed;
-    return this.update((prev) => ({ ...prev, slackEnvPath: normalized }));
   }
 
   async setSlackSyncHours(hours: SlackSyncHours): Promise<DeskPreferences> {

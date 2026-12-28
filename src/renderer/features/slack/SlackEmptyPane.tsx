@@ -1,5 +1,4 @@
 import { memo, type ReactElement } from 'react';
-import { DEFAULT_SLACK_ENV_DISPLAY_PATH } from '../../../shared/constants';
 import type {
   SlackListenerState,
   SlackTodoCounts,
@@ -41,7 +40,9 @@ export interface SlackEmptyPaneProps {
   readonly hasActiveSearchFilter?: boolean;
   readonly activeFilter: SlackTodoStatus;
   readonly listenerState: SlackListenerState;
-  readonly activeEnvDisplayPath?: string;
+  readonly localImDisconnected?: boolean;
+  readonly startingLocalIm?: boolean;
+  readonly onStartLocalIm?: () => void;
   readonly counts: SlackTodoCounts;
   readonly syncing: boolean;
   readonly restartingListener: boolean;
@@ -60,7 +61,9 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
   hasActiveSearchFilter = false,
   activeFilter,
   listenerState,
-  activeEnvDisplayPath,
+  localImDisconnected = false,
+  startingLocalIm = false,
+  onStartLocalIm,
   counts,
   syncing,
   restartingListener,
@@ -72,7 +75,9 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
   onRunDoctor,
   onOpenSettings,
 }: SlackEmptyPaneProps): ReactElement {
-  const envDisplayPath = activeEnvDisplayPath?.trim() || DEFAULT_SLACK_ENV_DISPLAY_PATH;
+  const isLocalImOffline =
+    localImDisconnected ||
+    (listenerState.status === 'error' && listenerState.message.includes('local-im-agent'));
   const isInboxZero = activeFilter === 'pending';
   const emptyDescByTab: Record<SlackTodoStatus, string> = {
     pending:
@@ -89,6 +94,45 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
   ).slice(0, 3);
 
   const renderListenerGuidePane = (): ReactElement | null => {
+    if (isLocalImOffline) {
+      return (
+        <div className="flex flex-1 min-h-0 items-center justify-center overflow-y-auto px-8 py-8">
+          <EmptyErrorState
+            kind="action"
+            variant="bare"
+            glyph="slackInbox"
+            title="local-im-agent 未连接"
+            description="Slack 收件箱与 Socket Mode 实时监听已统一由 local-im-agent 托管。启动 local-im-agent 后将自动恢复待办同步、实时提醒与 AI 写作助手。"
+            actions={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onStartLocalIm ? (
+                  <SpacefoldButton
+                    variant="primary"
+                    size="sm"
+                    icon="pulsarOps"
+                    loading={startingLocalIm}
+                    onClick={onStartLocalIm}
+                  >
+                    启动 local-im-agent
+                  </SpacefoldButton>
+                ) : null}
+                {onOpenSettings ? (
+                  <SpacefoldButton
+                    variant="secondary"
+                    size="sm"
+                    icon="stylusEdit"
+                    onClick={onOpenSettings}
+                  >
+                    打开 Slack 设置
+                  </SpacefoldButton>
+                ) : null}
+              </div>
+            }
+          />
+        </div>
+      );
+    }
+
     if (listenerState.status === 'unconfigured') {
       return (
         <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -108,7 +152,7 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
                 </div>
                 <p className="mt-0.5 text-xs leading-relaxed text-sf-muted whitespace-pre-wrap break-words">
                   {listenerState.message ||
-                    '完成本地凭据配置后，即可实时接收 @提及与私信待办，并在工作区直接回复。'}
+                    '请在 local-im-agent (.env) 中配置 Slack 凭据，即可实时接收 @提及与私信待办，并在工作区直接回复。'}
                 </p>
               </div>
             </div>
@@ -137,9 +181,9 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
 
           <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4 text-left">
             <div className="rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed px-4 py-3">
-              <p className="text-[11px] font-medium text-sf-muted">默认凭据文件路径</p>
+              <p className="text-[11px] font-medium text-sf-muted">托管凭据配置位置</p>
               <code className="mt-1 block break-all font-mono text-xs text-sf-text">
-                {envDisplayPath}
+                local-im-agent (.env)
               </code>
             </div>
 
@@ -204,7 +248,7 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
                 <p className="mt-0.5 text-xs leading-relaxed text-sf-muted">
                   {isConflict
                     ? '同一 Socket Mode 通道被外部监听进程占用，当前不会自动拉取新提醒。请先停止外部进程，再点击右侧按钮重连。'
-                    : `实时监听未能连接到 Slack，请检查网络与本地凭据（${envDisplayPath}），或运行 Doctor 自检定位原因。`}
+                    : 'local-im-agent 未能连接到 Slack，请检查网络与 local-im-agent (.env) 凭据，或运行 Doctor 自检定位原因。'}
                 </p>
               </div>
             </div>
@@ -260,6 +304,10 @@ export const SlackEmptyPane = memo(function SlackEmptyPane({
   };
 
   const listenerGuidePane = rawItemsCount === 0 ? renderListenerGuidePane() : null;
+
+  if (rawItemsCount === 0 && isLocalImOffline && listenerGuidePane) {
+    return listenerGuidePane;
+  }
 
   if (listState.status !== 'loading' && listState.status !== 'error' && listenerGuidePane) {
     return listenerGuidePane;

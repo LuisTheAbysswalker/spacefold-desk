@@ -30,7 +30,7 @@ import {
   type SlackTodoCounts,
   type VaultUpdatedMeta,
 } from '../../shared/types';
-import { redactSlackTokens } from '../slack/env';
+import { redactSlackTokens } from '../utils/slack-redaction';
 import type { MacFsBrowserLike } from './mac-fs-browser';
 import { MacPowerControl, type MacPowerControlLike } from './mac-power-control';
 import { MacWindowControl, type MacWindowControlLike } from './mac-window-control';

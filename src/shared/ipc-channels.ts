@@ -58,7 +58,6 @@ export const IPC_CHANNELS = {
   SLACK_ASSIST_REPLY: 'spacefold:slack:assist-reply',
   SLACK_CANCEL_ASSIST: 'spacefold:slack:cancel-assist',
   SLACK_DOCTOR: 'spacefold:slack:doctor',
-  SLACK_PICK_ENV_FILE: 'spacefold:slack:pick-env-file',
   SLACK_EVENT: 'spacefold:slack:event',
 
   // Mobile Companion (Tailnet-only bridge for Spacefold Mobile)
@@ -167,7 +166,6 @@ export const IPC_CHANNELS = {
   PREFS_SET_THEME: 'spacefold:prefs:set-theme',
   PREFS_SET_SSH_FONT_SIZE: 'spacefold:prefs:set-ssh-font-size',
   PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT: 'spacefold:prefs:set-vault-quick-access-shortcut',
-  PREFS_SET_SLACK_ENV_PATH: 'spacefold:prefs:set-slack-env-path',
   PREFS_SET_SLACK_SYNC_HOURS: 'spacefold:prefs:set-slack-sync-hours',
   PREFS_SET_SLACK_AGY_CONFIG: 'spacefold:prefs:set-slack-agy-config',
   PREFS_UPDATE_SLACK_SETTINGS: 'spacefold:prefs:update-slack-settings',

@@ -1,10 +1,6 @@
-import { app, dialog } from 'electron';
-import { existsSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import type {
   ActionResult,
-  PickSlackEnvFileResult,
   SlackActionResult,
   SlackContextResult,
   SlackDoctorResult,
@@ -20,9 +16,6 @@ import type {
   SlackReplyByLinkResult,
 } from '../../shared/types';
 import type { MainServiceContainer } from '../bootstrap';
-import { runSlackDoctor } from '../slack/api';
-import { formatDisplayHomePath, resolveSlackEnvFilePath } from '../slack/env';
-import { detectExternalSlackListener } from '../slack/listener';
 import { handleTrustedIpc } from './origin-guard';
 
 export function registerSlackIpc(container: MainServiceContainer): void {
@@ -155,44 +148,6 @@ export function registerSlackIpc(container: MainServiceContainer): void {
   });
 
   handleTrustedIpc(IPC_CHANNELS.SLACK_DOCTOR, async (): Promise<SlackDoctorResult> => {
-    return container.runTrackedSlackOp(async () => {
-      const env = container.loadActiveSlackEnv();
-      const dbOk = container.slackStore ? container.slackStore.checkWritable() : false;
-      const externalListenerRunning = await detectExternalSlackListener().catch(() => false);
-      return runSlackDoctor({
-        env,
-        dbOk,
-        externalListenerRunning,
-      });
-    });
-  });
-
-  handleTrustedIpc(IPC_CHANNELS.SLACK_PICK_ENV_FILE, async (): Promise<PickSlackEnvFileResult> => {
-    const currentResolved = resolveSlackEnvFilePath(container.configuredSlackEnvPath);
-    const parentDir = dirname(currentResolved);
-    const defaultPath = existsSync(currentResolved)
-      ? currentResolved
-      : existsSync(parentDir)
-        ? parentDir
-        : app.getPath('home');
-
-    const dialogOptions: Electron.OpenDialogOptions = {
-      title: '选择 Slack 配置文件 (.env)',
-      buttonLabel: '选择配置文件',
-      defaultPath,
-      properties: ['openFile', 'showHiddenFiles'],
-    };
-    const mainWindow = container.windowTray.getMainWindow();
-    const res = mainWindow
-      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
-      : await dialog.showOpenDialog(dialogOptions);
-
-    if (res.canceled || res.filePaths.length === 0 || !res.filePaths[0]) {
-      return { canceled: true };
-    }
-    return {
-      canceled: false,
-      filePath: formatDisplayHomePath(res.filePaths[0]),
-    };
+    return container.runTrackedSlackOp(() => slackInboxService.runDoctor());
   });
 }

@@ -18,7 +18,7 @@ import {
   type GitHubLinkState,
   type GitHubReviewItem,
 } from '../../shared/types';
-import { BoundedTtlCache } from '../slack/api/schemas';
+import { BoundedTtlCache } from '../utils/bounded-ttl-cache';
 import { spawnCliWithStdinAndTimeout } from './cli-process';
 import { buildEnrichedEnv, GH_CLI_AUTH_ENV_KEYS, resolveCliBinaryPath } from './env-utils';
 
