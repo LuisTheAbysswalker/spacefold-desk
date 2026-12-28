@@ -33,6 +33,7 @@ export interface SlackReactionBarProps {
   readonly updatingStatus: boolean;
   readonly activePopover: SlackActivePopover;
   readonly isAggregatedCluster?: boolean;
+  readonly aggregatedCount?: number;
   readonly onSetActivePopover: (popover: SlackActivePopover) => void;
   readonly onReact: (todo: SlackTodoItem, emoji: string, markDone: boolean) => void;
   readonly onRefreshReactions: () => void;
@@ -54,6 +55,7 @@ export const SlackReactionBar = memo(function SlackReactionBar({
   updatingStatus,
   activePopover,
   isAggregatedCluster = false,
+  aggregatedCount = 1,
   onSetActivePopover,
   onReact,
   onRefreshReactions,
@@ -237,6 +239,11 @@ export const SlackReactionBar = memo(function SlackReactionBar({
           <button
             type="button"
             disabled={updatingStatus}
+            title={
+              aggregatedCount > 1
+                ? `将该线程下的 ${aggregatedCount} 条待办一键标为完成`
+                : '标为已完成'
+            }
             onClick={() => onUpdateStatus(todo, 'done')}
             className="inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium text-sf-text transition hover:bg-sf-elevated disabled:opacity-45"
           >
@@ -246,6 +253,11 @@ export const SlackReactionBar = memo(function SlackReactionBar({
               <CosmicIcon glyph="checkMark" size={12} className="shrink-0 text-sf-emerald" />
             )}
             <span>标完成</span>
+            {aggregatedCount > 1 ? (
+              <span className="rounded bg-sf-elevated px-1 py-[1px] text-[10px] text-sf-muted sf-tabular">
+                {aggregatedCount}
+              </span>
+            ) : null}
           </button>
         ) : null}
 
@@ -253,11 +265,21 @@ export const SlackReactionBar = memo(function SlackReactionBar({
           <button
             type="button"
             disabled={updatingStatus}
+            title={
+              aggregatedCount > 1
+                ? `将该线程下的 ${aggregatedCount} 条记录恢复为待处理`
+                : '恢复至待处理'
+            }
             onClick={() => onUpdateStatus(todo, 'pending')}
             className="inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium text-sf-text transition hover:bg-sf-elevated disabled:opacity-45"
           >
             <CosmicIcon glyph="orbitalSync" size={12} className="shrink-0" />
             <span>恢复待办</span>
+            {aggregatedCount > 1 ? (
+              <span className="rounded bg-sf-elevated px-1 py-[1px] text-[10px] text-sf-muted sf-tabular">
+                {aggregatedCount}
+              </span>
+            ) : null}
           </button>
         ) : null}
 

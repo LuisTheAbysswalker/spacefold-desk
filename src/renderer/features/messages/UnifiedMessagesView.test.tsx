@@ -197,7 +197,8 @@ describe('UnifiedMessagesView', () => {
       />,
     );
 
-    // 1. In `全部`, both Agent IM (`主助手`, `工程交付`) AND collapsible `Slack 待办` live in ONE sidebar
+    // 1. In `全部`, both Agent IM (`主助手`, `工程交付`) AND collapsible `Slack 待办` live in ONE sidebar,
+    // and `Slack 待办` defaults collapsed so pending threads stay calm until expanded on demand
     const sidebar = screen.getByRole('region', { name: '会话列表' });
     await waitFor(() => {
       expect(within(sidebar).getByText('主助手')).toBeInTheDocument();
@@ -205,6 +206,13 @@ describe('UnifiedMessagesView', () => {
       expect(screen.getByTestId('unified-slack-tree-group')).toBeInTheDocument();
     });
     const slackTree = screen.getByTestId('unified-slack-tree-group');
+    const slackTreeToggle = within(slackTree).getByRole('button', { name: /^Slack 待办/ });
+    expect(slackTreeToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(slackTree).queryByText('Alice')).not.toBeInTheDocument();
+
+    // Expand Slack 待办 on click -> shows aggregated pending rows
+    fireEvent.click(slackTreeToggle);
+    expect(slackTreeToggle).toHaveAttribute('aria-expanded', 'true');
     expect(within(slackTree).getByText('Alice')).toBeInTheDocument();
     expect(within(slackTree).getByText('Bob')).toBeInTheDocument();
 
@@ -303,8 +311,9 @@ describe('UnifiedMessagesView', () => {
       expect(screen.getByText(/Agent IM 引擎暂未连接/)).toBeInTheDocument();
     });
 
-    // Clicking a Slack todo immediately opens Slack thread & reply composer (not locked out!)
+    // Clicking Slack 待办 expands it, then clicking a todo immediately opens Slack thread & reply composer (not locked out!)
     const slackTree = screen.getByTestId('unified-slack-tree-group');
+    fireEvent.click(within(slackTree).getByRole('button', { name: /^Slack 待办/ }));
     fireEvent.click(within(slackTree).getByRole('button', { name: /Bob/ }));
     await waitFor(() => {
       expect(screen.getByRole('main')).toHaveAttribute('data-active-pane', 'slack');
@@ -314,7 +323,7 @@ describe('UnifiedMessagesView', () => {
     expect(screen.getByRole('button', { name: '转交 IM' })).toBeDisabled();
   });
 
-  it('aggregates completed Slack views by DM/thread in UnifiedMessagesView and auto-expands context with archived highlights', async () => {
+  it('aggregates Slack views by DM/thread in UnifiedMessagesView and expands context on demand with archived highlights', async () => {
     const now = Date.now();
     const doneTodos = [
       {
@@ -457,22 +466,31 @@ describe('UnifiedMessagesView', () => {
       expect(badges.map((el) => el.textContent)).toEqual(['2 条', '2 条线程']);
     });
 
-    // Auto-expanded context for DM cluster (id 602) with highlighted archived messages
+    // Default collapsed: does NOT auto-fetch context; shows latest message + calm banner
+    expect(getSlackTodoContext).not.toHaveBeenCalled();
+    expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+      '已按联系人聚合 2 条已完成消息 · 默认仅展示最新一条',
+    );
+
+    // Click to expand context on demand for DM cluster (id 602) with highlighted archived messages
+    fireEvent.click(screen.getByRole('button', { name: /查看私信上下文/ }));
     await waitFor(() => {
       expect(getSlackTodoContext).toHaveBeenCalledWith(602);
       expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
-        '已按联系人聚合 2 条已完成消息 · 自动展开完整会话',
+        '已按联系人聚合 2 条已完成消息',
       );
     });
     const main = screen.getByRole('main');
     expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
 
-    // Click thread cluster card -> auto-expands thread conversation & highlights both archived items
+    // Click thread cluster card -> stays collapsed until clicked, then expands thread conversation & highlights both items
     fireEvent.click(screen.getByRole('option', { name: /Dave 等 2 人/ }));
+    expect(getSlackTodoContext).not.toHaveBeenCalledWith(604);
+    fireEvent.click(screen.getByRole('button', { name: /查看线程上下文/ }));
     await waitFor(() => {
       expect(getSlackTodoContext).toHaveBeenCalledWith(604);
       expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
-        '已按线程聚合 2 条已完成消息 · 自动展开完整会话',
+        '已按线程聚合 2 条已完成消息',
       );
     });
     expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);

@@ -22,7 +22,12 @@ import { formatRelativeTime } from '../../lib/bridge';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { SlackAvatar } from '../slack/SlackAvatar';
 import { formatSlackPlainPreview } from '../slack/slack-mrkdwn';
-import { formatChannelDisplayName, isDirectMessage } from '../slack/slack-ui-utils';
+import {
+  aggregateTodosByConversation,
+  formatChannelDisplayName,
+  isDirectMessage,
+  type TodoConversationCluster,
+} from '../slack/slack-ui-utils';
 import { ImAvatar } from './ImAvatar';
 import { formatImPlainPreview } from './im-markdown';
 import {
@@ -185,12 +190,25 @@ export const ImChatList = memo(function ImChatList({
     });
   }, [activeFolder, isSlackFolderActive, localQuery, pendingApprovalOnly, slackIntegration]);
 
+  const filteredSlackPendingClusters = useMemo<readonly TodoConversationCluster[]>(
+    () => aggregateTodosByConversation(filteredSlackPendingTodos),
+    [filteredSlackPendingTodos],
+  );
+
+  const totalPendingSlackClusterCount = useMemo<number>(() => {
+    if (!slackIntegration) return 0;
+    if (slackIntegration.pendingTodos.length > 0) {
+      return aggregateTodosByConversation(slackIntegration.pendingTodos).length;
+    }
+    return slackIntegration.pendingCount;
+  }, [slackIntegration]);
+
   const showSlackTreeInAll =
     Boolean(slackIntegration) &&
     activeFolder === 'all' &&
     !isSlackFolderActive &&
     !pendingApprovalOnly &&
-    (localQuery.length === 0 || filteredSlackPendingTodos.length > 0);
+    (localQuery.length === 0 || filteredSlackPendingClusters.length > 0);
 
   const filteredChats = useMemo(() => {
     const byFolder =
@@ -743,12 +761,14 @@ export const ImChatList = memo(function ImChatList({
     if (!slackIntegration || !showSlackTreeInAll) {
       return null;
     }
-    const autoExpanded =
-      slackIntegration.pendingCount > 0 ||
-      slackIntegration.isSlackPaneActive ||
-      localQuery.length > 0;
+    // Keep Slack 待办 collapsed by default in `全部` so PR/thread updates stay calm;
+    // auto-expand only when the user is actively filtering with a search query.
+    const autoExpanded = localQuery.length > 0;
     const isExpanded =
       slackTreeExpandOverride !== null ? slackTreeExpandOverride : autoExpanded;
+
+    const pendingTotalMessages = slackIntegration.pendingTodos.length;
+    const badgeCount = totalPendingSlackClusterCount;
 
     const listenerDotClass =
       slackIntegration.listenerState.status === 'connected'
@@ -792,9 +812,9 @@ export const ImChatList = memo(function ImChatList({
                   Slack 待办
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
-                  {slackIntegration.pendingCount > 0 ? (
+                  {badgeCount > 0 ? (
                     <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--sf-amber-soft)] px-1.5 text-[10px] font-semibold leading-none text-sf-amber sf-tabular">
-                      {slackIntegration.pendingCount > 99 ? '99+' : slackIntegration.pendingCount}
+                      {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
                   ) : (
                     <span className="rounded bg-sf-recessed px-1.5 py-0.5 text-[9.5px] font-medium text-sf-muted">
@@ -821,8 +841,10 @@ export const ImChatList = memo(function ImChatList({
               </div>
               {!isExpanded ? (
                 <p className="mt-1 truncate text-[12px] leading-snug text-sf-muted">
-                  {slackIntegration.pendingCount > 0
-                    ? `${slackIntegration.pendingCount} 条待处理提及与私信`
+                  {badgeCount > 0
+                    ? pendingTotalMessages > badgeCount
+                      ? `${badgeCount} 个待处理会话（共 ${pendingTotalMessages} 条）`
+                      : `${badgeCount} 个待处理会话 · 点击展开`
                     : '暂无待处理 Slack 待办'}
                 </p>
               ) : null}
@@ -850,7 +872,7 @@ export const ImChatList = memo(function ImChatList({
             aria-label="Slack 待办子列表"
             className="ml-[30px] space-y-1 border-l border-[var(--sf-border-subtle)] pl-3 pt-1 pb-1.5"
           >
-            {filteredSlackPendingTodos.length === 0 ? (
+            {filteredSlackPendingClusters.length === 0 ? (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px] text-sf-muted">
                 <span>
                   {localQuery.length > 0 ? '无匹配 Slack 待办' : '暂无待处理 Slack 待办'}
@@ -864,17 +886,25 @@ export const ImChatList = memo(function ImChatList({
                 </button>
               </div>
             ) : (
-              filteredSlackPendingTodos.map((item) => {
+              filteredSlackPendingClusters.map((cluster) => {
+                const item = cluster.representative;
                 const active =
-                  slackIntegration.isSlackPaneActive && slackIntegration.selectedTodoId === item.id;
-                const dm = isDirectMessage(item);
+                  slackIntegration.isSlackPaneActive &&
+                  slackIntegration.selectedTodoId !== null &&
+                  cluster.items.some((entry) => entry.id === slackIntegration.selectedTodoId);
+                const dm = cluster.isDm;
                 const managed = slackIntegration.managedChannelMap.get(item.channelId);
+                const rowTitle =
+                  !dm && cluster.participantNames.length > 1
+                    ? `${cluster.participantNames[0]} 等 ${cluster.participantNames.length} 人`
+                    : item.senderName;
                 return (
                   <button
-                    key={item.id}
+                    key={cluster.key}
                     type="button"
                     aria-current={active ? 'true' : undefined}
                     data-unified-slack-todo-id={item.id}
+                    data-unified-slack-cluster-key={cluster.key}
                     onClick={() => slackIntegration.onSelectTodo(item.id)}
                     className={`group relative flex w-full cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sf-accent/40 ${
                       active
@@ -904,8 +934,16 @@ export const ImChatList = memo(function ImChatList({
                               active ? 'font-semibold text-sf-text' : 'font-medium text-sf-text/90'
                             }`}
                           >
-                            {item.senderName}
+                            {rowTitle}
                           </span>
+                          {cluster.items.length > 1 ? (
+                            <span
+                              data-testid="unified-slack-cluster-count"
+                              className="shrink-0 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1 py-[1px] text-[9px] font-semibold leading-none text-sf-text/85 sf-tabular"
+                            >
+                              ×{cluster.items.length}
+                            </span>
+                          ) : null}
                           <span className="truncate text-[10px] text-sf-muted">
                             {dm ? '私信' : formatChannelDisplayName(item.channelName)}
                           </span>

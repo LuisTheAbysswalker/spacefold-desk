@@ -7,6 +7,7 @@ import {
   groupTodosByChannel,
   isCompletedAggregateFilter,
   resolveConversationAggregateKey,
+  shouldAggregateSlackFilter,
 } from './slack-ui-utils';
 
 function makeTodo(overrides: Partial<SlackTodoItem> & { readonly id: number }): SlackTodoItem {
@@ -35,7 +36,12 @@ function makeTodo(overrides: Partial<SlackTodoItem> & { readonly id: number }): 
 }
 
 describe('slack-ui-utils conversation aggregation', () => {
-  it('identifies completed aggregate filters accurately', () => {
+  it('enables thread/conversation aggregation across all Slack todo statuses', () => {
+    expect(shouldAggregateSlackFilter('pending')).toBe(true);
+    expect(shouldAggregateSlackFilter('snoozed')).toBe(true);
+    expect(shouldAggregateSlackFilter('done')).toBe(true);
+    expect(shouldAggregateSlackFilter('replied')).toBe(true);
+    expect(shouldAggregateSlackFilter('ignored')).toBe(true);
     expect(isCompletedAggregateFilter('done')).toBe(true);
     expect(isCompletedAggregateFilter('replied')).toBe(true);
     expect(isCompletedAggregateFilter('ignored')).toBe(true);
@@ -43,14 +49,23 @@ describe('slack-ui-utils conversation aggregation', () => {
     expect(isCompletedAggregateFilter('snoozed')).toBe(false);
   });
 
-  it('resolves DM keys by channelId and channel keys by threadTs || messageTs', () => {
-    const dm = makeTodo({
+  it('resolves DM thread keys distinctly by threadTs, top-level DMs by channelId, and channel keys by threadTs || messageTs', () => {
+    const dmTopLevel = makeTodo({
       id: 1,
       source: 'dm',
       channelId: 'D_BOB',
       channelName: 'Bob',
       channelType: 'im',
       messageTs: '1733300100.000100',
+      threadTs: null,
+    });
+    const dmThreaded = makeTodo({
+      id: 5,
+      source: 'dm',
+      channelId: 'D_BOB',
+      channelName: 'Bob',
+      channelType: 'im',
+      messageTs: '1733300105.000100',
       threadTs: '1733300050.000100',
     });
     const threadReply = makeTodo({
@@ -72,10 +87,56 @@ describe('slack-ui-utils conversation aggregation', () => {
       threadTs: null,
     });
 
-    expect(resolveConversationAggregateKey(dm)).toBe('dm:D_BOB');
+    expect(resolveConversationAggregateKey(dmTopLevel)).toBe('dm:D_BOB');
+    expect(resolveConversationAggregateKey(dmThreaded)).toBe('thread:D_BOB:1733300050.000100');
     expect(resolveConversationAggregateKey(threadReply)).toBe('thread:C_OPS:1733300000.000100');
     expect(resolveConversationAggregateKey(rootMessage)).toBe('thread:C_OPS:1733300000.000100');
     expect(resolveConversationAggregateKey(blankThreadTs)).toBe('thread:C_OPS:1733300300.000300');
+  });
+
+  it('isolates separate DM threads while grouping a DM root with its thread replies', () => {
+    const prARoot = makeTodo({
+      id: 50,
+      source: 'dm',
+      channelId: 'D_BOT',
+      channelName: 'Bot',
+      channelType: 'im',
+      messageTs: '1733300010.000100',
+      threadTs: null,
+      status: 'pending',
+      messageCreatedAt: 1_000,
+    });
+    const prAReply = makeTodo({
+      id: 51,
+      source: 'dm',
+      channelId: 'D_BOT',
+      channelName: 'Bot',
+      channelType: 'im',
+      messageTs: '1733300015.000100',
+      threadTs: '1733300010.000100',
+      status: 'pending',
+      messageCreatedAt: 2_000,
+    });
+    const prBReply = makeTodo({
+      id: 52,
+      source: 'dm',
+      channelId: 'D_BOT',
+      channelName: 'Bot',
+      channelType: 'im',
+      messageTs: '1733300025.000100',
+      threadTs: '1733300020.000100',
+      status: 'pending',
+      messageCreatedAt: 3_000,
+    });
+
+    const clusters = aggregateTodosByConversation([prARoot, prAReply, prBReply]);
+    expect(clusters).toHaveLength(2);
+    expect(clusters[0]?.key).toBe('thread:D_BOT:1733300020.000100');
+    expect(clusters[0]?.isThreadCluster).toBe(true);
+    expect(clusters[0]?.items.map((item) => item.id)).toEqual([52]);
+    expect(clusters[1]?.key).toBe('thread:D_BOT:1733300010.000100');
+    expect(clusters[1]?.isThreadCluster).toBe(true);
+    expect(clusters[1]?.items.map((item) => item.id)).toEqual([50, 51]);
   });
 
   it('aggregates DMs by channelId even across bot renames and keeps items oldest -> newest', () => {

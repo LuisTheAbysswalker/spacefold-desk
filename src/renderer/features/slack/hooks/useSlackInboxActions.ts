@@ -84,6 +84,7 @@ export interface UseSlackInboxActionsResult {
     todo: SlackTodoItem,
     nextStatus: SlackTodoStatus,
     until?: string,
+    clusterTodos?: readonly SlackTodoItem[],
   ) => Promise<void>;
   readonly handleBatchStatusUpdate: (
     items: readonly SlackTodoItem[],
@@ -281,12 +282,6 @@ export function useSlackInboxActions({
     [api, applyCounts, beginLocalMutation, endLocalMutation, onNotify],
   );
 
-  const handleStatusUpdate = useCallback(
-    (todo: SlackTodoItem, nextStatus: SlackTodoStatus, until?: string): Promise<void> =>
-      updateTodoStatusById(todo.id, nextStatus, until),
-    [updateTodoStatusById],
-  );
-
   const restoreBatchStatuses = useCallback(
     async (
       statusBuckets: ReadonlyArray<{
@@ -335,6 +330,101 @@ export function useSlackInboxActions({
       }
     },
     [api, applyCounts, beginLocalMutation, endLocalMutation, onNotify],
+  );
+
+  const updateClusterStatuses = useCallback(
+    async (
+      items: readonly SlackTodoItem[],
+      nextStatus: SlackTodoStatus,
+      until?: string,
+    ): Promise<void> => {
+      const uniqueItems: SlackTodoItem[] = [];
+      const seenIds = new Set<number>();
+      for (const item of items) {
+        if (seenIds.add(item.id)) {
+          uniqueItems.push(item);
+        }
+      }
+      if (uniqueItems.length === 0 || updatingStatusRef.current) {
+        return;
+      }
+      const prevBucketsMap = new Map<SlackTodoStatus, number[]>();
+      for (const item of uniqueItems) {
+        const list = prevBucketsMap.get(item.status) ?? [];
+        list.push(item.id);
+        prevBucketsMap.set(item.status, list);
+      }
+      const prevBuckets = Array.from(prevBucketsMap.entries()).map(([status, todoIds]) => ({
+        status,
+        todoIds,
+      }));
+      const todoIds = uniqueItems.map((item) => item.id);
+
+      updatingStatusRef.current = true;
+      setUpdatingStatus(true);
+      beginLocalMutation();
+      let didUpdate = false;
+      let nextCounts: SlackTodoCounts | undefined;
+      try {
+        const res = await api.batchUpdateSlackTodoStatus({
+          todoIds,
+          status: nextStatus,
+          ...(until !== undefined ? { until } : {}),
+        });
+        if (res.ok) {
+          didUpdate = true;
+          nextCounts = res.counts;
+          if (res.counts) {
+            applyCounts(res.counts);
+          }
+          const count = todoIds.length;
+          const msg =
+            nextStatus === 'snoozed'
+              ? `已延后该线程的 ${count} 条待办 (${formatSnoozeTargetLabel(until)})`
+              : nextStatus === 'done'
+                ? `已将该线程的 ${count} 条待办标为完成`
+                : nextStatus === 'ignored'
+                  ? `已忽略该线程的 ${count} 条待办`
+                  : nextStatus === 'pending'
+                    ? `已恢复该线程的 ${count} 条待办`
+                    : STATUS_UPDATE_MESSAGE[nextStatus];
+          if (nextStatus === 'done' || nextStatus === 'ignored' || nextStatus === 'snoozed') {
+            onNotify(msg, 'emerald', {
+              action: {
+                label: '撤销',
+                onClick: () => void restoreBatchStatuses(prevBuckets, count),
+              },
+            });
+          } else {
+            onNotify(msg, 'emerald');
+          }
+        } else {
+          onNotify(res.message, 'crimson');
+        }
+      } catch (error: unknown) {
+        onNotify(getErrorMessage(error, '更新整条线程状态失败'), 'crimson');
+      } finally {
+        updatingStatusRef.current = false;
+        setUpdatingStatus(false);
+        await endLocalMutation({ refresh: didUpdate, counts: nextCounts });
+      }
+    },
+    [api, applyCounts, beginLocalMutation, endLocalMutation, onNotify, restoreBatchStatuses],
+  );
+
+  const handleStatusUpdate = useCallback(
+    (
+      todo: SlackTodoItem,
+      nextStatus: SlackTodoStatus,
+      until?: string,
+      clusterTodos?: readonly SlackTodoItem[],
+    ): Promise<void> => {
+      if (clusterTodos && clusterTodos.length > 1) {
+        return updateClusterStatuses(clusterTodos, nextStatus, until);
+      }
+      return updateTodoStatusById(todo.id, nextStatus, until);
+    },
+    [updateClusterStatuses, updateTodoStatusById],
   );
 
   const handleBatchStatusUpdate = useCallback(

@@ -323,7 +323,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
   const previewCacheRef = useRef<Map<string, CachedFilePreview>>(new Map());
   const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
   const [handoffMenuOpen, setHandoffMenuOpen] = useState<boolean>(false);
-  const [localHistoryExpanded, setLocalHistoryExpanded] = useState<boolean>(true);
+  const [localHistoryExpanded, setLocalHistoryExpanded] = useState<boolean>(false);
 
   const closeHandoffMenu = useCallback((): void => {
     setHandoffMenuOpen(false);
@@ -361,6 +361,11 @@ export const SlackMessageThread = memo(function SlackMessageThread({
       (a, b) => a.messageCreatedAt - b.messageCreatedAt || a.id - b.id,
     );
   }, [aggregatedTodos]);
+
+  const isThreadCluster =
+    clusterAggregateKey.startsWith('thread:') ||
+    (sortedAggregatedTodos.length > 1 &&
+      sortedAggregatedTodos.some((item) => Boolean(item.threadTs && item.threadTs !== item.messageTs)));
 
   const archivedByTs = useMemo<ReadonlyMap<string, SlackTodoItem>>(() => {
     const map = new Map<string, SlackTodoItem>();
@@ -412,9 +417,9 @@ export const SlackMessageThread = memo(function SlackMessageThread({
     setHandoffMenuOpen(false);
   }, [todo.id]);
 
-  // Reset local archived history accordion when navigating to a different conversation cluster
+  // Reset local records accordion to collapsed when navigating to a different conversation cluster
   useEffect(() => {
-    setLocalHistoryExpanded(true);
+    setLocalHistoryExpanded(false);
   }, [clusterAggregateKey]);
 
   // When expanding thread/channel context, scroll the target message smoothly into view
@@ -649,29 +654,38 @@ export const SlackMessageThread = memo(function SlackMessageThread({
       if (sortedAggregatedTodos.length <= 1) {
         return null;
       }
+      const isPendingLike = todo.status === 'pending' || todo.status === 'snoozed';
+      const bannerToneClasses = isPendingLike
+        ? 'border-sf-amber/25 bg-[var(--sf-amber-soft)]'
+        : 'border-sf-emerald/25 bg-[var(--sf-emerald-soft)]';
+      const dotToneClass = isPendingLike ? 'bg-sf-amber' : 'bg-sf-emerald';
       return (
         <div
           data-testid="slack-aggregated-cluster-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sf-emerald/25 bg-[var(--sf-emerald-soft)] px-3 py-2 text-[11.5px] text-sf-text"
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11.5px] text-sf-text ${bannerToneClasses}`}
         >
           <div className="flex items-center gap-2 min-w-0">
             <span
               aria-hidden="true"
-              className="inline-flex h-2 w-2 shrink-0 rounded-full bg-sf-emerald"
+              className={`inline-flex h-2 w-2 shrink-0 rounded-full ${dotToneClass}`}
             />
             <span className="font-medium">
-              已按{selectedIsDm ? '联系人' : '线程'}聚合{' '}
+              已按{isThreadCluster ? '线程' : '联系人'}聚合{' '}
               <span className="sf-tabular font-semibold">{sortedAggregatedTodos.length}</span>{' '}
               条{statusMeta.label}消息
-              {autoExpandContext ? ' · 自动展开完整会话' : ''}
+              {!contextExpanded ? ' · 默认仅展示最新一条' : ''}
             </span>
           </div>
           {contextExpanded && contextState.status === 'ready' ? (
             <span className="shrink-0 text-[10.5px] text-sf-muted sf-tabular">
               会话内高亮 {archivedInContextCount} 条
               {missingArchivedTodos.length > 0
-                ? ` · 另有 ${missingArchivedTodos.length} 条本地历史`
+                ? ` · 另有 ${missingArchivedTodos.length} 条本地记录`
                 : ''}
+            </span>
+          ) : isPendingLike ? (
+            <span className="shrink-0 text-[10.5px] text-sf-muted">
+              标完成/忽略/延后将同步处理整条{isThreadCluster ? '线程' : '会话'}
             </span>
           ) : null}
         </div>
@@ -682,32 +696,38 @@ export const SlackMessageThread = memo(function SlackMessageThread({
       if (sortedAggregatedTodos.length <= 1 || missingArchivedTodos.length === 0) {
         return null;
       }
+      const forceExpandForError = contextExpanded && contextState.status === 'error';
+      const showLocalRows = localHistoryExpanded || forceExpandForError;
+      const isPendingLike = todo.status === 'pending' || todo.status === 'snoozed';
+      const headingText = isPendingLike
+        ? `同${isThreadCluster ? '线程' : '会话'}本地待办记录 (${missingArchivedTodos.length} 条)`
+        : `本地已归档历史记录 (${missingArchivedTodos.length} 条)`;
       return (
         <section
           data-testid="slack-local-archived-history"
-          aria-label="本地已归档历史记录"
+          aria-label={isPendingLike ? '同线程本地待办记录' : '本地已归档历史记录'}
           className="rounded-xl border border-[var(--sf-border)] bg-sf-recessed px-3 py-2.5"
         >
           <button
             type="button"
-            aria-expanded={localHistoryExpanded}
+            aria-expanded={showLocalRows}
             onClick={() => setLocalHistoryExpanded((prev) => !prev)}
             className="flex w-full items-center justify-between gap-2 text-left text-[11.5px] font-medium text-sf-text transition hover:opacity-85"
           >
             <span className="inline-flex items-center gap-1.5">
               <span aria-hidden="true" className="text-[11px] leading-none text-sf-muted">
-                {localHistoryExpanded ? '▾' : '▸'}
+                {showLocalRows ? '▾' : '▸'}
               </span>
-              <span>本地已归档历史记录 ({missingArchivedTodos.length} 条)</span>
+              <span>{headingText}</span>
             </span>
             <span className="text-[10.5px] font-normal text-sf-muted">
-              {contextState.status === 'error'
+              {forceExpandForError
                 ? '离线 / 拉取失败兜底展示'
-                : '早于 Slack 上下文窗口 · 点击可切换查看或恢复'}
+                : '按需展开查看或切换单条'}
             </span>
           </button>
 
-          {localHistoryExpanded ? (
+          {showLocalRows ? (
             <div className="mt-2 space-y-1.5 border-l-2 border-sf-emerald/30 pl-3">
               {missingArchivedTodos.map((item) => {
                 const itemStatusMeta = todoStatusLabel(item.status);

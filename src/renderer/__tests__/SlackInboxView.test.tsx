@@ -346,6 +346,8 @@ describe('SlackInboxView', () => {
         channelId: 'C_NEW',
         channelName: '#team-backend',
         senderName: 'BackendOlder',
+        messageTs: '1733300202.000100',
+        threadTs: null,
         messageCreatedAt: now - 1200_000,
       },
       {
@@ -354,6 +356,8 @@ describe('SlackInboxView', () => {
         channelId: 'C_NEW',
         channelName: '#team-backend',
         senderName: 'BackendNewest',
+        messageTs: '1733300203.000100',
+        threadTs: null,
         messageCreatedAt: now - 60_000,
       },
       {
@@ -1710,6 +1714,8 @@ describe('SlackInboxView', () => {
         channelId: 'C_INFRA',
         channelName: 'infra-alerts',
         senderName: 'Alice',
+        messageTs: '1733300301.000100',
+        threadTs: null,
         displayText: '数据库迁移窗口确认',
         status: 'pending' as const,
       },
@@ -1719,6 +1725,8 @@ describe('SlackInboxView', () => {
         channelId: 'C_INFRA',
         channelName: 'infra-alerts',
         senderName: 'Charlie',
+        messageTs: '1733300302.000100',
+        threadTs: null,
         displayText: '发布脚本检查',
         status: 'pending' as const,
       },
@@ -2532,12 +2540,23 @@ describe('SlackInboxView', () => {
       />,
     );
 
-    // 1. Pending stays 1-per-message (not collapsed) and does NOT auto-fetch context
+    // 1. Pending ALSO aggregates same-DM / same-thread items into 1 card, stays collapsed by default,
+    // and clicking 标完成 resolves the entire thread atomically via batchUpdateSlackTodoStatus!
     await waitFor(() => {
-      expect(screen.getAllByRole('option')).toHaveLength(2);
+      expect(screen.getAllByRole('option')).toHaveLength(1);
     });
-    expect(screen.queryByTestId('slack-cluster-count-badge')).not.toBeInTheDocument();
+    expect(screen.getByTestId('slack-cluster-count-badge')).toHaveTextContent('2 条');
     expect(getSlackTodoContext).not.toHaveBeenCalled();
+    expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+      '已按联系人聚合 2 条待处理消息 · 默认仅展示最新一条',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /标完成/ }));
+    await waitFor(() => {
+      expect(harness.api.batchUpdateSlackTodoStatus).toHaveBeenCalledWith({
+        todoIds: [201, 202],
+        status: 'done',
+      });
+    });
 
     // 2. Switch to 已完成 -> 3 Bob DMs collapse into 1 card (`3 条`), 2 thread mentions collapse into 1 card (`2 条线程`)
     fireEvent.click(screen.getByRole('tab', { name: /已完成/ }));
@@ -2564,11 +2583,16 @@ describe('SlackInboxView', () => {
     expect(sessionBadges[0]).toHaveAttribute('title', '1 个会话 · 3 条消息');
     expect(sessionBadges[1]).toHaveAttribute('title', '1 个会话 · 2 条消息');
 
-    // 3. Auto-expanded full conversation is fetched immediately for newest representative (id 303)
+    // 3. Context stays collapsed by default; clicking 查看私信上下文 expands on demand for newest representative (id 303)
+    expect(getSlackTodoContext).not.toHaveBeenCalled();
+    expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
+      '已按联系人聚合 3 条已完成消息 · 默认仅展示最新一条',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /查看私信上下文/ }));
     await waitFor(() => {
       expect(getSlackTodoContext).toHaveBeenCalledWith(303);
       expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
-        '已按联系人聚合 3 条已完成消息 · 自动展开完整会话',
+        '已按联系人聚合 3 条已完成消息',
       );
     });
 
@@ -2578,31 +2602,34 @@ describe('SlackInboxView', () => {
     expect(highlightedRows).toHaveLength(2);
     expect(screen.getByText('普通中间插话（未归档）')).toBeInTheDocument();
 
-    // Older archived record outside Slack context window renders in 本地已归档历史记录 (1 条)
+    // Older archived record outside Slack context window renders in 本地已归档历史记录 (1 条), collapsed by default
     const localHistory = screen.getByTestId('slack-local-archived-history');
     expect(within(localHistory).getByText('本地已归档历史记录 (1 条)')).toBeInTheDocument();
+    expect(within(localHistory).queryByText('最早的历史私信（超出 30 条窗口）')).not.toBeInTheDocument();
+    fireEvent.click(within(localHistory).getByRole('button', { name: /本地已归档历史记录/ }));
     expect(within(localHistory).getByText('最早的历史私信（超出 30 条窗口）')).toBeInTheDocument();
 
     // Clicking that older archived record selects id 301 while keeping Bob's cluster selected in sidebar
     fireEvent.click(within(localHistory).getByRole('button', { name: 'Bob' }));
     await waitFor(() => {
-      expect(getSlackTodoContext).toHaveBeenCalledWith(301);
       expect(bobCard).toHaveAttribute('aria-selected', 'true');
     });
 
-    // 4. Clicking the channel thread cluster auto-expands thread context and highlights both archived items
+    // 4. Clicking the channel thread cluster stays collapsed until expanded, then highlights both archived items
     fireEvent.click(threadCard);
+    expect(getSlackTodoContext).not.toHaveBeenCalledWith(402);
+    fireEvent.click(screen.getByRole('button', { name: /查看线程上下文/ }));
     await waitFor(() => {
       expect(getSlackTodoContext).toHaveBeenCalledWith(402);
       expect(screen.getByTestId('slack-aggregated-cluster-banner')).toHaveTextContent(
-        '已按线程聚合 2 条已完成消息 · 自动展开完整会话',
+        '已按线程聚合 2 条已完成消息',
       );
     });
     expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
     expect(screen.queryByTestId('slack-local-archived-history')).not.toBeInTheDocument();
   });
 
-  it('falls back to full local archived history when auto-expanded context fetch fails in completed view', async () => {
+  it('falls back to full local archived history when on-demand context fetch fails in aggregated view', async () => {
     const now = Date.now();
     const doneItems = [
       {
@@ -2654,6 +2681,10 @@ describe('SlackInboxView', () => {
     );
 
     fireEvent.click(screen.getByRole('tab', { name: /已完成/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /查看私信上下文/ })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /查看私信上下文/ }));
 
     await waitFor(() => {
       expect(screen.getByText('网络连接不可用')).toBeInTheDocument();

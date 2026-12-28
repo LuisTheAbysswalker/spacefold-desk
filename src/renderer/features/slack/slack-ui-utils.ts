@@ -70,6 +70,7 @@ export interface TodoChannelGroup {
 export interface TodoConversationCluster {
   readonly key: string;
   readonly isDm: boolean;
+  readonly isThreadCluster: boolean;
   readonly representative: SlackTodoItem; // newest item in cluster
   readonly items: readonly SlackTodoItem[]; // chronological oldest -> newest (for timeline)
   readonly latestCreatedAt: number;
@@ -150,6 +151,10 @@ export function formatSnoozeTargetLabel(until?: string): string {
   }
 }
 
+export function shouldAggregateSlackFilter(_filter: SlackTodoStatus): boolean {
+  return true;
+}
+
 export function isCompletedAggregateFilter(filter: SlackTodoStatus): boolean {
   return filter === 'done' || filter === 'replied' || filter === 'ignored';
 }
@@ -209,6 +214,14 @@ export function resolveGroupKey(item: SlackTodoItem): string {
 }
 
 export function resolveConversationAggregateKey(item: SlackTodoItem): string {
+  const normalizedThreadTs = item.threadTs?.trim();
+  if (
+    normalizedThreadTs &&
+    normalizedThreadTs.length > 0 &&
+    normalizedThreadTs !== item.messageTs
+  ) {
+    return `thread:${item.channelId}:${normalizedThreadTs}`;
+  }
   const canonical = item.conversationKey?.trim();
   if (canonical && canonical.length > 0) {
     return canonical;
@@ -216,19 +229,32 @@ export function resolveConversationAggregateKey(item: SlackTodoItem): string {
   if (isDirectMessage(item)) {
     return `dm:${item.channelId}`;
   }
-  const normalizedThreadTs = item.threadTs?.trim();
-  const anchorTs =
-    normalizedThreadTs && normalizedThreadTs.length > 0 ? normalizedThreadTs : item.messageTs;
-  return `thread:${item.channelId}:${anchorTs}`;
+  return `thread:${item.channelId}:${item.messageTs}`;
 }
 
 export function aggregateTodosByConversation(
   items: readonly SlackTodoItem[],
 ): readonly TodoConversationCluster[] {
+  const dmThreadedRootRefs = new Set<string>();
+  for (const item of items) {
+    if (!isDirectMessage(item)) continue;
+    const threadTs = item.threadTs?.trim();
+    if (threadTs && threadTs.length > 0 && threadTs !== item.messageTs) {
+      dmThreadedRootRefs.add(`${item.channelId}:${threadTs}`);
+    }
+  }
+
   const byKey = new Map<string, SlackTodoItem[]>();
 
   for (const item of items) {
-    const key = resolveConversationAggregateKey(item);
+    let key = resolveConversationAggregateKey(item);
+    if (
+      isDirectMessage(item) &&
+      key === `dm:${item.channelId}` &&
+      dmThreadedRootRefs.has(`${item.channelId}:${item.messageTs}`)
+    ) {
+      key = `thread:${item.channelId}:${item.messageTs}`;
+    }
     let bucket = byKey.get(key);
     if (!bucket) {
       bucket = [];
@@ -254,6 +280,7 @@ export function aggregateTodosByConversation(
     clusters.push({
       key,
       isDm: isDirectMessage(representative),
+      isThreadCluster: key.startsWith('thread:'),
       representative,
       items: bucket,
       latestCreatedAt: representative.messageCreatedAt,

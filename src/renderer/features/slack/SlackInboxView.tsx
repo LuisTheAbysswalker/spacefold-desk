@@ -806,10 +806,18 @@ export const SlackInboxView = memo(function SlackInboxView({
                   updatingStatus={actions.updatingStatus}
                   activePopover={activePopover}
                   isAggregatedCluster={(data.selectedAggregatedTodos?.length ?? 0) > 1}
+                  aggregatedCount={data.selectedAggregatedTodos?.length ?? 1}
                   onSetActivePopover={setActivePopover}
                   onReact={actions.handleExplicitReaction}
                   onRefreshReactions={handleRefreshReactions}
-                  onUpdateStatus={actions.handleStatusUpdate}
+                  onUpdateStatus={(todo, nextStatus, until) =>
+                    void actions.handleStatusUpdate(
+                      todo,
+                      nextStatus,
+                      until,
+                      data.selectedAggregatedTodos,
+                    )
+                  }
                 />
 
                 <SlackReplyComposer

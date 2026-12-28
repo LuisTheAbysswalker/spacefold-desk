@@ -21,8 +21,8 @@ import {
   aggregateTodosByConversation,
   formatChannelDisplayName,
   groupClustersByChannel,
-  isCompletedAggregateFilter,
   isDirectMessage,
+  shouldAggregateSlackFilter,
   type ListSliceState,
   type SlackSourceFilter,
   type TodoChannelClusterGroup,
@@ -193,7 +193,7 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   onRunDoctor,
 }: SlackTodoSidebarProps): ReactElement {
   const listContainerRef = useRef<HTMLDivElement | null>(null);
-  const isAggregatedView = isCompletedAggregateFilter(activeFilter);
+  const isAggregatedView = shouldAggregateSlackFilter(activeFilter);
 
   const clusters = useMemo<readonly TodoConversationCluster[]>(
     () => (isAggregatedView ? aggregateTodosByConversation(filteredItems) : []),
@@ -314,9 +314,9 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
         : rep.senderName;
     const plainPreview = formatSlackPlainPreview(rep.displayText).trim();
     const previewText = plainPreview.length > 0 ? plainPreview : rep.hasFiles ? '(含附件)' : '';
-    const countLabel = cluster.isDm
-      ? `${cluster.items.length} 条`
-      : `${cluster.items.length} 条线程`;
+    const countLabel = cluster.isThreadCluster
+      ? `${cluster.items.length} 条线程`
+      : `${cluster.items.length} 条`;
 
     return (
       <button
@@ -346,9 +346,9 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
               <span
                 data-testid="slack-cluster-count-badge"
                 title={
-                  cluster.isDm
-                    ? `已按联系人聚合 ${cluster.items.length} 条私信`
-                    : `已按线程聚合 ${cluster.items.length} 条消息`
+                  cluster.isThreadCluster
+                    ? `已按线程聚合 ${cluster.items.length} 条消息`
+                    : `已按联系人聚合 ${cluster.items.length} 条私信`
                 }
                 className="shrink-0 rounded-full border border-[var(--sf-border)] bg-sf-elevated px-1.5 py-0.5 text-[10px] font-medium leading-none text-sf-text/85 sf-tabular"
               >
@@ -395,6 +395,12 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
         <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-sf-text/90">
           {previewText}
         </p>
+
+        {rep.status === 'snoozed' ? (
+          <p className="mt-1.5 text-[11px] text-sf-amber sf-tabular">
+            {formatSnoozeUntil(rep.snoozedUntil)}
+          </p>
+        ) : null}
       </button>
     );
   };

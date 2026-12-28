@@ -24,10 +24,9 @@ import {
   areTodoCountsEqual,
   groupClustersByChannel,
   groupTodosByChannel,
-  isCompletedAggregateFilter,
   isDirectMessage,
-  resolveConversationAggregateKey,
   resolveGroupKey,
+  shouldAggregateSlackFilter,
   type CachedSlackTodoContext,
   type ContextSliceState,
   type EnsureSlackContextResult,
@@ -544,7 +543,8 @@ export function useSlackInboxData({
     });
   }, [hasActiveSearchFilter, normalizedQuery, rawItems, sourceFilter]);
 
-  const autoExpandContext = isCompletedAggregateFilter(activeFilter);
+  const isAggregatedView = shouldAggregateSlackFilter(activeFilter);
+  const autoExpandContext = false;
 
   const channelGroups = useMemo<readonly TodoChannelGroup[]>(
     () => groupTodosByChannel(filteredItems),
@@ -557,13 +557,13 @@ export function useSlackInboxData({
   );
 
   const conversationClusters = useMemo<readonly TodoConversationCluster[]>(
-    () => (autoExpandContext ? aggregateTodosByConversation(filteredItems) : []),
-    [autoExpandContext, filteredItems],
+    () => (isAggregatedView ? aggregateTodosByConversation(filteredItems) : []),
+    [filteredItems, isAggregatedView],
   );
 
   const channelClusterGroups = useMemo<readonly TodoChannelClusterGroup[]>(
-    () => (autoExpandContext ? groupClustersByChannel(conversationClusters) : []),
-    [autoExpandContext, conversationClusters],
+    () => (isAggregatedView ? groupClustersByChannel(conversationClusters) : []),
+    [conversationClusters, isAggregatedView],
   );
 
   const orderedItems = useMemo<readonly SlackTodoItem[]>(
@@ -591,22 +591,29 @@ export function useSlackInboxData({
     [channelClusterGroups, collapsedGroupKeys, conversationClusters, groupByChannel],
   );
 
-  const selectedTodo = useMemo<SlackTodoItem | null>(
-    () => orderedItems.find((it) => it.id === selectedTodoId) ?? orderedItems[0] ?? null,
-    [orderedItems, selectedTodoId],
-  );
+  const selectedTodo = useMemo<SlackTodoItem | null>(() => {
+    const exact = orderedItems.find((it) => it.id === selectedTodoId);
+    if (exact) {
+      return exact;
+    }
+    if (isAggregatedView) {
+      return visibleClusters[0]?.representative ?? conversationClusters[0]?.representative ?? orderedItems[0] ?? null;
+    }
+    return orderedItems[0] ?? null;
+  }, [conversationClusters, isAggregatedView, orderedItems, selectedTodoId, visibleClusters]);
 
   const effectiveSelectedId = selectedTodo?.id ?? null;
   effectiveSelectedIdRef.current = effectiveSelectedId;
 
   const selectedAggregatedTodos = useMemo<readonly SlackTodoItem[] | undefined>(() => {
-    if (!autoExpandContext || !selectedTodo) {
+    if (!isAggregatedView || !selectedTodo) {
       return undefined;
     }
-    const targetKey = resolveConversationAggregateKey(selectedTodo);
-    const cluster = conversationClusters.find((item) => item.key === targetKey);
+    const cluster = conversationClusters.find((item) =>
+      item.items.some((entry) => entry.id === selectedTodo.id),
+    );
     return cluster ? cluster.items : [selectedTodo];
-  }, [autoExpandContext, conversationClusters, selectedTodo]);
+  }, [conversationClusters, isAggregatedView, selectedTodo]);
 
   const toggleChannelGroup = useCallback((groupKey: string): void => {
     setCollapsedGroupKeys((prev) => {
@@ -626,7 +633,7 @@ export function useSlackInboxData({
 
   const selectAdjacentTodo = useCallback(
     (direction: 'next' | 'prev'): boolean => {
-      if (autoExpandContext) {
+      if (isAggregatedView) {
         if (visibleClusters.length === 0) {
           return false;
         }
@@ -686,7 +693,7 @@ export function useSlackInboxData({
       }
       return true;
     },
-    [autoExpandContext, effectiveSelectedId, visibleClusters, visibleOrderedItems],
+    [effectiveSelectedId, isAggregatedView, visibleClusters, visibleOrderedItems],
   );
 
   const fetchContextResult = useCallback(

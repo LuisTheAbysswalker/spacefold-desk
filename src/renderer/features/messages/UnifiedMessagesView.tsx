@@ -1602,10 +1602,18 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                       updatingStatus={slackActions.updatingStatus}
                       activePopover={activePopover}
                       isAggregatedCluster={(slackData.selectedAggregatedTodos?.length ?? 0) > 1}
+                      aggregatedCount={slackData.selectedAggregatedTodos?.length ?? 1}
                       onSetActivePopover={setActivePopover}
                       onReact={slackActions.handleExplicitReaction}
                       onRefreshReactions={handleRefreshReactions}
-                      onUpdateStatus={slackActions.handleStatusUpdate}
+                      onUpdateStatus={(todo, nextStatus, until) =>
+                        void slackActions.handleStatusUpdate(
+                          todo,
+                          nextStatus,
+                          until,
+                          slackData.selectedAggregatedTodos,
+                        )
+                      }
                     />
 
                     <SlackReplyComposer
