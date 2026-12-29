@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
+  MacActiveApp,
   MacWindowAppItem,
   MacWindowFocusInput,
   MacWindowFocusResult,
@@ -12,8 +13,17 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export const MAC_WINDOW_JXA_TIMEOUT_MS = 2000;
+export const MAC_ACTIVE_APP_TIMEOUT_MS = 1500;
 const OSASCRIPT_PATH = '/usr/bin/osascript';
+const LSAPPINFO_PATH = '/usr/bin/lsappinfo';
 const MAX_WINDOWS_PER_APP = 6;
+const LSAPPINFO_ASN_RE = /^ASN:0x[0-9a-fA-F]+(?:-0x[0-9a-fA-F]+)?:?$/;
+
+const RawFrontmostAppSchema = z.object({
+  pid: z.number().int().positive(),
+  bundleId: z.string().default(''),
+  appName: z.string().default(''),
+});
 
 const RawRunningAppSchema = z.object({
   pid: z.number().int().positive(),
@@ -235,13 +245,83 @@ function run(argv) {
 }
 `.trim();
 
+/**
+ * Permission-free JXA fallback querying only the current frontmost macOS GUI app.
+ */
+export const FRONTMOST_APP_JXA_SCRIPT = `
+ObjC.import('AppKit');
+function run() {
+  var ws = $.NSWorkspace.sharedWorkspace;
+  var a = ws.frontmostApplication;
+  if (!a) return JSON.stringify(null);
+  var pid = Number(a.processIdentifier) || 0;
+  if (pid <= 0) return JSON.stringify(null);
+  var bundleId = a.bundleIdentifier ? String(ObjC.unwrap(a.bundleIdentifier)) : '';
+  var appName = a.localizedName ? String(ObjC.unwrap(a.localizedName)) : bundleId;
+  return JSON.stringify({
+    pid: pid,
+    bundleId: bundleId,
+    appName: appName
+  });
+}
+`.trim();
+
+/**
+ * Parses `/usr/bin/lsappinfo info -only bundleid -only name -only pid <asn>` output.
+ * Pure helper exported for direct unit testing.
+ */
+export function parseLsappinfoActiveApp(
+  raw: string,
+): { readonly pid: number; readonly bundleId: string; readonly appName: string } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  const pidMatch = /\bpid\s*=\s*(\d+)/.exec(trimmed);
+  if (!pidMatch) {
+    return null;
+  }
+  const pid = Number(pidMatch[1]);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+
+  const bundleMatch = /\bbundleID\s*=\s*"([^"]*)"/.exec(trimmed);
+  const bundleId = bundleMatch?.[1]?.trim() ?? '';
+
+  const firstLine = trimmed.split(/\r?\n/, 1)[0] ?? '';
+  const nameMatch = /^\s*"((?:\\.|[^"\\])*)"\s+ASN:/.exec(firstLine);
+  const unescapedName = nameMatch
+    ? (nameMatch[1] ?? '').replace(/\\(["\\])/g, '$1').trim()
+    : '';
+  const appName = unescapedName.length > 0 ? unescapedName : bundleId;
+
+  if (appName.length === 0 && bundleId.length === 0) {
+    return null;
+  }
+
+  return { pid, bundleId, appName };
+}
+
 export type RunJxaFn = (script: string, args: readonly string[], timeoutMs: number) => Promise<string>;
+export type RunLsappinfoFn = (args: readonly string[], timeoutMs: number) => Promise<string>;
 
 export interface MacWindowControlOptions {
   readonly platform?: NodeJS.Platform;
   readonly timeoutMs?: number;
   readonly checkAccessibility?: () => boolean;
   readonly runJxa?: RunJxaFn;
+  readonly runLsappinfo?: RunLsappinfoFn;
+  readonly now?: () => number;
+}
+
+async function defaultRunLsappinfo(args: readonly string[], timeoutMs: number): Promise<string> {
+  const { stdout } = await execFileAsync(LSAPPINFO_PATH, [...args], {
+    timeout: timeoutMs,
+    maxBuffer: 256 * 1024,
+  });
+  return stdout.trim();
 }
 
 async function defaultRunJxa(
@@ -275,6 +355,7 @@ function parseJsonSafe(raw: string): unknown {
 export interface MacWindowControlLike {
   listWindows(): Promise<MacWindowsListResult>;
   focusWindow(input: MacWindowFocusInput): Promise<MacWindowFocusResult>;
+  getActiveApp?(): Promise<MacActiveApp | null>;
 }
 
 /**
@@ -288,12 +369,91 @@ export class MacWindowControl implements MacWindowControlLike {
   private readonly timeoutMs: number;
   private readonly checkAccessibility: () => boolean;
   private readonly runJxa: RunJxaFn;
+  private readonly runLsappinfo: RunLsappinfoFn;
+  private readonly now: () => number;
+  private cachedFrontAsn: string | null = null;
+  private cachedFrontApp: {
+    readonly pid: number;
+    readonly bundleId: string;
+    readonly appName: string;
+  } | null = null;
 
   constructor(options?: MacWindowControlOptions) {
     this.platform = options?.platform ?? process.platform;
     this.timeoutMs = options?.timeoutMs ?? MAC_WINDOW_JXA_TIMEOUT_MS;
     this.checkAccessibility = options?.checkAccessibility ?? (() => false);
     this.runJxa = options?.runJxa ?? defaultRunJxa;
+    this.runLsappinfo = options?.runLsappinfo ?? defaultRunLsappinfo;
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  /**
+   * Permission-free foreground app detection optimized for ~3-5ms steady-state polling:
+   * 1. Queries `/usr/bin/lsappinfo front` and short-circuits via cached ASN when unchanged.
+   * 2. On ASN transition, resolves `bundleID` / `name` / `pid` via `lsappinfo info`.
+   * 3. Falls back cleanly to `FRONTMOST_APP_JXA_SCRIPT` if `lsappinfo` fails or returns unparseable output.
+   */
+  async getActiveApp(): Promise<MacActiveApp | null> {
+    if (this.platform !== 'darwin') {
+      return null;
+    }
+
+    const activeTimeout = Math.min(this.timeoutMs, MAC_ACTIVE_APP_TIMEOUT_MS);
+    try {
+      const asn = (await this.runLsappinfo(['front'], activeTimeout)).trim();
+      if (LSAPPINFO_ASN_RE.test(asn)) {
+        if (asn === this.cachedFrontAsn && this.cachedFrontApp !== null) {
+          return {
+            pid: this.cachedFrontApp.pid,
+            bundleId: this.cachedFrontApp.bundleId,
+            appName: this.cachedFrontApp.appName,
+            windowTitle: '',
+            updatedAt: this.now(),
+          };
+        }
+        const rawInfo = await this.runLsappinfo(
+          ['info', '-only', 'bundleid', '-only', 'name', '-only', 'pid', asn],
+          activeTimeout,
+        );
+        const parsed = parseLsappinfoActiveApp(rawInfo);
+        if (parsed !== null) {
+          this.cachedFrontAsn = asn;
+          this.cachedFrontApp = parsed;
+          return {
+            pid: parsed.pid,
+            bundleId: parsed.bundleId,
+            appName: parsed.appName,
+            windowTitle: '',
+            updatedAt: this.now(),
+          };
+        }
+      }
+    } catch {
+      // Fall through to permission-free JXA NSWorkspace fallback
+    }
+
+    try {
+      const rawJson = await this.runJxa(FRONTMOST_APP_JXA_SCRIPT, [], activeTimeout);
+      const parsed = RawFrontmostAppSchema.safeParse(parseJsonSafe(rawJson));
+      if (!parsed.success) {
+        return null;
+      }
+      const { pid, bundleId, appName } = parsed.data;
+      if (appName.length === 0 && bundleId.length === 0) {
+        return null;
+      }
+      this.cachedFrontAsn = null;
+      this.cachedFrontApp = null;
+      return {
+        pid,
+        bundleId,
+        appName: appName.length > 0 ? appName : bundleId,
+        windowTitle: '',
+        updatedAt: this.now(),
+      };
+    } catch {
+      return null;
+    }
   }
 
   async listWindows(): Promise<MacWindowsListResult> {

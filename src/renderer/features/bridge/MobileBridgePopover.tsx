@@ -606,6 +606,7 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
           break;
         }
         case 'clipboard_changed':
+        case 'active_app_changed':
         case 'companion_status_changed':
         case 'preferences_updated':
         case 'tunnels_updated':

@@ -4534,4 +4534,114 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       });
     }
   });
+
+  it('streams active_app_changed over /api/v1/bridge/events, exposes GET /api/v1/bridge/active-app, and updates on focus', async () => {
+    const dir = await makeTempDir();
+    let currentApp = {
+      pid: 1001,
+      bundleId: 'com.google.Chrome',
+      appName: 'Google Chrome',
+      windowTitle: '',
+      updatedAt: 1700000100000,
+    };
+
+    const macWindowControl: MacWindowControlLike = {
+      listWindows: vi.fn(async () => ({ apps: [], accessibilityGranted: false })),
+      focusWindow: vi.fn(async () => {
+        currentApp = {
+          pid: 2002,
+          bundleId: 'com.apple.Terminal',
+          appName: 'Terminal',
+          windowTitle: '',
+          updatedAt: 1700000105000,
+        };
+        return {
+          ok: true,
+          focused: true,
+          layoutApplied: false,
+          accessibilityRequired: false,
+        };
+      }),
+      getActiveApp: vi.fn(async () => ({ ...currentApp })),
+    };
+
+    const { server } = createHarness(dir, {
+      macWindowControl,
+      clipboardPollIntervalMs: 0,
+      activeAppPollIntervalMs: 30,
+    });
+
+    const status = await server.setEnabled(true);
+    const pair = await server.createPairingSession();
+    expect(pair.ok).toBe(true);
+    if (!pair.ok) return;
+
+    const dev = JSON.parse(
+      JSON.stringify(
+        (
+          await sendHttpRequest({
+            port: status.port,
+            method: 'POST',
+            path: '/api/v1/pair',
+            body: { code: pair.pairing.code, deviceName: 'ActiveApp Phone' },
+          })
+        ).body,
+      ),
+    );
+    const token = dev.deviceToken;
+
+    // 1. REST snapshot returns initial active app
+    const snap = await sendHttpRequest({
+      port: status.port,
+      method: 'GET',
+      path: '/api/v1/bridge/active-app',
+      token,
+    });
+    expect(snap.status).toBe(200);
+    expect(snap.body).toEqual({
+      ok: true,
+      app: {
+        pid: 1001,
+        bundleId: 'com.google.Chrome',
+        appName: 'Google Chrome',
+        windowTitle: '',
+        updatedAt: 1700000100000,
+      },
+    });
+
+    // 2. Bridge SSE receives initial active_app_changed; Slack SSE never receives it
+    const bridgeSse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+    const slackSse = await openSseConnection(status.port, token, '/api/v1/slack/events');
+    try {
+      await bridgeSse.waitForText('"type":"active_app_changed"');
+      await bridgeSse.waitForText('"bundleId":"com.google.Chrome"');
+
+      // 3. Switching foreground app pushes a single active_app_changed event
+      currentApp = {
+        pid: 1500,
+        bundleId: 'com.mitchellh.ghostty',
+        appName: 'Ghostty',
+        windowTitle: '',
+        updatedAt: 1700000102000,
+      };
+      await bridgeSse.waitForText('"bundleId":"com.mitchellh.ghostty"');
+
+      // 4. Focusing a window triggers immediate active_app_changed refresh
+      const focusRes = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/bridge/windows/focus',
+        token,
+        body: { bundleId: 'com.apple.Terminal', layout: 'none' },
+      });
+      expect(focusRes.status).toBe(200);
+      await bridgeSse.waitForText('"bundleId":"com.apple.Terminal"');
+
+      // Slack SSE channel must stay completely isolated from bridge active_app_changed
+      expect(slackSse.chunks.join('')).not.toContain('active_app_changed');
+    } finally {
+      bridgeSse.close();
+      slackSse.close();
+    }
+  });
 });

@@ -643,9 +643,10 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
           void refreshActiveTunnels();
           break;
         case 'clipboard_changed':
+        case 'active_app_changed':
         case 'drop_created':
         case 'drop_deleted':
-          // Consumed by MobileBridgePopover
+          // Consumed by MobileBridgePopover or mobile clients
           break;
         default:
           assertNever(event, 'Unhandled MobileBridgePushEvent');

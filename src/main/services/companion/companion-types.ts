@@ -61,6 +61,10 @@ export const DEFAULT_CLIPBOARD_POLL_MS = 1_000;
 export const CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS = 15;
 export const CLIPBOARD_POLL_BACKOFF_MULTIPLIER = 3;
 export const CLIPBOARD_POLL_MAX_BACKOFF_MS = 5_000;
+export const DEFAULT_ACTIVE_APP_POLL_MS = 1_000;
+export const ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS = 15;
+export const ACTIVE_APP_POLL_BACKOFF_MULTIPLIER = 2;
+export const ACTIVE_APP_POLL_MAX_BACKOFF_MS = 2_500;
 export const ALLOWED_CLIPBOARD_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 export const MAX_SSE_CLIENTS = 16;
 export const MAX_SSE_CLIENTS_PER_DEVICE_CHANNEL = 2;
@@ -609,6 +613,7 @@ export interface MobileCompanionServerOptions {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   readonly clipboardPollIntervalMs?: number;
+  readonly activeAppPollIntervalMs?: number;
   readonly port?: number;
   readonly enabled?: boolean;
   readonly macName?: string;

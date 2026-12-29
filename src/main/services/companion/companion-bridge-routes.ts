@@ -4,6 +4,7 @@ import {
   MobileDropFileActionSchema,
   createEmptySlackCounts,
   type AgyEffortLevel,
+  type MacActiveApp,
   type MobileBridgePushEvent,
   type MobileClipboardState,
   type MobileDropFileAction,
@@ -76,6 +77,8 @@ export interface CompanionBridgeRoutesDeps {
       }
     | { readonly ok: false; readonly message: string };
   readonly macWindowControl: MacWindowControlLike;
+  readonly getActiveAppState?: () => Promise<MacActiveApp | null>;
+  readonly notifyWindowFocused?: () => void;
   readonly macPowerControl: MacPowerControlLike;
   readonly macFsBrowser?: MacFsBrowserLike;
   readonly dropStore: MobileDropStore;
@@ -323,6 +326,16 @@ export async function handleCompanionBridgeRoutes(
     return true;
   }
 
+  if (pathname === '/api/v1/bridge/active-app' && method === 'GET') {
+    const app = deps.getActiveAppState
+      ? await deps.getActiveAppState()
+      : deps.macWindowControl.getActiveApp
+        ? await deps.macWindowControl.getActiveApp()
+        : null;
+    sendJson(res, 200, { ok: true, app });
+    return true;
+  }
+
   if (pathname === '/api/v1/bridge/windows/focus' && method === 'POST') {
     const body = await readJsonBodyOrRespond(req, res, false);
     if (body === undefined) return true;
@@ -336,6 +349,9 @@ export async function handleCompanionBridgeRoutes(
       return true;
     }
     const result = await deps.macWindowControl.focusWindow(parsed.data);
+    if (result.ok && result.focused) {
+      deps.notifyWindowFocused?.();
+    }
     sendJson(res, 200, result);
     return true;
   }

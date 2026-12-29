@@ -1256,6 +1256,15 @@ export const MacWindowAppItemSchema = z.object({
 });
 export type MacWindowAppItem = z.infer<typeof MacWindowAppItemSchema>;
 
+export const MacActiveAppSchema = z.object({
+  pid: z.number().int().positive(),
+  bundleId: z.string(),
+  appName: z.string(),
+  windowTitle: z.string().default(''),
+  updatedAt: z.number(),
+});
+export type MacActiveApp = z.infer<typeof MacActiveAppSchema>;
+
 export const MacWindowsListResultSchema = z.object({
   apps: z.array(MacWindowAppItemSchema),
   accessibilityGranted: z.boolean(),
@@ -1379,6 +1388,14 @@ export const MobileBridgePushEventSchema = z.discriminatedUnion('type', [
     text: z.string().optional(),
     textLength: z.number().int().nonnegative().optional(),
     imageBytes: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    type: z.literal('active_app_changed'),
+    pid: z.number().int().positive(),
+    bundleId: z.string(),
+    appName: z.string(),
+    windowTitle: z.string().default(''),
+    updatedAt: z.number(),
   }),
   z.object({
     type: z.literal('drop_created'),

@@ -11,6 +11,7 @@ import {
   type ActionResult,
   type AgyEffortLevel,
   type LocalImPushEvent,
+  type MacActiveApp,
   type MobileBridgePushEvent,
   type MobileClipboardSource,
   type MobileClipboardState,
@@ -53,9 +54,13 @@ import {
 } from './companion/companion-pairing';
 import { handleCompanionSlackRoutes } from './companion/companion-slack-routes';
 import {
+  ACTIVE_APP_POLL_BACKOFF_MULTIPLIER,
+  ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS,
+  ACTIVE_APP_POLL_MAX_BACKOFF_MS,
   CLIPBOARD_POLL_BACKOFF_MULTIPLIER,
   CLIPBOARD_POLL_IDLE_THRESHOLD_TICKS,
   CLIPBOARD_POLL_MAX_BACKOFF_MS,
+  DEFAULT_ACTIVE_APP_POLL_MS,
   DEFAULT_CLIPBOARD_POLL_MS,
   DEFAULT_PAIR_RATE_LIMIT_MAX,
   DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS,
@@ -147,6 +152,7 @@ export class MobileCompanionServer {
     action: MobileDropTextAction | MobileDropFileAction,
   ) => void;
   private readonly clipboardPollIntervalMs: number;
+  private readonly activeAppPollIntervalMs: number;
   private readonly configuredPort: number;
   private macName: string;
   private readonly macNameReady: Promise<void>;
@@ -182,6 +188,12 @@ export class MobileCompanionServer {
   private sseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
   private clipboardUnchangedTicks = 0;
+  private activeAppPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeAppUnchangedTicks = 0;
+  private activeAppRefreshPromise: Promise<MacActiveApp | null> | null = null;
+  private lastActiveApp: MacActiveApp | null = null;
+  private lastActiveAppFingerprint = '';
+  private activeAppBroadcastSeq = 0;
   private pendingClipboardRestore: PendingClipboardRestore | null = null;
   private clipboardRev = 0;
   private clipboardUpdatedAt = 0;
@@ -217,6 +229,7 @@ export class MobileCompanionServer {
     this.onBridgeEvent = options.onBridgeEvent;
     this.onMobileDropReceived = options.onMobileDropReceived;
     this.clipboardPollIntervalMs = options.clipboardPollIntervalMs ?? DEFAULT_CLIPBOARD_POLL_MS;
+    this.activeAppPollIntervalMs = options.activeAppPollIntervalMs ?? DEFAULT_ACTIVE_APP_POLL_MS;
     this.configuredPort = options.port ?? DEFAULT_MOBILE_COMPANION_PORT;
     this.enabled = options.enabled ?? false;
     const explicitMacName = options.macName?.trim();
@@ -425,6 +438,14 @@ export class MobileCompanionServer {
   }
 
   broadcastBridgeEvent(event: MobileBridgePushEvent): void {
+    if (event.type === 'active_app_changed') {
+      if (!this.hasBridgeSseClient()) {
+        return;
+      }
+      const payload = `event: bridge\ndata: ${JSON.stringify(event)}\n\n`;
+      this.writeSsePayload(payload, (entry) => entry.channel === 'bridge');
+      return;
+    }
     this.notifyDesktopBridgeEvent(event);
     if (
       event.type === 'companion_status_changed' ||
@@ -582,6 +603,7 @@ export class MobileCompanionServer {
     this.clearRetryTimer();
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
+    this.clearActiveAppPollTimer();
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
@@ -614,6 +636,182 @@ export class MobileCompanionServer {
       this.dropStore.drainWrites(),
       this.persistQueue.catch(() => undefined),
     ]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Active Foreground Mac App Polling & SSE Notification
+  // -------------------------------------------------------------------------
+
+  private clearActiveAppPollTimer(): void {
+    if (this.activeAppPollTimer !== null) {
+      clearTimeout(this.activeAppPollTimer);
+      this.activeAppPollTimer = null;
+    }
+    this.activeAppUnchangedTicks = 0;
+  }
+
+  private canPollActiveApp(): boolean {
+    return (
+      !this.disposed &&
+      this.activeAppPollIntervalMs > 0 &&
+      typeof this.macWindowControl.getActiveApp === 'function' &&
+      this.hasBridgeSseClient()
+    );
+  }
+
+  private resolveNextActiveAppPollDelayMs(): number {
+    const base = this.activeAppPollIntervalMs;
+    if (this.activeAppUnchangedTicks < ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS) {
+      return base;
+    }
+    return Math.min(
+      ACTIVE_APP_POLL_MAX_BACKOFF_MS,
+      Math.max(base, base * ACTIVE_APP_POLL_BACKOFF_MULTIPLIER),
+    );
+  }
+
+  private scheduleNextActiveAppPoll(): void {
+    if (this.activeAppPollTimer !== null) {
+      clearTimeout(this.activeAppPollTimer);
+      this.activeAppPollTimer = null;
+    }
+    if (!this.canPollActiveApp()) {
+      return;
+    }
+    const delayMs = this.resolveNextActiveAppPollDelayMs();
+    this.activeAppPollTimer = setTimeout(() => {
+      this.activeAppPollTimer = null;
+      if (!this.canPollActiveApp()) {
+        this.clearActiveAppPollTimer();
+        return;
+      }
+      void this.pollActiveAppTick().finally(() => {
+        if (this.canPollActiveApp()) {
+          this.scheduleNextActiveAppPoll();
+        }
+      });
+    }, delayMs);
+    this.activeAppPollTimer.unref();
+  }
+
+  private syncActiveAppPollTimer(): void {
+    if (!this.canPollActiveApp()) {
+      this.clearActiveAppPollTimer();
+      return;
+    }
+    if (this.activeAppPollTimer !== null) {
+      return;
+    }
+    this.scheduleNextActiveAppPoll();
+  }
+
+  private resetActiveAppPollBackoff(): void {
+    const wasBackedOff = this.activeAppUnchangedTicks >= ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS;
+    this.activeAppUnchangedTicks = 0;
+    if (!this.canPollActiveApp()) {
+      if (this.activeAppPollTimer !== null) {
+        this.clearActiveAppPollTimer();
+      }
+      return;
+    }
+    if (this.activeAppPollTimer === null || wasBackedOff) {
+      this.scheduleNextActiveAppPoll();
+    }
+  }
+
+  private buildActiveAppFingerprint(app: MacActiveApp): string {
+    return `${app.pid}:${app.bundleId}:${app.appName}:${app.windowTitle}`;
+  }
+
+  private refreshActiveApp(emitIfChanged: boolean): Promise<MacActiveApp | null> {
+    if (this.disposed || typeof this.macWindowControl.getActiveApp !== 'function') {
+      return Promise.resolve(this.lastActiveApp);
+    }
+    if (this.activeAppRefreshPromise !== null) {
+      return this.activeAppRefreshPromise;
+    }
+    let run: Promise<MacActiveApp | null> | null = null;
+    run = (async (): Promise<MacActiveApp | null> => {
+      try {
+        const app = await this.macWindowControl.getActiveApp!();
+        if (this.disposed) {
+          return null;
+        }
+        if (!app) {
+          return this.lastActiveApp;
+        }
+        const fp = this.buildActiveAppFingerprint(app);
+        const changed = fp !== this.lastActiveAppFingerprint;
+        this.lastActiveApp = app;
+        if (changed) {
+          this.lastActiveAppFingerprint = fp;
+          this.activeAppUnchangedTicks = 0;
+          if (emitIfChanged) {
+            this.activeAppBroadcastSeq += 1;
+            this.broadcastBridgeEvent({
+              type: 'active_app_changed',
+              pid: app.pid,
+              bundleId: app.bundleId,
+              appName: app.appName,
+              windowTitle: app.windowTitle,
+              updatedAt: app.updatedAt,
+            });
+          }
+        } else if (this.activeAppUnchangedTicks < ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS) {
+          this.activeAppUnchangedTicks += 1;
+        }
+        return app;
+      } catch {
+        return this.lastActiveApp;
+      } finally {
+        if (this.activeAppRefreshPromise === run) {
+          this.activeAppRefreshPromise = null;
+        }
+      }
+    })();
+    this.activeAppRefreshPromise = run;
+    return run;
+  }
+
+  private async pollActiveAppTick(): Promise<void> {
+    await this.refreshActiveApp(true);
+  }
+
+  private async pushInitialActiveAppToClient(entry: SseClientEntry): Promise<void> {
+    if (
+      this.disposed ||
+      entry.channel !== 'bridge' ||
+      this.activeAppPollIntervalMs <= 0 ||
+      typeof this.macWindowControl.getActiveApp !== 'function'
+    ) {
+      return;
+    }
+    const seqBefore = this.activeAppBroadcastSeq;
+    const app = await this.refreshActiveApp(true);
+    if (
+      this.disposed ||
+      !app ||
+      this.activeAppBroadcastSeq !== seqBefore ||
+      !this.sseClients.has(entry.id) ||
+      entry.res.writableEnded ||
+      entry.res.destroyed ||
+      !entry.res.writable
+    ) {
+      return;
+    }
+    const payload = `event: bridge\ndata: ${JSON.stringify({
+      type: 'active_app_changed',
+      pid: app.pid,
+      bundleId: app.bundleId,
+      appName: app.appName,
+      windowTitle: app.windowTitle,
+      updatedAt: app.updatedAt,
+    })}\n\n`;
+    try {
+      entry.res.write(payload);
+    } catch {
+      this.removeSseClient(entry.id, true);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1212,6 +1410,7 @@ export class MobileCompanionServer {
     this.activePairing = null;
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
+    this.clearActiveAppPollTimer();
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
@@ -1431,6 +1630,11 @@ export class MobileCompanionServer {
             this.writeClipboardTextFromMobile(text, restoreMs),
           writeClipboardImageFromMobile: (rawBytes) => this.writeClipboardImageFromMobile(rawBytes),
           macWindowControl: this.macWindowControl,
+          getActiveAppState: () => this.refreshActiveApp(true),
+          notifyWindowFocused: () => {
+            this.resetActiveAppPollBackoff();
+            void this.refreshActiveApp(true).catch(() => undefined);
+          },
           macPowerControl: this.macPowerControl,
           macFsBrowser: this.macFsBrowser,
           dropStore: this.dropStore,
@@ -1653,6 +1857,10 @@ export class MobileCompanionServer {
     this.sseClients.set(clientId, entry);
     this.syncSseHeartbeatTimer();
     this.resetClipboardPollBackoff();
+    if (channel === 'bridge') {
+      this.resetActiveAppPollBackoff();
+      void this.pushInitialActiveAppToClient(entry);
+    }
     this.emitCompanionStatusChanged();
   }
 
@@ -1664,6 +1872,7 @@ export class MobileCompanionServer {
     this.sseClients.delete(clientId);
     this.syncSseHeartbeatTimer();
     this.syncClipboardPollTimer();
+    this.syncActiveAppPollTimer();
     this.emitCompanionStatusChanged();
     if (terminateSocket) {
       if (entry.res.listenerCount('error') === 0) {
