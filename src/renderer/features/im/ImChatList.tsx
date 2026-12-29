@@ -86,6 +86,8 @@ export interface ImChatListProps {
   readonly searchInputRef: RefObject<HTMLInputElement | null>;
   readonly onSelectFolder: (folder: LocalImFolder) => void;
   readonly onMarkAllRead: () => void | Promise<unknown>;
+  readonly onMarkChatRead?: (chat: LocalImChat) => void | Promise<unknown>;
+  readonly onMarkTopicRead?: (topic: LocalImTopic) => void | Promise<unknown>;
   readonly onOpenCreateModal: () => void;
   readonly onOpenSettings?: () => void;
   readonly onChangeSearchQuery: (query: string) => void;
@@ -145,6 +147,8 @@ export const ImChatList = memo(function ImChatList({
   searchInputRef,
   onSelectFolder,
   onMarkAllRead,
+  onMarkChatRead,
+  onMarkTopicRead,
   onOpenCreateModal,
   onOpenSettings,
   onChangeSearchQuery,
@@ -289,7 +293,7 @@ export const ImChatList = memo(function ImChatList({
   const openChatRowMenu = useCallback(
     (chat: LocalImChat, event: ReactMouseEvent<HTMLElement>): void => {
       event.preventDefault();
-      const pos = clampMenuPosition(event.clientX, event.clientY, 168, 132);
+      const pos = clampMenuPosition(event.clientX, event.clientY, 176, 176);
       setRowMenu({ kind: 'chat', chat, x: pos.x, y: pos.y });
     },
     [],
@@ -298,7 +302,7 @@ export const ImChatList = memo(function ImChatList({
   const openTopicRowMenu = useCallback(
     (topic: LocalImTopic, event: ReactMouseEvent<HTMLElement>): void => {
       event.preventDefault();
-      const pos = clampMenuPosition(event.clientX, event.clientY, 168, 102);
+      const pos = clampMenuPosition(event.clientX, event.clientY, 176, 142);
       setRowMenu({ kind: 'topic', topic, x: pos.x, y: pos.y });
     },
     [],
@@ -542,6 +546,36 @@ export const ImChatList = memo(function ImChatList({
               ) : null}
             </div>
           </button>
+
+          {/* Hover quick mark-forum-read action (only when forum has unread items) */}
+          {chat.unreadCount > 0 && onMarkChatRead ? (
+            <button
+              type="button"
+              disabled={disconnected || markAllReadBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onMarkChatRead(chat);
+              }}
+              title={`将「${chat.title}」全部标为已读`}
+              aria-label={`将 ${chat.title} 全部标为已读`}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-sf-muted opacity-0 transition hover:bg-sf-elevated hover:text-sf-text group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-35"
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M1.75 8.5 5 11.75 11 5.25" />
+                <path d="M6.75 11.75 8 13l6.25-6.75" />
+              </svg>
+            </button>
+          ) : null}
 
           {/* Quick + create topic action */}
           <button
@@ -1400,6 +1434,20 @@ export const ImChatList = memo(function ImChatList({
         >
           {rowMenu.kind === 'chat' ? (
             <>
+              {rowMenu.chat.unreadCount > 0 && onMarkChatRead ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={markAllReadBusy || disconnected}
+                  onClick={() => {
+                    void onMarkChatRead(rowMenu.chat);
+                    closeRowMenu();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft disabled:pointer-events-none disabled:opacity-45"
+                >
+                  <span>{rowMenu.chat.kind === 'forum' ? '本组全部标为已读' : '标为已读'}</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"
@@ -1442,6 +1490,20 @@ export const ImChatList = memo(function ImChatList({
             </>
           ) : (
             <>
+              {rowMenu.topic.unreadCount > 0 && onMarkTopicRead ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={disconnected}
+                  onClick={() => {
+                    void onMarkTopicRead(rowMenu.topic);
+                    closeRowMenu();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] font-medium text-sf-text transition-colors hover:bg-sf-accent-soft disabled:pointer-events-none disabled:opacity-45"
+                >
+                  <span>标为已读</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"

@@ -2850,4 +2850,131 @@ describe('LocalImView', () => {
       });
     });
   });
+
+  it('supports forum hover quick mark-all-read and context-menu mark-read for forums and individual topics', async () => {
+    const engForum: LocalImChat = {
+      id: 'forum:engineering',
+      kind: 'forum',
+      title: '工程交付',
+      subtitle: 'PR 与上线监控',
+      avatarGlyph: 'git-branch',
+      folder: 'topics',
+      pinnedRank: 90,
+      mutedUntil: null,
+      unreadCount: 3,
+      readSeq: 0,
+      lastSeq: 6,
+      lastMessagePreview: 'PR #2015 监控中',
+      lastMessageAt: '2026-12-08T10:05:00Z',
+      isRunning: false,
+      hasPendingApproval: false,
+      topicCount: 1,
+      openTopicCount: 1,
+      pendingApprovalCount: 0,
+      createdAt: '2026-12-08T00:00:00Z',
+      updatedAt: '2026-12-08T10:05:00Z',
+    };
+    const prTopic: LocalImTopic = {
+      id: 'topic-pr-2015',
+      chatId: 'forum:engineering',
+      title: 'Office Agent · PR #2015',
+      status: 'open',
+      pinnedRank: 0,
+      sessionKey: 'localim:forum:engineering:topic-pr-2015',
+      externalKey: 'pr:org/repo#2015',
+      sourceKind: 'engineering_pr',
+      badgeState: 'watching',
+      unreadCount: 3,
+      readSeq: 2,
+      lastSeq: 5,
+      lastMessagePreview: 'CI 通过',
+      lastMessageAt: '2026-12-08T10:05:00Z',
+      isRunning: false,
+      hasPendingApproval: false,
+      pendingApprovalCount: 0,
+      createdAt: '2026-12-08T09:00:00Z',
+      updatedAt: '2026-12-08T10:05:00Z',
+    };
+
+    const harness = createImTestHarness({ connected: true });
+    vi.mocked(harness.imApi.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 20,
+      chats: [{ ...SAMPLE_CHATS[0]!, unreadCount: 0 }, engForum],
+    });
+    vi.mocked(harness.imApi.listTopics).mockResolvedValue({
+      ok: true,
+      topics: [prTopic],
+    });
+    vi.mocked(harness.imApi.markRead).mockResolvedValue({
+      ok: true,
+      unreadCount: 0,
+      pts: 21,
+    });
+    vi.mocked(harness.imApi.markAllRead).mockResolvedValue({
+      ok: true,
+      markedCount: 1,
+      unreadTotal: 0,
+      pts: 22,
+    });
+
+    render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const topicBtn = await screen.findByRole('button', { name: /Office Agent · PR #2015/ });
+    // 1. Right-click single topic -> 标为已读 calls markRead with topic lastSeq
+    fireEvent.contextMenu(topicBtn);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标为已读' }));
+    await waitFor(() => {
+      expect(harness.imApi.markRead).toHaveBeenCalledWith({
+        chatId: 'forum:engineering',
+        topicId: 'topic-pr-2015',
+        readSeq: 5,
+      });
+    });
+
+    // 2. Hover quick mark-forum-read button when unread > 0 calls markAllRead({ chatId })
+    cleanup();
+    const harness2 = createImTestHarness({ connected: true });
+    vi.mocked(harness2.imApi.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 20,
+      chats: [{ ...SAMPLE_CHATS[0]!, unreadCount: 0 }, engForum],
+    });
+    vi.mocked(harness2.imApi.listTopics).mockResolvedValue({
+      ok: true,
+      topics: [prTopic],
+    });
+    vi.mocked(harness2.imApi.markAllRead).mockResolvedValue({
+      ok: true,
+      markedCount: 1,
+      unreadTotal: 0,
+      pts: 23,
+    });
+    render(
+      <LocalImView
+        api={harness2.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onOpenExternalUrl={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+    const quickMarkForumBtn = await screen.findByRole('button', {
+      name: '将 工程交付 全部标为已读',
+    });
+    fireEvent.click(quickMarkForumBtn);
+    await waitFor(() => {
+      expect(harness2.imApi.markAllRead).toHaveBeenCalledWith({
+        chatId: 'forum:engineering',
+      });
+    });
+  });
 });

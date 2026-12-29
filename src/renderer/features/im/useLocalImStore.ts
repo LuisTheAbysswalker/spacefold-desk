@@ -470,6 +470,20 @@ export function useLocalImStore({
     [ensureForumExpanded, flushDraftPreviews, loadMessagesForScope],
   );
 
+  const handleMarkChatRead = useCallback(
+    async (chat: LocalImChat): Promise<boolean> =>
+      mutations.handleMarkAllRead({ chatId: chat.id }),
+    [mutations],
+  );
+
+  const handleMarkTopicRead = useCallback(
+    (topic: LocalImTopic): void => {
+      const targetSeq = Math.max(topic.lastSeq, topic.readSeq, 1);
+      loader.markScopeRead(topic.chatId, topic.id, targetSeq);
+    },
+    [loader],
+  );
+
   const handleRetryHydrate = useCallback((): void => {
     void hydrateChats();
   }, [hydrateChats]);
@@ -574,6 +588,8 @@ export function useLocalImStore({
     handleSendMessage: mutations.handleSendMessage,
     handleSendAction: mutations.handleSendAction,
     handleMarkAllRead: mutations.handleMarkAllRead,
+    handleMarkChatRead,
+    handleMarkTopicRead,
     handleCreateChat: mutations.handleCreateChat,
     handleCreateTopic: mutations.handleCreateTopic,
     handleTogglePinChat: mutations.handleTogglePinChat,
