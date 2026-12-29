@@ -4644,4 +4644,125 @@ describe('MobileCompanionServer (real loopback HTTP + SSE integration)', () => {
       slackSse.close();
     }
   });
+
+  it('queues a follow-up active-app refresh when window focus races with an in-flight poll or delayed WindowServer activation', async () => {
+    const dir = await makeTempDir();
+    let currentApp = {
+      pid: 1001,
+      bundleId: 'com.google.Chrome',
+      appName: 'Google Chrome',
+      windowTitle: '',
+      updatedAt: 1700000200000,
+    };
+
+    let releaseFirstPoll: (() => void) | null = null;
+    let pollCallCount = 0;
+
+    const macWindowControl: MacWindowControlLike = {
+      listWindows: vi.fn(async () => ({ apps: [], accessibilityGranted: false })),
+      focusWindow: vi.fn(async (input) => {
+        if (input.bundleId === 'com.mitchellh.ghostty') {
+          currentApp = {
+            pid: 2101,
+            bundleId: 'com.mitchellh.ghostty',
+            appName: 'Ghostty',
+            windowTitle: '',
+            updatedAt: 1700000202000,
+          };
+        } else if (input.bundleId === 'com.apple.Terminal') {
+          // Simulate macOS WindowServer flipping frontmost app 60ms after focusWindow returns
+          setTimeout(() => {
+            currentApp = {
+              pid: 2102,
+              bundleId: 'com.apple.Terminal',
+              appName: 'Terminal',
+              windowTitle: '',
+              updatedAt: 1700000205000,
+            };
+          }, 60);
+        }
+        return {
+          ok: true,
+          focused: true,
+          layoutApplied: false,
+          accessibilityRequired: false,
+        };
+      }),
+      getActiveApp: vi.fn(async () => {
+        pollCallCount += 1;
+        // Hold the initial SSE connect lookup open to force a concurrent race with focusWindow
+        if (pollCallCount === 1) {
+          const snapshotBeforeFocus = { ...currentApp };
+          await new Promise<void>((resolve) => {
+            releaseFirstPoll = resolve;
+          });
+          return snapshotBeforeFocus;
+        }
+        return { ...currentApp };
+      }),
+    };
+
+    // Very slow background poll (10s) proves SSE updates come strictly from queued/post-focus refreshes
+    const { server } = createHarness(dir, {
+      macWindowControl,
+      clipboardPollIntervalMs: 0,
+      activeAppPollIntervalMs: 10_000,
+    });
+
+    const status = await server.setEnabled(true);
+    const pair = await server.createPairingSession();
+    expect(pair.ok).toBe(true);
+    if (!pair.ok) return;
+
+    const dev = JSON.parse(
+      JSON.stringify(
+        (
+          await sendHttpRequest({
+            port: status.port,
+            method: 'POST',
+            path: '/api/v1/pair',
+            body: { code: pair.pairing.code, deviceName: 'RaceTest Phone' },
+          })
+        ).body,
+      ),
+    );
+    const token = dev.deviceToken;
+
+    const bridgeSse = await openSseConnection(status.port, token, '/api/v1/bridge/events');
+    try {
+      // Wait until initial getActiveApp() is genuinely in-flight
+      const waitDeadline = Date.now() + 2000;
+      while (releaseFirstPoll === null && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(releaseFirstPoll).not.toBeNull();
+
+      // Trigger focusWindow while poll #1 is still in-flight holding stale Chrome
+      const focusGhostty = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/bridge/windows/focus',
+        token,
+        body: { bundleId: 'com.mitchellh.ghostty', layout: 'none' },
+      });
+      expect(focusGhostty.status).toBe(200);
+
+      // Release stale poll #1 -> queued follow-up must immediately fetch & push Ghostty!
+      releaseFirstPoll!();
+      await bridgeSse.waitForText('"bundleId":"com.mitchellh.ghostty"');
+
+      // Now trigger delayed WindowServer activation -> 180ms follow-up timer must catch Terminal
+      const focusTerminal = await sendHttpRequest({
+        port: status.port,
+        method: 'POST',
+        path: '/api/v1/bridge/windows/focus',
+        token,
+        body: { bundleId: 'com.apple.Terminal', layout: 'none' },
+      });
+      expect(focusTerminal.status).toBe(200);
+      await bridgeSse.waitForText('"bundleId":"com.apple.Terminal"');
+    } finally {
+      bridgeSse.close();
+    }
+  });
 });

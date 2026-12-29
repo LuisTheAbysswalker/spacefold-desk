@@ -189,8 +189,10 @@ export class MobileCompanionServer {
   private clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
   private clipboardUnchangedTicks = 0;
   private activeAppPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeAppFocusFollowupTimer: ReturnType<typeof setTimeout> | null = null;
   private activeAppUnchangedTicks = 0;
   private activeAppRefreshPromise: Promise<MacActiveApp | null> | null = null;
+  private activeAppRefreshQueued = false;
   private lastActiveApp: MacActiveApp | null = null;
   private lastActiveAppFingerprint = '';
   private activeAppBroadcastSeq = 0;
@@ -603,7 +605,7 @@ export class MobileCompanionServer {
     this.clearRetryTimer();
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
-    this.clearActiveAppPollTimer();
+    this.clearActiveAppPollTimer(true);
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
@@ -642,12 +644,21 @@ export class MobileCompanionServer {
   // Active Foreground Mac App Polling & SSE Notification
   // -------------------------------------------------------------------------
 
-  private clearActiveAppPollTimer(): void {
+  private clearActiveAppPollTimer(resetCachedState = false): void {
     if (this.activeAppPollTimer !== null) {
       clearTimeout(this.activeAppPollTimer);
       this.activeAppPollTimer = null;
     }
+    if (this.activeAppFocusFollowupTimer !== null) {
+      clearTimeout(this.activeAppFocusFollowupTimer);
+      this.activeAppFocusFollowupTimer = null;
+    }
     this.activeAppUnchangedTicks = 0;
+    if (resetCachedState) {
+      this.activeAppRefreshQueued = false;
+      this.lastActiveApp = null;
+      this.lastActiveAppFingerprint = '';
+    }
   }
 
   private canPollActiveApp(): boolean {
@@ -723,11 +734,20 @@ export class MobileCompanionServer {
     return `${app.pid}:${app.bundleId}:${app.appName}:${app.windowTitle}`;
   }
 
-  private refreshActiveApp(emitIfChanged: boolean): Promise<MacActiveApp | null> {
+  private refreshActiveApp(
+    emitIfChanged: boolean,
+    queueIfInFlight = false,
+  ): Promise<MacActiveApp | null> {
     if (this.disposed || typeof this.macWindowControl.getActiveApp !== 'function') {
       return Promise.resolve(this.lastActiveApp);
     }
     if (this.activeAppRefreshPromise !== null) {
+      if (queueIfInFlight) {
+        this.activeAppRefreshQueued = true;
+        return this.activeAppRefreshPromise.then(() =>
+          this.disposed ? null : this.refreshActiveApp(emitIfChanged, false),
+        );
+      }
       return this.activeAppRefreshPromise;
     }
     let run: Promise<MacActiveApp | null> | null = null;
@@ -767,10 +787,33 @@ export class MobileCompanionServer {
         if (this.activeAppRefreshPromise === run) {
           this.activeAppRefreshPromise = null;
         }
+        if (this.activeAppRefreshQueued && !this.disposed) {
+          this.activeAppRefreshQueued = false;
+          void this.refreshActiveApp(true, false).catch(() => undefined);
+        }
       }
     })();
     this.activeAppRefreshPromise = run;
     return run;
+  }
+
+  private schedulePostFocusActiveAppRefresh(): void {
+    this.resetActiveAppPollBackoff();
+    void this.refreshActiveApp(true, true).catch(() => undefined);
+    if (this.activeAppFocusFollowupTimer !== null) {
+      clearTimeout(this.activeAppFocusFollowupTimer);
+      this.activeAppFocusFollowupTimer = null;
+    }
+    if (!this.canPollActiveApp()) {
+      return;
+    }
+    this.activeAppFocusFollowupTimer = setTimeout(() => {
+      this.activeAppFocusFollowupTimer = null;
+      if (!this.disposed && this.hasBridgeSseClient()) {
+        void this.refreshActiveApp(true, false).catch(() => undefined);
+      }
+    }, 180);
+    this.activeAppFocusFollowupTimer.unref();
   }
 
   private async pollActiveAppTick(): Promise<void> {
@@ -1410,7 +1453,7 @@ export class MobileCompanionServer {
     this.activePairing = null;
     this.clearSseHeartbeatTimer();
     this.clearClipboardPollTimer();
-    this.clearActiveAppPollTimer();
+    this.clearActiveAppPollTimer(true);
     this.cachedClipboardSnapshot = null;
     this.cachedClipboardProbeToken = null;
     this.clearClipboardRestoreTimer();
@@ -1630,10 +1673,9 @@ export class MobileCompanionServer {
             this.writeClipboardTextFromMobile(text, restoreMs),
           writeClipboardImageFromMobile: (rawBytes) => this.writeClipboardImageFromMobile(rawBytes),
           macWindowControl: this.macWindowControl,
-          getActiveAppState: () => this.refreshActiveApp(true),
+          getActiveAppState: () => this.refreshActiveApp(true, true),
           notifyWindowFocused: () => {
-            this.resetActiveAppPollBackoff();
-            void this.refreshActiveApp(true).catch(() => undefined);
+            this.schedulePostFocusActiveAppRefresh();
           },
           macPowerControl: this.macPowerControl,
           macFsBrowser: this.macFsBrowser,
