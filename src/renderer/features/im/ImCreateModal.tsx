@@ -7,7 +7,7 @@ import type {
   LocalImStatus,
 } from '../../../shared/local-im-types';
 import { SpacefoldButton, SpacefoldModal, SpacefoldSelect } from '../../components/ui';
-import { AGENT_MASCOT_SRC } from './ImAvatar';
+import { IM_ILLUSTRATED_GLYPH_PRESETS, ImAvatar } from './ImAvatar';
 import { IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
 
 export type ImCreateModalMode =
@@ -23,7 +23,7 @@ export interface ImCreateModalProps {
   readonly onClose: () => void;
 }
 
-const CHAT_GLYPH_PRESETS = ['mascot', '✦', '⌘', '◈', '⚡', '◎', '⌬', '❖'] as const;
+const SYMBOL_GLYPH_PRESETS = ['✦', '⌘', '◈', '⚡'] as const;
 const EFFORT_OPTIONS: readonly LocalImEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 export const ImCreateModal = memo(function ImCreateModal({
@@ -37,7 +37,7 @@ export const ImCreateModal = memo(function ImCreateModal({
   const [chatKind, setChatKind] = useState<'dm' | 'forum'>('dm');
   const [title, setTitle] = useState('');
   const [subtitle, setSubtitle] = useState('');
-  const [glyph, setGlyph] = useState<string>(CHAT_GLYPH_PRESETS[0]);
+  const [glyph, setGlyph] = useState<string>(IM_ILLUSTRATED_GLYPH_PRESETS[0]?.value ?? 'mascot');
   const [backend, setBackend] = useState<LocalImBackend>(status?.defaultBackend ?? 'antigravity');
   const [model, setModel] = useState(status?.defaultModel ?? '');
   const [effort, setEffort] = useState<LocalImEffort>(status?.defaultEffort ?? 'medium');
@@ -198,29 +198,43 @@ export const ImCreateModal = memo(function ImCreateModal({
         <div className="space-y-1.5">
           <span className="text-[11px] font-medium text-sf-muted">标识图标</span>
           <div className="flex flex-wrap gap-1.5">
-            {CHAT_GLYPH_PRESETS.map((item) => (
+            {IM_ILLUSTRATED_GLYPH_PRESETS.map((preset) => (
+              <button
+                key={preset.value}
+                type="button"
+                aria-label={preset.label}
+                aria-pressed={glyph === preset.value}
+                disabled={busy}
+                title={preset.label}
+                onClick={() => setGlyph(preset.value)}
+                className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl border p-0.5 transition-all ${
+                  glyph === preset.value
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft ring-2 ring-sf-accent/45'
+                    : 'border-[var(--sf-border-subtle)] bg-sf-recessed opacity-85 hover:opacity-100'
+                }`}
+              >
+                <ImAvatar
+                  glyphOverride={preset.value}
+                  size="sm"
+                  className="pointer-events-none !h-full !w-full"
+                />
+              </button>
+            ))}
+            {SYMBOL_GLYPH_PRESETS.map((item) => (
               <button
                 key={item}
                 type="button"
                 aria-pressed={glyph === item}
                 disabled={busy}
-                title={item === 'mascot' ? '默认 Agent 橘猫形象' : item}
+                title={item}
                 onClick={() => setGlyph(item)}
-                className={`flex h-8 w-8 items-center justify-center overflow-hidden rounded-lg border text-sm transition-colors ${
+                className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl border text-sm transition-colors ${
                   glyph === item
-                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-1 ring-sf-accent/40'
+                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text ring-2 ring-sf-accent/45'
                     : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-muted hover:text-sf-text'
                 }`}
               >
-                {item === 'mascot' ? (
-                  <img
-                    src={AGENT_MASCOT_SRC}
-                    alt="Agent 形象"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  item
-                )}
+                {item}
               </button>
             ))}
           </div>

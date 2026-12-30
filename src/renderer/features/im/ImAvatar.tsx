@@ -1,6 +1,13 @@
-import { memo, type ReactElement } from 'react';
+import { memo, useState, type ReactElement } from 'react';
 import type { LocalImChat, LocalImTopic } from '../../../shared/local-im-types';
 import agentMascotUrl from '../../assets/agent-mascot.jpg';
+import imAlertsUrl from '../../assets/im-icons/alerts.jpg';
+import imAutomationUrl from '../../assets/im-icons/automation.jpg';
+import imBriefingUrl from '../../assets/im-icons/briefing.jpg';
+import imCronUrl from '../../assets/im-icons/cron.jpg';
+import imEngineeringUrl from '../../assets/im-icons/engineering.jpg';
+import imIntelUrl from '../../assets/im-icons/intel.jpg';
+import imSlackUrl from '../../assets/im-icons/slack.jpg';
 
 export type ImAvatarSize = 'xs' | 'sm' | 'md' | 'lg';
 
@@ -18,12 +25,18 @@ export interface ImAvatarProps {
 
 const SIZE_CLASSES: Record<
   ImAvatarSize,
-  { readonly box: string; readonly icon: number; readonly text: string; readonly dot: string }
+  {
+    readonly box: string;
+    readonly radius: string;
+    readonly icon: number;
+    readonly text: string;
+    readonly dot: string;
+  }
 > = {
-  xs: { box: 'h-7 w-7 rounded-lg', icon: 14, text: 'text-[11px]', dot: 'h-2 w-2' },
-  sm: { box: 'h-8 w-8 rounded-xl', icon: 16, text: 'text-xs', dot: 'h-2.5 w-2.5' },
-  md: { box: 'h-10 w-10 rounded-xl', icon: 18, text: 'text-[13px]', dot: 'h-2.5 w-2.5' },
-  lg: { box: 'h-16 w-16 rounded-2xl', icon: 28, text: 'text-xl', dot: 'h-3 w-3' },
+  xs: { box: 'h-7 w-7', radius: 'rounded-lg', icon: 14, text: 'text-[11px]', dot: 'h-2 w-2' },
+  sm: { box: 'h-8 w-8', radius: 'rounded-xl', icon: 16, text: 'text-xs', dot: 'h-2.5 w-2.5' },
+  md: { box: 'h-10 w-10', radius: 'rounded-xl', icon: 18, text: 'text-[13px]', dot: 'h-2.5 w-2.5' },
+  lg: { box: 'h-16 w-16', radius: 'rounded-2xl', icon: 28, text: 'text-xl', dot: 'h-3 w-3' },
 };
 
 type SemanticIconKind =
@@ -314,6 +327,34 @@ function safeShortSymbol(rawGlyph: string, fallbackTitle?: string): string {
 
 export const AGENT_MASCOT_SRC = agentMascotUrl;
 
+const SEMANTIC_ILLUSTRATION_SRC: Partial<Record<SemanticIconKind, string>> = {
+  'git-branch': imEngineeringUrl,
+  'git-pull-request': imEngineeringUrl,
+  bot: imAutomationUrl,
+  workflow: imAutomationUrl,
+  bell: imAlertsUrl,
+  sun: imBriefingUrl,
+  clock: imCronUrl,
+  radar: imIntelUrl,
+  slack: imSlackUrl,
+};
+
+export interface ImGlyphPreset {
+  readonly value: string;
+  readonly label: string;
+}
+
+export const IM_ILLUSTRATED_GLYPH_PRESETS: readonly ImGlyphPreset[] = [
+  { value: 'mascot', label: "Lu's Agent 主助手" },
+  { value: 'git-pull-request', label: '工程交付' },
+  { value: 'workflow', label: '自动化中心' },
+  { value: 'bell', label: '系统告警' },
+  { value: 'sun', label: '早报频道' },
+  { value: 'clock', label: '定时任务' },
+  { value: 'radar', label: '情报雷达' },
+  { value: 'slack', label: 'Slack 待办' },
+];
+
 export const ImAvatar = memo(function ImAvatar({
   chat,
   topic,
@@ -324,33 +365,60 @@ export const ImAvatar = memo(function ImAvatar({
   hasPendingApproval = false,
   className = '',
 }: ImAvatarProps): ReactElement {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const dims = SIZE_CLASSES[size];
   const rawGlyph = glyphOverride ?? (topic ? (topic.iconGlyph ?? '') : (chat?.avatarGlyph ?? ''));
   const useMascot = shouldUseMascot(forceMascot, rawGlyph, chat, topic);
   const semanticIcon = useMascot ? null : resolveSemanticIcon(rawGlyph, chat, topic);
+  const illustrationSrc = semanticIcon ? SEMANTIC_ILLUSTRATION_SRC[semanticIcon] : undefined;
+  const showMascotImage = useMascot && failedSrc !== agentMascotUrl;
+  const showSemanticIllustration =
+    illustrationSrc !== undefined && failedSrc !== illustrationSrc;
 
   return (
-    <div className={`relative shrink-0 select-none ${dims.box} ${className}`}>
-      {useMascot ? (
+    <div className={`relative shrink-0 select-none ${dims.box} ${dims.radius} ${className}`}>
+      {showMascotImage ? (
         <div
-          className={`h-full w-full overflow-hidden border border-[var(--sf-border-strong)] bg-sf-elevated shadow-[0_2px_10px_rgba(0,0,0,0.22)] ${dims.box}`}
+          className={`h-full w-full overflow-hidden border border-[var(--sf-border-strong)] bg-sf-elevated shadow-[0_2px_10px_rgba(0,0,0,0.22)] ${dims.radius}`}
         >
           <img
             src={agentMascotUrl}
             alt={chat?.title ? `${chat.title} 头像` : 'Agent 助手形象'}
+            data-im-illustration="mascot"
             draggable={false}
+            onError={() => setFailedSrc(agentMascotUrl)}
+            className="h-full w-full object-cover object-center"
+          />
+        </div>
+      ) : useMascot ? (
+        <div
+          className={`flex h-full w-full items-center justify-center border ${toneClassesForIcon('sparkles')} ${dims.radius}`}
+        >
+          {renderSemanticSvg('sparkles', dims.icon)}
+        </div>
+      ) : showSemanticIllustration && semanticIcon ? (
+        <div
+          className={`h-full w-full overflow-hidden border border-[var(--sf-border-strong)] bg-sf-elevated shadow-[0_2px_8px_rgba(0,0,0,0.18)] ${dims.radius}`}
+        >
+          <img
+            src={illustrationSrc}
+            alt=""
+            aria-hidden="true"
+            data-im-illustration={semanticIcon}
+            draggable={false}
+            onError={() => setFailedSrc(illustrationSrc)}
             className="h-full w-full object-cover object-center"
           />
         </div>
       ) : semanticIcon ? (
         <div
-          className={`flex h-full w-full items-center justify-center border ${toneClassesForIcon(semanticIcon)} ${dims.box}`}
+          className={`flex h-full w-full items-center justify-center border ${toneClassesForIcon(semanticIcon)} ${dims.radius}`}
         >
           {renderSemanticSvg(semanticIcon, dims.icon)}
         </div>
       ) : (
         <div
-          className={`flex h-full w-full items-center justify-center border border-[var(--sf-border-strong)] bg-sf-elevated font-semibold text-sf-text ${dims.text} ${dims.box}`}
+          className={`flex h-full w-full items-center justify-center border border-[var(--sf-border-strong)] bg-sf-elevated font-semibold text-sf-text ${dims.text} ${dims.radius}`}
         >
           <span>{safeShortSymbol(rawGlyph, topic?.title ?? chat?.title)}</span>
         </div>

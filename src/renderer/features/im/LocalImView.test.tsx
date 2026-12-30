@@ -12,6 +12,7 @@ import type {
 } from '../../../shared/local-im-types';
 import type { SpacefoldDeskApi } from '../../../shared/types';
 import { LocalImView } from './LocalImView';
+import { ImAvatar } from './ImAvatar';
 import {
   buildImMediaProtocolUrl,
   fetchAttachmentImageDeduped,
@@ -2976,5 +2977,47 @@ describe('LocalImView', () => {
         chatId: 'forum:engineering',
       });
     });
+  });
+
+  it('renders unified illustrated artwork for mascot & 7 core IM icons with SVG fallback on image error', () => {
+    const { container } = render(
+      <div>
+        <ImAvatar forceMascot size="md" />
+        <ImAvatar glyphOverride="git-pull-request" size="md" />
+        <ImAvatar glyphOverride="workflow" size="md" />
+        <ImAvatar glyphOverride="bell" size="md" />
+        <ImAvatar glyphOverride="sun" size="md" />
+        <ImAvatar glyphOverride="clock" size="md" />
+        <ImAvatar glyphOverride="radar" size="md" />
+        <ImAvatar glyphOverride="slack" size="md" />
+        <ImAvatar glyphOverride="target" size="md" />
+      </div>,
+    );
+
+    const expectedKinds = [
+      'mascot',
+      'git-pull-request',
+      'workflow',
+      'bell',
+      'sun',
+      'clock',
+      'radar',
+      'slack',
+    ];
+    for (const kind of expectedKinds) {
+      const img = container.querySelector(`img[data-im-illustration="${kind}"]`);
+      expect(img).not.toBeNull();
+    }
+
+    // Secondary topic glyph ('target') stays crisp SVG without an illustration image
+    expect(container.querySelector('img[data-im-illustration="target"]')).toBeNull();
+    expect(container.querySelectorAll('svg').length).toBe(1);
+
+    // Firing onError on an illustrated icon gracefully falls back to its SVG badge
+    const bellImg = container.querySelector('img[data-im-illustration="bell"]');
+    expect(bellImg).not.toBeNull();
+    fireEvent.error(bellImg!);
+    expect(container.querySelector('img[data-im-illustration="bell"]')).toBeNull();
+    expect(container.querySelectorAll('svg').length).toBe(2);
   });
 });
