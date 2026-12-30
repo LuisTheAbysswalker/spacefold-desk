@@ -36,7 +36,7 @@ const RESIZE_DEBOUNCE_MS = 120;
  */
 const SPACEFOLD_XTERM_THEME: ITheme = {
   background: '#24273A',
-  foreground: '#CAD3F5',
+  foreground: '#F0F4FF',
   cursor: '#F4DBD6',
   cursorAccent: '#181926',
   selectionBackground: 'rgba(183, 189, 248, 0.24)',

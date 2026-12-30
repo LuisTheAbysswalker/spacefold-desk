@@ -1390,10 +1390,10 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
             hasPointerCoords ? { x: event.clientX, y: event.clientY } : undefined,
           );
         }}
-        className={`relative flex h-10 w-full items-center rounded-xl border text-xs font-medium transition-colors duration-150 ${
+        className={`relative flex h-10 w-full items-center rounded-xl border text-[13px] transition-colors duration-150 ${
           active
-            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
-            : 'border-transparent text-sf-muted hover:bg-sf-recessed hover:text-sf-text'
+            ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft font-bold text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+            : 'border-transparent font-semibold text-sf-text/80 hover:bg-sf-recessed hover:text-sf-text'
         }`}
       >
         {/* Fixed 38px inner slot (+ 1px left/right button borders = 40px) aligns icon center to exact x=32px matching Orb */}
@@ -1471,7 +1471,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               title={sidebarCollapsed ? '展开侧边栏 (⌘\\)' : '折叠侧边栏 (⌘\\)'}
               onClick={toggleSidebar}
             />
-            <span className="text-xs font-semibold tracking-tight text-sf-text truncate">
+            <span className="text-[13px] font-semibold tracking-tight text-sf-text truncate">
               {navTabTitle(activeTab, devicesSubView)}
             </span>
           </div>
@@ -1521,7 +1521,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100'
                   }`}
                 >
-                  <p className="whitespace-nowrap text-[13px] font-semibold leading-tight tracking-tight text-sf-text">
+                  <p className="whitespace-nowrap text-[13.5px] font-bold leading-tight tracking-tight text-sf-text">
                     Spacefold Desk
                   </p>
                   <p className="mt-0.5 whitespace-nowrap text-[10px] uppercase leading-tight tracking-[0.14em] text-sf-muted">

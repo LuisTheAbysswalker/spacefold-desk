@@ -92,34 +92,34 @@
 
 .dark {
   color-scheme: dark;
-  /* Catppuccin Macchiato — Base #24273A · Mantle #1E2030 · Crust #181926 · Text #CAD3F5 */
+  /* Catppuccin Macchiato (Crisp High-Clarity) — Base #24273A · Mantle #1E2030 · White Text #F0F4FF */
   --sf-bg-rgb: 36 39 58;
   --sf-bg: #24273A;
-  --sf-surface: rgba(43, 47, 68, 0.72);
-  --sf-elevated: rgba(54, 58, 79, 0.78);
-  --sf-recessed: rgba(30, 32, 48, 0.56);
-  --sf-sidebar: rgba(30, 32, 48, 0.54);
-  --sf-topbar: rgba(30, 32, 48, 0.48);
-  --sf-hud-glass: rgba(30, 32, 48, 0.86);
-  --sf-hud-sheet: rgba(36, 39, 58, 0.94);
-  --sf-popover: rgba(36, 39, 58, 0.98);
-  --sf-im-backdrop: rgba(30, 32, 48, 0.88);
-  --sf-im-bubble-assistant: rgba(43, 47, 68, 0.95);
-  --sf-im-bubble-user: rgba(54, 58, 79, 0.96);
-  --sf-im-inset: rgba(24, 25, 38, 0.52);
-  --sf-im-code-bg: rgba(24, 25, 38, 0.72);
-  --sf-border: rgba(202, 211, 245, 0.11);
-  --sf-border-subtle: rgba(202, 211, 245, 0.065);
-  --sf-border-strong: rgba(202, 211, 245, 0.20);
-  --sf-accent-rgb: 202 211 245;
-  --sf-accent: #CAD3F5;
+  --sf-surface: rgba(34, 37, 56, 0.90);
+  --sf-elevated: rgba(50, 54, 76, 0.92);
+  --sf-recessed: rgba(24, 26, 40, 0.78);
+  --sf-sidebar: rgba(26, 28, 43, 0.92);
+  --sf-topbar: rgba(28, 30, 46, 0.90);
+  --sf-hud-glass: rgba(26, 28, 43, 0.90);
+  --sf-hud-sheet: rgba(32, 35, 52, 0.96);
+  --sf-popover: rgba(34, 37, 56, 0.98);
+  --sf-im-backdrop: rgba(28, 30, 46, 0.92);
+  --sf-im-bubble-assistant: rgba(34, 37, 56, 0.97);
+  --sf-im-bubble-user: rgba(52, 57, 79, 0.97);
+  --sf-im-inset: rgba(22, 24, 36, 0.70);
+  --sf-im-code-bg: rgba(20, 22, 34, 0.84);
+  --sf-border: rgba(232, 238, 255, 0.11);
+  --sf-border-subtle: rgba(232, 238, 255, 0.068);
+  --sf-border-strong: rgba(232, 238, 255, 0.21);
+  --sf-accent-rgb: 240 244 255;
+  --sf-accent: #F0F4FF;
   --sf-on-accent-rgb: 24 25 38;
   --sf-on-accent: #181926;
-  --sf-accent-soft: rgba(183, 189, 248, 0.13);
-  --sf-text-rgb: 202 211 245;
-  --sf-text: #CAD3F5;
-  --sf-muted-rgb: 147 154 183;
-  --sf-muted: #939AB7;
+  --sf-accent-soft: rgba(183, 189, 248, 0.14);
+  --sf-text-rgb: 240 244 255;
+  --sf-text: #F0F4FF;
+  --sf-muted-rgb: 165 173 203;
+  --sf-muted: #A5ADCB;
   --sf-emerald-rgb: 166 218 149;
   --sf-emerald: #A6DA95;
   --sf-emerald-soft: rgba(166, 218, 149, 0.14);
@@ -129,17 +129,17 @@
   --sf-crimson-rgb: 237 135 150;
   --sf-crimson: #ED8796;
   --sf-crimson-soft: rgba(237, 135, 150, 0.14);
-  --sf-card-shadow: inset 0 1px 0 rgba(202, 211, 245, 0.07), 0 12px 32px rgba(24, 25, 38, 0.36);
-  --sf-glass-shadow: inset 0 1px 0 rgba(202, 211, 245, 0.09), 0 20px 48px rgba(24, 25, 38, 0.50);
-  --sf-btn-primary-bg: linear-gradient(180deg, #D5DCF8 0%, #B7BDF8 100%);
+  --sf-card-shadow: inset 0 1px 0 rgba(240, 244, 255, 0.065), 0 10px 28px rgba(16, 17, 28, 0.34);
+  --sf-glass-shadow: inset 0 1px 0 rgba(240, 244, 255, 0.085), 0 18px 44px rgba(16, 17, 28, 0.48);
+  --sf-btn-primary-bg: linear-gradient(180deg, #FFFFFF 0%, #DCE4FA 100%);
   --sf-btn-primary-text: #181926;
-  --sf-btn-primary-shadow: 0 2px 14px rgba(183, 189, 248, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.55);
-  --sf-btn-primary-disabled-bg: rgba(202, 211, 245, 0.075);
-  --sf-btn-primary-disabled-text: rgba(202, 211, 245, 0.38);
-  --sf-btn-primary-disabled-border: rgba(202, 211, 245, 0.08);
-  --sf-progress-track: rgba(202, 211, 245, 0.08);
-  --sf-progress-fill: linear-gradient(90deg, #8AADF4 0%, #B7BDF8 62%, #CAD3F5 100%);
-  --sf-progress-spark: rgba(202, 211, 245, 0.92);
+  --sf-btn-primary-shadow: 0 2px 14px rgba(240, 244, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  --sf-btn-primary-disabled-bg: rgba(240, 244, 255, 0.08);
+  --sf-btn-primary-disabled-text: rgba(240, 244, 255, 0.38);
+  --sf-btn-primary-disabled-border: rgba(240, 244, 255, 0.08);
+  --sf-progress-track: rgba(240, 244, 255, 0.08);
+  --sf-progress-fill: linear-gradient(90deg, #8AADF4 0%, #B7BDF8 60%, #F0F4FF 100%);
+  --sf-progress-spark: rgba(255, 255, 255, 0.94);
   --sf-progress-beam: linear-gradient(
     90deg,
     transparent 0%,

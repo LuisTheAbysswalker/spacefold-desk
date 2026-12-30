@@ -52,16 +52,16 @@ describe('Spacefold Zero-Purple, Soft Obsidian Glass & Unified Orb Guard', () =>
     const tokensPath = join(RENDERER_ROOT, 'styles', 'tokens.css');
     const css = readFileSync(tokensPath, 'utf8');
 
-    // Catppuccin Macchiato Dark palette (Base #24273A, Mantle #1E2030, Text #CAD3F5)
+    // Catppuccin Macchiato Dark palette (Base #24273A, Mantle #1E2030, crisp white text #F0F4FF)
     expect(css).toContain('--sf-bg: #24273A;');
-    expect(css).toContain('--sf-text: #CAD3F5;');
-    expect(css).toContain('--sf-muted: #939AB7;');
-    expect(css).toContain('rgba(43, 47, 68, 0.72)');
-    expect(css).toContain('rgba(54, 58, 79, 0.78)');
-    expect(css).toContain('rgba(30, 32, 48, 0.54)');
-    expect(css).toContain('--sf-border: rgba(202, 211, 245, 0.11);');
-    expect(css).toContain('--sf-border-subtle: rgba(202, 211, 245, 0.065);');
-    expect(css).toContain('--sf-border-strong: rgba(202, 211, 245, 0.20);');
+    expect(css).toContain('--sf-text: #F0F4FF;');
+    expect(css).toContain('--sf-muted: #A5ADCB;');
+    expect(css).toContain('rgba(34, 37, 56, 0.90)');
+    expect(css).toContain('rgba(50, 54, 76, 0.92)');
+    expect(css).toContain('rgba(26, 28, 43, 0.92)');
+    expect(css).toContain('--sf-border: rgba(232, 238, 255, 0.11);');
+    expect(css).toContain('--sf-border-subtle: rgba(232, 238, 255, 0.068);');
+    expect(css).toContain('--sf-border-strong: rgba(232, 238, 255, 0.21);');
     expect(css).not.toContain('#060609');
 
     // V2 Light translucent porcelain glass palette
