@@ -733,14 +733,17 @@ export class MainServiceContainer {
       storageDir: defaultMobileDropStorageDir(this.userDataPath),
     });
 
+    const checkMacAccessibility = (): boolean =>
+      process.platform === 'darwin' && systemPreferences.isTrustedAccessibilityClient(false);
+
     const macWindowControl = new MacWindowControl({
-      checkAccessibility: () =>
-        process.platform === 'darwin' && systemPreferences.isTrustedAccessibilityClient(false),
+      checkAccessibility: checkMacAccessibility,
     });
 
     this.macPowerControl = new MacPowerControl({
       powerSaveBlocker,
       getMacName: () => this.mobileCompanionServer?.getStatus().macName ?? '',
+      checkAccessibility: checkMacAccessibility,
     });
 
     this.localImBridge = new LocalImBridgeService({

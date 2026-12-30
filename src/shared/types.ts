@@ -1522,6 +1522,7 @@ export const MacSystemStatusSchema = z.object({
   macName: z.string(),
   battery: MacBatteryStatusSchema,
   keepAwake: MacKeepAwakeStateSchema,
+  accessibilityGranted: z.boolean().nullable().optional(),
   updatedAt: z.number(),
 });
 export type MacSystemStatus = z.infer<typeof MacSystemStatusSchema>;

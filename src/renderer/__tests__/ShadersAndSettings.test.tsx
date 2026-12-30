@@ -1919,6 +1919,37 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     await waitFor(() => {
       expect(onOpenMacPrivacySettings).toHaveBeenCalledWith('accessibility');
     });
+
+    // When live macOS Accessibility trust is granted, status pill flips to 已授权
+    rerender(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'mobile',
+          macSystemStatus: {
+            macName: 'studio-mbp',
+            battery: {
+              hasBattery: true,
+              percent: 100,
+              charging: false,
+              pluggedIn: true,
+              powerSource: 'ac',
+              remainingMinutes: null,
+            },
+            keepAwake: {
+              active: false,
+              expiresAt: null,
+              remainingSec: 0,
+              durationMinutes: null,
+            },
+            accessibilityGranted: true,
+            updatedAt: Date.now(),
+          },
+          onOpenMacPrivacySettings,
+        })}
+      />,
+    );
+    expect(screen.getByText('已授权')).toBeInTheDocument();
+    expect(screen.queryByText('需授权 Spacefold Desk')).not.toBeInTheDocument();
   });
 
   it('supports clean Appearance & Typography customization (preset, hex colors, UI font, zoom scale, and reset)', async () => {

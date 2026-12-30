@@ -820,9 +820,19 @@ export function MobileCompanionSettingsSection({
                 移动窗口控制辅助功能
               </h2>
             </div>
-            <StatusPill tone={mobileRunning ? 'amber' : 'neutral'} indicator="dot">
-              {mobileRunning ? '需授权 Spacefold Desk' : '联机开启后生效'}
-            </StatusPill>
+            {macSystemStatus?.accessibilityGranted === true ? (
+              <StatusPill tone="emerald" indicator="dot">
+                已授权
+              </StatusPill>
+            ) : macSystemStatus?.accessibilityGranted === false ? (
+              <StatusPill tone="amber" indicator="dot">
+                需授权 Spacefold Desk
+              </StatusPill>
+            ) : (
+              <StatusPill tone={mobileRunning ? 'amber' : 'neutral'} indicator="dot">
+                {mobileRunning ? '需授权 Spacefold Desk' : '联机开启后生效'}
+              </StatusPill>
+            )}
           </div>
         }
       >
@@ -830,22 +840,39 @@ export function MobileCompanionSettingsSection({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1 space-y-1">
               <p className="text-xs font-medium text-sf-text">
-                为 <strong className="font-semibold">Spacefold Desk</strong> 开启 macOS 辅助功能权限
+                {macSystemStatus?.accessibilityGranted === true ? (
+                  <>
+                    <strong className="font-semibold">Spacefold Desk</strong> 已获得 macOS 辅助功能权限
+                  </>
+                ) : (
+                  <>
+                    为 <strong className="font-semibold">Spacefold Desk</strong> 开启 macOS 辅助功能权限
+                  </>
+                )}
               </p>
               <p className="text-[11px] leading-relaxed text-sf-muted">
-                手机端「Mac 窗口速切与窗口自适应排版」由本应用直接通过系统 Accessibility API 调度前置窗口，因此需要在「隐私与安全性 → 辅助功能」中勾选{' '}
-                <code className="font-mono text-sf-text">Spacefold Desk</code>（独立于远程桌面核心{' '}
-                <code className="font-mono text-sf-text">RustDesk / SpacefoldHost.app</code>）。
+                {macSystemStatus?.accessibilityGranted === true ? (
+                  <>
+                    手机端「Mac 窗口速切与窗口自适应排版」已就绪，可直接通过系统 Accessibility API 调度前置窗口（独立于远程桌面核心{' '}
+                    <code className="font-mono text-sf-text">RustDesk / SpacefoldHost.app</code>）。
+                  </>
+                ) : (
+                  <>
+                    手机端「Mac 窗口速切与窗口自适应排版」由本应用直接通过系统 Accessibility API 调度前置窗口，因此需要在「隐私与安全性 → 辅助功能」中勾选{' '}
+                    <code className="font-mono text-sf-text">Spacefold Desk</code>（独立于远程桌面核心{' '}
+                    <code className="font-mono text-sf-text">RustDesk / SpacefoldHost.app</code>）。
+                  </>
+                )}
               </p>
             </div>
             {onOpenMacPrivacySettings ? (
               <SpacefoldButton
-                variant="secondary"
+                variant={macSystemStatus?.accessibilityGranted === true ? 'ghost' : 'secondary'}
                 size="xs"
                 icon="externalLink"
                 onClick={() => void onOpenMacPrivacySettings('accessibility')}
               >
-                前往辅助功能设置
+                {macSystemStatus?.accessibilityGranted === true ? '系统设置' : '前往辅助功能设置'}
               </SpacefoldButton>
             ) : null}
           </div>

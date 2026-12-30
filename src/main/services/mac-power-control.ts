@@ -49,6 +49,7 @@ export interface MacPowerControlOptions {
   readonly execCommand?: ExecCommandFn;
   readonly platform?: NodeJS.Platform;
   readonly getMacName?: () => string;
+  readonly checkAccessibility?: () => boolean;
   readonly now?: () => number;
 }
 
@@ -202,6 +203,7 @@ export class MacPowerControl implements MacPowerControlLike {
   private readonly execCommand: ExecCommandFn;
   private readonly platform: NodeJS.Platform;
   private readonly getMacName: () => string;
+  private readonly checkAccessibility: (() => boolean) | null;
   private readonly now: () => number;
 
   private blockerId: number | null = null;
@@ -215,6 +217,7 @@ export class MacPowerControl implements MacPowerControlLike {
     this.execCommand = options?.execCommand ?? defaultExecCommand;
     this.platform = options?.platform ?? process.platform;
     this.getMacName = options?.getMacName ?? defaultMacName;
+    this.checkAccessibility = options?.checkAccessibility ?? null;
     this.now = options?.now ?? (() => Date.now());
   }
 
@@ -269,18 +272,31 @@ export class MacPowerControl implements MacPowerControlLike {
     };
   }
 
+  private readAccessibilityGranted(): boolean | null {
+    if (!this.checkAccessibility || this.platform !== 'darwin') {
+      return null;
+    }
+    try {
+      return Boolean(this.checkAccessibility());
+    } catch {
+      return false;
+    }
+  }
+
   async getSystemStatus(macNameOverride?: string): Promise<MacSystemStatusResult> {
     if (this.disposed) {
       return { ok: false, message: '电源控制服务已关闭' };
     }
     const battery = await this.readBatteryStatus();
     const keepAwake = this.getKeepAwakeState();
+    const accessibilityGranted = this.readAccessibilityGranted();
     const resolvedName = macNameOverride?.trim();
     return {
       ok: true,
       macName: resolvedName && resolvedName.length > 0 ? resolvedName : this.getMacName(),
       battery,
       keepAwake,
+      accessibilityGranted,
       updatedAt: this.now(),
     };
   }

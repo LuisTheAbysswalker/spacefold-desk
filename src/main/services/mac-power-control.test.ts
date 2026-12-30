@@ -290,4 +290,26 @@ describe('MacPowerControl', () => {
     expect(activeIds.size).toBe(0);
     expect((await control.getSystemStatus()).ok).toBe(false);
   });
+
+  it('reports live macOS Accessibility trust state dynamically on each getSystemStatus call', async () => {
+    let trusted = false;
+    const control = new MacPowerControl({
+      platform: 'darwin',
+      execCommand: async () => ({ stdout: '', stderr: '' }),
+      checkAccessibility: () => trusted,
+    });
+
+    const before = await control.getSystemStatus();
+    expect(before.ok).toBe(true);
+    if (before.ok) {
+      expect(before.accessibilityGranted).toBe(false);
+    }
+
+    trusted = true;
+    const after = await control.getSystemStatus();
+    expect(after.ok).toBe(true);
+    if (after.ok) {
+      expect(after.accessibilityGranted).toBe(true);
+    }
+  });
 });

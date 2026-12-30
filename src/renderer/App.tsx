@@ -531,6 +531,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
           macName: res.macName,
           battery: res.battery,
           keepAwake: res.keepAwake,
+          accessibilityGranted: res.accessibilityGranted ?? null,
           updatedAt: res.updatedAt,
         });
         setMacSystemError(null);
@@ -1068,12 +1069,18 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     ]);
   }, [refreshSystemStatus, refreshMobileCompanionStatus, refreshMacSystemStatus]);
 
-  // Refresh Mac battery & keep-awake status while viewing Mobile Companion settings
+  // Refresh Mac battery, keep-awake & Accessibility status while viewing Mobile Companion settings
   useEffect(() => {
     if (!isViewingMobileSettings) {
       return undefined;
     }
     void refreshMacSystemStatus();
+    const handleWindowFocus = (): void => {
+      if (!document.hidden && macSystemRefreshInFlightCountRef.current === 0) {
+        void refreshMacSystemStatus();
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
     const timer = window.setInterval(() => {
       if (document.hidden || macSystemRefreshInFlightCountRef.current > 0) {
         return;
@@ -1081,6 +1088,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
       void refreshMacSystemStatus();
     }, MAC_SYSTEM_STATUS_POLL_MS);
     return () => {
+      window.removeEventListener('focus', handleWindowFocus);
       window.clearInterval(timer);
     };
   }, [isViewingMobileSettings, refreshMacSystemStatus]);
@@ -1104,6 +1112,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               macName: res.macName,
               battery: res.battery,
               keepAwake: res.keepAwake,
+              accessibilityGranted: res.accessibilityGranted ?? null,
               updatedAt: res.updatedAt,
             });
             setMacSystemError(null);
