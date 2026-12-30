@@ -40,6 +40,7 @@ import {
 import {
   CosmicIcon,
   EmptyErrorState,
+  ShortcutKeys,
   SpacefoldAmbientCanvas,
   SpacefoldButton,
   SpacefoldErrorBoundary,
@@ -1470,13 +1471,13 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
               {badge.value}
             </span>
           ) : (
-            <span
-              className={`shrink-0 text-[10px] font-mono ${
+            <ShortcutKeys
+              shortcut={item.shortcut}
+              formatted
+              className={`shrink-0 text-[10px] ${
                 active ? 'text-sf-text/65' : 'text-sf-muted/55'
               }`}
-            >
-              {item.shortcut}
-            </span>
+            />
           )}
         </span>
 

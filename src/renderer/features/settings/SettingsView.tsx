@@ -27,6 +27,7 @@ import type {
 } from '../../../shared/types';
 import {
   CosmicIcon,
+  ShortcutKeys,
   SpacefoldButton,
   SpacefoldModal,
   type CosmicGlyph,
@@ -380,7 +381,13 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5">
-          <span className="hidden text-[11px] text-sf-muted lg:inline">{activeSectionMeta.subtitle}</span>
+          <span className="hidden text-[11px] text-sf-muted lg:inline">
+            <ShortcutKeys
+              shortcut={activeSectionMeta.subtitle}
+              formatted
+              className="font-normal"
+            />
+          </span>
           <SpacefoldButton
             variant="secondary"
             size="sm"

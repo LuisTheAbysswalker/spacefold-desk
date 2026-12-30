@@ -14,7 +14,13 @@ import {
   type VaultEntryPayload,
   type VaultStatusSnapshot,
 } from '../../../shared/types';
-import { CosmicIcon, EmptyErrorState, SpacefoldButton, StatusPill } from '../../components/ui';
+import {
+  CosmicIcon,
+  EmptyErrorState,
+  ShortcutKeys,
+  SpacefoldButton,
+  StatusPill,
+} from '../../components/ui';
 import { getBridgeState } from '../../lib/bridge';
 import { applyAppearanceToDocument } from '../../lib/theme';
 import { VaultStarIcon } from './vault-primitives';
@@ -705,12 +711,27 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
 
       {/* Bottom Keyboard Shortcuts Bar */}
       <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] bg-[var(--sf-topbar)] px-3.5 py-2 text-[10.5px] text-sf-muted">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
-          <span>↑↓ 选择</span>
-          <span>↵ 复制密码</span>
-          <span>⌘↵ 2FA</span>
-          <span>⌘U 账号</span>
-          <span>Esc 隐藏</span>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="inline-flex items-center gap-1">
+            <span className="font-mono">↑↓</span>
+            <span>选择</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <ShortcutKeys shortcut="↵" formatted className="text-sf-text/80" />
+            <span>复制密码</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <ShortcutKeys shortcut="⌘↵" formatted className="text-sf-text/80" />
+            <span>2FA</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <ShortcutKeys shortcut="⌘U" formatted className="text-sf-text/80" />
+            <span>账号</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="font-medium text-sf-text/80">Esc</span>
+            <span>隐藏</span>
+          </span>
         </div>
         <SpacefoldButton variant="ghost" size="xs" onClick={handleOpenMain}>
           打开主窗口

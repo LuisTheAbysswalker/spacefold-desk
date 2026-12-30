@@ -15,6 +15,7 @@ import {
 import {
   CosmicIcon,
   GlassCard,
+  ShortcutKeys,
   SpacefoldButton,
   SpacefoldModal,
   StatusPill,
@@ -663,7 +664,7 @@ export function MobileCompanionSettingsSection({
               </h2>
             </div>
             <StatusPill tone="neutral" indicator="none">
-              {shortcutLabel}
+              <ShortcutKeys shortcut={shortcutLabel} formatted />
             </StatusPill>
           </div>
         }
@@ -678,9 +679,9 @@ export function MobileCompanionSettingsSection({
                 按下{' '}
                 <kbd
                   data-testid="mobile-clipboard-shortcut-kbd"
-                  className="rounded-md border border-[var(--sf-border-strong)] bg-sf-elevated px-1.5 py-0.5 font-mono text-[11px] font-medium text-sf-text"
+                  className="inline-flex items-center rounded-md border border-[var(--sf-border-strong)] bg-sf-elevated px-1.5 py-0.5 text-[11px] font-medium text-sf-text"
                 >
-                  {shortcutLabel}
+                  <ShortcutKeys shortcut={shortcutLabel} formatted />
                 </kbd>{' '}
                 （<code className="font-mono text-sf-text">{shortcutRaw}</code>）即可立即把当前剪贴板中的文本、链接或图片发送到已配对手机；手机后台将弹系统通知，远控前台将展示可点击顶条。
               </p>

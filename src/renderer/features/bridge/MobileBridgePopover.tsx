@@ -20,6 +20,7 @@ import {
 import {
   CosmicIcon,
   EmptyErrorState,
+  ShortcutKeys,
   SpacefoldButton,
   StatusPill,
   type CosmicGlyph,
@@ -1110,9 +1111,9 @@ export const MobileBridgePopover = memo(function MobileBridgePopover({
                       单文件上限 100 MB · 全局热键{' '}
                       <kbd
                         data-testid="mobile-bridge-shortcut-hint"
-                        className="rounded border border-[var(--sf-border-strong)] bg-sf-elevated px-1 py-0.5 font-mono text-[10px] text-sf-text"
+                        className="inline-flex items-center rounded border border-[var(--sf-border-strong)] bg-sf-elevated px-1 py-0.5 text-[10px] text-sf-text"
                       >
-                        {shortcutLabel}
+                        <ShortcutKeys shortcut={shortcutLabel} formatted />
                       </kbd>{' '}
                       一键发剪贴板
                     </p>

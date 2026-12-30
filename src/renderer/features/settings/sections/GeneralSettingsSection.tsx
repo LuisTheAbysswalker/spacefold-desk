@@ -21,6 +21,7 @@ import {
 import {
   CosmicIcon,
   GlassCard,
+  ShortcutKeys,
   SpacefoldButton,
   SpacefoldOrb,
   SpacefoldProgressBar,
@@ -562,9 +563,11 @@ export function GeneralSettingsSection({
               <h2 className="text-xs font-semibold text-sf-text">全局快捷键</h2>
             </div>
             <StatusPill tone="neutral" indicator="none">
-              {vaultQuickAccessShortcut.trim().length > 0
-                ? formatShortcutLabel(vaultQuickAccessShortcut)
-                : '已禁用'}
+              {vaultQuickAccessShortcut.trim().length > 0 ? (
+                <ShortcutKeys shortcut={vaultQuickAccessShortcut} />
+              ) : (
+                '已禁用'
+              )}
             </StatusPill>
           </div>
         }
@@ -628,17 +631,19 @@ export function GeneralSettingsSection({
           <div className="grid grid-cols-1 gap-2 border-t border-[var(--sf-border-subtle)] pt-2.5 sm:grid-cols-2">
             <div className="flex items-center justify-between rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px]">
               <span className="text-sf-muted">呼出 / 隐藏主窗口</span>
-              <code className="font-mono text-sf-text">
-                {trayShortcut.trim().length > 0 ? formatShortcutLabel(trayShortcut) : '已禁用'}
-              </code>
+              {trayShortcut.trim().length > 0 ? (
+                <ShortcutKeys shortcut={trayShortcut} className="text-sf-text" />
+              ) : (
+                <span className="text-sf-muted">已禁用</span>
+              )}
             </div>
             <div className="flex items-center justify-between rounded-lg border border-[var(--sf-border-subtle)] bg-sf-recessed px-2.5 py-1.5 text-[11px]">
               <span className="text-sf-muted">一键发剪贴板到手机</span>
-              <code className="font-mono text-sf-text">
-                {sendClipboardShortcut.trim().length > 0
-                  ? formatShortcutLabel(sendClipboardShortcut)
-                  : '已禁用'}
-              </code>
+              {sendClipboardShortcut.trim().length > 0 ? (
+                <ShortcutKeys shortcut={sendClipboardShortcut} className="text-sf-text" />
+              ) : (
+                <span className="text-sf-muted">已禁用</span>
+              )}
             </div>
           </div>
         </div>
