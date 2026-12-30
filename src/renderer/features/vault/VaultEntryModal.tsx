@@ -11,7 +11,13 @@ import {
   type VaultTotpConfig,
   type VaultUpsertEntryInput,
 } from '../../../shared/types';
-import { CosmicIcon, SpacefoldButton, SpacefoldModal, StatusPill } from '../../components/ui';
+import {
+  CosmicIcon,
+  SpacefoldButton,
+  SpacefoldModal,
+  SpacefoldSelect,
+  StatusPill,
+} from '../../components/ui';
 import { decodeTotpFromImageBlob } from './qr-image-decoder';
 import {
   VAULT_ENTRY_CATEGORY_OPTIONS,
@@ -568,19 +574,24 @@ export function VaultEntryModal({
 
       {totpDraftState.state === 'valid' ? (
         <div className="grid grid-cols-3 gap-2 pt-0.5">
-          <label className="space-y-1">
+          <div className="space-y-1">
             <span className="block text-[10.5px] text-sf-muted">位数</span>
-            <select
-              aria-label="TOTP 位数"
-              value={totpDigits}
+            <SpacefoldSelect
+              ariaLabel="TOTP 位数"
+              value={String(totpDigits) as '6' | '8'}
               disabled={busy}
-              onChange={(e) => setTotpDigits(Number(e.target.value) === 8 ? 8 : 6)}
-              className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
-            >
-              <option value={6}>6 位</option>
-              <option value={8}>8 位</option>
-            </select>
-          </label>
+              variant="field"
+              size="sm"
+              align="left"
+              menuMinWidth={100}
+              options={[
+                { value: '6', label: '6 位' },
+                { value: '8', label: '8 位' },
+              ]}
+              onChange={(val) => setTotpDigits(val === '8' ? 8 : 6)}
+              className="font-mono"
+            />
+          </div>
           <label className="space-y-1">
             <span className="block text-[10.5px] text-sf-muted">周期（秒）</span>
             <input
@@ -596,25 +607,25 @@ export function VaultEntryModal({
               className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
             />
           </label>
-          <label className="space-y-1">
+          <div className="space-y-1">
             <span className="block text-[10.5px] text-sf-muted">哈希算法</span>
-            <select
-              aria-label="TOTP 算法"
+            <SpacefoldSelect
+              ariaLabel="TOTP 算法"
               value={totpAlgorithm}
               disabled={busy}
-              onChange={(e) => {
-                const val = e.target.value;
-                if (val === 'SHA256' || val === 'SHA512' || val === 'SHA1') {
-                  setTotpAlgorithm(val);
-                }
-              }}
-              className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
-            >
-              <option value="SHA1">SHA1</option>
-              <option value="SHA256">SHA256</option>
-              <option value="SHA512">SHA512</option>
-            </select>
-          </label>
+              variant="field"
+              size="sm"
+              align="right"
+              menuMinWidth={112}
+              options={[
+                { value: 'SHA1', label: 'SHA1' },
+                { value: 'SHA256', label: 'SHA256' },
+                { value: 'SHA512', label: 'SHA512' },
+              ]}
+              onChange={(val) => setTotpAlgorithm(val)}
+              className="font-mono"
+            />
+          </div>
         </div>
       ) : null}
     </div>

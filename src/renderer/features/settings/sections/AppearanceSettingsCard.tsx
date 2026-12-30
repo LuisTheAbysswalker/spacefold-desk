@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useMemo, type ReactElement } from 'react';
 import {
   DARK_THEME_PRESETS,
   DEFAULT_APPEARANCE_PREFERENCES,
@@ -6,12 +6,16 @@ import {
   UI_FONT_FAMILIES,
   UI_ZOOM_OPTIONS,
   isDefaultAppearance,
-  normalizeHexColor,
   type DarkThemePreset,
   type ThemeMode,
   type UiAppearancePatch,
   type UiFontFamily,
 } from '../../../../shared/appearance';
+import {
+  SpacefoldColorPicker,
+  SpacefoldSelect,
+  type SpacefoldSelectOption,
+} from '../../../components/ui';
 import { applyAppearanceToDocument } from '../../../lib/theme';
 
 export interface AppearanceSettingsCardProps {
@@ -37,204 +41,27 @@ const THEME_MODE_ITEMS: readonly {
   { id: 'system', label: '跟随系统', ariaLabel: '跟随系统' },
 ];
 
-const COLOR_IPC_THROTTLE_MS = 120;
+const DARK_BG_SWATCHES: readonly string[] = [
+  '#24273A',
+  '#1E1E2E',
+  '#1A1B26',
+  '#2E3440',
+  '#0E1017',
+  '#1C1F26',
+  '#282C34',
+  '#1B222D',
+];
 
-function stripLeadingHash(hex: string): string {
-  return hex.trim().replace(/^#+/, '').toUpperCase();
-}
-
-function SelectChevron(): ReactElement {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 12 12"
-      fill="none"
-      className="pointer-events-none absolute right-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-sf-muted"
-    >
-      <path
-        d="M3 4.5L6 7.5L9 4.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-interface ColorPillControlProps {
-  readonly value: string;
-  readonly pickerAriaLabel: string;
-  readonly inputAriaLabel: string;
-  readonly disabled: boolean;
-  readonly onPreview: (hex: string) => void;
-  readonly onCommit: (hex: string) => void;
-}
-
-function ColorPillControl({
-  value,
-  pickerAriaLabel,
-  inputAriaLabel,
-  disabled,
-  onPreview,
-  onCommit,
-}: ColorPillControlProps): ReactElement {
-  const [draft, setDraft] = useState<string>(() => stripLeadingHash(value));
-  const lastCommitMsRef = useRef<number>(0);
-  const lastSubmittedHexRef = useRef<string>(value.toUpperCase());
-  const trailingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingHexRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const normalizedProp = value.toUpperCase();
-    setDraft(stripLeadingHash(normalizedProp));
-    // External change (e.g. switching preset or clicking Reset) cancels any pending throttled drag write
-    if (normalizedProp !== lastSubmittedHexRef.current) {
-      if (trailingTimerRef.current !== null) {
-        clearTimeout(trailingTimerRef.current);
-        trailingTimerRef.current = null;
-      }
-      pendingHexRef.current = null;
-      lastSubmittedHexRef.current = normalizedProp;
-    }
-  }, [value]);
-
-  useEffect(() => {
-    return () => {
-      if (trailingTimerRef.current !== null) {
-        clearTimeout(trailingTimerRef.current);
-        trailingTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const scheduleThrottledCommit = useCallback(
-    (hex: string): void => {
-      const now = Date.now();
-      const elapsed = now - lastCommitMsRef.current;
-      if (elapsed >= COLOR_IPC_THROTTLE_MS) {
-        if (trailingTimerRef.current !== null) {
-          clearTimeout(trailingTimerRef.current);
-          trailingTimerRef.current = null;
-        }
-        pendingHexRef.current = null;
-        lastCommitMsRef.current = now;
-        lastSubmittedHexRef.current = hex;
-        onCommit(hex);
-        return;
-      }
-      pendingHexRef.current = hex;
-      if (trailingTimerRef.current === null) {
-        trailingTimerRef.current = setTimeout(() => {
-          trailingTimerRef.current = null;
-          const next = pendingHexRef.current;
-          pendingHexRef.current = null;
-          if (next) {
-            lastCommitMsRef.current = Date.now();
-            lastSubmittedHexRef.current = next;
-            onCommit(next);
-          }
-        }, COLOR_IPC_THROTTLE_MS - elapsed);
-      }
-    },
-    [onCommit],
-  );
-
-  const flushPendingCommit = useCallback((): void => {
-    if (trailingTimerRef.current !== null) {
-      clearTimeout(trailingTimerRef.current);
-      trailingTimerRef.current = null;
-    }
-    const next = pendingHexRef.current;
-    pendingHexRef.current = null;
-    if (next) {
-      lastCommitMsRef.current = Date.now();
-      lastSubmittedHexRef.current = next;
-      onCommit(next);
-    }
-  }, [onCommit]);
-
-  const handlePickerChange = (rawValue: string): void => {
-    const normalized = normalizeHexColor(rawValue);
-    if (!normalized) {
-      return;
-    }
-    setDraft(stripLeadingHash(normalized));
-    onPreview(normalized);
-    scheduleThrottledCommit(normalized);
-  };
-
-  const handleTextChange = (rawValue: string): void => {
-    const cleaned = rawValue.replace(/^#+/, '').replace(/[^0-9A-Fa-f]/g, '').slice(0, 6).toUpperCase();
-    setDraft(cleaned);
-    if (cleaned.length === 6) {
-      const normalized = `#${cleaned}`;
-      lastSubmittedHexRef.current = normalized;
-      onPreview(normalized);
-      onCommit(normalized);
-    }
-  };
-
-  const handleTextBlurOrEnter = (): void => {
-    flushPendingCommit();
-    const normalized = normalizeHexColor(draft);
-    if (normalized) {
-      setDraft(stripLeadingHash(normalized));
-      if (normalized !== value.toUpperCase()) {
-        lastSubmittedHexRef.current = normalized;
-        onCommit(normalized);
-      }
-    } else {
-      setDraft(stripLeadingHash(value));
-    }
-  };
-
-  return (
-    <div className="inline-flex items-center gap-2 rounded-full border border-[var(--sf-border)] bg-sf-elevated py-1 pl-2.5 pr-3 transition-colors focus-within:border-[var(--sf-border-strong)]">
-      <label className="relative flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center">
-        <span
-          aria-hidden="true"
-          className="h-4 w-4 rounded-[5px] border border-[var(--sf-border-strong)] shadow-inner"
-          style={{ backgroundColor: value }}
-        />
-        <input
-          type="color"
-          aria-label={pickerAriaLabel}
-          value={value}
-          disabled={disabled}
-          onChange={(e) => handlePickerChange(e.target.value)}
-          onBlur={flushPendingCommit}
-          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
-        />
-      </label>
-      <div className="inline-flex items-center font-mono text-xs text-sf-text">
-        <span aria-hidden="true" className="select-none text-sf-muted">
-          #
-        </span>
-        <input
-          type="text"
-          aria-label={inputAriaLabel}
-          value={draft}
-          disabled={disabled}
-          spellCheck={false}
-          autoComplete="off"
-          maxLength={7}
-          onChange={(e) => handleTextChange(e.target.value)}
-          onBlur={handleTextBlurOrEnter}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.currentTarget.blur();
-            } else if (e.key === 'Escape') {
-              setDraft(stripLeadingHash(value));
-              e.currentTarget.blur();
-            }
-          }}
-          className="w-[58px] bg-transparent font-mono text-xs font-medium uppercase tracking-wide text-sf-text focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-        />
-      </div>
-    </div>
-  );
-}
+const DARK_FG_SWATCHES: readonly string[] = [
+  '#F0F4FF',
+  '#CAD3F5',
+  '#E8EEFF',
+  '#E6ECFF',
+  '#ECEFF4',
+  '#F4F4F7',
+  '#DCE4FA',
+  '#F2E9DE',
+];
 
 export function AppearanceSettingsCard({
   theme,
@@ -257,6 +84,32 @@ export function AppearanceSettingsCard({
     uiZoomFactor,
     sshFontSize,
   });
+
+  const presetOptions = useMemo<readonly SpacefoldSelectOption<DarkThemePreset>[]>(
+    () => [
+      ...DARK_THEME_PRESETS.map((preset) => ({
+        value: preset.id as DarkThemePreset,
+        label: preset.label,
+        swatch: { bg: preset.bg, fg: preset.fg },
+      })),
+      {
+        value: 'custom',
+        label: '自定义',
+        swatch: { bg: darkBgColor, fg: darkFgColor },
+      },
+    ],
+    [darkBgColor, darkFgColor],
+  );
+
+  const fontOptions = useMemo<readonly SpacefoldSelectOption<UiFontFamily>[]>(
+    () =>
+      UI_FONT_FAMILIES.map((font) => ({
+        value: font.id,
+        label: font.label,
+        previewStyle: { fontFamily: font.cssStack },
+      })),
+    [],
+  );
 
   const handleResetDefaults = (): void => {
     if (theme !== 'dark') {
@@ -339,36 +192,27 @@ export function AppearanceSettingsCard({
                 </span>
               ) : null}
             </div>
-            <div className="relative">
-              <select
-                id="sf-dark-preset-select"
-                aria-label="深色主题预设"
-                value={darkPreset}
-                disabled={appearanceDisabled}
-                onChange={(e) => {
-                  const nextPreset = e.target.value as DarkThemePreset;
-                  void onUpdateAppearance?.({ darkPreset: nextPreset });
-                }}
-                className="appearance-none cursor-pointer rounded-full border border-[var(--sf-border)] bg-sf-elevated py-1.5 pl-3.5 pr-8 text-xs font-medium text-sf-text transition-colors hover:border-[var(--sf-border-strong)] focus:border-[var(--sf-border-strong)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {DARK_THEME_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.label}
-                  </option>
-                ))}
-                <option value="custom">自定义</option>
-              </select>
-              <SelectChevron />
-            </div>
+            <SpacefoldSelect
+              id="sf-dark-preset-select"
+              ariaLabel="深色主题预设"
+              value={darkPreset}
+              options={presetOptions}
+              disabled={appearanceDisabled}
+              variant="pill"
+              align="right"
+              menuMinWidth={196}
+              onChange={(nextPreset) => void onUpdateAppearance?.({ darkPreset: nextPreset })}
+            />
           </div>
 
           {/* Row: Dark Background Color */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <span className="text-xs font-medium text-sf-text">背景</span>
-            <ColorPillControl
+            <SpacefoldColorPicker
               value={darkBgColor}
               pickerAriaLabel="选择背景颜色"
               inputAriaLabel="背景色十六进制值"
+              swatches={DARK_BG_SWATCHES}
               disabled={appearanceDisabled}
               onPreview={(hex) =>
                 applyAppearanceToDocument({
@@ -384,10 +228,11 @@ export function AppearanceSettingsCard({
           {/* Row: Dark Foreground Color */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <span className="text-xs font-medium text-sf-text">前景</span>
-            <ColorPillControl
+            <SpacefoldColorPicker
               value={darkFgColor}
               pickerAriaLabel="选择前景颜色"
               inputAriaLabel="前景色十六进制值"
+              swatches={DARK_FG_SWATCHES}
               disabled={appearanceDisabled}
               onPreview={(hex) =>
                 applyAppearanceToDocument({
@@ -414,26 +259,17 @@ export function AppearanceSettingsCard({
             <label htmlFor="sf-ui-font-select" className="text-xs font-medium text-sf-text">
               界面字体
             </label>
-            <div className="relative">
-              <select
-                id="sf-ui-font-select"
-                aria-label="界面字体选择"
-                value={uiFontFamily}
-                disabled={appearanceDisabled}
-                onChange={(e) => {
-                  const nextFont = e.target.value as UiFontFamily;
-                  void onUpdateAppearance?.({ uiFontFamily: nextFont });
-                }}
-                className="appearance-none cursor-pointer rounded-full border border-[var(--sf-border)] bg-sf-elevated py-1.5 pl-3.5 pr-8 text-xs font-medium text-sf-text transition-colors hover:border-[var(--sf-border-strong)] focus:border-[var(--sf-border-strong)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {UI_FONT_FAMILIES.map((font) => (
-                  <option key={font.id} value={font.id}>
-                    {font.label}
-                  </option>
-                ))}
-              </select>
-              <SelectChevron />
-            </div>
+            <SpacefoldSelect
+              id="sf-ui-font-select"
+              ariaLabel="界面字体选择"
+              value={uiFontFamily}
+              options={fontOptions}
+              disabled={appearanceDisabled}
+              variant="pill"
+              align="right"
+              menuMinWidth={228}
+              onChange={(nextFont) => void onUpdateAppearance?.({ uiFontFamily: nextFont })}
+            />
           </div>
 
           {/* Row: UI Font Size / Zoom Scale */}

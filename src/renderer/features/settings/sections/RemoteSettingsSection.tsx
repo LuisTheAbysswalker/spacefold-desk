@@ -11,6 +11,7 @@ import {
   CosmicIcon,
   GlassCard,
   SpacefoldButton,
+  SpacefoldCheckbox,
   StatusPill,
 } from '../../../components/ui';
 import { formatRustDeskEngineLabel } from '../../../lib/bridge';
@@ -453,17 +454,14 @@ export function RemoteSettingsSection({
                       : '未限制来源 IP'}
                   </StatusPill>
                 </div>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-sf-text">
-                  <input
-                    type="checkbox"
-                    aria-label="开启 21118 直连 IP 访问"
-                    checked={directServerDraft}
-                    disabled={busyRustDeskAccessConfig}
-                    onChange={(e) => setDirectServerDraft(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded accent-current"
-                  />
-                  <span>开启直连 IP 访问（:21118）</span>
-                </label>
+                <SpacefoldCheckbox
+                  ariaLabel="开启 21118 直连 IP 访问"
+                  checked={directServerDraft}
+                  disabled={busyRustDeskAccessConfig}
+                  onChange={setDirectServerDraft}
+                  label="开启直连 IP 访问（:21118）"
+                  className="text-[11.5px] text-sf-text"
+                />
               </div>
 
               <p className="text-[11px] leading-relaxed text-sf-muted">

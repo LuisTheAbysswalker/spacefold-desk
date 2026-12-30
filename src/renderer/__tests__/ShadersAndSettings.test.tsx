@@ -1940,12 +1940,18 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     // Default state hides the Reset button
     expect(screen.queryByRole('button', { name: '恢复默认' })).not.toBeInTheDocument();
 
-    // Switch dark theme preset -> calls onUpdateAppearance
-    fireEvent.change(screen.getByLabelText('深色主题预设'), {
-      target: { value: 'tokyo-night' },
-    });
+    // Switch dark theme preset via themed SpacefoldSelect popover -> calls onUpdateAppearance
+    fireEvent.click(screen.getByRole('combobox', { name: '深色主题预设' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Tokyo Night' }));
     await waitFor(() => {
       expect(onUpdateAppearance).toHaveBeenCalledWith({ darkPreset: 'tokyo-night' });
+    });
+
+    // Open themed SpacefoldColorPicker popover and pick a curated swatch -> commits hex
+    fireEvent.click(screen.getByRole('button', { name: '选择背景颜色' }));
+    fireEvent.click(screen.getByRole('button', { name: '选择色板 #2E3440' }));
+    await waitFor(() => {
+      expect(onUpdateAppearance).toHaveBeenCalledWith({ darkBgColor: '#2E3440' });
     });
 
     // Type custom 6-char hex background color -> commits uppercase #RRGGBB
@@ -1955,10 +1961,9 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
       expect(onUpdateAppearance).toHaveBeenCalledWith({ darkBgColor: '#1F2335' });
     });
 
-    // Switch UI font family
-    fireEvent.change(screen.getByLabelText('界面字体选择'), {
-      target: { value: 'rounded' },
-    });
+    // Switch UI font family via themed SpacefoldSelect popover
+    fireEvent.click(screen.getByRole('combobox', { name: '界面字体选择' }));
+    fireEvent.click(screen.getByRole('option', { name: '圆润无衬线 (SF Pro Rounded)' }));
     await waitFor(() => {
       expect(onUpdateAppearance).toHaveBeenCalledWith({ uiFontFamily: 'rounded' });
     });

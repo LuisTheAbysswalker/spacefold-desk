@@ -179,8 +179,19 @@ export class WindowTrayController {
     this.bridgeTrayHandlers = handlers;
   }
 
+  private syncNativeThemeSource(theme: ThemeMode): void {
+    try {
+      if (nativeTheme && 'themeSource' in nativeTheme) {
+        nativeTheme.themeSource = theme;
+      }
+    } catch {
+      // Ignore in mocked/headless Electron environments
+    }
+  }
+
   setTheme(theme: ThemeMode): void {
     this.currentTheme = theme;
+    this.syncNativeThemeSource(theme);
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       const resolved = resolveWindowTheme(
         theme,
@@ -198,6 +209,7 @@ export class WindowTrayController {
   }): void {
     if (appearance.theme !== undefined) {
       this.currentTheme = appearance.theme;
+      this.syncNativeThemeSource(appearance.theme);
     }
     if (appearance.darkBgColor !== undefined) {
       const validBg = normalizeHexColor(appearance.darkBgColor);
@@ -671,6 +683,7 @@ export class WindowTrayController {
     if (initialTheme !== undefined) {
       this.currentTheme = initialTheme;
     }
+    this.syncNativeThemeSource(this.currentTheme);
     const resolvedTheme = resolveWindowTheme(
       this.currentTheme,
       nativeTheme.shouldUseDarkColors,

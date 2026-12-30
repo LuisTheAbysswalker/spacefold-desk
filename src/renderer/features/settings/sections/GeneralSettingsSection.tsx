@@ -25,6 +25,7 @@ import {
   SpacefoldButton,
   SpacefoldOrb,
   SpacefoldProgressBar,
+  SpacefoldSwitch,
   StatusPill,
 } from '../../../components/ui';
 import { formatRelativeTime, getBridgeState, getErrorMessage } from '../../../lib/bridge';
@@ -683,27 +684,12 @@ export function GeneralSettingsSection({
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={imEnabledDraft}
-                aria-label="启用 Agent IM 本地连接"
+              <SpacefoldSwitch
+                checked={imEnabledDraft}
+                ariaLabel="启用 Agent IM 本地连接"
                 disabled={imSaving}
-                onClick={() => void handleToggleImEnabled()}
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                  imEnabledDraft
-                    ? 'border-[var(--sf-border-strong)] bg-sf-accent'
-                    : 'border-[var(--sf-border)] bg-sf-recessed'
-                } disabled:opacity-50`}
-              >
-                <span
-                  className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
-                    imEnabledDraft
-                      ? 'translate-x-4 bg-[var(--sf-canvas)]'
-                      : 'translate-x-0.5 bg-sf-muted'
-                  }`}
-                />
-              </button>
+                onChange={() => void handleToggleImEnabled()}
+              />
               <SpacefoldButton
                 variant="secondary"
                 size="xs"

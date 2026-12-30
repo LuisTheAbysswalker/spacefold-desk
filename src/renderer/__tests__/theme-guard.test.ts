@@ -96,4 +96,21 @@ describe('Spacefold Zero-Purple, Soft Obsidian Glass & Unified Orb Guard', () =>
     }
     expect(violations).toEqual([]);
   });
+
+  it('never renders unstyled OS-native <select>, type="color", or type="time" controls in renderer JSX', () => {
+    const nativeControlPattern = /<select\b|type=["'](?:color|time)["']/;
+    const files = collectFiles(RENDERER_ROOT).filter(
+      (f) => f.endsWith('.tsx') && !f.endsWith('.test.tsx'),
+    );
+    const violations: string[] = [];
+    for (const file of files) {
+      const content = readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      if (nativeControlPattern.test(content)) {
+        violations.push(file);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

@@ -19,6 +19,8 @@ import {
   CosmicIcon,
   GlassCard,
   SpacefoldButton,
+  SpacefoldCheckbox,
+  SpacefoldTimeInput,
   StatusPill,
 } from '../../../components/ui';
 import { getErrorMessage } from '../../../lib/bridge';
@@ -597,49 +599,34 @@ export function SlackSettingsSection({
           {/* Notification Preferences & DND Window */}
           <GlassCard variant="recessed" padding="sm">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-sf-text cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={slackNotifyDmOnly}
-                  disabled={!onUpdateSlackSettings || savingFilterPrefs}
-                  onChange={(e) =>
-                    void applySlackPatch({ slackNotifyDmOnly: e.target.checked })
-                  }
-                  className="h-3.5 w-3.5 rounded border-sf-border accent-[var(--sf-accent)]"
-                />
-                <span>仅私信触发桌面通知</span>
-              </label>
+              <SpacefoldCheckbox
+                checked={slackNotifyDmOnly}
+                disabled={!onUpdateSlackSettings || savingFilterPrefs}
+                onChange={(checked) =>
+                  void applySlackPatch({ slackNotifyDmOnly: checked })
+                }
+                label="仅私信触发桌面通知"
+                className="text-xs font-medium text-sf-text"
+              />
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] text-sf-muted">免打扰时段</span>
-                <input
-                  type="time"
-                  aria-label="免打扰开始时间"
+                <SpacefoldTimeInput
+                  ariaLabel="免打扰开始时间"
                   value={dndStartDraft}
+                  placeholder="22:00"
                   disabled={!onUpdateSlackSettings}
-                  onChange={(e) => setDndStartDraft(e.target.value)}
-                  onBlur={(e) => void handleCommitDndTime('slackDndStart', e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  className="h-7 rounded-lg border border-[var(--sf-border)] bg-sf-surface px-2 font-mono text-[11px] text-sf-text focus:border-[var(--sf-border-strong)] focus:outline-none disabled:opacity-50"
+                  onChange={setDndStartDraft}
+                  onCommit={(val) => void handleCommitDndTime('slackDndStart', val)}
                 />
                 <span className="text-[11px] text-sf-muted">至</span>
-                <input
-                  type="time"
-                  aria-label="免打扰结束时间"
+                <SpacefoldTimeInput
+                  ariaLabel="免打扰结束时间"
                   value={dndEndDraft}
+                  placeholder="08:30"
                   disabled={!onUpdateSlackSettings}
-                  onChange={(e) => setDndEndDraft(e.target.value)}
-                  onBlur={(e) => void handleCommitDndTime('slackDndEnd', e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  className="h-7 rounded-lg border border-[var(--sf-border)] bg-sf-surface px-2 font-mono text-[11px] text-sf-text focus:border-[var(--sf-border-strong)] focus:outline-none disabled:opacity-50"
+                  onChange={setDndEndDraft}
+                  onCommit={(val) => void handleCommitDndTime('slackDndEnd', val)}
                 />
                 {dndStartDraft || dndEndDraft || slackDndStart || slackDndEnd ? (
                   <SpacefoldButton

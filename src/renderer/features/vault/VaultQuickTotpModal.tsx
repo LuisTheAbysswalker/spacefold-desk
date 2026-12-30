@@ -17,7 +17,13 @@ import {
   type VaultTotpConfig,
   type VaultUpsertEntryInput,
 } from '../../../shared/types';
-import { CosmicIcon, SpacefoldButton, SpacefoldModal, StatusPill } from '../../components/ui';
+import {
+  CosmicIcon,
+  SpacefoldButton,
+  SpacefoldModal,
+  SpacefoldSelect,
+  StatusPill,
+} from '../../components/ui';
 import {
   decodeTotpFromImageBlob,
   type DecodeQrImageResult,
@@ -434,21 +440,22 @@ export function VaultQuickTotpModal({
             >
               保存方式
             </label>
-            <select
+            <SpacefoldSelect
               id="vault-quick-totp-attach"
+              ariaLabel="保存方式"
               value={attachEntryId}
               disabled={busy}
-              onChange={(e) => setAttachEntryId(e.target.value)}
-              className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-            >
-              <option value="">新建独立动态码（免密码）</option>
-              {attachableEntries.map((item) => (
-                <option key={item.id} value={item.id}>
-                  关联到已有凭据：{item.title}
-                  {item.username ? ` (${item.username})` : ''}
-                </option>
-              ))}
-            </select>
+              variant="field"
+              align="left"
+              options={[
+                { value: '', label: '新建独立动态码（免密码）' },
+                ...attachableEntries.map((item) => ({
+                  value: item.id,
+                  label: `关联到已有凭据：${item.title}${item.username ? ` (${item.username})` : ''}`,
+                })),
+              ]}
+              onChange={setAttachEntryId}
+            />
           </div>
         ) : null}
 
@@ -519,19 +526,24 @@ export function VaultQuickTotpModal({
 
         {showAdvanced ? (
           <div className="grid grid-cols-3 gap-2 rounded-xl border border-[var(--sf-border-subtle)] bg-sf-recessed p-2.5">
-            <label className="space-y-1">
+            <div className="space-y-1">
               <span className="block text-[10.5px] text-sf-muted">位数</span>
-              <select
-                aria-label="快速绑定 TOTP 位数"
-                value={digits}
+              <SpacefoldSelect
+                ariaLabel="快速绑定 TOTP 位数"
+                value={String(digits) as '6' | '8'}
                 disabled={busy}
-                onChange={(e) => setDigits(Number(e.target.value) === 8 ? 8 : 6)}
-                className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
-              >
-                <option value={6}>6 位</option>
-                <option value={8}>8 位</option>
-              </select>
-            </label>
+                variant="field"
+                size="sm"
+                align="left"
+                menuMinWidth={100}
+                options={[
+                  { value: '6', label: '6 位' },
+                  { value: '8', label: '8 位' },
+                ]}
+                onChange={(val) => setDigits(val === '8' ? 8 : 6)}
+                className="font-mono"
+              />
+            </div>
             <label className="space-y-1">
               <span className="block text-[10.5px] text-sf-muted">周期（秒）</span>
               <input
@@ -547,25 +559,25 @@ export function VaultQuickTotpModal({
                 className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
               />
             </label>
-            <label className="space-y-1">
+            <div className="space-y-1">
               <span className="block text-[10.5px] text-sf-muted">算法</span>
-              <select
-                aria-label="快速绑定 TOTP 算法"
+              <SpacefoldSelect
+                ariaLabel="快速绑定 TOTP 算法"
                 value={algorithm}
                 disabled={busy}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === 'SHA256' || val === 'SHA512' || val === 'SHA1') {
-                    setAlgorithm(val);
-                  }
-                }}
-                className="sf-input w-full rounded-lg px-2 py-1 font-mono text-[11px]"
-              >
-                <option value="SHA1">SHA1</option>
-                <option value="SHA256">SHA256</option>
-                <option value="SHA512">SHA512</option>
-              </select>
-            </label>
+                variant="field"
+                size="sm"
+                align="right"
+                menuMinWidth={112}
+                options={[
+                  { value: 'SHA1', label: 'SHA1' },
+                  { value: 'SHA256', label: 'SHA256' },
+                  { value: 'SHA512', label: 'SHA512' },
+                ]}
+                onChange={(val) => setAlgorithm(val)}
+                className="font-mono"
+              />
+            </div>
           </div>
         ) : null}
       </form>

@@ -6,7 +6,7 @@ import type {
   LocalImEffort,
   LocalImStatus,
 } from '../../../shared/local-im-types';
-import { SpacefoldButton, SpacefoldModal } from '../../components/ui';
+import { SpacefoldButton, SpacefoldModal, SpacefoldSelect } from '../../components/ui';
 import { AGENT_MASCOT_SRC } from './ImAvatar';
 import { IM_BACKEND_LABELS, IM_EFFORT_LABELS } from './im-ui-utils';
 
@@ -249,35 +249,38 @@ export const ImCreateModal = memo(function ImCreateModal({
                 <label htmlFor="im-create-backend" className="text-[11px] font-medium text-sf-muted">
                   默认后端
                 </label>
-                <select
+                <SpacefoldSelect
                   id="im-create-backend"
+                  ariaLabel="默认后端"
                   value={backend}
                   disabled={busy}
-                  onChange={(e) => setBackend(e.target.value as LocalImBackend)}
-                  className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-                >
-                  <option value="antigravity">{IM_BACKEND_LABELS.antigravity}</option>
-                  <option value="codex">{IM_BACKEND_LABELS.codex}</option>
-                </select>
+                  variant="field"
+                  align="left"
+                  options={[
+                    { value: 'antigravity', label: IM_BACKEND_LABELS.antigravity },
+                    { value: 'codex', label: IM_BACKEND_LABELS.codex },
+                  ]}
+                  onChange={setBackend}
+                />
               </div>
 
               <div className="space-y-1.5">
                 <label htmlFor="im-create-effort" className="text-[11px] font-medium text-sf-muted">
                   默认思考深度
                 </label>
-                <select
+                <SpacefoldSelect
                   id="im-create-effort"
+                  ariaLabel="默认思考深度"
                   value={effort}
                   disabled={busy}
-                  onChange={(e) => setEffort(e.target.value as LocalImEffort)}
-                  className="sf-input w-full rounded-xl px-3 py-2 text-xs"
-                >
-                  {EFFORT_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {IM_EFFORT_LABELS[opt]} ({opt})
-                    </option>
-                  ))}
-                </select>
+                  variant="field"
+                  align="right"
+                  options={EFFORT_OPTIONS.map((opt) => ({
+                    value: opt,
+                    label: `${IM_EFFORT_LABELS[opt]} (${opt})`,
+                  }))}
+                  onChange={setEffort}
+                />
               </div>
             </div>
 
