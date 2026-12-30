@@ -11,6 +11,12 @@ import {
 } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  DEFAULT_DARK_BG_COLOR,
+  DEFAULT_UI_ZOOM_FACTOR,
+  clampUiZoomFactor,
+  normalizeHexColor,
+} from '../shared/appearance';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
 import { formatSlackPlainPreview } from '../shared/slack-plain-preview';
 import {
@@ -35,7 +41,7 @@ import { validateExternalUrl } from './services/net-validation';
 import { resolveResourceSubdir } from './services/resource-paths';
 import { buildMonochromeTrayPng } from './tray-icon';
 
-export const WINDOW_BG_DARK = '#24273A';
+export const WINDOW_BG_DARK = DEFAULT_DARK_BG_COLOR;
 export const WINDOW_BG_LIGHT = '#F7F7FA';
 export const QUICK_VAULT_WINDOW_BG = '#1E2030';
 export const QUICK_VAULT_WINDOW_WIDTH = 600;
@@ -44,7 +50,7 @@ export const QUICK_VAULT_WINDOW_HEIGHT = 430;
  * Comfortable macOS Retina UI scale (~8% larger typography across both `rem`
  * and `text-[Npx]` utilities: 11px -> ~12px, 12px -> ~13px, 13px -> ~14px).
  */
-export const DEFAULT_WINDOW_ZOOM_FACTOR = 1.08;
+export const DEFAULT_WINDOW_ZOOM_FACTOR = DEFAULT_UI_ZOOM_FACTOR;
 
 const DND_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -88,11 +94,13 @@ export interface SlackNotificationFilter {
 export function resolveWindowTheme(
   theme: ThemeMode,
   systemShouldUseDark: boolean = nativeTheme.shouldUseDarkColors,
+  darkBgColor: string = WINDOW_BG_DARK,
 ): { isDark: boolean; backgroundColor: string } {
   const isDark = theme === 'dark' ? true : theme === 'light' ? false : systemShouldUseDark;
+  const normalizedDarkBg = normalizeHexColor(darkBgColor) ?? WINDOW_BG_DARK;
   return {
     isDark,
-    backgroundColor: isDark ? WINDOW_BG_DARK : WINDOW_BG_LIGHT,
+    backgroundColor: isDark ? normalizedDarkBg : WINDOW_BG_LIGHT,
   };
 }
 
@@ -124,6 +132,8 @@ export class WindowTrayController {
   private isQuitting = false;
   private currentPendingCount = 0;
   private currentTheme: ThemeMode = 'dark';
+  private currentDarkBgColor: string = WINDOW_BG_DARK;
+  private currentZoomFactor: number = DEFAULT_WINDOW_ZOOM_FACTOR;
   private bridgeTrayHandlers: BridgeTrayHandlers | null = null;
   private nativeThemeListenerAttached = false;
 
@@ -132,7 +142,11 @@ export class WindowTrayController {
       return;
     }
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
-      const resolved = resolveWindowTheme('system');
+      const resolved = resolveWindowTheme(
+        'system',
+        nativeTheme.shouldUseDarkColors,
+        this.currentDarkBgColor,
+      );
       this.mainWindow.setBackgroundColor(resolved.backgroundColor);
     }
   };
@@ -168,8 +182,50 @@ export class WindowTrayController {
   setTheme(theme: ThemeMode): void {
     this.currentTheme = theme;
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
-      const resolved = resolveWindowTheme(theme);
+      const resolved = resolveWindowTheme(
+        theme,
+        nativeTheme.shouldUseDarkColors,
+        this.currentDarkBgColor,
+      );
       this.mainWindow.setBackgroundColor(resolved.backgroundColor);
+    }
+  }
+
+  setAppearance(appearance: {
+    readonly theme?: ThemeMode;
+    readonly darkBgColor?: string;
+    readonly uiZoomFactor?: number;
+  }): void {
+    if (appearance.theme !== undefined) {
+      this.currentTheme = appearance.theme;
+    }
+    if (appearance.darkBgColor !== undefined) {
+      const validBg = normalizeHexColor(appearance.darkBgColor);
+      if (validBg) {
+        this.currentDarkBgColor = validBg;
+      }
+    }
+    if (appearance.uiZoomFactor !== undefined) {
+      this.currentZoomFactor = clampUiZoomFactor(appearance.uiZoomFactor);
+    }
+
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      const resolved = resolveWindowTheme(
+        this.currentTheme,
+        nativeTheme.shouldUseDarkColors,
+        this.currentDarkBgColor,
+      );
+      this.mainWindow.setBackgroundColor(resolved.backgroundColor);
+      if (typeof this.mainWindow.webContents.setZoomFactor === 'function') {
+        this.mainWindow.webContents.setZoomFactor(this.currentZoomFactor);
+      }
+    }
+
+    if (this.quickVaultWindow && !this.quickVaultWindow.isDestroyed()) {
+      this.quickVaultWindow.setBackgroundColor(this.currentDarkBgColor);
+      if (typeof this.quickVaultWindow.webContents.setZoomFactor === 'function') {
+        this.quickVaultWindow.webContents.setZoomFactor(this.currentZoomFactor);
+      }
     }
   }
 
@@ -287,7 +343,7 @@ export class WindowTrayController {
       fullscreenable: false,
       frame: false,
       transparent: false,
-      backgroundColor: QUICK_VAULT_WINDOW_BG,
+      backgroundColor: this.currentDarkBgColor,
       alwaysOnTop: true,
       skipTaskbar: true,
       show: false,
@@ -297,15 +353,15 @@ export class WindowTrayController {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        zoomFactor: DEFAULT_WINDOW_ZOOM_FACTOR,
+        zoomFactor: this.currentZoomFactor,
       },
     });
 
     if (typeof win.webContents.setZoomFactor === 'function') {
-      win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+      win.webContents.setZoomFactor(this.currentZoomFactor);
       win.webContents.on('did-finish-load', () => {
         if (!win.isDestroyed()) {
-          win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+          win.webContents.setZoomFactor(this.currentZoomFactor);
         }
       });
     }
@@ -615,7 +671,11 @@ export class WindowTrayController {
     if (initialTheme !== undefined) {
       this.currentTheme = initialTheme;
     }
-    const resolvedTheme = resolveWindowTheme(this.currentTheme);
+    const resolvedTheme = resolveWindowTheme(
+      this.currentTheme,
+      nativeTheme.shouldUseDarkColors,
+      this.currentDarkBgColor,
+    );
     const iconPath = this.getAppIconPath();
     const win = new BrowserWindow({
       width: 1240,
@@ -634,15 +694,15 @@ export class WindowTrayController {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        zoomFactor: DEFAULT_WINDOW_ZOOM_FACTOR,
+        zoomFactor: this.currentZoomFactor,
       },
     });
 
     if (typeof win.webContents.setZoomFactor === 'function') {
-      win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+      win.webContents.setZoomFactor(this.currentZoomFactor);
       win.webContents.on('did-finish-load', () => {
         if (!win.isDestroyed()) {
-          win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+          win.webContents.setZoomFactor(this.currentZoomFactor);
         }
       });
     }

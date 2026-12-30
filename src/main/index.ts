@@ -102,8 +102,8 @@ function bootstrapMainProcess(): void {
     activeContainer.registerLocalImMediaProtocol();
     registerAllIpcHandlers(activeContainer);
 
-    // Launch main window as early as possible with the resolved theme background
-    windowTray.setTheme(prefs.theme);
+    // Launch main window as early as possible with the resolved theme background & zoom
+    windowTray.setAppearance(prefs);
     windowTray.createMainWindow(prefs.theme);
 
     // Defer non-critical startup work until after the window begins loading

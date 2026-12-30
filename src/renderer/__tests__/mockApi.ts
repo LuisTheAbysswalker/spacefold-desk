@@ -1,14 +1,20 @@
 import { vi } from 'vitest';
 import { CURATED_SLACK_REACTIONS } from '../../shared/slack-emoji';
 import {
+  DEFAULT_DARK_BG_COLOR,
+  DEFAULT_DARK_FG_COLOR,
+  DEFAULT_DARK_PRESET,
   DEFAULT_DESKTOP_RELEASES_PAGE_URL,
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DEFAULT_KEEP_AWAKE_MINUTES,
   DEFAULT_LOCAL_IM_URL,
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_UI_FONT_FAMILY,
+  DEFAULT_UI_ZOOM_FACTOR,
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   createDefaultVaultAutoBackupConfig,
   createDefaultVaultGitSyncConfig,
+  resolveAppearancePatch,
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
@@ -86,6 +92,11 @@ export const SAMPLE_PEERS: readonly TailscalePeer[] = [
 
 export const SAMPLE_PREFERENCES: DeskPreferences = {
   theme: 'dark',
+  darkPreset: DEFAULT_DARK_PRESET,
+  darkBgColor: DEFAULT_DARK_BG_COLOR,
+  darkFgColor: DEFAULT_DARK_FG_COLOR,
+  uiFontFamily: DEFAULT_UI_FONT_FAMILY,
+  uiZoomFactor: DEFAULT_UI_ZOOM_FACTOR,
   sshFontSize: 13,
   peerConfigs: {},
   portPresets: [],
@@ -676,6 +687,13 @@ export function createMockDeskApi(
     }),
     setTheme: vi.fn(async (theme) => {
       currentPrefs = { ...currentPrefs, theme };
+      return currentPrefs;
+    }),
+    updateAppearance: vi.fn(async (patch) => {
+      currentPrefs = {
+        ...currentPrefs,
+        ...resolveAppearancePatch(currentPrefs, patch),
+      };
       return currentPrefs;
     }),
     setSshFontSize: vi.fn(async (sshFontSize) => {

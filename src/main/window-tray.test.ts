@@ -44,7 +44,10 @@ const { createdNotifications, MockNotification, createdWindows, MockBrowserWindo
     readonly handlers: Map<string, Array<(...args: unknown[]) => void>>;
     readonly webContentsHandlers: Map<string, Array<(...args: unknown[]) => void>>;
     readonly sentMessages: Array<{ channel: string; payload: unknown }>;
+    readonly setBackgroundColor: ReturnType<typeof vi.fn>;
+    readonly setZoomFactor: ReturnType<typeof vi.fn>;
     emit: (event: string, ...args: unknown[]) => void;
+    emitWebContents: (event: string, ...args: unknown[]) => void;
   }
 
   const winRecords: MockWindowRecord[] = [];
@@ -53,6 +56,7 @@ const { createdNotifications, MockNotification, createdWindows, MockBrowserWindo
     readonly record: MockWindowRecord;
     readonly webContents: {
       setWindowOpenHandler: ReturnType<typeof vi.fn>;
+      setZoomFactor: ReturnType<typeof vi.fn>;
       on: (event: string, cb: (...args: unknown[]) => void) => void;
       once: (event: string, cb: (...args: unknown[]) => void) => void;
       send: (channel: string, payload: unknown) => void;
@@ -63,6 +67,9 @@ const { createdNotifications, MockNotification, createdWindows, MockBrowserWindo
       const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
       const webContentsHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
       const sentMessages: Array<{ channel: string; payload: unknown }> = [];
+      const setZoomFactor = vi.fn();
+      const setBackgroundColor = vi.fn();
+      this.setBackgroundColor = setBackgroundColor;
       this.record = {
         options,
         visible: false,
@@ -73,14 +80,22 @@ const { createdNotifications, MockNotification, createdWindows, MockBrowserWindo
         handlers,
         webContentsHandlers,
         sentMessages,
+        setBackgroundColor,
+        setZoomFactor,
         emit: (event: string, ...args: unknown[]) => {
           for (const cb of handlers.get(event) ?? []) {
+            cb(...args);
+          }
+        },
+        emitWebContents: (event: string, ...args: unknown[]) => {
+          for (const cb of webContentsHandlers.get(event) ?? []) {
             cb(...args);
           }
         },
       };
       this.webContents = {
         setWindowOpenHandler: vi.fn(),
+        setZoomFactor,
         on: (event, cb) => {
           const list = webContentsHandlers.get(event) ?? [];
           list.push(cb);
@@ -382,5 +397,45 @@ describe('WindowTrayController Quick Access floating window', () => {
     controller.toggleVaultQuickAccessWindow();
     expect(createdWindows).toHaveLength(1);
     expect(quickWin.visible).toBe(true);
+  });
+
+  it('applies custom dark background color and UI zoom factor live across main and quick-vault windows', () => {
+    const controller = new WindowTrayController({
+      appRoot: '/tmp/spacefold-test',
+      preloadPath: '/tmp/spacefold-test/preload.cjs',
+      resourcesPath: undefined,
+      getSlackCounts: () => null,
+      onSyncSlackNow: () => undefined,
+    });
+
+    controller.setAppearance({
+      theme: 'dark',
+      darkBgColor: '#1A1B26',
+      uiZoomFactor: 1.15,
+    });
+    controller.createMainWindow('dark');
+    controller.toggleVaultQuickAccessWindow();
+
+    expect(createdWindows).toHaveLength(2);
+    const mainWin = createdWindows[0]!;
+    const quickWin = createdWindows[1]!;
+
+    expect(mainWin.options.backgroundColor).toBe('#1A1B26');
+    expect((mainWin.options.webPreferences as { zoomFactor?: number }).zoomFactor).toBe(1.15);
+    expect(quickWin.options.backgroundColor).toBe('#1A1B26');
+    expect((quickWin.options.webPreferences as { zoomFactor?: number }).zoomFactor).toBe(1.15);
+
+    // Live appearance update propagates immediately to both windows & persists across did-finish-load
+    controller.setAppearance({
+      darkBgColor: '#2E3440',
+      uiZoomFactor: 1.25,
+    });
+    expect(mainWin.setBackgroundColor).toHaveBeenCalledWith('#2E3440');
+    expect(mainWin.setZoomFactor).toHaveBeenLastCalledWith(1.25);
+    expect(quickWin.setBackgroundColor).toHaveBeenCalledWith('#2E3440');
+    expect(quickWin.setZoomFactor).toHaveBeenLastCalledWith(1.25);
+
+    mainWin.emitWebContents('did-finish-load');
+    expect(mainWin.setZoomFactor).toHaveBeenLastCalledWith(1.25);
   });
 });

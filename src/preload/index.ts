@@ -122,6 +122,7 @@ import {
   type TailscalePingResult,
   type TailscaleState,
   type ThemeMode,
+  type UiAppearancePatch,
   type UpsertPortPresetInput,
   type VaultBeginRecoveryTotpResult,
   type VaultCancelUnlockHandoffInput,
@@ -802,6 +803,8 @@ const api: SpacefoldDeskApi = {
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_GET),
   setTheme: (theme: ThemeMode): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_THEME, theme),
+  updateAppearance: (patch: UiAppearancePatch): Promise<DeskPreferences> =>
+    ipcRenderer.invoke(IPC_CHANNELS.PREFS_UPDATE_APPEARANCE, patch),
   setSshFontSize: (fontSize: number): Promise<DeskPreferences> =>
     ipcRenderer.invoke(IPC_CHANNELS.PREFS_SET_SSH_FONT_SIZE, fontSize),
   setVaultQuickAccessShortcut: (shortcut: string): Promise<DeskPreferences> =>

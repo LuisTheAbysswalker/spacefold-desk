@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, type ReactElement } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
+import { mixRgb, parseHexRgb, rgbToHex } from '../../../shared/appearance';
 import type { SpacefoldDeskApi, SshSessionEvent } from '../../../shared/types';
 import { getErrorMessage } from '../../lib/bridge';
 import { assertNever } from '../../lib/exhaustive';
+import { useDarkAppearanceColors } from '../../lib/theme';
 
 export type SshTabState =
   | { readonly status: 'connecting' }
@@ -32,31 +34,36 @@ export interface XtermPaneProps {
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
- * Catppuccin Macchiato xterm theme aligned with Spacefold Desk & Mobile AbyssColors.
+ * Dynamic xterm theme synchronized with Spacefold Desk's active dark background & foreground palette.
  */
-const SPACEFOLD_XTERM_THEME: ITheme = {
-  background: '#24273A',
-  foreground: '#F0F4FF',
-  cursor: '#F4DBD6',
-  cursorAccent: '#181926',
-  selectionBackground: 'rgba(183, 189, 248, 0.24)',
-  black: '#494D64',
-  red: '#ED8796',
-  green: '#A6DA95',
-  yellow: '#EED49F',
-  blue: '#8AADF4',
-  magenta: '#F5BDE6',
-  cyan: '#8BD5CA',
-  white: '#B8C0E0',
-  brightBlack: '#5B6078',
-  brightRed: '#ED8796',
-  brightGreen: '#A6DA95',
-  brightYellow: '#EED49F',
-  brightBlue: '#8AADF4',
-  brightMagenta: '#F5BDE6',
-  brightCyan: '#91D7E3',
-  brightWhite: '#CAD3F5',
-};
+function buildSpacefoldXtermTheme(bgHex: string, fgHex: string): ITheme {
+  const bgRgb = parseHexRgb(bgHex);
+  const fgRgb = parseHexRgb(fgHex);
+  const cursorAccent = rgbToHex(mixRgb(bgRgb, { r: 0, g: 0, b: 0 }, 0.34));
+  return {
+    background: bgHex,
+    foreground: fgHex,
+    cursor: '#F4DBD6',
+    cursorAccent,
+    selectionBackground: `rgba(${fgRgb.r}, ${fgRgb.g}, ${fgRgb.b}, 0.22)`,
+    black: '#494D64',
+    red: '#ED8796',
+    green: '#A6DA95',
+    yellow: '#EED49F',
+    blue: '#8AADF4',
+    magenta: '#F5BDE6',
+    cyan: '#8BD5CA',
+    white: '#B8C0E0',
+    brightBlack: '#5B6078',
+    brightRed: '#ED8796',
+    brightGreen: '#A6DA95',
+    brightYellow: '#EED49F',
+    brightBlue: '#8AADF4',
+    brightMagenta: '#F5BDE6',
+    brightCyan: '#91D7E3',
+    brightWhite: fgHex,
+  };
+}
 
 export function XtermPane({
   api,
@@ -65,6 +72,9 @@ export function XtermPane({
   visible,
   onStateChange,
 }: XtermPaneProps): ReactElement {
+  const darkColors = useDarkAppearanceColors();
+  const darkColorsRef = useRef(darkColors);
+  darkColorsRef.current = darkColors;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -155,7 +165,10 @@ export function XtermPane({
         cursorBlink: true,
         cursorStyle: 'bar',
         scrollback: 5000,
-        theme: SPACEFOLD_XTERM_THEME,
+        theme: buildSpacefoldXtermTheme(
+          darkColorsRef.current.darkBgColor,
+          darkColorsRef.current.darkFgColor,
+        ),
       });
       fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
@@ -262,6 +275,18 @@ export function XtermPane({
     fitAndResizeRef.current();
   }, [fontSize]);
 
+  // Apply custom dark background/foreground colors live without restarting PTY
+  useEffect(() => {
+    const term = terminalRef.current;
+    if (!term) {
+      return;
+    }
+    term.options.theme = buildSpacefoldXtermTheme(
+      darkColors.darkBgColor,
+      darkColors.darkFgColor,
+    );
+  }, [darkColors.darkBgColor, darkColors.darkFgColor]);
+
   // Fit & focus once when switching back to this tab
   useEffect(() => {
     if (!visible) {
@@ -277,7 +302,8 @@ export function XtermPane({
     <div
       ref={hostRef}
       data-testid={`xterm-pane-${session.sessionId}`}
-      className={`sf-xterm-host h-full w-full bg-[#24273A] ${visible ? 'block' : 'hidden'}`}
+      style={{ backgroundColor: darkColors.darkBgColor }}
+      className={`sf-xterm-host h-full w-full ${visible ? 'block' : 'hidden'}`}
     />
   );
 }

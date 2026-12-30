@@ -29,6 +29,11 @@ describe('PreferencesStore', () => {
     const defaults = await store.load();
     expect(defaults).toEqual({
       theme: 'dark',
+      darkPreset: 'catppuccin',
+      darkBgColor: '#24273A',
+      darkFgColor: '#F0F4FF',
+      uiFontFamily: 'system',
+      uiZoomFactor: 1.08,
       sshFontSize: 13,
       peerConfigs: {},
       portPresets: [],
@@ -392,5 +397,40 @@ describe('PreferencesStore', () => {
     expect(initial.theme).toBe('dark');
     const saved = await freshStore.setTheme('light');
     expect(saved.theme).toBe('light');
+  });
+
+  it('persists custom dark presets, hex colors, UI font family, and UI zoom factor cleanly', async () => {
+    const dir = await makeTempDir();
+    const store = new PreferencesStore(dir);
+
+    const defaults = await store.load();
+    expect(defaults.darkPreset).toBe('catppuccin');
+    expect(defaults.darkBgColor).toBe('#24273A');
+    expect(defaults.darkFgColor).toBe('#F0F4FF');
+    expect(defaults.uiFontFamily).toBe('system');
+    expect(defaults.uiZoomFactor).toBe(1.08);
+
+    const nord = await store.updateAppearance({
+      darkPreset: 'nord',
+      uiFontFamily: 'rounded',
+      uiZoomFactor: 1.15,
+    });
+    expect(nord.darkPreset).toBe('nord');
+    expect(nord.darkBgColor).toBe('#2E3440');
+    expect(nord.darkFgColor).toBe('#ECEFF4');
+    expect(nord.uiFontFamily).toBe('rounded');
+    expect(nord.uiZoomFactor).toBe(1.15);
+
+    const custom = await store.updateAppearance({ darkBgColor: '#1f2335' });
+    expect(custom.darkPreset).toBe('custom');
+    expect(custom.darkBgColor).toBe('#1F2335');
+    expect(custom.darkFgColor).toBe('#ECEFF4');
+
+    // Reload from disk to verify persistence round-trip
+    const reloaded = await new PreferencesStore(dir).load();
+    expect(reloaded.darkPreset).toBe('custom');
+    expect(reloaded.darkBgColor).toBe('#1F2335');
+    expect(reloaded.uiFontFamily).toBe('rounded');
+    expect(reloaded.uiZoomFactor).toBe(1.15);
   });
 });

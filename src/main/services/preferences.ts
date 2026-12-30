@@ -10,8 +10,10 @@ import {
   SlackPreferencesPatchSchema,
   SlackSyncHoursSchema,
   ThemeModeSchema,
+  UiAppearancePatchSchema,
   UpsertPortPresetInputSchema,
   clampAgyEffortForModel,
+  resolveAppearancePatch,
   stripAgyEffortSuffix,
   validateLocalImUrl,
   type DeskPreferences,
@@ -20,6 +22,7 @@ import {
   type SlackPreferencesPatch,
   type SlackSyncHours,
   type ThemeMode,
+  type UiAppearancePatch,
   type UpsertPortPresetInput,
 } from '../../shared/types';
 import { isValidIpAddress, isValidSshUsername } from './net-validation';
@@ -211,6 +214,14 @@ export class PreferencesStore {
   async setTheme(theme: ThemeMode): Promise<DeskPreferences> {
     const validTheme = ThemeModeSchema.parse(theme);
     return this.update((prev) => ({ ...prev, theme: validTheme }));
+  }
+
+  async updateAppearance(patch: UiAppearancePatch): Promise<DeskPreferences> {
+    const validatedPatch = UiAppearancePatchSchema.parse(patch);
+    return this.update((prev) => ({
+      ...prev,
+      ...resolveAppearancePatch(prev, validatedPatch),
+    }));
   }
 
   async setSshFontSize(fontSize: number): Promise<DeskPreferences> {

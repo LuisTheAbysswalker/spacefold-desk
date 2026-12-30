@@ -21,6 +21,7 @@ import type {
   TailscaleDaemonInfo,
   TailscaleState,
   ThemeMode,
+  UiAppearancePatch,
   UpdateRustDeskAccessConfigInput,
   UpdateRustDeskAccessConfigResult,
 } from '../../../shared/types';
@@ -57,6 +58,7 @@ export interface SettingsViewProps {
   readonly busyRustDeskAction: boolean;
   readonly busyRustDeskAccessConfig?: boolean;
   readonly onChangeTheme: (theme: ThemeMode) => Promise<void>;
+  readonly onUpdateAppearance?: (patch: UiAppearancePatch) => Promise<void>;
   readonly onChangeSshFontSize?: (size: number) => Promise<void>;
   readonly onSetVaultQuickAccessShortcut?: (shortcut: string) => Promise<void>;
   readonly onRefreshAll: () => Promise<void>;
@@ -209,11 +211,17 @@ export const SettingsView = memo(function SettingsView(props: SettingsViewProps)
         return (
           <GeneralSettingsSection
             theme={props.preferences.theme}
+            darkPreset={props.preferences.darkPreset}
+            darkBgColor={props.preferences.darkBgColor}
+            darkFgColor={props.preferences.darkFgColor}
+            uiFontFamily={props.preferences.uiFontFamily}
+            uiZoomFactor={props.preferences.uiZoomFactor}
             sshFontSize={props.preferences.sshFontSize}
             trayShortcut={props.preferences.trayShortcut}
             sendClipboardShortcut={props.preferences.sendClipboardShortcut}
             vaultQuickAccessShortcut={props.preferences.vaultQuickAccessShortcut}
             onChangeTheme={props.onChangeTheme}
+            onUpdateAppearance={props.onUpdateAppearance}
             onChangeSshFontSize={props.onChangeSshFontSize}
             onSetVaultQuickAccessShortcut={props.onSetVaultQuickAccessShortcut}
             desktopUpdateStatus={props.desktopUpdateStatus}

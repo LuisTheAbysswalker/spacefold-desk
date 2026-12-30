@@ -13,6 +13,7 @@ import {
   DEFAULT_DESK_PREFERENCES,
   DEFAULT_LOCAL_IM_URL,
   EMPTY_SLACK_COUNTS,
+  resolveAppearancePatch,
   type DeskPreferences,
   type DesktopUpdatePushEvent,
   type DesktopUpdateStatus,
@@ -33,6 +34,7 @@ import {
   type SpacefoldDeskApi,
   type TailscalePeer,
   type ThemeMode,
+  type UiAppearancePatch,
   type UpsertPortPresetInput,
 } from '../shared/types';
 import {
@@ -85,6 +87,7 @@ import {
   loadCachedSlackDoctor,
   saveCachedSlackDoctor,
 } from './lib/slack-doctor-cache';
+import { applyAppearanceToDocument } from './lib/theme';
 
 interface NavItemSpec {
   readonly id: NavTab;
@@ -270,6 +273,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
   const [preferences, setPreferences] = useState<DeskPreferences>(DEFAULT_DESK_PREFERENCES);
   const confirmedPrefsRef = useRef<DeskPreferences>(DEFAULT_DESK_PREFERENCES);
   const themeReqSeqRef = useRef<number>(0);
+  const appearanceReqSeqRef = useRef<number>(0);
   const slackSyncHoursReqSeqRef = useRef<number>(0);
   const slackAgyConfigReqSeqRef = useRef<number>(0);
   const slackSettingsReqSeqRef = useRef<number>(0);
@@ -353,6 +357,15 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
     }
     return undefined;
   }, [preferences.theme]);
+
+  // Apply custom UI font and dark background/foreground tokens live to document & WebGL/Xterm subscribers
+  useEffect(() => {
+    applyAppearanceToDocument({
+      darkBgColor: preferences.darkBgColor,
+      darkFgColor: preferences.darkFgColor,
+      uiFontFamily: preferences.uiFontFamily,
+    });
+  }, [preferences.darkBgColor, preferences.darkFgColor, preferences.uiFontFamily]);
 
   const toggleSidebar = useCallback((): void => {
     setSidebarCollapsed((prev) => {
@@ -828,6 +841,37 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
           setPreferences((prev) => ({ ...prev, theme: rollbackTheme }));
         }
         notify(getErrorMessage(error, '保存主题偏好失败'), 'crimson');
+      }
+    },
+    [api, commitPreferences, notify],
+  );
+
+  // Appearance (dark preset / colors / UI font / UI scale) change with rollback on IPC failure
+  const handleUpdateAppearance = useCallback(
+    async (patch: UiAppearancePatch): Promise<void> => {
+      const reqSeq = ++appearanceReqSeqRef.current;
+      setPreferences((prev) => ({
+        ...prev,
+        ...resolveAppearancePatch(prev, patch),
+      }));
+      try {
+        const next = await api.updateAppearance(patch);
+        if (appearanceReqSeqRef.current === reqSeq) {
+          commitPreferences(next);
+        }
+      } catch (error: unknown) {
+        if (appearanceReqSeqRef.current === reqSeq) {
+          const confirmed = confirmedPrefsRef.current;
+          setPreferences((prev) => ({
+            ...prev,
+            darkPreset: confirmed.darkPreset,
+            darkBgColor: confirmed.darkBgColor,
+            darkFgColor: confirmed.darkFgColor,
+            uiFontFamily: confirmed.uiFontFamily,
+            uiZoomFactor: confirmed.uiZoomFactor,
+          }));
+        }
+        notify(getErrorMessage(error, '保存外观与排版设置失败'), 'crimson');
       }
     },
     [api, commitPreferences, notify],
@@ -1742,6 +1786,7 @@ function SpacefoldShell({ api }: SpacefoldShellProps): ReactElement {
                     busyRustDeskAction={engines.busyRustDeskAction}
                     busyRustDeskAccessConfig={engines.busyRustDeskAccessConfig}
                     onChangeTheme={handleChangeTheme}
+                    onUpdateAppearance={handleUpdateAppearance}
                     onChangeSshFontSize={handleChangeSshFontSize}
                     onSetVaultQuickAccessShortcut={handleSetVaultQuickAccessShortcut}
                     onRefreshAll={handleRefreshSettingsAll}

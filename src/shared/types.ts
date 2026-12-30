@@ -1,5 +1,20 @@
 import { z } from 'zod';
 import {
+  DEFAULT_DARK_BG_COLOR,
+  DEFAULT_DARK_FG_COLOR,
+  DEFAULT_DARK_PRESET,
+  DEFAULT_SSH_FONT_SIZE,
+  DEFAULT_UI_FONT_FAMILY,
+  DEFAULT_UI_ZOOM_FACTOR,
+  DarkThemePresetSchema,
+  HexColorSchema,
+  ThemeModeSchema,
+  UiFontFamilySchema,
+  UiZoomFactorSchema,
+  type ThemeMode,
+  type UiAppearancePatch,
+} from './appearance';
+import {
   DEFAULT_SLACK_AGY_EFFORT,
   DEFAULT_SLACK_AGY_MODEL,
   DEFAULT_SLACK_SYNC_HOURS,
@@ -19,6 +34,7 @@ import {
 } from './local-im-types';
 import { type SpacefoldDeskVaultApi } from './vault-types';
 
+export * from './appearance';
 export * from './local-im-types';
 export * from './vault-health';
 export * from './vault-totp';
@@ -43,9 +59,6 @@ export type NavTab = z.infer<typeof NavTabSchema>;
 // ---------------------------------------------------------------------------
 // Theme & Preferences
 // ---------------------------------------------------------------------------
-
-export const ThemeModeSchema = z.enum(['dark', 'light', 'system']);
-export type ThemeMode = z.infer<typeof ThemeModeSchema>;
 
 export const PeerCustomConfigSchema = z.object({
   alias: z.string().max(64).default(''),
@@ -148,7 +161,12 @@ export const DEFAULT_DESKTOP_RELEASES_PAGE_URL = `https://github.com/${DEFAULT_D
 
 export const DeskPreferencesSchema = z.object({
   theme: ThemeModeSchema.default('dark'),
-  sshFontSize: z.number().min(10).max(24).default(13),
+  darkPreset: DarkThemePresetSchema.default(DEFAULT_DARK_PRESET),
+  darkBgColor: HexColorSchema.default(DEFAULT_DARK_BG_COLOR),
+  darkFgColor: HexColorSchema.default(DEFAULT_DARK_FG_COLOR),
+  uiFontFamily: UiFontFamilySchema.default(DEFAULT_UI_FONT_FAMILY),
+  uiZoomFactor: UiZoomFactorSchema.default(DEFAULT_UI_ZOOM_FACTOR),
+  sshFontSize: z.number().min(10).max(24).default(DEFAULT_SSH_FONT_SIZE),
   peerConfigs: z.record(z.string(), PeerCustomConfigSchema).default({}),
   portPresets: z.array(PortPresetSchema).default([]),
   trayShortcut: z.string().default('CommandOrControl+Shift+S'),
@@ -177,7 +195,12 @@ export type DeskPreferences = z.infer<typeof DeskPreferencesSchema>;
 export function createDefaultDeskPreferences(): DeskPreferences {
   return {
     theme: 'dark',
-    sshFontSize: 13,
+    darkPreset: DEFAULT_DARK_PRESET,
+    darkBgColor: DEFAULT_DARK_BG_COLOR,
+    darkFgColor: DEFAULT_DARK_FG_COLOR,
+    uiFontFamily: DEFAULT_UI_FONT_FAMILY,
+    uiZoomFactor: DEFAULT_UI_ZOOM_FACTOR,
+    sshFontSize: DEFAULT_SSH_FONT_SIZE,
     peerConfigs: {},
     portPresets: [],
     trayShortcut: 'CommandOrControl+Shift+S',
@@ -1705,6 +1728,7 @@ export interface SpacefoldDeskApi {
   // Preferences & window
   getPreferences: () => Promise<DeskPreferences>;
   setTheme: (theme: ThemeMode) => Promise<DeskPreferences>;
+  updateAppearance: (patch: UiAppearancePatch) => Promise<DeskPreferences>;
   setSshFontSize: (fontSize: number) => Promise<DeskPreferences>;
   setVaultQuickAccessShortcut: (shortcut: string) => Promise<DeskPreferences>;
   setSlackSyncHours: (hours: z.infer<typeof SlackSyncHoursSchema>) => Promise<DeskPreferences>;

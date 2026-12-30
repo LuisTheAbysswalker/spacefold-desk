@@ -625,7 +625,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
                 : null}
 
               {/* Terminal viewport area (all tabs stay mounted to keep PTY buffers intact) */}
-              <div className="relative flex-1 overflow-hidden bg-[#24273A]">
+              <div className="relative flex-1 overflow-hidden bg-sf-bg">
                 {sessions.map((session) => (
                   <XtermPane
                     key={`${session.sessionId}-${session.reconnectSeq}`}

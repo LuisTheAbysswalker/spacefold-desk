@@ -1,6 +1,11 @@
 import { memo, useEffect, useRef, useState, type ReactElement } from 'react';
 import { ABYSS_VOID_FRAG_SHADER } from '../../../shared/abyss-void-shader';
-import { useIsDarkTheme, usePrefersReducedMotion } from '../../lib/theme';
+import { hexToNormalizedRgb, mixRgb, parseHexRgb, rgbToHex } from '../../../shared/appearance';
+import {
+  useDarkAppearanceColors,
+  useIsDarkTheme,
+  usePrefersReducedMotion,
+} from '../../lib/theme';
 import { createFullscreenProgram, type FullscreenProgramHandle } from '../../lib/webgl';
 import { paintAbyssParticles } from './abyss-particles';
 
@@ -13,11 +18,19 @@ export interface SpacefoldAmbientCanvasProps {
 
 function AmbientFallbackBackdrop({
   isDark,
+  darkBgColor,
+  darkFgColor,
   className = '',
 }: {
   readonly isDark: boolean;
+  readonly darkBgColor: string;
+  readonly darkFgColor: string;
   readonly className?: string;
 }): ReactElement {
+  const bgRgb = parseHexRgb(darkBgColor);
+  const fgRgb = parseHexRgb(darkFgColor);
+  const midRgb = mixRgb(bgRgb, fgRgb, 0.12);
+  const pitHex = rgbToHex(mixRgb(bgRgb, { r: 0, g: 0, b: 0 }, 0.35));
   return (
     <div
       aria-hidden="true"
@@ -25,7 +38,7 @@ function AmbientFallbackBackdrop({
       className={`pointer-events-none fixed inset-0 z-0 overflow-hidden transition-colors duration-300 ${className}`.trim()}
       style={{
         background: isDark
-          ? 'radial-gradient(circle at 76% 78%, rgba(183, 189, 248, 0.14) 0%, rgba(54, 58, 79, 0.24) 24%, rgba(36, 39, 58, 0.96) 62%, #24273A 100%)'
+          ? `radial-gradient(circle at 76% 78%, rgba(${fgRgb.r}, ${fgRgb.g}, ${fgRgb.b}, 0.14) 0%, rgba(${midRgb.r}, ${midRgb.g}, ${midRgb.b}, 0.24) 24%, rgba(${bgRgb.r}, ${bgRgb.g}, ${bgRgb.b}, 0.96) 62%, ${darkBgColor} 100%)`
           : 'radial-gradient(circle at 76% 78%, rgba(20, 20, 27, 0.11) 0%, rgba(110, 114, 130, 0.06) 24%, rgba(247, 247, 250, 0.96) 64%, #F7F7FA 100%)',
       }}
     >
@@ -40,20 +53,32 @@ function AmbientFallbackBackdrop({
             rx="210"
             ry="66"
             transform="rotate(-15)"
-            stroke={isDark ? 'rgba(202,211,245,0.24)' : 'rgba(20,20,27,0.18)'}
+            stroke={
+              isDark
+                ? `rgba(${fgRgb.r},${fgRgb.g},${fgRgb.b},0.22)`
+                : 'rgba(20,20,27,0.18)'
+            }
             strokeWidth="2.5"
           />
           <circle
             r="74"
-            fill={isDark ? '#181926' : '#0B0B10'}
-            stroke={isDark ? 'rgba(202,211,245,0.44)' : 'rgba(255,255,255,0.82)'}
+            fill={isDark ? pitHex : '#0B0B10'}
+            stroke={
+              isDark
+                ? `rgba(${fgRgb.r},${fgRgb.g},${fgRgb.b},0.40)`
+                : 'rgba(255,255,255,0.82)'
+            }
             strokeWidth="2"
           />
           <ellipse
             rx="168"
             ry="44"
             transform="rotate(-15)"
-            stroke={isDark ? 'rgba(202,211,245,0.34)' : 'rgba(34,35,44,0.28)'}
+            stroke={
+              isDark
+                ? `rgba(${fgRgb.r},${fgRgb.g},${fgRgb.b},0.32)`
+                : 'rgba(34,35,44,0.28)'
+            }
             strokeWidth="1.5"
           />
         </g>
@@ -77,11 +102,19 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const particleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDark = useIsDarkTheme();
+  const darkColors = useDarkAppearanceColors();
   const reducedMotion = usePrefersReducedMotion();
   const [fallbackMode, setFallbackMode] = useState<boolean>(false);
 
   const targetDarkRef = useRef<number>(isDark ? 1.0 : 0.0);
   const currentDarkRef = useRef<number>(isDark ? 1.0 : 0.0);
+  const darkBgRgbRef = useRef<readonly [number, number, number]>(
+    hexToNormalizedRgb(darkColors.darkBgColor),
+  );
+  const darkFgRgbRef = useRef<readonly [number, number, number]>(
+    hexToNormalizedRgb(darkColors.darkFgColor),
+  );
+  const paletteDirtyRef = useRef<boolean>(false);
   const reducedMotionRef = useRef<boolean>(reducedMotion);
   const pausedRef = useRef<boolean>(paused);
   const renderOnceRef = useRef<(() => void) | null>(null);
@@ -89,6 +122,20 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
   targetDarkRef.current = isDark ? 1.0 : 0.0;
   reducedMotionRef.current = reducedMotion;
   pausedRef.current = paused;
+  const nextBgRgb = hexToNormalizedRgb(darkColors.darkBgColor);
+  const nextFgRgb = hexToNormalizedRgb(darkColors.darkFgColor);
+  if (
+    nextBgRgb[0] !== darkBgRgbRef.current[0] ||
+    nextBgRgb[1] !== darkBgRgbRef.current[1] ||
+    nextBgRgb[2] !== darkBgRgbRef.current[2] ||
+    nextFgRgb[0] !== darkFgRgbRef.current[0] ||
+    nextFgRgb[1] !== darkFgRgbRef.current[1] ||
+    nextFgRgb[2] !== darkFgRgbRef.current[2]
+  ) {
+    darkBgRgbRef.current = nextBgRgb;
+    darkFgRgbRef.current = nextFgRgb;
+    paletteDirtyRef.current = true;
+  }
 
   useEffect(() => {
     if (fallbackMode) {
@@ -134,6 +181,8 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
     const uSizeLoc = glCtx.getUniformLocation(handle.program, 'uSize');
     const uTimeLoc = glCtx.getUniformLocation(handle.program, 'uTime');
     const uIsDarkLoc = glCtx.getUniformLocation(handle.program, 'uIsDark');
+    const uDarkBgLoc = glCtx.getUniformLocation(handle.program, 'uDarkBg');
+    const uDarkFgLoc = glCtx.getUniformLocation(handle.program, 'uDarkFg');
 
     const particleCanvas = particleCanvasRef.current;
     let particleCtx: CanvasRenderingContext2D | null = null;
@@ -202,6 +251,15 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
       if (uIsDarkLoc) {
         glCtx.uniform1f(uIsDarkLoc, currentDarkRef.current);
       }
+      if (uDarkBgLoc) {
+        const [br, bg, bb] = darkBgRgbRef.current;
+        glCtx.uniform4f(uDarkBgLoc, br, bg, bb, 1.0);
+      }
+      if (uDarkFgLoc) {
+        const [fr, fg, fb] = darkFgRgbRef.current;
+        glCtx.uniform4f(uDarkFgLoc, fr, fg, fb, 1.0);
+      }
+      paletteDirtyRef.current = false;
       handle.draw();
       hasPaintedInitialFrame = true;
 
@@ -304,7 +362,7 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
         stopLoop();
         const themeChangedWhileFrozen =
           Math.abs(targetDarkRef.current - currentDarkRef.current) > 0.002;
-        if (themeChangedWhileFrozen || !hasPaintedInitialFrame) {
+        if (themeChangedWhileFrozen || paletteDirtyRef.current || !hasPaintedInitialFrame) {
           currentDarkRef.current = targetDarkRef.current;
           drawFrame();
         }
@@ -400,13 +458,20 @@ export const SpacefoldAmbientCanvas = memo(function SpacefoldAmbientCanvas({
     };
   }, [fallbackMode]);
 
-  // Trigger a clean repaint or pause/resume when theme, reduced-motion, or opaque coverage changes
+  // Trigger a clean repaint or pause/resume when theme, custom colors, reduced-motion, or opaque coverage changes
   useEffect(() => {
     renderOnceRef.current?.();
-  }, [isDark, reducedMotion, paused]);
+  }, [isDark, darkColors.darkBgColor, darkColors.darkFgColor, reducedMotion, paused]);
 
   if (fallbackMode) {
-    return <AmbientFallbackBackdrop isDark={isDark} className={className} />;
+    return (
+      <AmbientFallbackBackdrop
+        isDark={isDark}
+        darkBgColor={darkColors.darkBgColor}
+        darkFgColor={darkColors.darkFgColor}
+        className={className}
+      />
+    );
   }
 
   return (

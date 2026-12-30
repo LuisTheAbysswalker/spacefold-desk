@@ -15,8 +15,7 @@
     overflow: hidden;
     background-color: var(--sf-bg);
     color: var(--sf-text);
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Hiragino Sans GB', 'PingFang SC',
-      sans-serif;
+    font-family: var(--sf-font-sans);
     -webkit-font-smoothing: antialiased;
   }
 

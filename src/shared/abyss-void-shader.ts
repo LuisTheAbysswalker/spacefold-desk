@@ -25,6 +25,8 @@ precision highp float;
 uniform vec2 uSize;
 uniform float uTime;
 uniform float uIsDark;
+uniform vec4 uDarkBg;
+uniform vec4 uDarkFg;
 
 out vec4 fragColor;
 
@@ -187,23 +189,25 @@ vec3 evalAbyssTheme(
   }
 
   if (isDark > 0.5) {
-    // Crisp Catppuccin Macchiato Base (#24273A) -> Mantle (#1E2030) with zero hazy fog
-    vec3 topVoid = vec3(0.141, 0.153, 0.227);
-    vec3 midVoid = vec3(0.135, 0.146, 0.218);
-    vec3 botVoid = vec3(0.118, 0.125, 0.188);
+    // Dynamic Dark Palette (default: Catppuccin Macchiato Base #24273A / crisp white #F0F4FF)
+    vec3 baseVoid = uDarkBg.a > 0.5 ? uDarkBg.rgb : vec3(0.141, 0.153, 0.227);
+    vec3 fgTint = uDarkFg.a > 0.5 ? uDarkFg.rgb : vec3(0.941, 0.957, 1.000);
+    vec3 topVoid = baseVoid;
+    vec3 midVoid = baseVoid * 0.955;
+    vec3 botVoid = baseVoid * 0.825;
     vec3 col = uv.y < 0.55
       ? mix(topVoid, midVoid, smoothstep(0.0, 0.55, uv.y))
       : mix(midVoid, botVoid, smoothstep(0.55, 1.0, uv.y));
 
-    // Ultra-subtle zenith tint so upper workspace stays clean #24273A without milky haze
-    col += mix(vec3(0.10, 0.12, 0.20), vec3(0.18, 0.20, 0.32), zWarp) * zMask * 0.05;
+    // Ultra-subtle zenith tint so upper workspace stays clean without milky haze
+    col += mix(baseVoid * 0.72, mix(baseVoid, fgTint, 0.12), zWarp) * zMask * 0.05;
     col += stars * starFade * 0.58;
 
-    vec3 deepSlate   = vec3(0.15, 0.17, 0.26);
-    vec3 platinum    = vec3(0.42, 0.46, 0.62);
-    vec3 silverGlow  = vec3(0.72, 0.76, 0.92);
-    vec3 moonlight   = vec3(0.90, 0.93, 1.00);
-    vec3 iceGlint    = vec3(0.57, 0.84, 0.89);
+    vec3 deepSlate   = mix(baseVoid, fgTint, 0.04);
+    vec3 platinum    = mix(baseVoid, fgTint, 0.38);
+    vec3 silverGlow  = mix(baseVoid, fgTint, 0.74);
+    vec3 moonlight   = mix(fgTint, vec3(1.0), 0.22);
+    vec3 iceGlint    = mix(fgTint, vec3(0.57, 0.84, 0.89), 0.45);
 
     vec3 nebCol = mix(deepSlate, platinum, smoothstep(0.28, 0.74, neb));
     nebCol = mix(nebCol, silverGlow, smoothstep(0.58, 0.92, qWarp.x) * 0.38);
@@ -213,26 +217,26 @@ vec3 evalAbyssTheme(
     filCol = mix(filCol, iceGlint, smoothstep(0.76, 0.95, qWarp.x) * 0.24);
     col += filCol * sharpFilaments * innerEnv * 0.52;
 
-    vec3 diskHot = vec3(0.96, 0.97, 1.00);
-    vec3 diskMid = vec3(0.70, 0.74, 0.90);
-    vec3 diskCool = vec3(0.25, 0.28, 0.40);
+    vec3 diskHot = mix(fgTint, vec3(1.0), 0.35);
+    vec3 diskMid = mix(baseVoid, fgTint, 0.72);
+    vec3 diskCool = mix(baseVoid, fgTint, 0.16);
 
     vec3 diskCol = mix(diskCool, diskMid, smoothstep(0.15, 0.65, diskDensity * doppler));
     diskCol = mix(diskCol, diskHot, smoothstep(0.62, 1.18, diskDensity * doppler));
 
-    col += vec3(0.34, 0.38, 0.54) * coreGlow * 0.20;
+    col += mix(baseVoid, fgTint, 0.28) * coreGlow * 0.20;
     col += mix(diskMid, diskHot, 0.60) * einsteinHalo * (0.50 * doppler);
     col += diskCol * diskDensity * doppler * 0.84 * backMask;
 
     if (shadowMask > 0.001) {
       vec3 throatStars = starLayer(throatUv * 1.35, 9.0, 41.7, t * 1.25, 1.0) * 0.52 * smoothstep(0.24, 0.95, sRad);
-      vec3 abyssPit = mix(vec3(0.082, 0.086, 0.133), vec3(0.125, 0.135, 0.204), smoothstep(0.0, coreR, r));
-      abyssPit += mix(vec3(0.54, 0.68, 0.86), vec3(0.74, 0.78, 0.95), throatNeb) * throatAura * 0.28;
+      vec3 abyssPit = mix(baseVoid * 0.56, baseVoid * 0.88, smoothstep(0.0, coreR, r));
+      abyssPit += mix(mix(baseVoid, fgTint, 0.56), mix(baseVoid, fgTint, 0.78), throatNeb) * throatAura * 0.28;
       abyssPit += throatStars;
       col = mix(col, abyssPit, shadowMask);
     }
 
-    col += mix(vec3(0.74, 0.78, 0.95), vec3(0.96, 0.97, 1.00), 0.72) * photonRing * (0.76 * doppler);
+    col += mix(diskMid, diskHot, 0.72) * photonRing * (0.76 * doppler);
     col += diskCol * frontDisk * doppler * 0.84;
 
     float vig = smoothstep(1.36, 0.32, length((uv - 0.5) * vec2(1.0, 1.15)));

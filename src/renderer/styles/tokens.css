@@ -5,6 +5,8 @@
 
 :root {
   color-scheme: light;
+  --sf-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Hiragino Sans GB',
+    'PingFang SC', sans-serif;
   --sf-bg-rgb: 247 247 250;
   --sf-bg: #F7F7FA;
   --sf-surface: rgba(255, 255, 255, 0.72);

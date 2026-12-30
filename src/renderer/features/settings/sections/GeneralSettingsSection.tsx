@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
+  DEFAULT_DARK_BG_COLOR,
+  DEFAULT_DARK_FG_COLOR,
+  DEFAULT_DARK_PRESET,
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DEFAULT_LOCAL_IM_URL,
   DEFAULT_SEND_CLIPBOARD_SHORTCUT,
+  DEFAULT_UI_FONT_FAMILY,
+  DEFAULT_UI_ZOOM_FACTOR,
   DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   validateLocalImUrl,
+  type DarkThemePreset,
   type DesktopUpdateStatus,
   type LocalImServiceStatus,
   type LocalImStatus,
   type ThemeMode,
+  type UiAppearancePatch,
+  type UiFontFamily,
 } from '../../../../shared/types';
 import {
   CosmicIcon,
@@ -20,14 +28,21 @@ import {
 } from '../../../components/ui';
 import { formatRelativeTime, getBridgeState, getErrorMessage } from '../../../lib/bridge';
 import { formatShortcutLabel } from '../../../lib/shortcuts';
+import { AppearanceSettingsCard } from './AppearanceSettingsCard';
 
 export interface GeneralSettingsSectionProps {
   readonly theme: ThemeMode;
+  readonly darkPreset?: DarkThemePreset;
+  readonly darkBgColor?: string;
+  readonly darkFgColor?: string;
+  readonly uiFontFamily?: UiFontFamily;
+  readonly uiZoomFactor?: number;
   readonly sshFontSize: number;
   readonly trayShortcut?: string;
   readonly sendClipboardShortcut?: string;
   readonly vaultQuickAccessShortcut?: string;
   readonly onChangeTheme: (theme: ThemeMode) => Promise<void>;
+  readonly onUpdateAppearance?: (patch: UiAppearancePatch) => Promise<void>;
   readonly onChangeSshFontSize?: (size: number) => Promise<void>;
   readonly onSetVaultQuickAccessShortcut?: (shortcut: string) => Promise<void>;
   readonly desktopUpdateStatus?: DesktopUpdateStatus | null;
@@ -37,16 +52,6 @@ export interface GeneralSettingsSectionProps {
   readonly onSetDesktopUpdateFeedUrl?: (feedUrl: string) => Promise<void>;
   readonly onOpenExternalUrl?: (url: string) => Promise<void>;
 }
-
-const THEME_OPTIONS: readonly {
-  readonly id: ThemeMode;
-  readonly label: string;
-  readonly desc: string;
-}[] = [
-  { id: 'dark', label: '深空暗夜', desc: '液态黑曜磨砂 + 3D 银白虫洞' },
-  { id: 'light', label: '星昼浅色', desc: '通透瓷白磨砂 + 水墨黑曜奇点' },
-  { id: 'system', label: '跟随系统', desc: '随 macOS 外观自动实时过渡' },
-];
 
 function formatBytesCompact(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes) || bytes <= 0) {
@@ -59,11 +64,17 @@ function formatBytesCompact(bytes: number | null): string {
 
 export function GeneralSettingsSection({
   theme,
+  darkPreset = DEFAULT_DARK_PRESET,
+  darkBgColor = DEFAULT_DARK_BG_COLOR,
+  darkFgColor = DEFAULT_DARK_FG_COLOR,
+  uiFontFamily = DEFAULT_UI_FONT_FAMILY,
+  uiZoomFactor = DEFAULT_UI_ZOOM_FACTOR,
   sshFontSize,
   trayShortcut = 'CommandOrControl+Shift+S',
   sendClipboardShortcut = DEFAULT_SEND_CLIPBOARD_SHORTCUT,
   vaultQuickAccessShortcut = DEFAULT_VAULT_QUICK_ACCESS_SHORTCUT,
   onChangeTheme,
+  onUpdateAppearance,
   onChangeSshFontSize,
   onSetVaultQuickAccessShortcut,
   desktopUpdateStatus,
@@ -525,55 +536,20 @@ export function GeneralSettingsSection({
   };
 
   return (
-    <div className="space-y-4">
-      {/* Appearance Theme Card */}
-      <GlassCard
-        variant="surface"
-        padding="md"
-        header={
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CosmicIcon glyph="eclipseTheme" size={16} />
-              <h2 className="text-xs font-semibold text-sf-text">外观与主题</h2>
-            </div>
-            <span className="text-[11px] text-sf-muted">
-              与 Spacefold 移动端 100% 同源 3D 虫洞双色美学
-            </span>
-          </div>
-        }
-      >
-        <div
-          className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
-          role="radiogroup"
-          aria-label="外观主题选择"
-        >
-          {THEME_OPTIONS.map((option) => {
-            const selected = theme === option.id;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => void onChangeTheme(option.id)}
-                className={`flex flex-col items-start rounded-xl border p-3.5 text-left transition-all duration-150 ${
-                  selected
-                    ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
-                    : 'border-[var(--sf-border-subtle)] bg-sf-recessed text-sf-text/85 hover:border-[var(--sf-border)] hover:bg-sf-accent-soft'
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="text-xs font-semibold">{option.label}</span>
-                  {selected ? (
-                    <span aria-hidden="true" className="h-2 w-2 rounded-full bg-sf-accent" />
-                  ) : null}
-                </div>
-                <span className="mt-1 text-[11px] text-sf-muted">{option.desc}</span>
-              </button>
-            );
-          })}
-        </div>
-      </GlassCard>
+    <div className="space-y-5">
+      {/* Clean Grouped Appearance & Typography Panel */}
+      <AppearanceSettingsCard
+        theme={theme}
+        darkPreset={darkPreset}
+        darkBgColor={darkBgColor}
+        darkFgColor={darkFgColor}
+        uiFontFamily={uiFontFamily}
+        uiZoomFactor={uiZoomFactor}
+        sshFontSize={sshFontSize}
+        onChangeTheme={onChangeTheme}
+        onUpdateAppearance={onUpdateAppearance}
+        onChangeSshFontSize={onChangeSshFontSize}
+      />
 
       {/* Global Shortcuts Card */}
       <GlassCard
@@ -664,55 +640,6 @@ export function GeneralSettingsSection({
                   : '已禁用'}
               </code>
             </div>
-          </div>
-        </div>
-      </GlassCard>
-
-      {/* Terminal Typography & Defaults Card */}
-      <GlassCard
-        variant="surface"
-        padding="md"
-        header={
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CosmicIcon glyph="cosmicTerminal" size={16} />
-              <h2 className="text-xs font-semibold text-sf-text">SSH 终端偏好</h2>
-            </div>
-            <span className="font-mono text-[11px] text-sf-muted sf-tabular">
-              当前 {sshFontSize}px
-            </span>
-          </div>
-        }
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-xs font-medium text-sf-text">终端默认字体大小</p>
-            <p className="mt-0.5 text-[11px] text-sf-muted">
-              适用于内置 xterm.js PTY 终端会话（范围 10px–24px），也可在终端顶部栏实时微调。
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <SpacefoldButton
-              variant="secondary"
-              size="xs"
-              disabled={!onChangeSshFontSize || sshFontSize <= 10}
-              aria-label="减小默认终端字号"
-              onClick={() => void onChangeSshFontSize?.(Math.max(10, sshFontSize - 1))}
-            >
-              A-
-            </SpacefoldButton>
-            <span className="min-w-[42px] text-center font-mono text-xs font-semibold text-sf-text sf-tabular">
-              {sshFontSize}px
-            </span>
-            <SpacefoldButton
-              variant="secondary"
-              size="xs"
-              disabled={!onChangeSshFontSize || sshFontSize >= 24}
-              aria-label="增大默认终端字号"
-              onClick={() => void onChangeSshFontSize?.(Math.min(24, sshFontSize + 1))}
-            >
-              A+
-            </SpacefoldButton>
           </div>
         </div>
       </GlassCard>

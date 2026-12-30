@@ -25,6 +25,7 @@ const config: Config = {
       },
       fontFamily: {
         sans: [
+          'var(--sf-font-sans)',
           '-apple-system',
           'BlinkMacSystemFont',
           '"SF Pro Text"',

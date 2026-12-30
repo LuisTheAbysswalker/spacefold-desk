@@ -800,6 +800,7 @@ describe('WebGL2 Shaders, SpacefoldOrb & SpacefoldProgressBar', () => {
       useProgram: vi.fn(),
       uniform1f: vi.fn(),
       uniform2f: vi.fn(),
+      uniform4f: vi.fn(),
       drawArrays,
       isContextLost: vi.fn(() => false),
       getExtension: vi.fn(() => null),
@@ -1917,6 +1918,91 @@ describe('SettingsView V2 Embedded RustDesk Core Card', () => {
     fireEvent.click(screen.getByRole('button', { name: '前往辅助功能设置' }));
     await waitFor(() => {
       expect(onOpenMacPrivacySettings).toHaveBeenCalledWith('accessibility');
+    });
+  });
+
+  it('supports clean Appearance & Typography customization (preset, hex colors, UI font, zoom scale, and reset)', async () => {
+    const onChangeTheme = vi.fn(async () => undefined);
+    const onUpdateAppearance = vi.fn(async () => undefined);
+    const onChangeSshFontSize = vi.fn(async () => undefined);
+
+    const { rerender } = render(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'general',
+          onChangeTheme,
+          onUpdateAppearance,
+          onChangeSshFontSize,
+        })}
+      />,
+    );
+
+    // Default state hides the Reset button
+    expect(screen.queryByRole('button', { name: '恢复默认' })).not.toBeInTheDocument();
+
+    // Switch dark theme preset -> calls onUpdateAppearance
+    fireEvent.change(screen.getByLabelText('深色主题预设'), {
+      target: { value: 'tokyo-night' },
+    });
+    await waitFor(() => {
+      expect(onUpdateAppearance).toHaveBeenCalledWith({ darkPreset: 'tokyo-night' });
+    });
+
+    // Type custom 6-char hex background color -> commits uppercase #RRGGBB
+    const bgHexInput = screen.getByLabelText('背景色十六进制值') as HTMLInputElement;
+    fireEvent.change(bgHexInput, { target: { value: '#1f2335' } });
+    await waitFor(() => {
+      expect(onUpdateAppearance).toHaveBeenCalledWith({ darkBgColor: '#1F2335' });
+    });
+
+    // Switch UI font family
+    fireEvent.change(screen.getByLabelText('界面字体选择'), {
+      target: { value: 'rounded' },
+    });
+    await waitFor(() => {
+      expect(onUpdateAppearance).toHaveBeenCalledWith({ uiFontFamily: 'rounded' });
+    });
+
+    // Switch UI zoom scale
+    fireEvent.click(screen.getByRole('radio', { name: '115%' }));
+    await waitFor(() => {
+      expect(onUpdateAppearance).toHaveBeenCalledWith({ uiZoomFactor: 1.15 });
+    });
+
+    // Rerender with customized appearance -> Reset button appears and restores defaults cleanly
+    rerender(
+      <SettingsView
+        {...buildSettingsProps({
+          activeSection: 'general',
+          preferences: {
+            ...SAMPLE_PREFERENCES,
+            theme: 'light',
+            darkPreset: 'custom',
+            darkBgColor: '#1F2335',
+            darkFgColor: '#E6ECFF',
+            uiFontFamily: 'rounded',
+            uiZoomFactor: 1.15,
+            sshFontSize: 16,
+          },
+          onChangeTheme,
+          onUpdateAppearance,
+          onChangeSshFontSize,
+        })}
+      />,
+    );
+
+    const resetBtn = screen.getByRole('button', { name: '恢复默认' });
+    fireEvent.click(resetBtn);
+    await waitFor(() => {
+      expect(onChangeTheme).toHaveBeenCalledWith('dark');
+      expect(onUpdateAppearance).toHaveBeenCalledWith({
+        darkPreset: 'catppuccin',
+        darkBgColor: '#24273A',
+        darkFgColor: '#F0F4FF',
+        uiFontFamily: 'system',
+        uiZoomFactor: 1.08,
+      });
+      expect(onChangeSshFontSize).toHaveBeenCalledWith(13);
     });
   });
 });

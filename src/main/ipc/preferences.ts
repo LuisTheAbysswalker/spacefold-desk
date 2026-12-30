@@ -6,6 +6,7 @@ import {
   SlackPreferencesPatchSchema,
   SlackSyncHoursSchema,
   ThemeModeSchema,
+  UiAppearancePatchSchema,
   UpsertPortPresetInputSchema,
   type DeskPreferences,
 } from '../../shared/types';
@@ -47,6 +48,16 @@ export function registerPreferencesIpc(container: MainServiceContainer): void {
       const theme = parseIpcOrThrowClean(ThemeModeSchema, rawTheme, '主题模式');
       const nextPrefs = await preferencesStore.setTheme(theme);
       container.windowTray.setTheme(nextPrefs.theme);
+      return nextPrefs;
+    },
+  );
+
+  handleTrustedIpc(
+    IPC_CHANNELS.PREFS_UPDATE_APPEARANCE,
+    async (_ev, rawPatch: unknown): Promise<DeskPreferences> => {
+      const patch = parseIpcOrThrowClean(UiAppearancePatchSchema, rawPatch, '外观与排版');
+      const nextPrefs = await preferencesStore.updateAppearance(patch);
+      container.windowTray.setAppearance(nextPrefs);
       return nextPrefs;
     },
   );

@@ -164,6 +164,7 @@ export const IPC_CHANNELS = {
   // Preferences
   PREFS_GET: 'spacefold:prefs:get',
   PREFS_SET_THEME: 'spacefold:prefs:set-theme',
+  PREFS_UPDATE_APPEARANCE: 'spacefold:prefs:update-appearance',
   PREFS_SET_SSH_FONT_SIZE: 'spacefold:prefs:set-ssh-font-size',
   PREFS_SET_VAULT_QUICK_ACCESS_SHORTCUT: 'spacefold:prefs:set-vault-quick-access-shortcut',
   PREFS_SET_SLACK_SYNC_HOURS: 'spacefold:prefs:set-slack-sync-hours',
