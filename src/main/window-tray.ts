@@ -40,6 +40,11 @@ export const WINDOW_BG_LIGHT = '#F7F7FA';
 export const QUICK_VAULT_WINDOW_BG = '#1E2030';
 export const QUICK_VAULT_WINDOW_WIDTH = 600;
 export const QUICK_VAULT_WINDOW_HEIGHT = 430;
+/**
+ * Comfortable macOS Retina UI scale (~8% larger typography across both `rem`
+ * and `text-[Npx]` utilities: 11px -> ~12px, 12px -> ~13px, 13px -> ~14px).
+ */
+export const DEFAULT_WINDOW_ZOOM_FACTOR = 1.08;
 
 const DND_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -292,8 +297,18 @@ export class WindowTrayController {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
+        zoomFactor: DEFAULT_WINDOW_ZOOM_FACTOR,
       },
     });
+
+    if (typeof win.webContents.setZoomFactor === 'function') {
+      win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+      win.webContents.on('did-finish-load', () => {
+        if (!win.isDestroyed()) {
+          win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+        }
+      });
+    }
 
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
@@ -611,7 +626,7 @@ export class WindowTrayController {
       icon: iconPath,
       backgroundColor: resolvedTheme.backgroundColor,
       titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-      trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 16 } : undefined,
+      trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 18 } : undefined,
       show: false,
       webPreferences: {
         preload: this.deps.preloadPath,
@@ -619,8 +634,18 @@ export class WindowTrayController {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
+        zoomFactor: DEFAULT_WINDOW_ZOOM_FACTOR,
       },
     });
+
+    if (typeof win.webContents.setZoomFactor === 'function') {
+      win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+      win.webContents.on('did-finish-load', () => {
+        if (!win.isDestroyed()) {
+          win.webContents.setZoomFactor(DEFAULT_WINDOW_ZOOM_FACTOR);
+        }
+      });
+    }
 
     win.once('ready-to-show', () => {
       win.show();

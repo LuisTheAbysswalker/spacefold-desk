@@ -357,6 +357,7 @@ describe('WindowTrayController Quick Access floating window', () => {
     expect(quickWin.options.height).toBe(430);
     expect(quickWin.options.frame).toBe(false);
     expect(quickWin.options.alwaysOnTop).toBe(true);
+    expect((quickWin.options.webPreferences as { zoomFactor?: number }).zoomFactor).toBe(1.08);
     expect(quickWin.loadedFile?.options).toEqual({
       query: { sfTheme: 'dark' },
       hash: 'quick-vault',
