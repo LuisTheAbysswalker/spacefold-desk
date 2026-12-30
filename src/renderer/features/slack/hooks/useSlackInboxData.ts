@@ -677,7 +677,9 @@ export function useSlackInboxData({
       selectedId: effectiveSelectedId,
     };
     if (effectiveSelectedId !== selectedTodoId) {
-      setSelectedTodoId(effectiveSelectedId);
+      setSelectedTodoId((current) =>
+        current === selectedTodoId ? effectiveSelectedId : current,
+      );
     }
   }, [activeFilter, effectiveSelectedId, listState.status, selectableEntries, selectedTodoId]);
 

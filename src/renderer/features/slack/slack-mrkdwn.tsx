@@ -11,6 +11,111 @@ import { isSafeHttpUrl } from '../../../shared/url-utils';
 
 export { formatEnrichedSlackTagsInCode, formatSlackPlainPreview };
 
+const CUSTOM_EMOJI_SHORTCODE_RE = /:([a-z0-9_+-]{1,64}):/gi;
+
+const SlackInlineCustomEmoji = memo(function SlackInlineCustomEmoji({
+  code,
+  url,
+  sizeClass = 'h-[1.22em] w-[1.22em] align-[-0.2em]',
+}: {
+  readonly code: string;
+  readonly url: string;
+  readonly sizeClass?: string;
+}): ReactElement {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (failedUrl === url) {
+    return <span>:{code}:</span>;
+  }
+  return (
+    <img
+      src={url}
+      alt={`:${code}:`}
+      title={`:${code}:`}
+      data-slack-inline-emoji={code}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailedUrl(url)}
+      className={`inline-block ${sizeClass} mx-[1px] shrink-0 rounded-[3px] object-contain`}
+    />
+  );
+});
+
+function renderTextWithCustomEmojis(
+  text: string,
+  keyPrefix: string,
+  customEmojiMap?: Readonly<Record<string, string>>,
+  sizeClass?: string,
+): ReactNode[] {
+  if (!text) return [];
+  if (!customEmojiMap || !text.includes(':')) {
+    return [text];
+  }
+  const nodes: ReactNode[] = [];
+  CUSTOM_EMOJI_SHORTCODE_RE.lastIndex = 0;
+  let cursor = 0;
+  let idx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CUSTOM_EMOJI_SHORTCODE_RE.exec(text)) !== null) {
+    const rawCode = match[1];
+    const normalized = rawCode ? rawCode.toLowerCase() : '';
+    const url = normalized ? customEmojiMap[normalized] : undefined;
+    if (!rawCode || !url || !isSafeHttpUrl(url)) {
+      continue;
+    }
+    if (match.index > cursor) {
+      nodes.push(text.slice(cursor, match.index));
+    }
+    nodes.push(
+      <SlackInlineCustomEmoji
+        key={`${keyPrefix}-ce-${idx}`}
+        code={normalized}
+        url={url}
+        sizeClass={sizeClass}
+      />,
+    );
+    cursor = match.index + match[0].length;
+    idx += 1;
+  }
+  if (cursor === 0) {
+    return [text];
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
+}
+
+export interface SlackInlinePreviewProps {
+  readonly text: string;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
+  readonly emptyFallback?: string;
+}
+
+/**
+ * Renders a compact single/two-line Slack plain preview while upgrading known workspace
+ * custom `:shortcode:` emojis (e.g. `:lu-seen:`, `:lu-ship:`) into crisp inline images.
+ */
+export const SlackInlinePreview = memo(function SlackInlinePreview({
+  text,
+  customEmojiMap,
+  emptyFallback = '',
+}: SlackInlinePreviewProps): ReactElement {
+  const plain = formatSlackPlainPreview(text).trim();
+  if (plain.length === 0) {
+    return <>{emptyFallback}</>;
+  }
+  return (
+    <>
+      {renderTextWithCustomEmojis(
+        plain,
+        'slack-preview',
+        customEmojiMap,
+        'h-[1.18em] w-[1.18em] align-[-0.18em]',
+      )}
+    </>
+  );
+});
+
 interface SlackListItemNode {
   readonly bullet: string;
   readonly text: string;
@@ -178,6 +283,7 @@ function parseSlackBlocks(raw: string): readonly BlockNode[] {
 
 interface InlineRenderOptions {
   readonly onOpenUrl?: (url: string) => void;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
 }
 
 const MAX_SLACK_INLINE_DEPTH = 4;
@@ -361,7 +467,13 @@ function renderPlainUrlsAndMentions(
 
   while ((match = PLAIN_URL_AND_MENTION_RE.exec(decoded)) !== null) {
     if (match.index > cursor) {
-      nodes.push(decoded.slice(cursor, match.index));
+      nodes.push(
+        ...renderTextWithCustomEmojis(
+          decoded.slice(cursor, match.index),
+          `${keyPrefix}-p-${idx}`,
+          opts.customEmojiMap,
+        ),
+      );
     }
 
     const bareUrl = match[1];
@@ -408,7 +520,13 @@ function renderPlainUrlsAndMentions(
   }
 
   if (cursor < decoded.length) {
-    nodes.push(decoded.slice(cursor));
+    nodes.push(
+      ...renderTextWithCustomEmojis(
+        decoded.slice(cursor),
+        `${keyPrefix}-tail`,
+        opts.customEmojiMap,
+      ),
+    );
   }
 
   return nodes;
@@ -744,6 +862,7 @@ const SlackCodeBlock = memo(function SlackCodeBlock({
 
 export interface SlackMessageContentProps {
   readonly text: string;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly onOpenUrl?: (url: string) => void;
   readonly className?: string;
 }
@@ -756,11 +875,12 @@ export interface SlackMessageContentProps {
  */
 export const SlackMessageContent = memo(function SlackMessageContent({
   text,
+  customEmojiMap,
   onOpenUrl,
   className = '',
 }: SlackMessageContentProps): ReactElement {
   const blocks = parseSlackBlocks(text);
-  const opts: InlineRenderOptions = { onOpenUrl };
+  const opts: InlineRenderOptions = { onOpenUrl, customEmojiMap };
 
   if (blocks.length === 0) {
     return <p className={`text-sf-muted italic ${className}`.trim()}>(无文本内容)</p>;

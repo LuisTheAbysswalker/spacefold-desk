@@ -430,6 +430,7 @@ export const LocalImView = memo(function LocalImView({
                 composerDisabled={composerDisabled}
                 highlightedMessageId={store.highlightedMessageId}
                 highlightNonce={store.highlightNonce}
+                reactionEmojis={store.status?.reactionEmojis}
                 imageCacheRef={store.imageCacheRef}
                 onLoadEarlier={store.handleLoadEarlier}
                 onReply={store.handleSetReplyTarget}

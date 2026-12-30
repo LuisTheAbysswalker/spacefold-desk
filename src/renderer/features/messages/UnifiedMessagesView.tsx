@@ -1320,6 +1320,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
 
         <SlackTodoSidebar
           embedded
+          customEmojiMap={slackData.customEmojiMap}
           managedChannelMap={managedChannelMap}
           listenerState={listenerState}
           localImDisconnected={isImDisconnected}
@@ -1374,6 +1375,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
     slackData.channelGroups,
     slackData.collapsedGroupKeys,
     slackData.counts,
+    slackData.customEmojiMap,
     slackData.effectiveSelectedId,
     slackData.filteredItems,
     slackData.flatSortedItems,
@@ -1400,6 +1402,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
       pendingCount: slackData.counts.pending,
       pendingTodos: pendingSlackTodos,
       selectedTodoId: slackData.effectiveSelectedId,
+      customEmojiMap: slackData.customEmojiMap,
       managedChannelMap,
       listenerState,
       syncing: slackActions.syncing,
@@ -1420,6 +1423,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
       sidebarMode,
       slackActions.syncing,
       slackData.counts.pending,
+      slackData.customEmojiMap,
       slackData.effectiveSelectedId,
     ],
   );
@@ -1623,6 +1627,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                       api={api}
                       todo={slackData.selectedTodo}
                       cachedContextMessages={slackData.selectedTodoContextMessages}
+                      customEmojiMap={slackData.customEmojiMap}
                       mentionTargets={slackData.mentionTargets}
                       mentionDirectoryCounts={slackData.mentionDirectoryCounts}
                       loadingMentionTargets={slackData.loadingMentionTargets}
@@ -1765,6 +1770,8 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
                 composerDisabled={imComposerDisabled}
                 highlightedMessageId={imStore.highlightedMessageId}
                 highlightNonce={imStore.highlightNonce}
+                reactionEmojis={imStore.status?.reactionEmojis}
+                customEmojiMap={slackData.customEmojiMap}
                 imageCacheRef={imStore.imageCacheRef}
                 onLoadEarlier={imStore.handleLoadEarlier}
                 onReply={imStore.handleSetReplyTarget}
@@ -1871,6 +1878,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
         <SlackPermalinkThreadDrawer
           api={api}
           target={slackDrawerTarget}
+          customEmojiMap={slackData.customEmojiMap}
           onClose={handleCloseSlackDrawer}
           onNavigatePermalink={handleOpenSlackPermalinkInApp}
           onOpenGitHubLink={handleOpenGitHubLinkInApp}

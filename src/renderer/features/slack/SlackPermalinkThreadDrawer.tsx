@@ -30,12 +30,14 @@ import {
 import { getErrorMessage } from '../../lib/bridge';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { SlackAvatar } from './SlackAvatar';
+import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
 import { SlackMessageContent } from './slack-mrkdwn';
 import { formatChannelDisplayName } from './slack-ui-utils';
 
 export interface SlackPermalinkThreadDrawerProps {
   readonly api: SpacefoldDeskApi;
   readonly target: ParsedSlackPermalink;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly onClose: () => void;
   readonly onNavigatePermalink: (url: string) => void;
   readonly onOpenGitHubLink?: (url: string) => void;
@@ -52,6 +54,7 @@ type DrawerLoadState =
 export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDrawer({
   api,
   target,
+  customEmojiMap,
   onClose,
   onNavigatePermalink,
   onOpenGitHubLink,
@@ -383,6 +386,7 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
                   </div>
                   <SlackMessageContent
                     text={msg.text}
+                    customEmojiMap={customEmojiMap}
                     onOpenUrl={handleOpenInlineUrl}
                     className={
                       msg.isTarget
@@ -390,6 +394,32 @@ export const SlackPermalinkThreadDrawer = memo(function SlackPermalinkThreadDraw
                         : 'mt-1 text-xs leading-relaxed text-sf-text/90'
                     }
                   />
+                  {msg.reactions && msg.reactions.length > 0 ? (
+                    <div
+                      aria-label="消息表情回应"
+                      className="mt-1.5 flex flex-wrap items-center gap-1"
+                    >
+                      {msg.reactions.map((reaction) => (
+                        <span
+                          key={reaction.emoji}
+                          title={`:${reaction.emoji}: (${reaction.count})`}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                            reaction.reactedByMe
+                              ? 'border-[var(--sf-border-strong)] bg-sf-accent-soft text-sf-text'
+                              : 'border-[var(--sf-border)] bg-sf-elevated text-sf-muted'
+                          }`}
+                        >
+                          <SlackEmojiVisual
+                            emoji={reaction.emoji}
+                            imageUrl={reaction.imageUrl}
+                            customEmojiMap={customEmojiMap}
+                            size="sm"
+                          />
+                          <span className="sf-tabular">{reaction.count}</span>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

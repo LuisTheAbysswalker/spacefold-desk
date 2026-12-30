@@ -43,6 +43,7 @@ export interface SlackReplyComposerProps {
   readonly api: SpacefoldDeskApi;
   readonly todo: SlackTodoItem;
   readonly cachedContextMessages: readonly SlackContextMessage[];
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly mentionTargets: readonly SlackMentionCandidate[];
   readonly mentionDirectoryCounts: {
     readonly userCount: number;
@@ -75,6 +76,7 @@ export const SlackReplyComposer = memo(function SlackReplyComposer({
   api,
   todo,
   cachedContextMessages,
+  customEmojiMap,
   mentionTargets,
   mentionDirectoryCounts,
   loadingMentionTargets,
@@ -255,6 +257,7 @@ export const SlackReplyComposer = memo(function SlackReplyComposer({
           >
             <SlackMessageContent
               text={composer.previewRenderedText}
+              customEmojiMap={customEmojiMap}
               onOpenUrl={onOpenUrl}
               className="text-[13px] text-sf-text"
             />

@@ -421,6 +421,20 @@ export const LocalImSessionRuntimeSchema = z.object({
 });
 export type LocalImSessionRuntime = z.infer<typeof LocalImSessionRuntimeSchema>;
 
+export const LocalImReactionEmojiOverrideSchema = z.object({
+  emoji: z.string().min(1).max(64),
+  imageUrl: z.string().url().optional(),
+});
+export type LocalImReactionEmojiOverride = z.infer<typeof LocalImReactionEmojiOverrideSchema>;
+
+export const LocalImReactionEmojiMapSchema = z.object({
+  queued: LocalImReactionEmojiOverrideSchema.optional(),
+  working: LocalImReactionEmojiOverrideSchema.optional(),
+  done: LocalImReactionEmojiOverrideSchema.optional(),
+  error: LocalImReactionEmojiOverrideSchema.optional(),
+});
+export type LocalImReactionEmojiMap = z.infer<typeof LocalImReactionEmojiMapSchema>;
+
 export const LocalImStatusSchema = z.object({
   connected: z.boolean(),
   enabled: z.boolean().default(true),
@@ -430,6 +444,7 @@ export const LocalImStatusSchema = z.object({
   latestPts: z.number().int().nonnegative(),
   unreadTotal: z.number().int().nonnegative(),
   activeRunsCount: z.number().int().nonnegative(),
+  reactionEmojis: LocalImReactionEmojiMapSchema.optional(),
   error: z.string().nullish(),
   errorCode: z.string().nullish(),
   defaultBackend: LocalImBackendSchema.nullish(),
@@ -443,6 +458,7 @@ export const LocalImUpstreamStatusSchema = LocalImStatusSchema.pick({
   latestPts: true,
   unreadTotal: true,
   activeRunsCount: true,
+  reactionEmojis: true,
   defaultBackend: true,
   defaultModel: true,
   defaultEffort: true,

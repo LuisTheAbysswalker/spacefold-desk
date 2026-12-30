@@ -11,6 +11,7 @@ import type {
   LocalImBackend,
   LocalImEffort,
   LocalImMessage,
+  LocalImReactionEmojiMap,
   LocalImReactionState,
   LocalImTraceStep,
   LocalImUnifiedApprovalDecision,
@@ -19,10 +20,12 @@ import {
   extractGitHubLinksFromText,
   stripRedundantGitHubLinkMarkup,
 } from '../../../shared/github-link';
+import { stripEmojiSkinTone } from '../../../shared/slack-emoji';
 import {
   extractSlackPermalinksFromText,
   stripRedundantSlackPermalinkMarkup,
 } from '../../../shared/slack-permalink';
+import { isSafeHttpUrl } from '../../../shared/url-utils';
 import type {
   GitHubLinkPreview,
   SlackPermalinkPreview,
@@ -209,6 +212,8 @@ export interface ImMessageBubbleProps {
   readonly actionBusy: boolean;
   readonly stopBusy?: boolean;
   readonly unifiedApprovalBusy?: boolean;
+  readonly reactionEmojis?: LocalImReactionEmojiMap;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onOpenContextMenu?: (
     message: LocalImMessage,
@@ -250,6 +255,8 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   actionBusy,
   stopBusy = false,
   unifiedApprovalBusy = false,
+  reactionEmojis,
+  customEmojiMap,
   imageCacheRef,
   onOpenContextMenu,
   onJumpToMessage,
@@ -289,6 +296,20 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const isStreaming = message.status === 'streaming';
   const tick = resolveCompactUserCheck(message);
   const reactionBadge = isUser ? resolveReactionBadge(message.reactionState) : null;
+  const [failedReactionImgUrl, setFailedReactionImgUrl] = useState<string | null>(null);
+  const customReactionOverride =
+    isUser && message.reactionState && reactionEmojis
+      ? reactionEmojis[message.reactionState]
+      : undefined;
+  const customReactionImageUrl = (() => {
+    if (!customReactionOverride) return undefined;
+    const raw =
+      customReactionOverride.imageUrl ??
+      customEmojiMap?.[stripEmojiSkinTone(customReactionOverride.emoji)];
+    return raw && isSafeHttpUrl(raw) ? raw : undefined;
+  })();
+  const showCustomReactionImage =
+    customReactionImageUrl !== undefined && failedReactionImgUrl !== customReactionImageUrl;
   const traceSteps = message.card?.traceSteps ?? EMPTY_TRACE_STEPS;
   const approval = message.card?.approval ?? null;
   const unifiedApproval = message.card?.unifiedApproval ?? null;
@@ -655,6 +676,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
             <SlackPermalinkQuoteCards
               api={api}
               permalinks={slackPermalinks}
+              customEmojiMap={customEmojiMap}
               onOpenInApp={handleOpenSlackQuoteCard}
               onOpenExternalUrl={effectiveExternalUrlOpener}
               className={renderedBodyMd.trim().length > 0 ? 'mt-2' : 'mt-0.5'}
@@ -811,10 +833,22 @@ export const ImMessageBubble = memo(function ImMessageBubble({
           >
             <span
               key={message.reactionState ?? 'none'}
-              className="sf-reaction-pop inline-block text-[13px] leading-none"
+              className="sf-reaction-pop inline-flex items-center justify-center text-[13px] leading-none"
               aria-hidden="true"
             >
-              {reactionBadge.emoji}
+              {showCustomReactionImage ? (
+                <img
+                  src={customReactionImageUrl}
+                  alt={`:${customReactionOverride?.emoji ?? ''}:`}
+                  data-im-reaction-emoji={customReactionOverride?.emoji}
+                  loading="lazy"
+                  decoding="async"
+                  onError={() => setFailedReactionImgUrl(customReactionImageUrl)}
+                  className="h-4 w-4 rounded-[3px] object-contain"
+                />
+              ) : (
+                reactionBadge.emoji
+              )}
             </span>
             <img
               src={agentMascotUrl}

@@ -108,6 +108,7 @@ interface SlackBodyWithQuoteCardsProps {
   readonly text: string;
   readonly excludeChannelId: string;
   readonly excludeMessageTs: string;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly className?: string;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenSlackPermalink?: (url: string, preview?: SlackPermalinkPreview) => void;
@@ -119,6 +120,7 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
   text,
   excludeChannelId,
   excludeMessageTs,
+  customEmojiMap,
   className,
   onOpenExternalUrl,
   onOpenSlackPermalink,
@@ -192,6 +194,7 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
       {cleanedText.trim().length > 0 ? (
         <SlackMessageContent
           text={cleanedText}
+          customEmojiMap={customEmojiMap}
           onOpenUrl={handleOpenInlineUrl}
           className={className}
         />
@@ -200,6 +203,7 @@ const SlackBodyWithQuoteCards = memo(function SlackBodyWithQuoteCards({
         <SlackPermalinkQuoteCards
           api={api}
           permalinks={permalinks}
+          customEmojiMap={customEmojiMap}
           onOpenInApp={handleOpenQuoteCard}
           onOpenExternalUrl={onOpenExternalUrl}
           className={cleanedText.trim().length > 0 ? 'mt-2' : 'mt-1'}
@@ -629,6 +633,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
           text={todo.displayText}
           excludeChannelId={todo.channelId}
           excludeMessageTs={todo.messageTs}
+          customEmojiMap={customEmojiMap}
           onOpenExternalUrl={onOpenUrl}
           onOpenSlackPermalink={onOpenSlackPermalink}
           onOpenGitHubLink={onOpenGitHubLink}
@@ -819,6 +824,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                         text={item.displayText}
                         excludeChannelId={item.channelId}
                         excludeMessageTs={item.messageTs}
+                        customEmojiMap={customEmojiMap}
                         onOpenExternalUrl={onOpenUrl}
                         onOpenSlackPermalink={onOpenSlackPermalink}
                         onOpenGitHubLink={onOpenGitHubLink}
@@ -845,6 +851,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                         <span className="font-medium text-sf-emerald">已回复：</span>
                         <SlackMessageContent
                           text={item.replyText}
+                          customEmojiMap={customEmojiMap}
                           onOpenUrl={onOpenUrl}
                           className="mt-0.5 text-[11px] text-sf-text/90"
                         />
@@ -1175,6 +1182,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
                       text={msg.text}
                       excludeChannelId={todo.channelId}
                       excludeMessageTs={msg.ts}
+                      customEmojiMap={customEmojiMap}
                       onOpenExternalUrl={onOpenUrl}
                       onOpenSlackPermalink={onOpenSlackPermalink}
                       onOpenGitHubLink={onOpenGitHubLink}
@@ -1380,6 +1388,7 @@ export const SlackMessageThread = memo(function SlackMessageThread({
               <span className="font-medium text-sf-emerald">已发送回复：</span>
               <SlackMessageContent
                 text={todo.replyText}
+                customEmojiMap={customEmojiMap}
                 onOpenUrl={onOpenUrl}
                 className="mt-1 text-xs text-sf-text"
               />

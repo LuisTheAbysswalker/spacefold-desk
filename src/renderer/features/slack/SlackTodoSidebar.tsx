@@ -15,7 +15,7 @@ import {
 import { formatRelativeTime, formatSnoozeUntil } from '../../lib/bridge';
 import { assertNever } from '../../lib/exhaustive';
 import { SlackAvatar } from './SlackAvatar';
-import { formatSlackPlainPreview } from './slack-mrkdwn';
+import { SlackInlinePreview } from './slack-mrkdwn';
 import {
   SOURCE_FILTER_OPTIONS,
   aggregateTodosByConversation,
@@ -50,6 +50,7 @@ export interface SlackTodoSidebarProps {
   readonly searchInputRef?: RefObject<HTMLInputElement | null>;
   readonly batchUpdating?: boolean;
   readonly embedded?: boolean;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly managedChannelMap?: ReadonlyMap<string, LocalImManagedSlackChannel>;
   readonly onChangeSearchQuery: (query: string) => void;
   readonly onChangeSourceFilter: (filter: SlackSourceFilter) => void;
@@ -181,6 +182,7 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
   searchInputRef,
   batchUpdating = false,
   embedded = false,
+  customEmojiMap,
   managedChannelMap,
   onChangeSearchQuery,
   onChangeSourceFilter,
@@ -286,7 +288,7 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
         ) : null}
 
         <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-sf-text/90">
-          {formatSlackPlainPreview(item.displayText)}
+          <SlackInlinePreview text={item.displayText} customEmojiMap={customEmojiMap} />
         </p>
 
         {item.status === 'snoozed' ? (
@@ -312,8 +314,6 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
       : cluster.participantNames.length > 1
         ? `${cluster.participantNames[0]} 等 ${cluster.participantNames.length} 人`
         : rep.senderName;
-    const plainPreview = formatSlackPlainPreview(rep.displayText).trim();
-    const previewText = plainPreview.length > 0 ? plainPreview : rep.hasFiles ? '(含附件)' : '';
     const countLabel = cluster.isThreadCluster
       ? `${cluster.items.length} 条线程`
       : `${cluster.items.length} 条`;
@@ -393,7 +393,11 @@ export const SlackTodoSidebar = memo(function SlackTodoSidebar({
         ) : null}
 
         <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-sf-text/90">
-          {previewText}
+          <SlackInlinePreview
+            text={rep.displayText}
+            customEmojiMap={customEmojiMap}
+            emptyFallback={rep.hasFiles ? '(含附件)' : ''}
+          />
         </p>
 
         {rep.status === 'snoozed' ? (

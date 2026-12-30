@@ -21,7 +21,7 @@ import { CosmicIcon, EmptyErrorState, SpacefoldButton, SpacefoldOrb } from '../.
 import { formatRelativeTime } from '../../lib/bridge';
 import { useDismissableLayer } from '../../lib/useDismissableLayer';
 import { SlackAvatar } from '../slack/SlackAvatar';
-import { formatSlackPlainPreview } from '../slack/slack-mrkdwn';
+import { SlackInlinePreview, formatSlackPlainPreview } from '../slack/slack-mrkdwn';
 import {
   aggregateTodosByConversation,
   formatChannelDisplayName,
@@ -53,6 +53,7 @@ export interface ImChatListSlackIntegration {
   readonly pendingCount: number;
   readonly pendingTodos: readonly SlackTodoItem[];
   readonly selectedTodoId: number | null;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly managedChannelMap: ReadonlyMap<string, LocalImManagedSlackChannel>;
   readonly listenerState: SlackListenerState;
   readonly syncing: boolean;
@@ -994,7 +995,10 @@ export const ImChatList = memo(function ImChatList({
                         </span>
                       </div>
                       <p className="mt-0.5 truncate text-[11px] leading-snug text-sf-muted">
-                        {formatSlackPlainPreview(item.displayText)}
+                        <SlackInlinePreview
+                          text={item.displayText}
+                          customEmojiMap={slackIntegration.customEmojiMap}
+                        />
                       </p>
                     </div>
                   </button>

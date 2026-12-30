@@ -122,6 +122,7 @@ function formatSourceContextLabel(preview: SlackPermalinkPreview): string {
 interface SlackPermalinkQuoteCardItemProps {
   readonly api: SpacefoldDeskApi;
   readonly parsed: ParsedSlackPermalink;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly onOpenInApp: (url: string, preview?: SlackPermalinkPreview) => void;
   readonly onOpenExternalUrl: (url: string) => void;
 }
@@ -134,6 +135,7 @@ type CardLoadState =
 const SlackPermalinkQuoteCardItem = memo(function SlackPermalinkQuoteCardItem({
   api,
   parsed,
+  customEmojiMap,
   onOpenInApp,
   onOpenExternalUrl,
 }: SlackPermalinkQuoteCardItemProps): ReactElement {
@@ -360,6 +362,7 @@ const SlackPermalinkQuoteCardItem = memo(function SlackPermalinkQuoteCardItem({
       >
         <SlackMessageContent
           text={preview.text}
+          customEmojiMap={customEmojiMap}
           onOpenUrl={handleInlineContentUrl}
           className="text-[12px] leading-relaxed text-sf-text/90"
         />
@@ -371,6 +374,7 @@ const SlackPermalinkQuoteCardItem = memo(function SlackPermalinkQuoteCardItem({
 export interface SlackPermalinkQuoteCardsProps {
   readonly api: SpacefoldDeskApi;
   readonly permalinks: readonly ParsedSlackPermalink[];
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly onOpenInApp: (url: string, preview?: SlackPermalinkPreview) => void;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly className?: string;
@@ -379,6 +383,7 @@ export interface SlackPermalinkQuoteCardsProps {
 export const SlackPermalinkQuoteCards = memo(function SlackPermalinkQuoteCards({
   api,
   permalinks,
+  customEmojiMap,
   onOpenInApp,
   onOpenExternalUrl,
   className = 'mt-2',
@@ -398,6 +403,7 @@ export const SlackPermalinkQuoteCards = memo(function SlackPermalinkQuoteCards({
           key={parsed.key}
           api={api}
           parsed={parsed}
+          customEmojiMap={customEmojiMap}
           onOpenInApp={onOpenInApp}
           onOpenExternalUrl={onOpenExternalUrl}
         />

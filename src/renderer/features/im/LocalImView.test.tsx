@@ -3020,4 +3020,54 @@ describe('LocalImView', () => {
     expect(container.querySelector('img[data-im-illustration="bell"]')).toBeNull();
     expect(container.querySelectorAll('svg').length).toBe(2);
   });
+
+  it('renders custom Slack reaction GIF in Agent IM reaction capsule when status.reactionEmojis is configured and degrades on error', async () => {
+    const harness = createImTestHarness({ connected: true });
+    vi.mocked(harness.imApi.getStatus).mockResolvedValue({
+      connected: true,
+      enabled: true,
+      url: 'http://127.0.0.1:3890',
+      hasToken: true,
+      version: '0.1.0',
+      latestPts: 2,
+      unreadTotal: 0,
+      activeRunsCount: 1,
+      reactionEmojis: {
+        working: {
+          emoji: 'lu-seen',
+          imageUrl: 'https://emoji.slack-edge.com/T1/lu-seen/a.gif',
+        },
+        done: {
+          emoji: 'lu-done',
+          imageUrl: 'https://emoji.slack-edge.com/T1/lu-done/b.gif',
+        },
+      },
+      error: null,
+      errorCode: null,
+      defaultBackend: 'antigravity',
+      defaultModel: 'gemini-4-hydrogen',
+      defaultEffort: 'medium',
+    });
+
+    const { container } = render(
+      <LocalImView
+        api={harness.api}
+        focusTarget={null}
+        onClearFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      const rxImg = container.querySelector('img[data-im-reaction-emoji="lu-done"]');
+      expect(rxImg).not.toBeNull();
+      expect(rxImg).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-done/b.gif');
+    });
+
+    // If the custom reaction GIF fails to load, degrades cleanly back to built-in Unicode 👌
+    const rxImg = container.querySelector('img[data-im-reaction-emoji="lu-done"]')!;
+    fireEvent.error(rxImg);
+    expect(container.querySelector('img[data-im-reaction-emoji="lu-done"]')).toBeNull();
+    expect(screen.getByRole('status', { name: 'Agent 已完成' })).toHaveTextContent('👌');
+  });
 });

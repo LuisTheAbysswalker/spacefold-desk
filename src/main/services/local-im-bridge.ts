@@ -451,6 +451,8 @@ export class LocalImBridgeService {
         latestPts: raw.latestPts ?? this.status.latestPts,
         unreadTotal: raw.unreadTotal ?? this.status.unreadTotal,
         activeRunsCount: raw.activeRunsCount ?? this.status.activeRunsCount,
+        reactionEmojis:
+          raw.reactionEmojis !== undefined ? raw.reactionEmojis : this.status.reactionEmojis,
         error: null,
         errorCode: null,
         defaultBackend:
@@ -1261,7 +1263,8 @@ export class LocalImBridgeService {
       prev.errorCode !== next.errorCode ||
       prev.defaultBackend !== next.defaultBackend ||
       prev.defaultModel !== next.defaultModel ||
-      prev.defaultEffort !== next.defaultEffort;
+      prev.defaultEffort !== next.defaultEffort ||
+      JSON.stringify(prev.reactionEmojis ?? null) !== JSON.stringify(next.reactionEmojis ?? null);
 
     this.status = next;
     if (changed) {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatSlackPlainPreview, SlackMessageContent } from './slack-mrkdwn';
+import { formatSlackPlainPreview, SlackInlinePreview, SlackMessageContent } from './slack-mrkdwn';
 
 afterEach(() => {
   cleanup();
@@ -191,5 +191,41 @@ describe('Slack mrkdwn parser & renderer', () => {
     expect(preview).toContain('State of dev Deploys: both are green (PR #42), old build removed.');
     expect(preview).not.toContain('**');
     expect(preview).not.toContain('~~');
+  });
+
+  it('renders custom Slack workspace emojis (:lu-seen:, :lu-ship:) inline with image fallback and leaves inline code untouched', () => {
+    const customEmojiMap = {
+      'lu-seen': 'https://emoji.slack-edge.com/T1/lu-seen/a.gif',
+      'lu-ship': 'https://emoji.slack-edge.com/T1/lu-ship/b.gif',
+      evil: 'javascript:alert(1)',
+    };
+    const raw =
+      ':lu-ship: *PR #2142 已合并* :lu-seen:，保留代码 `:lu-seen:` 与未知 :unknown-custom: 以及 :evil:';
+
+    const { container } = render(
+      <SlackMessageContent text={raw} customEmojiMap={customEmojiMap} />,
+    );
+
+    const shipImg = container.querySelector('img[data-slack-inline-emoji="lu-ship"]');
+    const seenImg = container.querySelector('img[data-slack-inline-emoji="lu-seen"]');
+    expect(shipImg).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-ship/b.gif');
+    expect(seenImg).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-seen/a.gif');
+    // Inline code remains literal, unknown & non-HTTP emoji URLs never become <img>
+    expect(container.querySelector('code')?.textContent).toBe(':lu-seen:');
+    expect(container.querySelector('img[data-slack-inline-emoji="evil"]')).toBeNull();
+    expect(container.textContent).toContain(':unknown-custom:');
+
+    // Image load error degrades cleanly back to `:lu-seen:` text
+    fireEvent.error(seenImg!);
+    expect(container.querySelector('img[data-slack-inline-emoji="lu-seen"]')).toBeNull();
+
+    // SlackInlinePreview also upgrades custom shortcodes inside compact sidebar preview text
+    const { container: previewContainer } = render(
+      <SlackInlinePreview text=":lu-seen: 正在排查 *线上告警*" customEmojiMap={customEmojiMap} />,
+    );
+    expect(
+      previewContainer.querySelector('img[data-slack-inline-emoji="lu-seen"]'),
+    ).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-seen/a.gif');
+    expect(previewContainer.textContent).toContain('正在排查 线上告警');
   });
 });

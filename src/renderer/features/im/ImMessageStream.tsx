@@ -18,6 +18,7 @@ import type {
   LocalImChat,
   LocalImEffort,
   LocalImMessage,
+  LocalImReactionEmojiMap,
   LocalImTopic,
   LocalImUnifiedApprovalDecision,
 } from '../../../shared/local-im-types';
@@ -55,6 +56,8 @@ export interface ImMessageStreamProps {
   readonly composerDisabled: boolean;
   readonly highlightedMessageId: string | null;
   readonly highlightNonce: number;
+  readonly reactionEmojis?: LocalImReactionEmojiMap;
+  readonly customEmojiMap?: Readonly<Record<string, string>>;
   readonly imageCacheRef: RefObject<Map<string, ImAttachmentImage>>;
   readonly onLoadEarlier: () => void | Promise<void>;
   readonly onReply: (message: LocalImMessage) => void;
@@ -107,6 +110,8 @@ export const ImMessageStream = memo(function ImMessageStream({
   composerDisabled,
   highlightedMessageId,
   highlightNonce,
+  reactionEmojis,
+  customEmojiMap,
   imageCacheRef,
   onLoadEarlier,
   onReply,
@@ -556,6 +561,8 @@ export const ImMessageStream = memo(function ImMessageStream({
                     ? busyApprovalIds.has(msg.card.unifiedApproval.approvalId)
                     : false
                 }
+                reactionEmojis={reactionEmojis}
+                customEmojiMap={customEmojiMap}
                 imageCacheRef={imageCacheRef}
                 onOpenContextMenu={handleOpenMessageContextMenu}
                 onJumpToMessage={onJumpToMessage}
