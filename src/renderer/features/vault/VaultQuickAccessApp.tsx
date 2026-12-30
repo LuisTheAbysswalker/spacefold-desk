@@ -446,10 +446,10 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
   return (
     <div
       data-testid="vault-quick-access-root"
-      className="flex h-screen w-screen flex-col overflow-hidden bg-[#0A0B0F] text-sf-text select-none"
+      className="flex h-screen w-screen flex-col overflow-hidden bg-[#24273A] text-sf-text select-none"
     >
       {/* Top Drag / Search Header */}
-      <header className="sf-drag flex shrink-0 items-center gap-2.5 border-b border-[var(--sf-border-subtle)] bg-[#0E1016] px-4 py-3">
+      <header className="sf-drag flex shrink-0 items-center gap-2.5 border-b border-[var(--sf-border-subtle)] bg-[#1E2030] px-4 py-3">
         <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--sf-border)] bg-sf-elevated text-sf-text">
           <CosmicIcon glyph="keyVault" size={14} />
         </div>
@@ -695,7 +695,7 @@ export function VaultQuickAccessView({ api }: VaultQuickAccessViewProps): ReactE
       </main>
 
       {/* Bottom Keyboard Shortcuts Bar */}
-      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] bg-[#0E1016] px-3.5 py-2 text-[10.5px] text-sf-muted">
+      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--sf-border-subtle)] bg-[#1E2030] px-3.5 py-2 text-[10.5px] text-sf-muted">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
           <span>↑↓ 选择</span>
           <span>↵ 复制密码</span>
@@ -715,7 +715,7 @@ export function VaultQuickAccessApp(): ReactElement {
   const bridge = getBridgeState();
   if (bridge.status !== 'available') {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#0A0B0F] px-6 text-sf-text">
+      <div className="flex h-screen w-screen items-center justify-center bg-[#24273A] px-6 text-sf-text">
         <EmptyErrorState
           kind="error"
           variant="bare"

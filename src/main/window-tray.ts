@@ -35,9 +35,9 @@ import { validateExternalUrl } from './services/net-validation';
 import { resolveResourceSubdir } from './services/resource-paths';
 import { buildMonochromeTrayPng } from './tray-icon';
 
-export const WINDOW_BG_DARK = '#060609';
+export const WINDOW_BG_DARK = '#24273A';
 export const WINDOW_BG_LIGHT = '#F7F7FA';
-export const QUICK_VAULT_WINDOW_BG = '#0A0B0F';
+export const QUICK_VAULT_WINDOW_BG = '#1E2030';
 export const QUICK_VAULT_WINDOW_WIDTH = 600;
 export const QUICK_VAULT_WINDOW_HEIGHT = 430;
 

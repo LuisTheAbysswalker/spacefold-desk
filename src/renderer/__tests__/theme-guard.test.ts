@@ -48,34 +48,37 @@ describe('Spacefold Zero-Purple, Soft Obsidian Glass & Unified Orb Guard', () =>
     expect(violations).toEqual([]);
   });
 
-  it('defines V2 Liquid Obsidian Dark & Translucent Porcelain Light tokens in tokens.css', () => {
+  it('defines Catppuccin Macchiato Dark & Translucent Porcelain Light tokens in tokens.css', () => {
     const tokensPath = join(RENDERER_ROOT, 'styles', 'tokens.css');
     const css = readFileSync(tokensPath, 'utf8');
 
-    // V2 Dark liquid obsidian glass palette (soft borders, translucent frosted chrome)
-    expect(css).toContain('--sf-bg: #060609;');
-    expect(css).toContain('rgba(16, 16, 22, 0.56)');
-    expect(css).toContain('rgba(26, 26, 35, 0.66)');
-    expect(css).toContain('rgba(255, 255, 255, 0.028)');
-    expect(css).toContain('rgba(10, 10, 16, 0.22)');
-    expect(css).toContain('--sf-border: rgba(255, 255, 255, 0.062);');
-    expect(css).toContain('--sf-border-subtle: rgba(255, 255, 255, 0.036);');
-    expect(css).toContain('--sf-border-strong: rgba(255, 255, 255, 0.12);');
+    // Catppuccin Macchiato Dark palette (Base #24273A, Mantle #1E2030, Text #CAD3F5)
+    expect(css).toContain('--sf-bg: #24273A;');
+    expect(css).toContain('--sf-text: #CAD3F5;');
+    expect(css).toContain('--sf-muted: #939AB7;');
+    expect(css).toContain('rgba(43, 47, 68, 0.72)');
+    expect(css).toContain('rgba(54, 58, 79, 0.78)');
+    expect(css).toContain('rgba(30, 32, 48, 0.54)');
+    expect(css).toContain('--sf-border: rgba(202, 211, 245, 0.11);');
+    expect(css).toContain('--sf-border-subtle: rgba(202, 211, 245, 0.065);');
+    expect(css).toContain('--sf-border-strong: rgba(202, 211, 245, 0.20);');
+    expect(css).not.toContain('#060609');
 
     // V2 Light translucent porcelain glass palette
     expect(css).toContain('rgba(255, 255, 255, 0.72)');
     expect(css).toContain('rgba(255, 255, 255, 0.36)');
     expect(css).toContain('rgba(20, 20, 27, 0.075)');
 
-    // Semantic accents only
-    expect(css).toContain('#34D399');
-    expect(css).toContain('#F59E0B');
-    expect(css).toContain('#F43F5E');
+    // Catppuccin Macchiato semantic accents
+    expect(css).toContain('#A6DA95');
+    expect(css).toContain('#F5A97F');
+    expect(css).toContain('#ED8796');
 
     // Tailwind <alpha-value> RGB channel tokens for opacity modifiers
-    expect(css).toContain('--sf-emerald-rgb: 52 211 153;');
-    expect(css).toContain('--sf-amber-rgb: 245 158 11;');
-    expect(css).toContain('--sf-crimson-rgb: 244 63 94;');
+    expect(css).toContain('--sf-bg-rgb: 36 39 58;');
+    expect(css).toContain('--sf-emerald-rgb: 166 218 149;');
+    expect(css).toContain('--sf-amber-rgb: 245 169 127;');
+    expect(css).toContain('--sf-crimson-rgb: 237 135 150;');
 
     // Reduced motion support
     expect(css).toContain('prefers-reduced-motion: reduce');

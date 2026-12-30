@@ -25,7 +25,7 @@ function AmbientFallbackBackdrop({
       className={`pointer-events-none fixed inset-0 z-0 overflow-hidden transition-colors duration-300 ${className}`.trim()}
       style={{
         background: isDark
-          ? 'radial-gradient(circle at 76% 78%, rgba(196, 200, 214, 0.14) 0%, rgba(42, 45, 58, 0.10) 24%, rgba(6, 6, 9, 0.96) 62%, #060609 100%)'
+          ? 'radial-gradient(circle at 76% 78%, rgba(183, 189, 248, 0.14) 0%, rgba(54, 58, 79, 0.24) 24%, rgba(36, 39, 58, 0.96) 62%, #24273A 100%)'
           : 'radial-gradient(circle at 76% 78%, rgba(20, 20, 27, 0.11) 0%, rgba(110, 114, 130, 0.06) 24%, rgba(247, 247, 250, 0.96) 64%, #F7F7FA 100%)',
       }}
     >
@@ -40,20 +40,20 @@ function AmbientFallbackBackdrop({
             rx="210"
             ry="66"
             transform="rotate(-15)"
-            stroke={isDark ? 'rgba(244,244,247,0.22)' : 'rgba(20,20,27,0.18)'}
+            stroke={isDark ? 'rgba(202,211,245,0.24)' : 'rgba(20,20,27,0.18)'}
             strokeWidth="2.5"
           />
           <circle
             r="74"
-            fill={isDark ? '#050508' : '#0B0B10'}
-            stroke={isDark ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.82)'}
+            fill={isDark ? '#181926' : '#0B0B10'}
+            stroke={isDark ? 'rgba(202,211,245,0.44)' : 'rgba(255,255,255,0.82)'}
             strokeWidth="2"
           />
           <ellipse
             rx="168"
             ry="44"
             transform="rotate(-15)"
-            stroke={isDark ? 'rgba(255,255,255,0.34)' : 'rgba(34,35,44,0.28)'}
+            stroke={isDark ? 'rgba(202,211,245,0.34)' : 'rgba(34,35,44,0.28)'}
             strokeWidth="1.5"
           />
         </g>

@@ -1,6 +1,6 @@
-/* Spacefold Desk V2 — Liquid Obsidian & Porcelain Monochrome Design Tokens
- * 100% aligned with remotedesk/flutter/lib/all_in_one/abyss_theme.dart
- * Dark (深空暗夜) & Light (星昼浅色), zero purple, semantic emerald/amber/crimson only.
+/* Spacefold Desk V2 — Catppuccin Macchiato Dark & Porcelain Monochrome Light Tokens
+ * 100% aligned with remotedesk/flutter/lib/all_in_one/abyss_theme.dart & local-im-agent Admin
+ * Dark (深空暗夜 · Catppuccin Macchiato: #24273A / #CAD3F5) & Light (星昼浅色).
  */
 
 :root {
@@ -92,87 +92,88 @@
 
 .dark {
   color-scheme: dark;
-  --sf-bg-rgb: 6 6 9;
-  --sf-bg: #060609;
-  --sf-surface: rgba(16, 16, 22, 0.56);
-  --sf-elevated: rgba(26, 26, 35, 0.66);
-  --sf-recessed: rgba(255, 255, 255, 0.028);
-  --sf-sidebar: rgba(10, 10, 16, 0.22);
-  --sf-topbar: rgba(10, 10, 16, 0.18);
-  --sf-hud-glass: rgba(15, 15, 21, 0.78);
-  --sf-hud-sheet: rgba(16, 16, 23, 0.90);
-  --sf-popover: rgba(18, 18, 25, 0.97);
-  --sf-im-backdrop: rgba(11, 11, 16, 0.84);
-  --sf-im-bubble-assistant: rgba(20, 21, 28, 0.94);
-  --sf-im-bubble-user: rgba(35, 37, 48, 0.96);
-  --sf-im-inset: rgba(8, 8, 13, 0.52);
-  --sf-im-code-bg: rgba(6, 6, 11, 0.68);
-  --sf-border: rgba(255, 255, 255, 0.062);
-  --sf-border-subtle: rgba(255, 255, 255, 0.036);
-  --sf-border-strong: rgba(255, 255, 255, 0.12);
-  --sf-accent-rgb: 244 244 247;
-  --sf-accent: #F4F4F7;
-  --sf-on-accent-rgb: 11 11 15;
-  --sf-on-accent: #0B0B0F;
-  --sf-accent-soft: rgba(255, 255, 255, 0.072);
-  --sf-text-rgb: 245 245 247;
-  --sf-text: #F5F5F7;
-  --sf-muted-rgb: 142 142 158;
-  --sf-muted: #8E8E9E;
-  --sf-emerald-rgb: 52 211 153;
-  --sf-emerald: #34D399;
-  --sf-emerald-soft: rgba(52, 211, 153, 0.12);
-  --sf-amber-rgb: 245 158 11;
-  --sf-amber: #F59E0B;
-  --sf-amber-soft: rgba(245, 158, 11, 0.12);
-  --sf-crimson-rgb: 244 63 94;
-  --sf-crimson: #F43F5E;
-  --sf-crimson-soft: rgba(244, 63, 94, 0.12);
-  --sf-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 12px 36px rgba(0, 0, 0, 0.44);
-  --sf-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 20px 52px rgba(0, 0, 0, 0.60);
-  --sf-btn-primary-bg: linear-gradient(180deg, #FFFFFF 0%, #E6E6EE 100%);
-  --sf-btn-primary-text: #0B0B0F;
-  --sf-btn-primary-shadow: 0 2px 16px rgba(255, 255, 255, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --sf-btn-primary-disabled-bg: rgba(255, 255, 255, 0.055);
-  --sf-btn-primary-disabled-text: rgba(245, 245, 247, 0.34);
-  --sf-btn-primary-disabled-border: rgba(255, 255, 255, 0.06);
-  --sf-progress-track: rgba(255, 255, 255, 0.055);
-  --sf-progress-fill: linear-gradient(90deg, #D6DCE8 0%, #F4F4F7 72%, #FFFFFF 100%);
-  --sf-progress-spark: rgba(255, 255, 255, 0.90);
+  /* Catppuccin Macchiato — Base #24273A · Mantle #1E2030 · Crust #181926 · Text #CAD3F5 */
+  --sf-bg-rgb: 36 39 58;
+  --sf-bg: #24273A;
+  --sf-surface: rgba(43, 47, 68, 0.72);
+  --sf-elevated: rgba(54, 58, 79, 0.78);
+  --sf-recessed: rgba(30, 32, 48, 0.56);
+  --sf-sidebar: rgba(30, 32, 48, 0.54);
+  --sf-topbar: rgba(30, 32, 48, 0.48);
+  --sf-hud-glass: rgba(30, 32, 48, 0.86);
+  --sf-hud-sheet: rgba(36, 39, 58, 0.94);
+  --sf-popover: rgba(36, 39, 58, 0.98);
+  --sf-im-backdrop: rgba(30, 32, 48, 0.88);
+  --sf-im-bubble-assistant: rgba(43, 47, 68, 0.95);
+  --sf-im-bubble-user: rgba(54, 58, 79, 0.96);
+  --sf-im-inset: rgba(24, 25, 38, 0.52);
+  --sf-im-code-bg: rgba(24, 25, 38, 0.72);
+  --sf-border: rgba(202, 211, 245, 0.11);
+  --sf-border-subtle: rgba(202, 211, 245, 0.065);
+  --sf-border-strong: rgba(202, 211, 245, 0.20);
+  --sf-accent-rgb: 202 211 245;
+  --sf-accent: #CAD3F5;
+  --sf-on-accent-rgb: 24 25 38;
+  --sf-on-accent: #181926;
+  --sf-accent-soft: rgba(183, 189, 248, 0.13);
+  --sf-text-rgb: 202 211 245;
+  --sf-text: #CAD3F5;
+  --sf-muted-rgb: 147 154 183;
+  --sf-muted: #939AB7;
+  --sf-emerald-rgb: 166 218 149;
+  --sf-emerald: #A6DA95;
+  --sf-emerald-soft: rgba(166, 218, 149, 0.14);
+  --sf-amber-rgb: 245 169 127;
+  --sf-amber: #F5A97F;
+  --sf-amber-soft: rgba(245, 169, 127, 0.14);
+  --sf-crimson-rgb: 237 135 150;
+  --sf-crimson: #ED8796;
+  --sf-crimson-soft: rgba(237, 135, 150, 0.14);
+  --sf-card-shadow: inset 0 1px 0 rgba(202, 211, 245, 0.07), 0 12px 32px rgba(24, 25, 38, 0.36);
+  --sf-glass-shadow: inset 0 1px 0 rgba(202, 211, 245, 0.09), 0 20px 48px rgba(24, 25, 38, 0.50);
+  --sf-btn-primary-bg: linear-gradient(180deg, #D5DCF8 0%, #B7BDF8 100%);
+  --sf-btn-primary-text: #181926;
+  --sf-btn-primary-shadow: 0 2px 14px rgba(183, 189, 248, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  --sf-btn-primary-disabled-bg: rgba(202, 211, 245, 0.075);
+  --sf-btn-primary-disabled-text: rgba(202, 211, 245, 0.38);
+  --sf-btn-primary-disabled-border: rgba(202, 211, 245, 0.08);
+  --sf-progress-track: rgba(202, 211, 245, 0.08);
+  --sf-progress-fill: linear-gradient(90deg, #8AADF4 0%, #B7BDF8 62%, #CAD3F5 100%);
+  --sf-progress-spark: rgba(202, 211, 245, 0.92);
   --sf-progress-beam: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(196, 200, 214, 0.48) 24%,
-    rgba(244, 244, 247, 0.94) 58%,
-    rgba(255, 255, 255, 0.96) 74%,
-    rgba(214, 220, 232, 0.75) 88%,
+    rgba(138, 173, 244, 0.48) 24%,
+    rgba(183, 189, 248, 0.94) 58%,
+    rgba(202, 211, 245, 0.96) 74%,
+    rgba(147, 154, 183, 0.72) 88%,
     transparent 100%
   );
   --sf-progress-beam-amber: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(245, 158, 11, 0.48) 24%,
-    rgba(251, 191, 36, 0.92) 58%,
-    rgba(255, 255, 255, 0.92) 74%,
-    rgba(245, 158, 11, 0.72) 88%,
+    rgba(245, 169, 127, 0.48) 24%,
+    rgba(238, 212, 159, 0.92) 58%,
+    rgba(202, 211, 245, 0.92) 74%,
+    rgba(245, 169, 127, 0.72) 88%,
     transparent 100%
   );
   --sf-progress-beam-emerald: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(52, 211, 153, 0.48) 24%,
-    rgba(110, 231, 183, 0.92) 58%,
-    rgba(255, 255, 255, 0.92) 74%,
-    rgba(52, 211, 153, 0.72) 88%,
+    rgba(166, 218, 149, 0.48) 24%,
+    rgba(139, 213, 202, 0.92) 58%,
+    rgba(202, 211, 245, 0.92) 74%,
+    rgba(166, 218, 149, 0.72) 88%,
     transparent 100%
   );
   --sf-progress-beam-crimson: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(244, 63, 94, 0.48) 24%,
-    rgba(251, 113, 133, 0.92) 58%,
-    rgba(255, 255, 255, 0.92) 74%,
-    rgba(244, 63, 94, 0.72) 88%,
+    rgba(237, 135, 150, 0.48) 24%,
+    rgba(238, 153, 160, 0.92) 58%,
+    rgba(202, 211, 245, 0.92) 74%,
+    rgba(237, 135, 150, 0.72) 88%,
     transparent 100%
   );
 }

@@ -187,56 +187,56 @@ vec3 evalAbyssTheme(
   }
 
   if (isDark > 0.5) {
-    // Deep OLED obsidian void matching --sf-bg (#060609) with desktop restraint
-    vec3 topVoid = vec3(0.020, 0.021, 0.028);
-    vec3 midVoid = vec3(0.036, 0.038, 0.048);
-    vec3 botVoid = vec3(0.014, 0.015, 0.020);
+    // Catppuccin Macchiato Base (#24273A) & Mantle (#1E2030) deep cosmic canvas
+    vec3 topVoid = vec3(0.141, 0.153, 0.227);
+    vec3 midVoid = vec3(0.160, 0.173, 0.254);
+    vec3 botVoid = vec3(0.118, 0.125, 0.188);
     vec3 col = uv.y < 0.55
       ? mix(topVoid, midVoid, smoothstep(0.0, 0.55, uv.y))
       : mix(midVoid, botVoid, smoothstep(0.55, 1.0, uv.y));
 
-    // Restrained zenith silver mist so foreground frosted cards remain effortless to read
-    col += mix(vec3(0.10, 0.11, 0.15), vec3(0.22, 0.24, 0.30), zWarp) * zMask * 0.26;
-    col += stars * starFade * 0.84;
+    // Restrained zenith slate-lavender mist so foreground frosted cards remain effortless to read
+    col += mix(vec3(0.14, 0.16, 0.25), vec3(0.24, 0.26, 0.38), zWarp) * zMask * 0.22;
+    col += stars * starFade * 0.72;
 
-    vec3 deepSlate   = vec3(0.11, 0.12, 0.16);
-    vec3 platinum    = vec3(0.42, 0.44, 0.52);
-    vec3 silverGlow  = vec3(0.72, 0.74, 0.82);
-    vec3 moonlight   = vec3(0.94, 0.95, 0.98);
-    vec3 iceGlint    = vec3(0.68, 0.84, 0.92);
+    vec3 deepSlate   = vec3(0.16, 0.18, 0.27);
+    vec3 platinum    = vec3(0.45, 0.49, 0.63);
+    vec3 silverGlow  = vec3(0.72, 0.75, 0.90);
+    vec3 moonlight   = vec3(0.79, 0.83, 0.96);
+    vec3 iceGlint    = vec3(0.57, 0.84, 0.89);
 
     vec3 nebCol = mix(deepSlate, platinum, smoothstep(0.28, 0.74, neb));
     nebCol = mix(nebCol, silverGlow, smoothstep(0.58, 0.92, qWarp.x) * 0.42);
-    col += nebCol * neb * nebEnv * 0.62;
+    col += nebCol * neb * nebEnv * 0.46;
 
     vec3 filCol = mix(platinum, moonlight, smoothstep(0.35, 0.85, qWarp.y));
     filCol = mix(filCol, iceGlint, smoothstep(0.76, 0.95, qWarp.x) * 0.24);
-    col += filCol * sharpFilaments * innerEnv * 0.74;
+    col += filCol * sharpFilaments * innerEnv * 0.62;
 
-    vec3 diskHot = vec3(1.00, 1.00, 1.00);
-    vec3 diskMid = vec3(0.66, 0.68, 0.76);
-    vec3 diskCool = vec3(0.22, 0.24, 0.32);
+    vec3 diskHot = vec3(0.92, 0.95, 1.00);
+    vec3 diskMid = vec3(0.68, 0.72, 0.88);
+    vec3 diskCool = vec3(0.27, 0.30, 0.42);
 
     vec3 diskCol = mix(diskCool, diskMid, smoothstep(0.15, 0.65, diskDensity * doppler));
     diskCol = mix(diskCol, diskHot, smoothstep(0.62, 1.18, diskDensity * doppler));
 
-    col += vec3(0.36, 0.38, 0.46) * coreGlow * 0.28;
-    col += mix(diskMid, diskHot, 0.60) * einsteinHalo * (0.58 * doppler);
-    col += diskCol * diskDensity * doppler * 0.96 * backMask;
+    col += vec3(0.36, 0.40, 0.56) * coreGlow * 0.24;
+    col += mix(diskMid, diskHot, 0.60) * einsteinHalo * (0.52 * doppler);
+    col += diskCol * diskDensity * doppler * 0.86 * backMask;
 
     if (shadowMask > 0.001) {
-      vec3 throatStars = starLayer(throatUv * 1.35, 9.0, 41.7, t * 1.25, 1.0) * 0.56 * smoothstep(0.24, 0.95, sRad);
-      vec3 abyssPit = mix(vec3(0.005, 0.005, 0.008), vec3(0.030, 0.032, 0.043), smoothstep(0.0, coreR, r));
-      abyssPit += mix(vec3(0.44, 0.54, 0.66), vec3(0.74, 0.76, 0.84), throatNeb) * throatAura * 0.32;
+      vec3 throatStars = starLayer(throatUv * 1.35, 9.0, 41.7, t * 1.25, 1.0) * 0.52 * smoothstep(0.24, 0.95, sRad);
+      vec3 abyssPit = mix(vec3(0.094, 0.098, 0.149), vec3(0.132, 0.142, 0.212), smoothstep(0.0, coreR, r));
+      abyssPit += mix(vec3(0.54, 0.68, 0.86), vec3(0.72, 0.75, 0.92), throatNeb) * throatAura * 0.30;
       abyssPit += throatStars;
       col = mix(col, abyssPit, shadowMask);
     }
 
-    col += mix(vec3(0.80, 0.82, 0.88), vec3(1.00, 1.00, 1.00), 0.72) * photonRing * (0.82 * doppler);
-    col += diskCol * frontDisk * doppler * 0.94;
+    col += mix(vec3(0.72, 0.75, 0.92), vec3(0.92, 0.95, 1.00), 0.72) * photonRing * (0.76 * doppler);
+    col += diskCol * frontDisk * doppler * 0.86;
 
     float vig = smoothstep(1.36, 0.32, length((uv - 0.5) * vec2(1.0, 1.15)));
-    col *= mix(0.76, 1.0, vig);
+    col *= mix(0.88, 1.0, vig);
     return col;
   }
 

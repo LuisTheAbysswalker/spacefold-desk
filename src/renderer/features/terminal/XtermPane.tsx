@@ -32,31 +32,30 @@ export interface XtermPaneProps {
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
- * Monochrome obsidian xterm theme aligned with AbyssColors (zero purple tones).
- * Brightened brightBlack & blue for WCAG AA readability on #060609.
+ * Catppuccin Macchiato xterm theme aligned with Spacefold Desk & Mobile AbyssColors.
  */
 const SPACEFOLD_XTERM_THEME: ITheme = {
-  background: '#060609',
-  foreground: '#F5F5F7',
-  cursor: '#F4F4F7',
-  cursorAccent: '#0B0B0F',
-  selectionBackground: 'rgba(244, 244, 247, 0.22)',
-  black: '#121217',
-  red: '#F43F5E',
-  green: '#34D399',
-  yellow: '#F59E0B',
-  blue: '#8CC8F0',
-  magenta: '#B4B4C4',
-  cyan: '#A1A1B2',
-  white: '#E4E4EC',
-  brightBlack: '#7C7D92',
-  brightRed: '#FB7185',
-  brightGreen: '#6EE7B7',
-  brightYellow: '#FBBF24',
-  brightBlue: '#B8E0FA',
-  brightMagenta: '#D4D4DF',
-  brightCyan: '#E4E4EC',
-  brightWhite: '#FFFFFF',
+  background: '#24273A',
+  foreground: '#CAD3F5',
+  cursor: '#F4DBD6',
+  cursorAccent: '#181926',
+  selectionBackground: 'rgba(183, 189, 248, 0.24)',
+  black: '#494D64',
+  red: '#ED8796',
+  green: '#A6DA95',
+  yellow: '#EED49F',
+  blue: '#8AADF4',
+  magenta: '#F5BDE6',
+  cyan: '#8BD5CA',
+  white: '#B8C0E0',
+  brightBlack: '#5B6078',
+  brightRed: '#ED8796',
+  brightGreen: '#A6DA95',
+  brightYellow: '#EED49F',
+  brightBlue: '#8AADF4',
+  brightMagenta: '#F5BDE6',
+  brightCyan: '#91D7E3',
+  brightWhite: '#CAD3F5',
 };
 
 export function XtermPane({
@@ -278,7 +277,7 @@ export function XtermPane({
     <div
       ref={hostRef}
       data-testid={`xterm-pane-${session.sessionId}`}
-      className={`sf-xterm-host h-full w-full bg-[#060609] ${visible ? 'block' : 'hidden'}`}
+      className={`sf-xterm-host h-full w-full bg-[#24273A] ${visible ? 'block' : 'hidden'}`}
     />
   );
 }
