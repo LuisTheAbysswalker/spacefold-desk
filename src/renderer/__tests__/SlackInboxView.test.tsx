@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SlackActionResult, SlackListenerState } from '../../shared/types';
+import type { SlackActionResult, SlackListenerState, SlackTodoItem } from '../../shared/types';
 import { SlackInboxView } from '../features/slack/SlackInboxView';
 import { createMockDeskApi, SAMPLE_SLACK_COUNTS, SAMPLE_SLACK_TODOS } from './mockApi';
 
@@ -2692,6 +2692,129 @@ describe('SlackInboxView', () => {
       expect(within(localHistory).getByText('本地已归档历史记录 (2 条)')).toBeInTheDocument();
       expect(within(localHistory).getByText('离线记录一')).toBeInTheDocument();
       expect(within(localHistory).getByText('离线记录二')).toBeInTheDocument();
+    });
+  });
+
+  it('selects the previous Slack todo above (instead of jumping to the first) when completing the bottommost item', async () => {
+    const now = Date.now();
+    const baseTodo = SAMPLE_SLACK_TODOS[0]!;
+    let pendingItems: SlackTodoItem[] = [
+      {
+        ...baseTodo,
+        id: 701,
+        source: 'dm',
+        channelId: 'D_TOP',
+        channelName: 'Alice',
+        channelType: 'im',
+        messageTs: '1733400300.000100',
+        threadTs: null,
+        senderId: 'U_ALICE',
+        senderName: 'Alice',
+        displayText: '第一条待办（最上面）',
+        permalink: 'https://acme.slack.com/archives/D_TOP/p1733400300000100',
+        status: 'pending',
+        messageCreatedAt: now - 10_000,
+        updatedAt: now - 10_000,
+      },
+      {
+        ...baseTodo,
+        id: 702,
+        source: 'dm',
+        channelId: 'D_MID',
+        channelName: 'Bob',
+        channelType: 'im',
+        messageTs: '1733400200.000100',
+        threadTs: null,
+        senderId: 'U_BOB',
+        senderName: 'Bob',
+        displayText: '第二条待办（中间）',
+        permalink: 'https://acme.slack.com/archives/D_MID/p1733400200000100',
+        status: 'pending',
+        messageCreatedAt: now - 20_000,
+        updatedAt: now - 20_000,
+      },
+      {
+        ...baseTodo,
+        id: 703,
+        source: 'dm',
+        channelId: 'D_BOT',
+        channelName: 'Carol',
+        channelType: 'im',
+        messageTs: '1733400100.000100',
+        threadTs: null,
+        senderId: 'U_CAROL',
+        senderName: 'Carol',
+        displayText: '第三条待办（最下面）',
+        permalink: 'https://acme.slack.com/archives/D_BOT/p1733400100000100',
+        status: 'pending',
+        messageCreatedAt: now - 30_000,
+        updatedAt: now - 30_000,
+      },
+    ];
+
+    const buildCounts = () => ({
+      pending: pendingItems.length,
+      snoozed: 0,
+      replied: 0,
+      done: 3 - pendingItems.length,
+      ignored: 0,
+      total: 3,
+    });
+
+    const harness = createMockDeskApi({
+      listSlackTodos: vi.fn(async (filter) => ({
+        ok: true as const,
+        status: filter,
+        counts: buildCounts(),
+        items: filter === 'pending' ? pendingItems : [],
+      })),
+      updateSlackTodoStatus: vi.fn(async ({ todoId }) => {
+        pendingItems = pendingItems.filter((item) => item.id !== todoId);
+        return {
+          ok: true as const,
+          todoId,
+          status: 'done' as const,
+          counts: buildCounts(),
+        };
+      }),
+    });
+
+    render(
+      <SlackInboxView
+        api={harness.api}
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('option')).toHaveLength(3);
+    });
+
+    // Select the bottommost item (Carol, id 703)
+    fireEvent.click(screen.getByRole('option', { name: /Carol/ }));
+    expect(screen.getByRole('option', { name: /Carol/ })).toHaveAttribute('aria-selected', 'true');
+
+    // Mark Carol done -> must select Bob (the item directly above), NOT Alice (the first item)!
+    fireEvent.click(screen.getByRole('button', { name: /标完成/ }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('option')).toHaveLength(2);
+      expect(screen.getByRole('option', { name: /Bob/ })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByRole('option', { name: /Alice/ })).toHaveAttribute(
+        'aria-selected',
+        'false',
+      );
+    });
+
+    // Mark Bob done -> steps up to Alice cleanly
+    fireEvent.click(screen.getByRole('button', { name: /标完成/ }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('option')).toHaveLength(1);
+      expect(screen.getByRole('option', { name: /Alice/ })).toHaveAttribute('aria-selected', 'true');
     });
   });
 });

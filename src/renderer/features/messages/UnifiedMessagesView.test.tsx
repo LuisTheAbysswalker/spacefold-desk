@@ -7,7 +7,7 @@ import type {
   LocalImSessionRuntime,
   LocalImTopic,
 } from '../../../shared/local-im-types';
-import type { SlackListenerState } from '../../../shared/types';
+import type { SlackListenerState, SlackTodoItem } from '../../../shared/types';
 import { createMockDeskApi, SAMPLE_SLACK_TODOS } from '../../__tests__/mockApi';
 import { UnifiedMessagesView } from './UnifiedMessagesView';
 
@@ -494,5 +494,145 @@ describe('UnifiedMessagesView', () => {
       );
     });
     expect(main.querySelectorAll('[data-slack-archived-message="true"]')).toHaveLength(2);
+  });
+
+  it('follows flat visual order in 全部 Slack 待办 tree so completing bottom item selects the row directly above', async () => {
+    const now = Date.now();
+    const baseTodo = SAMPLE_SLACK_TODOS[0]!;
+    // Deliberately put newest & oldest in the same channel (#alpha) with #beta in between:
+    // Flat order in `全部` tree: [801 (#alpha newest), 802 (#beta middle), 803 (#alpha oldest)]
+    // Channel-grouped order would be [#alpha: 801, 803] then [#beta: 802].
+    let pendingItems: SlackTodoItem[] = [
+      {
+        ...baseTodo,
+        id: 801,
+        source: 'mention',
+        channelId: 'C_ALPHA',
+        channelName: 'alpha',
+        channelType: 'channel',
+        messageTs: '1733500300.000100',
+        threadTs: null,
+        senderId: 'U_A',
+        senderName: 'Alice',
+        displayText: 'Alpha 最新消息',
+        permalink: 'https://acme.slack.com/archives/C_ALPHA/p1733500300000100',
+        status: 'pending',
+        messageCreatedAt: now - 10_000,
+        updatedAt: now - 10_000,
+      },
+      {
+        ...baseTodo,
+        id: 802,
+        source: 'mention',
+        channelId: 'C_BETA',
+        channelName: 'beta',
+        channelType: 'channel',
+        messageTs: '1733500200.000100',
+        threadTs: null,
+        senderId: 'U_B',
+        senderName: 'Bob',
+        displayText: 'Beta 中间消息',
+        permalink: 'https://acme.slack.com/archives/C_BETA/p1733500200000100',
+        status: 'pending',
+        messageCreatedAt: now - 20_000,
+        updatedAt: now - 20_000,
+      },
+      {
+        ...baseTodo,
+        id: 803,
+        source: 'mention',
+        channelId: 'C_ALPHA',
+        channelName: 'alpha',
+        channelType: 'channel',
+        messageTs: '1733500100.000100',
+        threadTs: null,
+        senderId: 'U_C',
+        senderName: 'Carol',
+        displayText: 'Alpha 最下面消息',
+        permalink: 'https://acme.slack.com/archives/C_ALPHA/p1733500100000100',
+        status: 'pending',
+        messageCreatedAt: now - 30_000,
+        updatedAt: now - 30_000,
+      },
+    ];
+
+    const buildCounts = () => ({
+      pending: pendingItems.length,
+      snoozed: 0,
+      replied: 0,
+      done: 3 - pendingItems.length,
+      ignored: 0,
+      total: 3,
+    });
+
+    const harness = createMockDeskApi({
+      listSlackTodos: vi.fn(async (filter) => ({
+        ok: true as const,
+        status: filter,
+        counts: buildCounts(),
+        items: filter === 'pending' ? pendingItems : [],
+      })),
+      updateSlackTodoStatus: vi.fn(async ({ todoId }) => {
+        pendingItems = pendingItems.filter((item) => item.id !== todoId);
+        return {
+          ok: true as const,
+          todoId,
+          status: 'done' as const,
+          counts: buildCounts(),
+        };
+      }),
+    });
+    vi.mocked(harness.api.im.listChats).mockResolvedValue({
+      ok: true,
+      latestPts: 2,
+      chats: [...SAMPLE_CHATS],
+    });
+    vi.mocked(harness.api.im.listTopics).mockResolvedValue({
+      ok: true,
+      topics: [...SAMPLE_ENGINEERING_TOPICS],
+    });
+    vi.mocked(harness.api.im.getMessages).mockResolvedValue({
+      ok: true,
+      latestPts: 2,
+      messages: [...SAMPLE_IM_MESSAGES],
+      session: SAMPLE_SESSION,
+      hasMore: false,
+    });
+
+    render(
+      <UnifiedMessagesView
+        api={harness.api}
+        isActive
+        listenerState={CONNECTED_LISTENER}
+        focusTodoId={null}
+        onClearFocusTodo={vi.fn()}
+        onCountsUpdated={vi.fn()}
+        onListenerStateUpdated={vi.fn()}
+        imFocusTarget={null}
+        onClearImFocusTarget={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    const slackTree = await screen.findByTestId('unified-slack-tree-group');
+    fireEvent.click(within(slackTree).getByRole('button', { name: /^Slack 待办/ }));
+
+    // Select the bottommost row in `全部` tree (Carol, id 803)
+    const carolRow = await within(slackTree).findByRole('button', { name: /Carol/ });
+    fireEvent.click(carolRow);
+    await waitFor(() => {
+      expect(carolRow).toHaveAttribute('aria-current', 'true');
+    });
+
+    // Complete Carol -> must select Bob (802, directly above in flat `全部` tree), NOT Alice (801)!
+    fireEvent.click(screen.getByRole('button', { name: /标完成/ }));
+    await waitFor(() => {
+      const bobRow = within(slackTree).getByRole('button', { name: /Bob/ });
+      expect(bobRow).toHaveAttribute('aria-current', 'true');
+      expect(within(slackTree).getByRole('button', { name: /Alice/ })).not.toHaveAttribute(
+        'aria-current',
+        'true',
+      );
+    });
   });
 });

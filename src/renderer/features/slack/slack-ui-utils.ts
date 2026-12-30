@@ -155,6 +155,82 @@ export function shouldAggregateSlackFilter(_filter: SlackTodoStatus): boolean {
   return true;
 }
 
+export interface SelectableSlackEntry {
+  readonly representativeId: number;
+  readonly itemIds: readonly number[];
+}
+
+/**
+ * Pick the next selected Slack todo ID when the list updates:
+ * 1. Keep `prevSelectedId` if it still exists in `nextEntries`.
+ * 2. If `prevSelectedId` belonged to a conversation cluster that still has surviving
+ *    messages in `nextEntries`, stay on that same cluster's new representative.
+ * 3. Otherwise preserve cursor locality: prefer the nearest surviving entry BELOW
+ *    (sliding into the vacated slot), and if none exists below (e.g. completing the
+ *    bottommost item or bottom group), step up to the nearest surviving entry ABOVE
+ *    instead of jumping all the way back to index 0.
+ * 4. If `prevSelectedId` was absent or not in `prevEntries` (initial load / tab switch),
+ *    fall back to `nextEntries[0]`.
+ */
+export function resolveFallbackSelectedTodoId(
+  prevEntries: readonly SelectableSlackEntry[],
+  prevSelectedId: number | null,
+  nextEntries: readonly SelectableSlackEntry[],
+): number | null {
+  if (nextEntries.length === 0) {
+    return null;
+  }
+  if (prevSelectedId !== null) {
+    const exact = nextEntries.find((entry) => entry.itemIds.includes(prevSelectedId));
+    if (exact) {
+      return prevSelectedId;
+    }
+  }
+  if (prevSelectedId !== null && prevEntries.length > 0) {
+    const prevIndex = prevEntries.findIndex((entry) => entry.itemIds.includes(prevSelectedId));
+    if (prevIndex !== -1) {
+      const entryByItemId = new Map<number, SelectableSlackEntry>();
+      for (const entry of nextEntries) {
+        for (const id of entry.itemIds) {
+          entryByItemId.set(id, entry);
+        }
+      }
+      const findSurviving = (
+        candidate: SelectableSlackEntry | undefined,
+      ): SelectableSlackEntry | null => {
+        if (!candidate) {
+          return null;
+        }
+        for (const id of candidate.itemIds) {
+          const hit = entryByItemId.get(id);
+          if (hit) {
+            return hit;
+          }
+        }
+        return null;
+      };
+
+      const sameCluster = findSurviving(prevEntries[prevIndex]);
+      if (sameCluster) {
+        return sameCluster.representativeId;
+      }
+      for (let i = prevIndex + 1; i < prevEntries.length; i += 1) {
+        const hit = findSurviving(prevEntries[i]);
+        if (hit) {
+          return hit.representativeId;
+        }
+      }
+      for (let i = prevIndex - 1; i >= 0; i -= 1) {
+        const hit = findSurviving(prevEntries[i]);
+        if (hit) {
+          return hit.representativeId;
+        }
+      }
+    }
+  }
+  return nextEntries[0]?.representativeId ?? null;
+}
+
 export function isCompletedAggregateFilter(filter: SlackTodoStatus): boolean {
   return filter === 'done' || filter === 'replied' || filter === 'ignored';
 }

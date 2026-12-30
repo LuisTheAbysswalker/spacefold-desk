@@ -7,7 +7,9 @@ import {
   groupTodosByChannel,
   isCompletedAggregateFilter,
   resolveConversationAggregateKey,
+  resolveFallbackSelectedTodoId,
   shouldAggregateSlackFilter,
+  type SelectableSlackEntry,
 } from './slack-ui-utils';
 
 function makeTodo(overrides: Partial<SlackTodoItem> & { readonly id: number }): SlackTodoItem {
@@ -363,5 +365,68 @@ describe('slack-ui-utils conversation aggregation', () => {
         'not-a-ts',
       ),
     ).toBeNull();
+  });
+
+  it('resolveFallbackSelectedTodoId keeps cursor locality instead of jumping to first item', () => {
+    const entry = (id: number, itemIds: readonly number[] = [id]): SelectableSlackEntry => ({
+      representativeId: id,
+      itemIds,
+    });
+
+    // 1. Completing the bottommost item selects the previous item directly above (not index 0)
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(20), entry(30), entry(40)],
+        40,
+        [entry(10), entry(20), entry(30)],
+      ),
+    ).toBe(30);
+
+    // 2. Completing a middle item keeps the cursor in the same slot (selects next surviving below)
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(20), entry(30), entry(40)],
+        20,
+        [entry(10), entry(30), entry(40)],
+      ),
+    ).toBe(30);
+
+    // 3. Completing the top item selects the new top item (next surviving below)
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(20), entry(30)],
+        10,
+        [entry(20), entry(30)],
+      ),
+    ).toBe(20);
+
+    // 4. Batch-completing the bottom channel group walks up past all removed entries
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(20), entry(30), entry(40)],
+        30,
+        [entry(10), entry(20)],
+      ),
+    ).toBe(20);
+
+    // 5. Partial cluster resolution keeps the user in the same thread cluster on the surviving message
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(22, [22, 21]), entry(30)],
+        22,
+        [entry(10), entry(21, [21]), entry(30)],
+      ),
+    ).toBe(21);
+
+    // 6. Existing selected item stays selected; empty list returns null; initial load returns first
+    expect(
+      resolveFallbackSelectedTodoId(
+        [entry(10), entry(20)],
+        20,
+        [entry(5), entry(10), entry(20)],
+      ),
+    ).toBe(20);
+    expect(resolveFallbackSelectedTodoId([entry(10)], 10, [])).toBeNull();
+    expect(resolveFallbackSelectedTodoId([], null, [entry(10), entry(20)])).toBe(10);
   });
 });

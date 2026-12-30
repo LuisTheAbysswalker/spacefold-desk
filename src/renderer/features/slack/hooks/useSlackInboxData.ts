@@ -25,12 +25,14 @@ import {
   groupClustersByChannel,
   groupTodosByChannel,
   isDirectMessage,
+  resolveFallbackSelectedTodoId,
   resolveGroupKey,
   shouldAggregateSlackFilter,
   type CachedSlackTodoContext,
   type ContextSliceState,
   type EnsureSlackContextResult,
   type ListSliceState,
+  type SelectableSlackEntry,
   type SlackSourceFilter,
   type TodoChannelClusterGroup,
   type TodoChannelGroup,
@@ -44,6 +46,12 @@ export interface UseSlackInboxDataOptions {
   readonly api: SpacefoldDeskApi;
   readonly listenerStatus: SlackListenerState['status'];
   readonly focusTodoId: number | null;
+  /**
+   * When true (e.g. unified Messages `全部` sidebar tree where Slack todos are displayed
+   * in flat conversation order rather than grouped by channel), adjacent navigation and
+   * post-completion selection fallback follow flat `conversationClusters` order.
+   */
+  readonly useFlatNavigationOrder?: boolean;
   readonly onClearFocusTodo: () => void;
   readonly onCountsUpdated: (counts: SlackTodoCounts) => void;
   readonly onListenerStateUpdated: (state: SlackListenerState) => void;
@@ -127,6 +135,7 @@ export function useSlackInboxData({
   api,
   listenerStatus,
   focusTodoId,
+  useFlatNavigationOrder = false,
   onClearFocusTodo,
   onCountsUpdated,
   onListenerStateUpdated,
@@ -147,6 +156,15 @@ export function useSlackInboxData({
   const [selectedTodoId, setSelectedTodoId] = useState<number | null>(null);
   const pendingExpandTodoIdRef = useRef<number | null>(null);
   const effectiveSelectedIdRef = useRef<number | null>(null);
+  const lastCommittedSelectionRef = useRef<{
+    readonly filter: SlackTodoStatus;
+    readonly entries: readonly SelectableSlackEntry[];
+    readonly selectedId: number | null;
+  }>({
+    filter: 'pending',
+    entries: [],
+    selectedId: null,
+  });
   const loadContextRef = useRef<
     ((todoId: number, options?: { readonly force?: boolean }) => Promise<readonly SlackContextMessage[]>) | null
   >(null);
@@ -591,19 +609,77 @@ export function useSlackInboxData({
     [channelClusterGroups, collapsedGroupKeys, conversationClusters, groupByChannel],
   );
 
+  const navigationClusters = useMemo<readonly TodoConversationCluster[]>(
+    () =>
+      useFlatNavigationOrder
+        ? conversationClusters
+        : visibleClusters.length > 0
+          ? visibleClusters
+          : conversationClusters,
+    [conversationClusters, useFlatNavigationOrder, visibleClusters],
+  );
+
+  const navigationItems = useMemo<readonly SlackTodoItem[]>(
+    () =>
+      useFlatNavigationOrder
+        ? flatSortedItems
+        : visibleOrderedItems.length > 0
+          ? visibleOrderedItems
+          : orderedItems,
+    [flatSortedItems, orderedItems, useFlatNavigationOrder, visibleOrderedItems],
+  );
+
+  const selectableEntries = useMemo<readonly SelectableSlackEntry[]>(
+    () =>
+      isAggregatedView
+        ? navigationClusters.map((cluster) => ({
+            representativeId: cluster.representative.id,
+            itemIds: cluster.items.map((item) => item.id),
+          }))
+        : navigationItems.map((item) => ({
+            representativeId: item.id,
+            itemIds: [item.id],
+          })),
+    [isAggregatedView, navigationClusters, navigationItems],
+  );
+
   const selectedTodo = useMemo<SlackTodoItem | null>(() => {
     const exact = orderedItems.find((it) => it.id === selectedTodoId);
     if (exact) {
       return exact;
     }
-    if (isAggregatedView) {
-      return visibleClusters[0]?.representative ?? conversationClusters[0]?.representative ?? orderedItems[0] ?? null;
+    const prev = lastCommittedSelectionRef.current;
+    const sameFilter = prev.filter === activeFilter;
+    const fallbackId = resolveFallbackSelectedTodoId(
+      sameFilter ? prev.entries : [],
+      sameFilter ? (selectedTodoId ?? prev.selectedId) : null,
+      selectableEntries,
+    );
+    if (fallbackId !== null) {
+      const resolved = orderedItems.find((it) => it.id === fallbackId);
+      if (resolved) {
+        return resolved;
+      }
     }
     return orderedItems[0] ?? null;
-  }, [conversationClusters, isAggregatedView, orderedItems, selectedTodoId, visibleClusters]);
+  }, [activeFilter, orderedItems, selectableEntries, selectedTodoId]);
 
   const effectiveSelectedId = selectedTodo?.id ?? null;
   effectiveSelectedIdRef.current = effectiveSelectedId;
+
+  useEffect(() => {
+    if (listState.status !== 'ready') {
+      return;
+    }
+    lastCommittedSelectionRef.current = {
+      filter: activeFilter,
+      entries: selectableEntries,
+      selectedId: effectiveSelectedId,
+    };
+    if (effectiveSelectedId !== selectedTodoId) {
+      setSelectedTodoId(effectiveSelectedId);
+    }
+  }, [activeFilter, effectiveSelectedId, listState.status, selectableEntries, selectedTodoId]);
 
   const selectedAggregatedTodos = useMemo<readonly SlackTodoItem[] | undefined>(() => {
     if (!isAggregatedView || !selectedTodo) {
@@ -634,20 +710,20 @@ export function useSlackInboxData({
   const selectAdjacentTodo = useCallback(
     (direction: 'next' | 'prev'): boolean => {
       if (isAggregatedView) {
-        if (visibleClusters.length === 0) {
+        if (navigationClusters.length === 0) {
           return false;
         }
         const currentIdx =
           effectiveSelectedId !== null
-            ? visibleClusters.findIndex((cluster) =>
+            ? navigationClusters.findIndex((cluster) =>
                 cluster.items.some((item) => item.id === effectiveSelectedId),
               )
             : -1;
         if (currentIdx === -1) {
           const target =
             direction === 'next'
-              ? visibleClusters[0]
-              : visibleClusters[visibleClusters.length - 1];
+              ? navigationClusters[0]
+              : navigationClusters[navigationClusters.length - 1];
           if (target) {
             setSelectedTodoId(target.representative.id);
             return true;
@@ -656,27 +732,27 @@ export function useSlackInboxData({
         }
         const nextIdx =
           direction === 'next'
-            ? Math.min(visibleClusters.length - 1, currentIdx + 1)
+            ? Math.min(navigationClusters.length - 1, currentIdx + 1)
             : Math.max(0, currentIdx - 1);
-        const target = visibleClusters[nextIdx];
+        const target = navigationClusters[nextIdx];
         if (target && target.representative.id !== effectiveSelectedId) {
           setSelectedTodoId(target.representative.id);
         }
         return true;
       }
 
-      if (visibleOrderedItems.length === 0) {
+      if (navigationItems.length === 0) {
         return false;
       }
       const currentIdx =
         effectiveSelectedId !== null
-          ? visibleOrderedItems.findIndex((item) => item.id === effectiveSelectedId)
+          ? navigationItems.findIndex((item) => item.id === effectiveSelectedId)
           : -1;
       if (currentIdx === -1) {
         const target =
           direction === 'next'
-            ? visibleOrderedItems[0]
-            : visibleOrderedItems[visibleOrderedItems.length - 1];
+            ? navigationItems[0]
+            : navigationItems[navigationItems.length - 1];
         if (target) {
           setSelectedTodoId(target.id);
           return true;
@@ -685,15 +761,15 @@ export function useSlackInboxData({
       }
       const nextIdx =
         direction === 'next'
-          ? Math.min(visibleOrderedItems.length - 1, currentIdx + 1)
+          ? Math.min(navigationItems.length - 1, currentIdx + 1)
           : Math.max(0, currentIdx - 1);
-      const target = visibleOrderedItems[nextIdx];
+      const target = navigationItems[nextIdx];
       if (target && target.id !== effectiveSelectedId) {
         setSelectedTodoId(target.id);
       }
       return true;
     },
-    [effectiveSelectedId, isAggregatedView, visibleClusters, visibleOrderedItems],
+    [effectiveSelectedId, isAggregatedView, navigationClusters, navigationItems],
   );
 
   const fetchContextResult = useCallback(

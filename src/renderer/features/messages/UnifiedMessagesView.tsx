@@ -371,6 +371,7 @@ export const UnifiedMessagesView = memo(function UnifiedMessagesView({
     api,
     listenerStatus: listenerState.status,
     focusTodoId,
+    useFlatNavigationOrder: sidebarMode !== 'slack',
     onClearFocusTodo,
     onCountsUpdated,
     onListenerStateUpdated,
