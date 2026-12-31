@@ -1,6 +1,6 @@
 import { memo, useState, type ReactElement } from 'react';
 import type { LocalImChat, LocalImTopic } from '../../../shared/local-im-types';
-import agentMascotUrl from '../../assets/agent-mascot.jpg';
+import agentMascotUrl from '../../assets/agent-mascot.gif';
 import imAlertsUrl from '../../assets/im-icons/alerts.jpg';
 import imAutomationUrl from '../../assets/im-icons/automation.jpg';
 import imBriefingUrl from '../../assets/im-icons/briefing.jpg';
@@ -387,7 +387,7 @@ export const ImAvatar = memo(function ImAvatar({
             data-im-illustration="mascot"
             draggable={false}
             onError={() => setFailedSrc(agentMascotUrl)}
-            className="h-full w-full object-cover object-center"
+            className="h-full w-full p-[1.5px] object-contain object-bottom"
           />
         </div>
       ) : useMascot ? (

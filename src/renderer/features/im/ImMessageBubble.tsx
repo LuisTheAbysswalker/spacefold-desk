@@ -31,7 +31,7 @@ import type {
   SlackPermalinkPreview,
   SpacefoldDeskApi,
 } from '../../../shared/types';
-import agentMascotUrl from '../../assets/agent-mascot.jpg';
+import agentMascotUrl from '../../assets/agent-mascot.gif';
 import { SpacefoldButton, SpacefoldOrb } from '../../components/ui';
 import { GitHubLinkCards } from '../messages/GitHubLinkCards';
 import { SlackPermalinkQuoteCards } from '../slack/SlackPermalinkQuoteCards';
@@ -854,7 +854,7 @@ export const ImMessageBubble = memo(function ImMessageBubble({
               src={agentMascotUrl}
               alt=""
               aria-hidden="true"
-              className="h-[18px] w-[18px] rounded-full object-cover ring-1 ring-[var(--sf-border-strong)]"
+              className="h-[18px] w-[18px] rounded-full bg-sf-elevated object-contain ring-1 ring-[var(--sf-border-strong)]"
             />
           </div>
         ) : null}
