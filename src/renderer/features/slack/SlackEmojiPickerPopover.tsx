@@ -36,7 +36,13 @@ export const SlackEmojiVisual = memo(function SlackEmojiVisual({
   size = 'md',
 }: SlackEmojiVisualProps): ReactElement {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const resolvedUrl = imageUrl ?? customEmojiMap?.[stripEmojiSkinTone(emoji)];
+  // Prefer live customEmojiMap over historical snapshot imageUrl so same-name
+  // Slack emoji replacements (where old CDN hashes return 404) self-heal cleanly.
+  const liveUrl =
+    customEmojiMap?.[emoji] ??
+    customEmojiMap?.[stripEmojiSkinTone(emoji)] ??
+    (aliasOf ? customEmojiMap?.[stripEmojiSkinTone(aliasOf)] : undefined);
+  const resolvedUrl = liveUrl ?? imageUrl;
   const imgSizeClass =
     size === 'sm' ? 'h-3.5 w-3.5' : size === 'lg' ? 'h-5 w-5' : 'h-[18px] w-[18px]';
   const glyphSizeClass =

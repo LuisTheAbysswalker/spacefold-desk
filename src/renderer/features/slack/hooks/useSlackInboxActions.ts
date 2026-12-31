@@ -48,7 +48,10 @@ export interface UseSlackInboxActionsOptions {
     todoId: number,
     options?: { readonly force?: boolean },
   ) => Promise<unknown>;
-  readonly loadFrequentReactions: (forceRefresh?: boolean) => Promise<void>;
+  readonly loadFrequentReactions: (
+    forceRefresh?: boolean,
+    options?: { readonly silent?: boolean },
+  ) => Promise<void>;
   readonly onSetActivePopover: (popover: SlackActivePopover) => void;
   readonly onLocalAgyUpdated: (model: string, effort: AgyEffortLevel) => void;
   readonly onChangeSlackAgyConfig?: (input: SlackAgyConfigInput) => Promise<void> | void;
@@ -163,6 +166,7 @@ export function useSlackInboxActions({
         if (res.counts) {
           applyCounts(res.counts);
         }
+        void loadFrequentReactions(true, { silent: true });
         const inserted = res.insertedCount ?? 0;
         const skippedReplied = res.skippedRepliedCount ?? 0;
         const autoResolved = res.autoResolvedCount ?? 0;
@@ -197,6 +201,7 @@ export function useSlackInboxActions({
     applyCounts,
     beginLocalMutation,
     endLocalMutation,
+    loadFrequentReactions,
     onNotify,
     syncing,
   ]);

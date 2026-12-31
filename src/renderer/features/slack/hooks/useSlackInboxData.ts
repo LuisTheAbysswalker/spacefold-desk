@@ -121,7 +121,10 @@ export interface UseSlackInboxDataResult {
   readonly customEmojiMap: Readonly<Record<string, string>>;
   readonly hasCustomEmojiImages: boolean;
   readonly loadingReactions: boolean;
-  readonly loadFrequentReactions: (forceRefresh?: boolean) => Promise<void>;
+  readonly loadFrequentReactions: (
+    forceRefresh?: boolean,
+    options?: { readonly silent?: boolean },
+  ) => Promise<void>;
   readonly mentionTargets: readonly SlackMentionCandidate[];
   readonly mentionDirectoryCounts: {
     readonly userCount: number;
@@ -230,7 +233,11 @@ export function useSlackInboxData({
   );
 
   const loadFrequentReactions = useCallback(
-    async (forceRefresh = false): Promise<void> => {
+    async (
+      forceRefresh = false,
+      options?: { readonly silent?: boolean },
+    ): Promise<void> => {
+      const silent = options?.silent === true;
       const seq = ++reactionsSeqRef.current;
       setLoadingReactions(true);
       try {
@@ -244,7 +251,7 @@ export function useSlackInboxData({
         if (res.ok) {
           setCustomEmojiMap(res.customEmojis ?? {});
           setHasCustomEmojiImages(res.hasCustomEmojiImages);
-          if (forceRefresh) {
+          if (forceRefresh && !silent) {
             const frequentCount = res.reactions.filter((item) => item.source === 'frequent').length;
             onNotify(
               frequentCount > 0
@@ -253,11 +260,11 @@ export function useSlackInboxData({
               'emerald',
             );
           }
-        } else if (forceRefresh) {
+        } else if (forceRefresh && !silent) {
           onNotify(res.message, 'amber');
         }
       } catch (error: unknown) {
-        if (seq === reactionsSeqRef.current && forceRefresh) {
+        if (seq === reactionsSeqRef.current && forceRefresh && !silent) {
           onNotify(getErrorMessage(error, '加载 Slack 常用表情失败'), 'crimson');
         }
       } finally {

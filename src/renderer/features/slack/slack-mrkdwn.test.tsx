@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatSlackPlainPreview, SlackInlinePreview, SlackMessageContent } from './slack-mrkdwn';
+import { SlackEmojiVisual } from './SlackEmojiPickerPopover';
 
 afterEach(() => {
   cleanup();
@@ -227,5 +228,33 @@ describe('Slack mrkdwn parser & renderer', () => {
       previewContainer.querySelector('img[data-slack-inline-emoji="lu-seen"]'),
     ).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-seen/a.gif');
     expect(previewContainer.textContent).toContain('正在排查 线上告警');
+  });
+
+  it('SlackEmojiVisual prefers live customEmojiMap URL over stale snapshot imageUrl and falls back when unmapped', () => {
+    const { container, rerender } = render(
+      <SlackEmojiVisual
+        emoji="lu-review"
+        imageUrl="https://emoji.slack-edge.com/T1/lu-review/old-404.gif"
+        customEmojiMap={{
+          'lu-review': 'https://emoji.slack-edge.com/T1/lu-review/new-live.gif',
+        }}
+      />,
+    );
+    const img = container.querySelector('img');
+    expect(img).toHaveAttribute('src', 'https://emoji.slack-edge.com/T1/lu-review/new-live.gif');
+
+    rerender(
+      <SlackEmojiVisual
+        emoji="lu-legacy"
+        imageUrl="https://emoji.slack-edge.com/T1/lu-legacy/snap.gif"
+        customEmojiMap={{
+          'lu-review': 'https://emoji.slack-edge.com/T1/lu-review/new-live.gif',
+        }}
+      />,
+    );
+    expect(container.querySelector('img')).toHaveAttribute(
+      'src',
+      'https://emoji.slack-edge.com/T1/lu-legacy/snap.gif',
+    );
   });
 });

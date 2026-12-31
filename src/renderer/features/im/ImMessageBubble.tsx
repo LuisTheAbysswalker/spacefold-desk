@@ -304,8 +304,9 @@ export const ImMessageBubble = memo(function ImMessageBubble({
   const customReactionImageUrl = (() => {
     if (!customReactionOverride) return undefined;
     const raw =
-      customReactionOverride.imageUrl ??
-      customEmojiMap?.[stripEmojiSkinTone(customReactionOverride.emoji)];
+      customEmojiMap?.[customReactionOverride.emoji] ??
+      customEmojiMap?.[stripEmojiSkinTone(customReactionOverride.emoji)] ??
+      customReactionOverride.imageUrl;
     return raw && isSafeHttpUrl(raw) ? raw : undefined;
   })();
   const showCustomReactionImage =
