@@ -731,7 +731,23 @@ export class MobileCompanionServer {
   }
 
   private buildActiveAppFingerprint(app: MacActiveApp): string {
-    return `${app.pid}:${app.bundleId}:${app.appName}:${app.windowTitle}`;
+    return `${app.pid}:${app.bundleId}:${app.appName}:${app.windowTitle}:${app.displayIndex ?? ''}:${app.displayOriginX ?? ''}:${app.displayOriginY ?? ''}:${app.displayCount ?? ''}`;
+  }
+
+  private toActiveAppChangedEvent(app: MacActiveApp): MobileBridgePushEvent {
+    return {
+      type: 'active_app_changed',
+      pid: app.pid,
+      bundleId: app.bundleId,
+      appName: app.appName,
+      windowTitle: app.windowTitle,
+      updatedAt: app.updatedAt,
+      ...(app.displayIndex !== undefined ? { displayIndex: app.displayIndex } : {}),
+      ...(app.displayId !== undefined ? { displayId: app.displayId } : {}),
+      ...(app.displayOriginX !== undefined ? { displayOriginX: app.displayOriginX } : {}),
+      ...(app.displayOriginY !== undefined ? { displayOriginY: app.displayOriginY } : {}),
+      ...(app.displayCount !== undefined ? { displayCount: app.displayCount } : {}),
+    };
   }
 
   private refreshActiveApp(
@@ -768,14 +784,7 @@ export class MobileCompanionServer {
           this.activeAppUnchangedTicks = 0;
           if (emitIfChanged) {
             this.activeAppBroadcastSeq += 1;
-            this.broadcastBridgeEvent({
-              type: 'active_app_changed',
-              pid: app.pid,
-              bundleId: app.bundleId,
-              appName: app.appName,
-              windowTitle: app.windowTitle,
-              updatedAt: app.updatedAt,
-            });
+            this.broadcastBridgeEvent(this.toActiveAppChangedEvent(app));
           }
         } else if (this.activeAppUnchangedTicks < ACTIVE_APP_POLL_IDLE_THRESHOLD_TICKS) {
           this.activeAppUnchangedTicks += 1;
@@ -798,6 +807,7 @@ export class MobileCompanionServer {
   }
 
   private schedulePostFocusActiveAppRefresh(): void {
+    this.macWindowControl.invalidateActiveAppCache?.();
     this.resetActiveAppPollBackoff();
     void this.refreshActiveApp(true, true).catch(() => undefined);
     if (this.activeAppFocusFollowupTimer !== null) {
@@ -842,14 +852,7 @@ export class MobileCompanionServer {
     ) {
       return;
     }
-    const payload = `event: bridge\ndata: ${JSON.stringify({
-      type: 'active_app_changed',
-      pid: app.pid,
-      bundleId: app.bundleId,
-      appName: app.appName,
-      windowTitle: app.windowTitle,
-      updatedAt: app.updatedAt,
-    })}\n\n`;
+    const payload = `event: bridge\ndata: ${JSON.stringify(this.toActiveAppChangedEvent(app))}\n\n`;
     try {
       entry.res.write(payload);
     } catch {

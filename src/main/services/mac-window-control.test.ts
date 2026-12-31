@@ -5,6 +5,7 @@ import {
   FRONTMOST_APP_JXA_SCRIPT,
   LIST_APPS_JXA_SCRIPT,
   LIST_WINDOW_TITLES_JXA_SCRIPT,
+  LOCATE_APP_DISPLAY_JXA_SCRIPT,
   MAC_WINDOW_JXA_TIMEOUT_MS,
   MacWindowControl,
   parseLsappinfoActiveApp,
@@ -292,12 +293,36 @@ describe('MacWindowControl', () => {
       }
       throw new Error('lsappinfo unavailable');
     });
-    const runJxa = vi.fn(async (script: string) => {
+    const runJxa = vi.fn(async (script: string, args: readonly string[]) => {
+      if (script === LOCATE_APP_DISPLAY_JXA_SCRIPT) {
+        if (args[0] === '9001') {
+          return JSON.stringify({
+            displayIndex: 0,
+            displayId: 1,
+            displayOriginX: 0,
+            displayOriginY: 0,
+            displayCount: 2,
+          });
+        }
+        if (args[0] === '9002') {
+          return JSON.stringify({
+            displayIndex: 1,
+            displayId: 5,
+            displayOriginX: 1728,
+            displayOriginY: 0,
+            displayCount: 2,
+          });
+        }
+      }
       if (script === FRONTMOST_APP_JXA_SCRIPT) {
         return JSON.stringify({
           pid: 9003,
           bundleId: 'com.microsoft.VSCode',
           appName: 'Code',
+          displayIndex: 1,
+          displayOriginX: 1728,
+          displayOriginY: 0,
+          displayCount: 2,
         });
       }
       throw new Error('unexpected script');
@@ -318,15 +343,23 @@ describe('MacWindowControl', () => {
       appName: 'Ghostty',
       windowTitle: '',
       updatedAt: 1050,
+      displayIndex: 0,
+      displayId: 1,
+      displayOriginX: 0,
+      displayOriginY: 0,
+      displayCount: 2,
     });
     expect(runLsappinfo).toHaveBeenCalledTimes(2); // front + info
+    expect(runJxa).toHaveBeenCalledTimes(1); // locate display on transition
 
-    // Steady-state tick: same ASN hits cache and skips `lsappinfo info`
+    // Steady-state tick: same ASN hits cache and skips both `lsappinfo info` and JXA
     const second = await control.getActiveApp();
     expect(second?.bundleId).toBe('com.mitchellh.ghostty');
+    expect(second?.displayIndex).toBe(0);
     expect(runLsappinfo).toHaveBeenCalledTimes(3); // only `front`
+    expect(runJxa).toHaveBeenCalledTimes(1);
 
-    // App switch changes ASN -> resolves new app info
+    // App switch changes ASN -> resolves new app info and external display coordinates
     frontAsn = 'ASN:0x0-0xb2:';
     const third = await control.getActiveApp();
     expect(third).toEqual({
@@ -335,9 +368,14 @@ describe('MacWindowControl', () => {
       appName: 'Google Chrome',
       windowTitle: '',
       updatedAt: 1150,
+      displayIndex: 1,
+      displayId: 5,
+      displayOriginX: 1728,
+      displayOriginY: 0,
+      displayCount: 2,
     });
     expect(runLsappinfo).toHaveBeenCalledTimes(5);
-    expect(runJxa).not.toHaveBeenCalled();
+    expect(runJxa).toHaveBeenCalledTimes(2);
 
     // lsappinfo failure -> falls back cleanly to permission-free JXA NSWorkspace
     frontAsn = 'ASN:0x0-0xc3:';
@@ -348,7 +386,163 @@ describe('MacWindowControl', () => {
       appName: 'Code',
       windowTitle: '',
       updatedAt: 1200,
+      displayIndex: 1,
+      displayOriginX: 1728,
+      displayOriginY: 0,
+      displayCount: 2,
     });
-    expect(runJxa).toHaveBeenCalledTimes(1);
+    expect(runJxa).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports per-window displays and supports moving a window to targetDisplayIndex', async () => {
+    const capturedCalls: Array<{ script: string; args: readonly string[] }> = [];
+    const runJxa = vi.fn(async (script: string, args: readonly string[]) => {
+      capturedCalls.push({ script, args });
+      if (script === LIST_APPS_JXA_SCRIPT) {
+        return JSON.stringify({
+          displays: [
+            { index: 0, displayId: 1, isPrimary: true, x: 0, y: 0, width: 1728, height: 1117, scale: 2 },
+            { index: 1, displayId: 5, isPrimary: false, x: 1728, y: 0, width: 2560, height: 1440, scale: 1 },
+          ],
+          apps: [
+            {
+              pid: 400,
+              bundleId: 'com.google.Chrome',
+              appName: 'Google Chrome',
+              isActive: false,
+              isHidden: false,
+              displayIndex: 1,
+              displayOriginX: 1728,
+              displayOriginY: 0,
+            },
+          ],
+        });
+      }
+      if (script === LIST_WINDOW_TITLES_JXA_SCRIPT) {
+        return JSON.stringify({
+          '400': [
+            { title: 'Admin Console', displayIndex: 1, displayOriginX: 1728, displayOriginY: 0 },
+            { title: 'Docs', displayIndex: 0, displayOriginX: 0, displayOriginY: 0 },
+          ],
+        });
+      }
+      if (script === FOCUS_APP_JXA_SCRIPT) {
+        return JSON.stringify({
+          focused: true,
+          pid: 400,
+          bundleId: 'com.google.Chrome',
+          appName: 'Google Chrome',
+          displayIndex: 1,
+          displayOriginX: 1728,
+          displayOriginY: 0,
+        });
+      }
+      if (script === APPLY_WINDOW_LAYOUT_JXA_SCRIPT) {
+        return JSON.stringify({
+          layoutApplied: false,
+          movedToDisplay: true,
+          accessibilityRequired: false,
+          displayIndex: 0,
+          displayOriginX: 0,
+          displayOriginY: 0,
+        });
+      }
+      throw new Error('unexpected script');
+    });
+
+    const control = new MacWindowControl({
+      platform: 'darwin',
+      checkAccessibility: () => true,
+      runJxa,
+    });
+
+    const listed = await control.listWindows();
+    expect(listed.displays).toHaveLength(2);
+    expect(listed.apps).toEqual([
+      {
+        pid: 400,
+        bundleId: 'com.google.Chrome',
+        appName: 'Google Chrome',
+        windowTitle: 'Admin Console',
+        isActive: false,
+        isHidden: false,
+        displayIndex: 1,
+        displayOriginX: 1728,
+        displayOriginY: 0,
+      },
+      {
+        pid: 400,
+        bundleId: 'com.google.Chrome',
+        appName: 'Google Chrome',
+        windowTitle: 'Docs',
+        isActive: false,
+        isHidden: false,
+        displayIndex: 0,
+        displayOriginX: 0,
+        displayOriginY: 0,
+      },
+    ]);
+
+    const moved = await control.focusWindow({
+      pid: 400,
+      windowTitle: 'Admin Console',
+      layout: 'none',
+      targetDisplayIndex: 0,
+    });
+    expect(moved).toEqual({
+      ok: true,
+      focused: true,
+      layoutApplied: false,
+      movedToDisplay: true,
+      accessibilityRequired: false,
+      displayIndex: 0,
+      displayOriginX: 0,
+      displayOriginY: 0,
+    });
+    expect(capturedCalls[capturedCalls.length - 1]?.args).toEqual([
+      '400',
+      'Admin Console',
+      'none',
+      '0',
+    ]);
+  });
+
+  it('honestly reports accessibilityRequired when moving window to another display without accessibility', async () => {
+    const runJxa = vi.fn(async (script: string) => {
+      if (script === FOCUS_APP_JXA_SCRIPT) {
+        return JSON.stringify({
+          focused: true,
+          pid: 401,
+          bundleId: 'com.tinyspeck.slackmacgap',
+          appName: 'Slack',
+          displayIndex: 1,
+          displayOriginX: 1728,
+          displayOriginY: 0,
+        });
+      }
+      throw new Error('should not call System Events without accessibility');
+    });
+
+    const control = new MacWindowControl({
+      platform: 'darwin',
+      checkAccessibility: () => false,
+      runJxa,
+    });
+
+    const res = await control.focusWindow({
+      pid: 401,
+      layout: 'none',
+      targetDisplayIndex: 0,
+    });
+    expect(res).toEqual({
+      ok: true,
+      focused: true,
+      layoutApplied: false,
+      movedToDisplay: false,
+      accessibilityRequired: true,
+      displayIndex: 1,
+      displayOriginX: 1728,
+      displayOriginY: 0,
+    });
   });
 });

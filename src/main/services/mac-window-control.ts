@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
   MacActiveApp,
+  MacDisplayInfo,
   MacWindowAppItem,
   MacWindowFocusInput,
   MacWindowFocusResult,
@@ -17,12 +18,37 @@ export const MAC_ACTIVE_APP_TIMEOUT_MS = 1500;
 const OSASCRIPT_PATH = '/usr/bin/osascript';
 const LSAPPINFO_PATH = '/usr/bin/lsappinfo';
 const MAX_WINDOWS_PER_APP = 6;
+const ACTIVE_APP_DISPLAY_REFRESH_MS = 3500;
 const LSAPPINFO_ASN_RE = /^ASN:0x[0-9a-fA-F]+(?:-0x[0-9a-fA-F]+)?:?$/;
+
+const RawDisplayInfoSchema = z.object({
+  index: z.number().int().nonnegative(),
+  displayId: z.number().int().nonnegative().optional(),
+  isPrimary: z.boolean(),
+  x: z.number(),
+  y: z.number(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  scale: z.number().positive().default(1),
+});
 
 const RawFrontmostAppSchema = z.object({
   pid: z.number().int().positive(),
   bundleId: z.string().default(''),
   appName: z.string().default(''),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayId: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
+  displayCount: z.number().int().positive().optional(),
+});
+
+const RawAppDisplayLocationSchema = z.object({
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayId: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
+  displayCount: z.number().int().positive().optional(),
 });
 
 const RawRunningAppSchema = z.object({
@@ -31,31 +57,174 @@ const RawRunningAppSchema = z.object({
   appName: z.string(),
   isActive: z.boolean(),
   isHidden: z.boolean(),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
 });
 
 const RawRunningAppsListSchema = z.array(RawRunningAppSchema);
 
-const RawWindowTitlesMapSchema = z.record(z.string(), z.array(z.string()));
+const RawRunningAppsEnvelopeSchema = z.object({
+  apps: RawRunningAppsListSchema,
+  displays: z.array(RawDisplayInfoSchema).optional(),
+});
+
+const RawWindowTitleEntrySchema = z.union([
+  z.string(),
+  z.object({
+    title: z.string(),
+    displayIndex: z.number().int().nonnegative().optional(),
+    displayOriginX: z.number().optional(),
+    displayOriginY: z.number().optional(),
+  }),
+]);
+
+const RawWindowTitlesMapSchema = z.record(z.string(), z.array(RawWindowTitleEntrySchema));
 
 const RawFocusAppResponseSchema = z.object({
   focused: z.boolean(),
   pid: z.number().int().positive().optional(),
   bundleId: z.string().optional(),
   appName: z.string().optional(),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayId: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
 });
 
 const RawLayoutResponseSchema = z.object({
   layoutApplied: z.boolean(),
+  movedToDisplay: z.boolean().optional(),
   accessibilityRequired: z.boolean().default(false),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
 });
 
 /**
+ * Shared JXA snippet collecting macOS active displays in CoreGraphics top-left coordinates
+ * (matching RustDesk's `CGDisplayBounds` origin and `NSScreen.screens` order) plus a
+ * window-rect-to-display matcher using largest intersection area with center-distance fallback.
+ */
+const JXA_DISPLAY_HELPERS = `
+function collectDisplays() {
+  var screens = $.NSScreen.screens;
+  if (!screens || Number(screens.count) <= 0) return [];
+  var primary = screens.objectAtIndex(0);
+  var primaryH = Number(primary.frame.size.height);
+  var out = [];
+  var count = Number(screens.count);
+  for (var i = 0; i < count; i++) {
+    var s = screens.objectAtIndex(i);
+    var f = s.frame;
+    var vf = s.visibleFrame;
+    var desc = s.deviceDescription;
+    var numObj = desc ? desc.objectForKey($('NSScreenNumber')) : null;
+    var displayId = numObj ? Number(ObjC.unwrap(numObj)) : 0;
+    var cgX = Number(f.origin.x);
+    var cgY = primaryH - (Number(f.origin.y) + Number(f.size.height));
+    var cgW = Number(f.size.width);
+    var cgH = Number(f.size.height);
+    var visX = Number(vf.origin.x);
+    var visY = primaryH - (Number(vf.origin.y) + Number(vf.size.height));
+    var visW = Number(vf.size.width);
+    var visH = Number(vf.size.height);
+    out.push({
+      index: i,
+      displayId: displayId > 0 ? displayId : undefined,
+      isPrimary: i === 0,
+      x: Math.round(cgX),
+      y: Math.round(cgY),
+      width: Math.round(cgW),
+      height: Math.round(cgH),
+      scale: Number(s.backingScaleFactor) || 1,
+      visX: Math.round(visX),
+      visY: Math.round(visY),
+      visW: Math.round(visW),
+      visH: Math.round(visH)
+    });
+  }
+  return out;
+}
+
+function matchDisplayForRect(displays, rx, ry, rw, rh) {
+  if (!displays || displays.length === 0) return null;
+  var best = null;
+  var bestArea = 0;
+  for (var i = 0; i < displays.length; i++) {
+    var d = displays[i];
+    var ix1 = Math.max(rx, d.x);
+    var iy1 = Math.max(ry, d.y);
+    var ix2 = Math.min(rx + rw, d.x + d.width);
+    var iy2 = Math.min(ry + rh, d.y + d.height);
+    var area = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+    if (area > bestArea) {
+      bestArea = area;
+      best = d;
+    }
+  }
+  if (best) return best;
+  var cx = rx + rw / 2;
+  var cy = ry + rh / 2;
+  var nearest = displays[0];
+  var bestDist = Infinity;
+  for (var j = 0; j < displays.length; j++) {
+    var dj = displays[j];
+    var dcx = dj.x + dj.width / 2;
+    var dcy = dj.y + dj.height / 2;
+    var dist = (cx - dcx) * (cx - dcx) + (cy - dcy) * (cy - dcy);
+    if (dist < bestDist) {
+      bestDist = dist;
+      nearest = dj;
+    }
+  }
+  return nearest;
+}
+
+function findPrimaryWindowDisplaysByPid(displays) {
+  var map = {};
+  if (!displays || displays.length === 0) return map;
+  try {
+    var cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+    var nsArr = ObjC.castRefToObject(cfArr);
+    var count = nsArr ? Number(nsArr.count) : 0;
+    for (var i = 0; i < count; i++) {
+      var d = ObjC.deepUnwrap(nsArr.objectAtIndex(i));
+      if (!d) continue;
+      if (Number(d.kCGWindowLayer) !== 0) continue;
+      if (d.kCGWindowAlpha !== undefined && Number(d.kCGWindowAlpha) <= 0) continue;
+      var pid = Number(d.kCGWindowOwnerPID) || 0;
+      if (pid <= 0 || map[String(pid)]) continue;
+      var b = d.kCGWindowBounds;
+      if (!b || !b.Width || !b.Height || Number(b.Width) < 50 || Number(b.Height) < 50) continue;
+      var matched = matchDisplayForRect(
+        displays,
+        Number(b.X) || 0,
+        Number(b.Y) || 0,
+        Number(b.Width),
+        Number(b.Height)
+      );
+      if (matched) {
+        map[String(pid)] = matched;
+      }
+    }
+  } catch (e) {}
+  return map;
+}
+`.trim();
+
+/**
  * Permission-free JXA script listing all regular GUI macOS apps (`activationPolicy === 0`)
- * via NSWorkspace. Static constant: zero user interpolation.
+ * via NSWorkspace, enriched with active display geometry and each app's frontmost window
+ * display via CoreGraphics (`CGWindowListCopyWindowInfo`). Static constant: zero interpolation.
  */
 export const LIST_APPS_JXA_SCRIPT = `
 ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
+${JXA_DISPLAY_HELPERS}
 function run() {
+  var displays = collectDisplays();
+  var displayByPid = findPrimaryWindowDisplaysByPid(displays);
   var ws = $.NSWorkspace.sharedWorkspace;
   var apps = ws.runningApplications;
   var count = apps.count;
@@ -67,24 +236,48 @@ function run() {
     if (!pid || pid <= 0) continue;
     var bundleId = a.bundleIdentifier ? String(ObjC.unwrap(a.bundleIdentifier)) : '';
     var appName = a.localizedName ? String(ObjC.unwrap(a.localizedName)) : bundleId;
-    out.push({
+    var loc = displayByPid[String(pid)] || null;
+    var entry = {
       pid: pid,
       bundleId: bundleId,
       appName: appName,
       isActive: Boolean(a.active),
       isHidden: Boolean(a.hidden)
+    };
+    if (loc) {
+      entry.displayIndex = loc.index;
+      entry.displayOriginX = loc.x;
+      entry.displayOriginY = loc.y;
+    }
+    out.push(entry);
+  }
+  var cleanDisplays = [];
+  for (var j = 0; j < displays.length; j++) {
+    var dj = displays[j];
+    cleanDisplays.push({
+      index: dj.index,
+      displayId: dj.displayId,
+      isPrimary: dj.isPrimary,
+      x: dj.x,
+      y: dj.y,
+      width: dj.width,
+      height: dj.height,
+      scale: dj.scale
     });
   }
-  return JSON.stringify(out);
+  return JSON.stringify({ apps: out, displays: cleanDisplays });
 }
 `.trim();
 
 /**
- * Accessibility-gated JXA script fetching open window titles grouped by PID via System Events.
- * Executed ONLY when macOS Accessibility permission is granted.
+ * Accessibility-gated JXA script fetching open window titles AND per-window display placement
+ * grouped by PID via System Events. Executed ONLY when macOS Accessibility permission is granted.
  */
 export const LIST_WINDOW_TITLES_JXA_SCRIPT = `
+ObjC.import('AppKit');
+${JXA_DISPLAY_HELPERS}
 function run() {
+  var displays = collectDisplays();
   var se = Application('System Events');
   var procs = se.applicationProcesses.whose({ backgroundOnly: false })();
   var byPid = {};
@@ -94,18 +287,37 @@ function run() {
       var pid = Number(proc.unixId());
       if (!pid || pid <= 0) continue;
       var wins = proc.windows();
-      var titles = [];
+      var entries = [];
       var limit = Math.min(wins.length, ${MAX_WINDOWS_PER_APP});
       for (var j = 0; j < limit; j++) {
         try {
-          var name = String(wins[j].name() || '').trim();
-          if (name.length > 0) {
-            titles.push(name);
-          }
+          var w = wins[j];
+          var name = String(w.name() || '').trim();
+          if (name.length === 0) continue;
+          var item = { title: name };
+          try {
+            var pos = w.position();
+            var sz = w.size();
+            if (pos && sz && pos.length >= 2 && sz.length >= 2 && Number(sz[0]) > 0 && Number(sz[1]) > 0) {
+              var matched = matchDisplayForRect(
+                displays,
+                Number(pos[0]),
+                Number(pos[1]),
+                Number(sz[0]),
+                Number(sz[1])
+              );
+              if (matched) {
+                item.displayIndex = matched.index;
+                item.displayOriginX = matched.x;
+                item.displayOriginY = matched.y;
+              }
+            }
+          } catch (e) {}
+          entries.push(item);
         } catch (e) {}
       }
-      if (titles.length > 0) {
-        byPid[String(pid)] = titles;
+      if (entries.length > 0) {
+        byPid[String(pid)] = entries;
       }
     } catch (e) {}
   }
@@ -114,11 +326,41 @@ function run() {
 `.trim();
 
 /**
- * Permission-free JXA script activating/unhiding a target GUI app by PID, bundleId, or appName.
+ * Permission-free JXA script resolving which macOS display hosts a given PID's topmost
+ * on-screen window (via `CGWindowListCopyWindowInfo` + `NSScreen.screens`).
+ * Arguments are passed strictly via argv: [pidStr].
+ */
+export const LOCATE_APP_DISPLAY_JXA_SCRIPT = `
+ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
+${JXA_DISPLAY_HELPERS}
+function run(argv) {
+  var wantPid = Number(argv[0] || 0);
+  var displays = collectDisplays();
+  var out = { displayCount: displays.length || 1 };
+  if (wantPid > 0 && displays.length > 0) {
+    var byPid = findPrimaryWindowDisplaysByPid(displays);
+    var loc = byPid[String(wantPid)] || null;
+    if (loc) {
+      out.displayIndex = loc.index;
+      if (loc.displayId) out.displayId = loc.displayId;
+      out.displayOriginX = loc.x;
+      out.displayOriginY = loc.y;
+    }
+  }
+  return JSON.stringify(out);
+}
+`.trim();
+
+/**
+ * Permission-free JXA script activating/unhiding a target GUI app by PID, bundleId, or appName,
+ * and reporting the display where its topmost window resides.
  * Arguments are passed strictly via argv: [pidStr, bundleId, appName].
  */
 export const FOCUS_APP_JXA_SCRIPT = `
 ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
+${JXA_DISPLAY_HELPERS}
 function run(argv) {
   var wantPid = Number(argv[0] || 0);
   var wantBundle = String(argv[1] || '').trim();
@@ -155,39 +397,57 @@ function run(argv) {
   }
   // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2) = 3
   var ok = Boolean(target.activateWithOptions(3));
-  return JSON.stringify({
+  var resolvedPid = Number(target.processIdentifier);
+  var resp = {
     focused: ok,
-    pid: Number(target.processIdentifier),
+    pid: resolvedPid,
     bundleId: target.bundleIdentifier ? String(ObjC.unwrap(target.bundleIdentifier)) : '',
     appName: target.localizedName ? String(ObjC.unwrap(target.localizedName)) : ''
-  });
+  };
+  if (ok && resolvedPid > 0) {
+    var displays = collectDisplays();
+    var byPid = findPrimaryWindowDisplaysByPid(displays);
+    var loc = byPid[String(resolvedPid)] || null;
+    if (loc) {
+      resp.displayIndex = loc.index;
+      if (loc.displayId) resp.displayId = loc.displayId;
+      resp.displayOriginX = loc.x;
+      resp.displayOriginY = loc.y;
+    }
+  }
+  return JSON.stringify(resp);
 }
 `.trim();
 
 /**
- * Accessibility-gated JXA script raising a specific window (if windowTitle provided) and
- * optionally applying 'mobile-compact' or 'maximize' geometry via System Events.
- * Arguments are passed strictly via argv: [pidStr, windowTitle, layout].
+ * Accessibility-gated JXA script raising a specific window (if windowTitle provided),
+ * optionally moving it to a requested display (`targetDisplayIndex`), and/or applying
+ * 'mobile-compact' or 'maximize' geometry via System Events.
+ * Arguments are passed strictly via argv: [pidStr, windowTitle, layout, targetDisplayIndexStr?].
  */
 export const APPLY_WINDOW_LAYOUT_JXA_SCRIPT = `
 ObjC.import('AppKit');
+${JXA_DISPLAY_HELPERS}
 function run(argv) {
   var wantPid = Number(argv[0] || 0);
   var wantTitle = String(argv[1] || '').trim();
   var layout = String(argv[2] || 'none').trim();
+  var targetDispRaw = argv.length > 3 ? String(argv[3] || '').trim() : '';
+  var hasTargetDisplay = targetDispRaw.length > 0 && /^\\d+$/.test(targetDispRaw);
+  var wantTargetDispIdx = hasTargetDisplay ? Number(targetDispRaw) : -1;
   if (!wantPid || wantPid <= 0) {
-    return JSON.stringify({ layoutApplied: false, accessibilityRequired: false });
+    return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: false });
   }
   try {
     var se = Application('System Events');
     var matched = se.applicationProcesses.whose({ unixId: wantPid })();
     if (!matched || matched.length === 0) {
-      return JSON.stringify({ layoutApplied: false, accessibilityRequired: false });
+      return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: false });
     }
     var proc = matched[0];
     var wins = proc.windows();
     if (!wins || wins.length === 0) {
-      return JSON.stringify({ layoutApplied: false, accessibilityRequired: false });
+      return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: false });
     }
     var win = wins[0];
     if (wantTitle.length > 0) {
@@ -204,52 +464,102 @@ function run(argv) {
       } catch (e) {}
     }
 
-    if (layout === 'none') {
-      return JSON.stringify({ layoutApplied: false, accessibilityRequired: false });
+    var displays = collectDisplays();
+    var currentPos = null;
+    var currentSize = null;
+    try {
+      currentPos = win.position();
+      currentSize = win.size();
+    } catch (e) {}
+
+    var currentDisplay = null;
+    if (currentPos && currentSize && currentPos.length >= 2 && currentSize.length >= 2) {
+      currentDisplay = matchDisplayForRect(
+        displays,
+        Number(currentPos[0]),
+        Number(currentPos[1]),
+        Math.max(1, Number(currentSize[0])),
+        Math.max(1, Number(currentSize[1]))
+      );
     }
 
-    var screens = $.NSScreen.screens;
-    var primary = screens && screens.count > 0 ? screens.objectAtIndex(0) : $.NSScreen.mainScreen;
-    var activeScreen = $.NSScreen.mainScreen || primary;
-    if (!primary || !activeScreen) {
-      return JSON.stringify({ layoutApplied: false, accessibilityRequired: false });
+    if (layout === 'none' && !hasTargetDisplay) {
+      var noOpResp = { layoutApplied: false, movedToDisplay: false, accessibilityRequired: false };
+      if (currentDisplay) {
+        noOpResp.displayIndex = currentDisplay.index;
+        noOpResp.displayOriginX = currentDisplay.x;
+        noOpResp.displayOriginY = currentDisplay.y;
+      }
+      return JSON.stringify(noOpResp);
     }
-    var primaryHeight = Number(primary.frame.size.height);
-    var vf = activeScreen.visibleFrame;
-    var visX = Number(vf.origin.x);
-    var visY = Number(vf.origin.y);
-    var visW = Number(vf.size.width);
-    var visH = Number(vf.size.height);
-    var topY = primaryHeight - (visY + visH);
 
-    var targetX = Math.round(visX);
-    var targetY = Math.round(topY);
+    var chosen = null;
+    if (hasTargetDisplay) {
+      if (wantTargetDispIdx >= 0 && wantTargetDispIdx < displays.length) {
+        chosen = displays[wantTargetDispIdx];
+      } else {
+        return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: false });
+      }
+    } else {
+      chosen = currentDisplay || (displays.length > 0 ? displays[0] : null);
+    }
+    if (!chosen) {
+      return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: false });
+    }
+
+    var visX = chosen.visX;
+    var visY = chosen.visY;
+    var visW = chosen.visW;
+    var visH = chosen.visH;
+
+    var curW = currentSize && currentSize.length >= 2 ? Math.max(200, Number(currentSize[0])) : Math.round(visW * 0.8);
+    var curH = currentSize && currentSize.length >= 2 ? Math.max(160, Number(currentSize[1])) : Math.round(visH * 0.8);
+
     var targetW = Math.round(visW);
     var targetH = Math.round(visH);
+    var targetX = Math.round(visX);
+    var targetY = Math.round(visY);
 
     if (layout === 'mobile-compact') {
       targetW = Math.round(Math.min(Math.max(visW * 0.62, 720), 1100, visW));
       targetH = Math.round(Math.min(Math.max(visH * 0.78, 560), 900, visH));
       targetX = Math.round(visX + (visW - targetW) / 2);
-      targetY = Math.round(topY + (visH - targetH) / 2);
+      targetY = Math.round(visY + (visH - targetH) / 2);
+    } else if (layout === 'none' && hasTargetDisplay) {
+      targetW = Math.round(Math.min(curW, visW));
+      targetH = Math.round(Math.min(curH, visH));
+      targetX = Math.round(visX + Math.max(0, (visW - targetW) / 2));
+      targetY = Math.round(visY + Math.max(0, (visH - targetH) / 2));
     }
 
+    if (targetW < curW || targetH < curH) {
+      win.size = [targetW, targetH];
+    }
     win.position = [targetX, targetY];
     win.size = [targetW, targetH];
-    return JSON.stringify({ layoutApplied: true, accessibilityRequired: false });
+    return JSON.stringify({
+      layoutApplied: layout !== 'none',
+      movedToDisplay: hasTargetDisplay,
+      accessibilityRequired: false,
+      displayIndex: chosen.index,
+      displayOriginX: chosen.x,
+      displayOriginY: chosen.y
+    });
   } catch (e) {
     var msg = String(e || '');
     var isAccessErr = msg.indexOf('-1719') >= 0 || msg.indexOf('-25211') >= 0 || msg.indexOf('assistive') >= 0;
-    return JSON.stringify({ layoutApplied: false, accessibilityRequired: isAccessErr });
+    return JSON.stringify({ layoutApplied: false, movedToDisplay: false, accessibilityRequired: isAccessErr });
   }
 }
 `.trim();
 
 /**
- * Permission-free JXA fallback querying only the current frontmost macOS GUI app.
+ * Permission-free JXA fallback querying the current frontmost macOS GUI app + display location.
  */
 export const FRONTMOST_APP_JXA_SCRIPT = `
 ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
+${JXA_DISPLAY_HELPERS}
 function run() {
   var ws = $.NSWorkspace.sharedWorkspace;
   var a = ws.frontmostApplication;
@@ -258,11 +568,22 @@ function run() {
   if (pid <= 0) return JSON.stringify(null);
   var bundleId = a.bundleIdentifier ? String(ObjC.unwrap(a.bundleIdentifier)) : '';
   var appName = a.localizedName ? String(ObjC.unwrap(a.localizedName)) : bundleId;
-  return JSON.stringify({
+  var displays = collectDisplays();
+  var byPid = findPrimaryWindowDisplaysByPid(displays);
+  var loc = byPid[String(pid)] || null;
+  var out = {
     pid: pid,
     bundleId: bundleId,
-    appName: appName
-  });
+    appName: appName,
+    displayCount: displays.length || 1
+  };
+  if (loc) {
+    out.displayIndex = loc.index;
+    if (loc.displayId) out.displayId = loc.displayId;
+    out.displayOriginX = loc.x;
+    out.displayOriginY = loc.y;
+  }
+  return JSON.stringify(out);
 }
 `.trim();
 
@@ -356,12 +677,22 @@ export interface MacWindowControlLike {
   listWindows(): Promise<MacWindowsListResult>;
   focusWindow(input: MacWindowFocusInput): Promise<MacWindowFocusResult>;
   getActiveApp?(): Promise<MacActiveApp | null>;
+  invalidateActiveAppCache?(): void;
+}
+
+interface CachedAppDisplayMeta {
+  readonly displayIndex?: number;
+  readonly displayId?: number;
+  readonly displayOriginX?: number;
+  readonly displayOriginY?: number;
+  readonly displayCount?: number;
+  readonly fetchedAt: number;
 }
 
 /**
- * macOS window listing, app activation, and layout control via NSWorkspace + System Events JXA.
- * - Lists all regular GUI apps (`activationPolicy === 0`) without requiring Accessibility permission.
- * - Queries window titles and applies window layouts ONLY when Accessibility is granted.
+ * macOS window listing, app activation, and layout control via NSWorkspace + CoreGraphics + System Events JXA.
+ * - Lists all regular GUI apps (`activationPolicy === 0`) and their display placement without requiring Accessibility permission.
+ * - Queries window titles and applies window layouts / cross-display moves ONLY when Accessibility is granted.
  * - Uses strict `execFile` argv arrays and 2s hard timeouts (zero shell interpolation).
  */
 export class MacWindowControl implements MacWindowControlLike {
@@ -377,6 +708,8 @@ export class MacWindowControl implements MacWindowControlLike {
     readonly bundleId: string;
     readonly appName: string;
   } | null = null;
+  private cachedFrontDisplay: CachedAppDisplayMeta | null = null;
+  private cachedFrontDisplayCheckedAt = 0;
 
   constructor(options?: MacWindowControlOptions) {
     this.platform = options?.platform ?? process.platform;
@@ -387,10 +720,66 @@ export class MacWindowControl implements MacWindowControlLike {
     this.now = options?.now ?? (() => Date.now());
   }
 
+  invalidateActiveAppCache(): void {
+    this.cachedFrontDisplay = null;
+    this.cachedFrontDisplayCheckedAt = 0;
+  }
+
+  private async locateAppDisplay(
+    pid: number,
+    timeoutMs: number,
+    checkedAt: number,
+  ): Promise<CachedAppDisplayMeta | null> {
+    if (pid <= 0) return null;
+    try {
+      const raw = await this.runJxa(LOCATE_APP_DISPLAY_JXA_SCRIPT, [String(pid)], timeoutMs);
+      const parsed = RawAppDisplayLocationSchema.safeParse(parseJsonSafe(raw));
+      if (!parsed.success) return null;
+      return {
+        ...(parsed.data.displayIndex !== undefined ? { displayIndex: parsed.data.displayIndex } : {}),
+        ...(parsed.data.displayId !== undefined ? { displayId: parsed.data.displayId } : {}),
+        ...(parsed.data.displayOriginX !== undefined
+          ? { displayOriginX: parsed.data.displayOriginX }
+          : {}),
+        ...(parsed.data.displayOriginY !== undefined
+          ? { displayOriginY: parsed.data.displayOriginY }
+          : {}),
+        ...(parsed.data.displayCount !== undefined ? { displayCount: parsed.data.displayCount } : {}),
+        fetchedAt: checkedAt,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private buildActiveAppWithDisplay(
+    base: { readonly pid: number; readonly bundleId: string; readonly appName: string },
+    displayMeta: CachedAppDisplayMeta | null,
+    updatedAt: number,
+  ): MacActiveApp {
+    return {
+      pid: base.pid,
+      bundleId: base.bundleId,
+      appName: base.appName,
+      windowTitle: '',
+      updatedAt,
+      ...(displayMeta?.displayIndex !== undefined ? { displayIndex: displayMeta.displayIndex } : {}),
+      ...(displayMeta?.displayId !== undefined ? { displayId: displayMeta.displayId } : {}),
+      ...(displayMeta?.displayOriginX !== undefined
+        ? { displayOriginX: displayMeta.displayOriginX }
+        : {}),
+      ...(displayMeta?.displayOriginY !== undefined
+        ? { displayOriginY: displayMeta.displayOriginY }
+        : {}),
+      ...(displayMeta?.displayCount !== undefined ? { displayCount: displayMeta.displayCount } : {}),
+    };
+  }
+
   /**
    * Permission-free foreground app detection optimized for ~3-5ms steady-state polling:
    * 1. Queries `/usr/bin/lsappinfo front` and short-circuits via cached ASN when unchanged.
-   * 2. On ASN transition, resolves `bundleID` / `name` / `pid` via `lsappinfo info`.
+   * 2. On ASN transition (or periodic multi-display refresh), resolves `bundleID`/`name`/`pid`
+   *    plus active window display coordinates via permission-free CoreGraphics JXA.
    * 3. Falls back cleanly to `FRONTMOST_APP_JXA_SCRIPT` if `lsappinfo` fails or returns unparseable output.
    */
   async getActiveApp(): Promise<MacActiveApp | null> {
@@ -403,13 +792,27 @@ export class MacWindowControl implements MacWindowControlLike {
       const asn = (await this.runLsappinfo(['front'], activeTimeout)).trim();
       if (LSAPPINFO_ASN_RE.test(asn)) {
         if (asn === this.cachedFrontAsn && this.cachedFrontApp !== null) {
-          return {
-            pid: this.cachedFrontApp.pid,
-            bundleId: this.cachedFrontApp.bundleId,
-            appName: this.cachedFrontApp.appName,
-            windowTitle: '',
-            updatedAt: this.now(),
-          };
+          const nowMs = this.now();
+          const shouldRefreshMultiDisplay =
+            this.cachedFrontDisplayCheckedAt === 0 ||
+            ((this.cachedFrontDisplay?.displayCount ?? 1) > 1 &&
+              nowMs - this.cachedFrontDisplayCheckedAt >= ACTIVE_APP_DISPLAY_REFRESH_MS);
+          if (shouldRefreshMultiDisplay) {
+            this.cachedFrontDisplayCheckedAt = nowMs;
+            const loc = await this.locateAppDisplay(
+              this.cachedFrontApp.pid,
+              activeTimeout,
+              nowMs,
+            );
+            if (loc !== null) {
+              this.cachedFrontDisplay = loc;
+            }
+          }
+          return this.buildActiveAppWithDisplay(
+            this.cachedFrontApp,
+            this.cachedFrontDisplay,
+            nowMs,
+          );
         }
         const rawInfo = await this.runLsappinfo(
           ['info', '-only', 'bundleid', '-only', 'name', '-only', 'pid', asn],
@@ -417,15 +820,13 @@ export class MacWindowControl implements MacWindowControlLike {
         );
         const parsed = parseLsappinfoActiveApp(rawInfo);
         if (parsed !== null) {
+          const nowMs = this.now();
           this.cachedFrontAsn = asn;
           this.cachedFrontApp = parsed;
-          return {
-            pid: parsed.pid,
-            bundleId: parsed.bundleId,
-            appName: parsed.appName,
-            windowTitle: '',
-            updatedAt: this.now(),
-          };
+          this.cachedFrontDisplayCheckedAt = nowMs;
+          const loc = await this.locateAppDisplay(parsed.pid, activeTimeout, nowMs);
+          this.cachedFrontDisplay = loc;
+          return this.buildActiveAppWithDisplay(parsed, loc, nowMs);
         }
       }
     } catch {
@@ -444,12 +845,22 @@ export class MacWindowControl implements MacWindowControlLike {
       }
       this.cachedFrontAsn = null;
       this.cachedFrontApp = null;
+      this.cachedFrontDisplay = null;
       return {
         pid,
         bundleId,
         appName: appName.length > 0 ? appName : bundleId,
         windowTitle: '',
         updatedAt: this.now(),
+        ...(parsed.data.displayIndex !== undefined ? { displayIndex: parsed.data.displayIndex } : {}),
+        ...(parsed.data.displayId !== undefined ? { displayId: parsed.data.displayId } : {}),
+        ...(parsed.data.displayOriginX !== undefined
+          ? { displayOriginX: parsed.data.displayOriginX }
+          : {}),
+        ...(parsed.data.displayOriginY !== undefined
+          ? { displayOriginY: parsed.data.displayOriginY }
+          : {}),
+        ...(parsed.data.displayCount !== undefined ? { displayCount: parsed.data.displayCount } : {}),
       };
     } catch {
       return null;
@@ -475,12 +886,22 @@ export class MacWindowControl implements MacWindowControlLike {
       return { apps: [], accessibilityGranted };
     }
 
-    const parsedApps = RawRunningAppsListSchema.safeParse(parseJsonSafe(rawAppsJson));
-    if (!parsedApps.success) {
-      return { apps: [], accessibilityGranted };
+    const parsedJson = parseJsonSafe(rawAppsJson);
+    let rawApps: z.infer<typeof RawRunningAppsListSchema>;
+    let displays: MacDisplayInfo[] | undefined;
+    const envelopeParsed = RawRunningAppsEnvelopeSchema.safeParse(parsedJson);
+    if (envelopeParsed.success) {
+      rawApps = envelopeParsed.data.apps;
+      displays = envelopeParsed.data.displays;
+    } else {
+      const legacyParsed = RawRunningAppsListSchema.safeParse(parsedJson);
+      if (!legacyParsed.success) {
+        return { apps: [], accessibilityGranted };
+      }
+      rawApps = legacyParsed.data;
     }
 
-    let titlesByPid: Record<string, string[]> = {};
+    let titlesByPid: Record<string, Array<z.infer<typeof RawWindowTitleEntrySchema>>> = {};
     if (accessibilityGranted) {
       try {
         const rawTitlesJson = await this.runJxa(LIST_WINDOW_TITLES_JXA_SCRIPT, [], this.timeoutMs);
@@ -496,7 +917,7 @@ export class MacWindowControl implements MacWindowControlLike {
       }
     }
 
-    const sortedBaseApps = [...parsedApps.data].sort((a, b) => {
+    const sortedBaseApps = [...rawApps].sort((a, b) => {
       if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
       if (a.isHidden !== b.isHidden) return a.isHidden ? 1 : -1;
       return a.appName.localeCompare(b.appName);
@@ -504,10 +925,24 @@ export class MacWindowControl implements MacWindowControlLike {
 
     const items: MacWindowAppItem[] = [];
     for (const app of sortedBaseApps) {
-      const titles = titlesByPid[String(app.pid)];
-      if (titles && titles.length > 0) {
-        for (let i = 0; i < titles.length; i += 1) {
-          const title = titles[i] ?? '';
+      const entries = titlesByPid[String(app.pid)];
+      if (entries && entries.length > 0) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (!entry) continue;
+          const title = typeof entry === 'string' ? entry : entry.title;
+          const displayIndex =
+            typeof entry === 'string'
+              ? app.displayIndex
+              : (entry.displayIndex ?? app.displayIndex);
+          const displayOriginX =
+            typeof entry === 'string'
+              ? app.displayOriginX
+              : (entry.displayOriginX ?? app.displayOriginX);
+          const displayOriginY =
+            typeof entry === 'string'
+              ? app.displayOriginY
+              : (entry.displayOriginY ?? app.displayOriginY);
           items.push({
             pid: app.pid,
             bundleId: app.bundleId,
@@ -515,6 +950,9 @@ export class MacWindowControl implements MacWindowControlLike {
             windowTitle: title,
             isActive: app.isActive && i === 0,
             isHidden: app.isHidden,
+            ...(displayIndex !== undefined ? { displayIndex } : {}),
+            ...(displayOriginX !== undefined ? { displayOriginX } : {}),
+            ...(displayOriginY !== undefined ? { displayOriginY } : {}),
           });
         }
       } else {
@@ -525,12 +963,16 @@ export class MacWindowControl implements MacWindowControlLike {
           windowTitle: '',
           isActive: app.isActive,
           isHidden: app.isHidden,
+          ...(app.displayIndex !== undefined ? { displayIndex: app.displayIndex } : {}),
+          ...(app.displayOriginX !== undefined ? { displayOriginX: app.displayOriginX } : {}),
+          ...(app.displayOriginY !== undefined ? { displayOriginY: app.displayOriginY } : {}),
         });
       }
     }
 
     return {
       apps: items,
+      ...(displays !== undefined ? { displays } : {}),
       accessibilityGranted,
     };
   }
@@ -548,6 +990,10 @@ export class MacWindowControl implements MacWindowControlLike {
 
     const layout: MacWindowLayout = input.layout ?? 'none';
     const wantWindowTitle = input.windowTitle?.trim() ?? '';
+    const hasTargetDisplay =
+      typeof input.targetDisplayIndex === 'number' &&
+      Number.isInteger(input.targetDisplayIndex) &&
+      input.targetDisplayIndex >= 0;
 
     let accessibilityGranted = false;
     try {
@@ -588,24 +1034,39 @@ export class MacWindowControl implements MacWindowControlLike {
       };
     }
 
-    // Step 2: Check whether Accessibility-gated window raise or layout was requested
-    const needsAccessibility = layout !== 'none' || wantWindowTitle.length > 0;
+    this.invalidateActiveAppCache();
+
+    const baseDisplayFields = {
+      ...(focusResp.displayIndex !== undefined ? { displayIndex: focusResp.displayIndex } : {}),
+      ...(focusResp.displayOriginX !== undefined
+        ? { displayOriginX: focusResp.displayOriginX }
+        : {}),
+      ...(focusResp.displayOriginY !== undefined
+        ? { displayOriginY: focusResp.displayOriginY }
+        : {}),
+    };
+
+    // Step 2: Check whether Accessibility-gated window raise, display move, or layout was requested
+    const needsAccessibility = layout !== 'none' || wantWindowTitle.length > 0 || hasTargetDisplay;
     if (!needsAccessibility) {
       return {
         ok: true,
         focused: true,
         layoutApplied: false,
         accessibilityRequired: false,
+        ...baseDisplayFields,
       };
     }
 
     if (!accessibilityGranted) {
-      // Focus succeeded via NSWorkspace, but layout/specific window raise requires Accessibility
+      // Focus succeeded via NSWorkspace, but layout/move/specific window raise requires Accessibility
       return {
         ok: true,
         focused: true,
         layoutApplied: false,
+        ...(hasTargetDisplay ? { movedToDisplay: false } : {}),
         accessibilityRequired: true,
+        ...baseDisplayFields,
       };
     }
 
@@ -616,22 +1077,47 @@ export class MacWindowControl implements MacWindowControlLike {
         focused: true,
         layoutApplied: false,
         accessibilityRequired: false,
+        ...baseDisplayFields,
       };
     }
 
     try {
+      const layoutArgs = hasTargetDisplay
+        ? [String(resolvedPid), wantWindowTitle, layout, String(input.targetDisplayIndex)]
+        : [String(resolvedPid), wantWindowTitle, layout];
       const rawLayout = await this.runJxa(
         APPLY_WINDOW_LAYOUT_JXA_SCRIPT,
-        [String(resolvedPid), wantWindowTitle, layout],
+        layoutArgs,
         this.timeoutMs,
       );
       const parsedLayout = RawLayoutResponseSchema.safeParse(parseJsonSafe(rawLayout));
       if (parsedLayout.success) {
+        const finalDisplayFields = {
+          ...(parsedLayout.data.displayIndex !== undefined
+            ? { displayIndex: parsedLayout.data.displayIndex }
+            : focusResp.displayIndex !== undefined
+              ? { displayIndex: focusResp.displayIndex }
+              : {}),
+          ...(parsedLayout.data.displayOriginX !== undefined
+            ? { displayOriginX: parsedLayout.data.displayOriginX }
+            : focusResp.displayOriginX !== undefined
+              ? { displayOriginX: focusResp.displayOriginX }
+              : {}),
+          ...(parsedLayout.data.displayOriginY !== undefined
+            ? { displayOriginY: parsedLayout.data.displayOriginY }
+            : focusResp.displayOriginY !== undefined
+              ? { displayOriginY: focusResp.displayOriginY }
+              : {}),
+        };
         return {
           ok: true,
           focused: true,
           layoutApplied: parsedLayout.data.layoutApplied,
+          ...(hasTargetDisplay
+            ? { movedToDisplay: parsedLayout.data.movedToDisplay ?? false }
+            : {}),
           accessibilityRequired: parsedLayout.data.accessibilityRequired,
+          ...finalDisplayFields,
         };
       }
     } catch {
@@ -639,7 +1125,9 @@ export class MacWindowControl implements MacWindowControlLike {
         ok: true,
         focused: true,
         layoutApplied: false,
-        accessibilityRequired: layout !== 'none',
+        ...(hasTargetDisplay ? { movedToDisplay: false } : {}),
+        accessibilityRequired: layout !== 'none' || hasTargetDisplay,
+        ...baseDisplayFields,
       };
     }
 
@@ -648,6 +1136,7 @@ export class MacWindowControl implements MacWindowControlLike {
       focused: true,
       layoutApplied: false,
       accessibilityRequired: false,
+      ...baseDisplayFields,
     };
   }
 }

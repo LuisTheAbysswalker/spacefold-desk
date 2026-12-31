@@ -1269,6 +1269,18 @@ export type MobileClipboardState = z.infer<typeof MobileClipboardStateSchema>;
 export const MacWindowLayoutSchema = z.enum(['none', 'mobile-compact', 'maximize']);
 export type MacWindowLayout = z.infer<typeof MacWindowLayoutSchema>;
 
+export const MacDisplayInfoSchema = z.object({
+  index: z.number().int().nonnegative(),
+  displayId: z.number().int().nonnegative().optional(),
+  isPrimary: z.boolean(),
+  x: z.number(),
+  y: z.number(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  scale: z.number().positive().default(1),
+});
+export type MacDisplayInfo = z.infer<typeof MacDisplayInfoSchema>;
+
 export const MacWindowAppItemSchema = z.object({
   pid: z.number().int().positive(),
   bundleId: z.string(),
@@ -1276,6 +1288,9 @@ export const MacWindowAppItemSchema = z.object({
   windowTitle: z.string(),
   isActive: z.boolean(),
   isHidden: z.boolean(),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
 });
 export type MacWindowAppItem = z.infer<typeof MacWindowAppItemSchema>;
 
@@ -1285,11 +1300,17 @@ export const MacActiveAppSchema = z.object({
   appName: z.string(),
   windowTitle: z.string().default(''),
   updatedAt: z.number(),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayId: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
+  displayCount: z.number().int().positive().optional(),
 });
 export type MacActiveApp = z.infer<typeof MacActiveAppSchema>;
 
 export const MacWindowsListResultSchema = z.object({
   apps: z.array(MacWindowAppItemSchema),
+  displays: z.array(MacDisplayInfoSchema).optional(),
   accessibilityGranted: z.boolean(),
 });
 export type MacWindowsListResult = z.infer<typeof MacWindowsListResultSchema>;
@@ -1301,6 +1322,7 @@ export const MacWindowFocusInputSchema = z
     appName: z.string().trim().min(1).max(256).optional(),
     windowTitle: z.string().max(512).optional(),
     layout: MacWindowLayoutSchema.default('none'),
+    targetDisplayIndex: z.number().int().min(0).max(15).optional(),
   })
   .refine(
     (v) => v.bundleId !== undefined || v.pid !== undefined || v.appName !== undefined,
@@ -1313,6 +1335,10 @@ export const MacWindowFocusResultSchema = z.object({
   focused: z.boolean(),
   layoutApplied: z.boolean(),
   accessibilityRequired: z.boolean(),
+  movedToDisplay: z.boolean().optional(),
+  displayIndex: z.number().int().nonnegative().optional(),
+  displayOriginX: z.number().optional(),
+  displayOriginY: z.number().optional(),
   message: z.string().optional(),
 });
 export type MacWindowFocusResult = z.infer<typeof MacWindowFocusResultSchema>;
@@ -1419,6 +1445,11 @@ export const MobileBridgePushEventSchema = z.discriminatedUnion('type', [
     appName: z.string(),
     windowTitle: z.string().default(''),
     updatedAt: z.number(),
+    displayIndex: z.number().int().nonnegative().optional(),
+    displayId: z.number().int().nonnegative().optional(),
+    displayOriginX: z.number().optional(),
+    displayOriginY: z.number().optional(),
+    displayCount: z.number().int().positive().optional(),
   }),
   z.object({
     type: z.literal('drop_created'),

@@ -235,6 +235,13 @@ export const BridgeWindowFocusBodySchema = z
       .nullish()
       .transform((v) => v ?? undefined),
     layout: MacWindowLayoutSchema.nullish().transform((v) => v ?? 'none'),
+    targetDisplayIndex: z
+      .number()
+      .int()
+      .min(0)
+      .max(15)
+      .nullish()
+      .transform((v) => v ?? undefined),
   })
   .refine(
     (v) => v.bundleId !== undefined || v.pid !== undefined || v.appName !== undefined,
