@@ -1,13 +1,13 @@
 import { memo, useState, type ReactElement } from 'react';
 import type { LocalImChat, LocalImTopic } from '../../../shared/local-im-types';
 import agentMascotUrl from '../../assets/agent-mascot.gif';
-import imAlertsUrl from '../../assets/im-icons/alerts.jpg';
-import imAutomationUrl from '../../assets/im-icons/automation.jpg';
-import imBriefingUrl from '../../assets/im-icons/briefing.jpg';
-import imCronUrl from '../../assets/im-icons/cron.jpg';
-import imEngineeringUrl from '../../assets/im-icons/engineering.jpg';
-import imIntelUrl from '../../assets/im-icons/intel.jpg';
-import imSlackUrl from '../../assets/im-icons/slack.jpg';
+import imAlertsUrl from '../../assets/im-icons/alerts.png';
+import imAutomationUrl from '../../assets/im-icons/automation.png';
+import imBriefingUrl from '../../assets/im-icons/briefing.png';
+import imCronUrl from '../../assets/im-icons/cron.png';
+import imEngineeringUrl from '../../assets/im-icons/engineering.png';
+import imIntelUrl from '../../assets/im-icons/intel.png';
+import imSlackUrl from '../../assets/im-icons/slack.png';
 
 export type ImAvatarSize = 'xs' | 'sm' | 'md' | 'lg';
 
@@ -407,7 +407,7 @@ export const ImAvatar = memo(function ImAvatar({
             data-im-illustration={semanticIcon}
             draggable={false}
             onError={() => setFailedSrc(illustrationSrc)}
-            className="h-full w-full object-cover object-center"
+            className="h-full w-full p-[2.5px] object-contain object-center"
           />
         </div>
       ) : semanticIcon ? (
